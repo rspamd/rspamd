@@ -79,14 +79,55 @@ rspamd_milter_obuf_free(struct rspamd_milter_outbuf *obuf)
 #define RSPAMD_MILTER_RESET_IO (1 << 1)
 #define RSPAMD_MILTER_RESET_ADDR (1 << 2)
 #define RSPAMD_MILTER_RESET_MACRO (1 << 3)
+#define RSPAMD_MILTER_RESET_TXN_MACRO (1 << 4)
 #define RSPAMD_MILTER_RESET_ALL (RSPAMD_MILTER_RESET_COMMON | \
 								 RSPAMD_MILTER_RESET_IO |     \
 								 RSPAMD_MILTER_RESET_ADDR |   \
-								 RSPAMD_MILTER_RESET_MACRO)
+								 RSPAMD_MILTER_RESET_MACRO |  \
+								 RSPAMD_MILTER_RESET_TXN_MACRO)
 #define RSPAMD_MILTER_RESET_QUIT_NC (RSPAMD_MILTER_RESET_COMMON | \
 									 RSPAMD_MILTER_RESET_ADDR |   \
-									 RSPAMD_MILTER_RESET_MACRO)
-#define RSPAMD_MILTER_RESET_ABORT (RSPAMD_MILTER_RESET_COMMON)
+									 RSPAMD_MILTER_RESET_MACRO |  \
+									 RSPAMD_MILTER_RESET_TXN_MACRO)
+#define RSPAMD_MILTER_RESET_ABORT (RSPAMD_MILTER_RESET_COMMON | \
+								   RSPAMD_MILTER_RESET_TXN_MACRO)
+
+/*
+ * A macro lives as long as the stage that it came with. What the MTA sends
+ * with CONNECT and HELO belongs to the connection. What it sends with
+ * MAIL FROM and with every stage after it belongs to one transaction, and
+ * the MTA sends only the macros that have a value: a login or a queue id of
+ * one transaction must not be there for the next one, which has none.
+ * Anything that is not known to belong to the connection goes with the
+ * transaction.
+ */
+static gboolean
+rspamd_milter_macro_stage_is_txn(unsigned char stage)
+{
+	switch (stage) {
+	case RSPAMD_MILTER_CMD_CONNECT:
+	case RSPAMD_MILTER_CMD_HELO:
+		return FALSE;
+	default:
+		break;
+	}
+
+	return TRUE;
+}
+
+/* Forgets the macros of a transaction, the ones of the connection stay */
+static void
+rspamd_milter_session_reset_txn_macros(struct rspamd_milter_session *session)
+{
+	struct rspamd_milter_private *priv = session->priv;
+
+	if (session->txn_macros) {
+		msg_debug_milter("cleanup %d macros of the transaction",
+						 (int) g_hash_table_size(session->txn_macros));
+		g_hash_table_unref(session->txn_macros);
+		session->txn_macros = NULL;
+	}
+}
 
 static void
 rspamd_milter_session_reset(struct rspamd_milter_session *session,
@@ -194,6 +235,11 @@ rspamd_milter_session_reset(struct rspamd_milter_session *session,
 			g_hash_table_unref(session->macros);
 			session->macros = NULL;
 		}
+	}
+
+	if (how & RSPAMD_MILTER_RESET_TXN_MACRO) {
+		rspamd_milter_session_reset_txn_macros(session);
+		priv->txn_mail_seen = FALSE;
 	}
 }
 
@@ -425,6 +471,7 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 	const unsigned char *pos, *end, *zero;
 	unsigned int cmdlen;
 	uint32_t version, actions, protocol, protocol_offered;
+	GHashTable **macros;
 
 	buf = priv->parser.buf;
 	pos = buf->str + priv->parser.cmd_start;
@@ -599,19 +646,35 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 		msg_debug_milter("got macro command");
 		/*
 		 * Format is
-		 * 1 byte - command associated (we don't care about it)
+		 * 1 byte - command associated: it tells how long the macros live
 		 * 0-terminated name
 		 * 0-terminated value
 		 * ...
 		 */
-		if (session->macros == NULL) {
-			session->macros = g_hash_table_new_full(rspamd_ftok_icase_hash,
-													rspamd_ftok_icase_equal,
-													rspamd_fstring_mapped_ftok_free,
-													rspamd_fstring_mapped_ftok_free);
+		if (pos < end && rspamd_milter_macro_stage_is_txn(*pos)) {
+			if (*pos == RSPAMD_MILTER_CMD_MAIL && priv->txn_mail_seen) {
+				/*
+				 * The macros of the next MAIL FROM: the transaction that the
+				 * current ones belong to is over, with or without ABORT
+				 */
+				rspamd_milter_session_reset_txn_macros(session);
+				priv->txn_mail_seen = FALSE;
+			}
+
+			macros = &session->txn_macros;
+		}
+		else {
+			macros = &session->macros;
 		}
 
-		/* Ignore one byte */
+		if (*macros == NULL) {
+			*macros = g_hash_table_new_full(rspamd_ftok_icase_hash,
+											rspamd_ftok_icase_equal,
+											rspamd_fstring_mapped_ftok_free,
+											rspamd_fstring_mapped_ftok_free);
+		}
+
+		/* Skip the command byte */
 		pos++;
 
 		while (pos < end) {
@@ -638,9 +701,10 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 					name_tok = rspamd_ftok_map(name);
 					value_tok = rspamd_ftok_map(value);
 
-					g_hash_table_replace(session->macros, name_tok, value_tok);
-					msg_debug_milter("got macro: %T -> %T",
-									 name_tok, value_tok);
+					g_hash_table_replace(*macros, name_tok, value_tok);
+					msg_debug_milter("got macro: %T -> %T (%s)",
+									 name_tok, value_tok,
+									 macros == &session->txn_macros ? "transaction" : "connection");
 
 					pos = zero_val + 1;
 				}
@@ -786,11 +850,22 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 			/*
 			 * MAIL without ABORT after an unfinished transaction: abort it
 			 * first, as libmilter does, so nothing of it is mixed into or
-			 * leaked by the new one
+			 * leaked by the new one. Its macros are dealt with below: the
+			 * ones of this very command have come already.
 			 */
 			msg_debug_milter("mail command inside a transaction, abort it");
-			rspamd_milter_session_reset(session, RSPAMD_MILTER_RESET_ABORT);
+			rspamd_milter_session_reset(session, RSPAMD_MILTER_RESET_COMMON);
 		}
+
+		if (priv->txn_mail_seen) {
+			/*
+			 * No macros have come for this MAIL FROM, so the ones that are
+			 * left belong to the transaction before it
+			 */
+			rspamd_milter_session_reset_txn_macros(session);
+		}
+
+		priv->txn_mail_seen = TRUE;
 
 		while (pos < end) {
 			struct rspamd_email_address *addr;
@@ -1724,16 +1799,35 @@ rspamd_milter_session_ref(struct rspamd_milter_session *session)
 	return session;
 }
 
-#define IF_MACRO(lit)                                    \
-	RSPAMD_FTOK_ASSIGN(&srch, (lit));                    \
-	found = g_hash_table_lookup(session->macros, &srch); \
+/* A macro of the current transaction hides the one of the connection */
+static const rspamd_ftok_t *
+rspamd_milter_find_macro(struct rspamd_milter_session *session,
+						 const rspamd_ftok_t *name)
+{
+	const rspamd_ftok_t *found = NULL;
+
+	if (session->txn_macros) {
+		found = g_hash_table_lookup(session->txn_macros, name);
+	}
+
+	if (found == NULL && session->macros) {
+		found = g_hash_table_lookup(session->macros, name);
+	}
+
+	return found;
+}
+
+#define IF_MACRO(lit)                                 \
+	RSPAMD_FTOK_ASSIGN(&srch, (lit));                 \
+	found = rspamd_milter_find_macro(session, &srch); \
 	if (found)
 
 static void
 rspamd_milter_macro_http(struct rspamd_milter_session *session,
 						 struct rspamd_http_message *msg)
 {
-	rspamd_ftok_t *found, srch;
+	const rspamd_ftok_t *found;
+	rspamd_ftok_t srch;
 	struct rspamd_milter_private *priv = session->priv;
 
 	/*
@@ -1741,7 +1835,7 @@ rspamd_milter_macro_http(struct rspamd_milter_session *session,
 	 * different
 	 */
 
-	if (!session->macros) {
+	if (!session->macros && !session->txn_macros) {
 		return;
 	}
 

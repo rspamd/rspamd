@@ -66,7 +66,10 @@ struct rspamd_milter_context {
 };
 
 struct rspamd_milter_session {
+	/* Macros of the connection: the ones that came with CONNECT and HELO */
 	GHashTable *macros;
+	/* Macros of the current transaction; they hide the ones above */
+	GHashTable *txn_macros;
 	rspamd_inet_addr_t *addr;
 	struct rspamd_email_address *from;
 	GPtrArray *rcpts;
