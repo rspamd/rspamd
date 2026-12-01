@@ -1168,6 +1168,20 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 	st = rspamd_task_select_processing_stage(task, stages);
 
 	switch (st) {
+	case RSPAMD_TASK_STAGE_CONNECT:
+		/*
+		 * Who the scan is for. This is the first stage of scans and of learn
+		 * requests alike, so the identity is there before any symbol runs.
+		 * Skipped tasks (ping, metrics, a request that failed to load) get
+		 * their stages marked only after this switch and must resolve nothing.
+		 * The stage is entered again after an asynchronous resolver is done
+		 * (it holds a session event) and then finds the identity sealed.
+		 */
+		if (!RSPAMD_TASK_IS_SKIPPED(task)) {
+			rspamd_task_resolve_identity(task);
+		}
+		break;
+
 	case RSPAMD_TASK_STAGE_CONNFILTERS:
 		all_done = rspamd_symcache_process_symbols(task, task->cfg->cache, st);
 		break;

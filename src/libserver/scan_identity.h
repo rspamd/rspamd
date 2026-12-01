@@ -21,9 +21,15 @@
  * @file scan_identity.h
  * Scan identity: who a scan is for.
  *
+ * Every task has one identity record: a tenant (optional), an account (the
+ * canonical mailbox or login the scan is for), a lane and how they were
+ * found. It is resolved once, in the CONNECT stage, before any symbol runs,
+ * from transport and envelope facts, and never changes after it is sealed.
+ * Nothing here rewrites an address.
+ *
  * The `identity {}` configuration section, the connectors (named trusted
  * sources that are matched from the accepted socket) and the trust bits they
- * carry live here.
+ * carry live here as well.
  */
 
 #include "config.h"
@@ -35,12 +41,81 @@ extern "C" {
 #endif
 
 struct rspamd_config;
+struct rspamd_task;
 struct rspamd_mailbox_canon_opts;
 
 enum rspamd_identity_lane {
 	RSPAMD_IDENTITY_LANE_UNKNOWN = 0,
 	RSPAMD_IDENTITY_LANE_INBOUND,
 	RSPAMD_IDENTITY_LANE_OUTBOUND,
+};
+
+enum rspamd_identity_status {
+	/* No directory is configured (a plain install) */
+	RSPAMD_IDENTITY_STATUS_IMPLICIT = 0,
+	/* One tenant */
+	RSPAMD_IDENTITY_STATUS_RESOLVED,
+	/* A directory is configured and no owner was found */
+	RSPAMD_IDENTITY_STATUS_UNRESOLVED,
+	/* Recipients span tenants, or mix owned and unowned */
+	RSPAMD_IDENTITY_STATUS_CROSS,
+	/* Contested or conflicting directory data: fail closed */
+	RSPAMD_IDENTITY_STATUS_AMBIGUOUS,
+	/* Backend failure or timeout */
+	RSPAMD_IDENTITY_STATUS_ERROR,
+};
+
+/**
+ * What decided the identity
+ */
+enum rspamd_identity_source {
+	RSPAMD_IDENTITY_SOURCE_IMPLICIT = 0,
+	RSPAMD_IDENTITY_SOURCE_ASSERTED,
+	RSPAMD_IDENTITY_SOURCE_CONNECTOR,
+	RSPAMD_IDENTITY_SOURCE_CERT,
+	RSPAMD_IDENTITY_SOURCE_AUTH,
+	RSPAMD_IDENTITY_SOURCE_AUTH_DOMAIN,
+	RSPAMD_IDENTITY_SOURCE_IP_SENDER,
+	RSPAMD_IDENTITY_SOURCE_DELIVER_TO,
+	RSPAMD_IDENTITY_SOURCE_RCPT_ADDR,
+	RSPAMD_IDENTITY_SOURCE_RCPT_DOMAIN,
+	RSPAMD_IDENTITY_SOURCE_NONE,
+};
+
+enum rspamd_identity_flags {
+	/* The tenant was asserted by a trusted source, not looked up */
+	RSPAMD_IDENTITY_FLAG_AUTHORITATIVE = 1u << 0,
+	/* The recipients resolve to more than one account */
+	RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT = 1u << 1,
+	/* The deciding directory entry is disabled */
+	RSPAMD_IDENTITY_FLAG_DISABLED = 1u << 2,
+	/* The envelope sender belongs to another tenant */
+	RSPAMD_IDENTITY_FLAG_SENDER_MISMATCH = 1u << 3,
+	/* The record is final */
+	RSPAMD_IDENTITY_FLAG_SEALED = 1u << 4,
+};
+
+/**
+ * The identity of a scan. One per task, allocated from the task pool,
+ * immutable once RSPAMD_IDENTITY_FLAG_SEALED is set. In every status except
+ * RSPAMD_IDENTITY_STATUS_RESOLVED the tenant is NULL.
+ */
+struct rspamd_scan_identity {
+	/* Validated tenant id or NULL (untenanted) */
+	const char *tenant;
+	/* Canonical mailbox or login the scan is for; a lookup key, never an
+	 * address to write back. NULL when there is no single owner */
+	const char *account;
+	enum rspamd_identity_lane lane;
+	enum rspamd_identity_status status;
+	enum rspamd_identity_source source;
+	/* Name of the matched connector or NULL */
+	const char *connector;
+	/* enum rspamd_identity_flags */
+	unsigned int flags;
+	/* Cross evidence, counts only */
+	unsigned int n_tenants;
+	unsigned int n_unowned;
 };
 
 /**
@@ -253,6 +328,43 @@ gboolean rspamd_identity_peer_trusts(const struct rspamd_config *cfg,
 									 const struct rspamd_identity_peer *peer,
 									 enum rspamd_identity_trust bit);
 
+/**
+ * The identity of a task. Never NULL.
+ *
+ * A task that went through the CONNECT stage has it sealed. For a task that
+ * did not (built from Lua, unit tests) it is resolved here, from what can be
+ * known without waiting, and sealed.
+ */
+const struct rspamd_scan_identity *rspamd_task_get_identity(struct rspamd_task *task);
+
+/**
+ * The CONNECT stage: resolves and seals the identity of a task. Does nothing
+ * when the identity is sealed already, so the stage may be entered again.
+ */
+void rspamd_task_resolve_identity(struct rspamd_task *task);
+
+/**
+ * Gives a task what its session has learned from the accepted socket. Every
+ * network entry point calls this before the request is parsed; a task that
+ * never gets it is treated as a local one.
+ */
+void rspamd_task_set_identity_peer(struct rspamd_task *task,
+								   const struct rspamd_identity_peer *peer);
+
+/**
+ * The connector of a task or NULL. The first call binds it (see
+ * rspamd_identity_peer_bind) with the `MTA-Tag` and `MTA-Name` of the
+ * request, so it must not be called before these are parsed.
+ */
+const struct rspamd_identity_connector *rspamd_task_get_connector(struct rspamd_task *task);
+
+/**
+ * Whether a request input guarded by `bit` is honoured for this task, see
+ * rspamd_identity_peer_trusts. Binds the connector.
+ */
+gboolean rspamd_task_identity_trusts(struct rspamd_task *task,
+									 enum rspamd_identity_trust bit);
+
 /* Connector properties */
 const char *rspamd_identity_connector_name(const struct rspamd_identity_connector *c);
 enum rspamd_identity_lane rspamd_identity_connector_lane(const struct rspamd_identity_connector *c);
@@ -277,6 +389,19 @@ gboolean rspamd_identity_tenant_is_valid(const char *id, gsize len);
 const char *rspamd_identity_lane_to_string(enum rspamd_identity_lane lane);
 gboolean rspamd_identity_lane_from_string(const char *str, gsize len,
 										  enum rspamd_identity_lane *lane);
+
+const char *rspamd_identity_status_to_string(enum rspamd_identity_status status);
+gboolean rspamd_identity_status_from_string(const char *str, gsize len,
+											enum rspamd_identity_status *status);
+
+const char *rspamd_identity_source_to_string(enum rspamd_identity_source source);
+gboolean rspamd_identity_source_from_string(const char *str, gsize len,
+											enum rspamd_identity_source *source);
+
+/**
+ * Name of a single identity flag or NULL
+ */
+const char *rspamd_identity_flag_to_string(enum rspamd_identity_flags flag);
 
 /**
  * Name of a single trust bit or NULL

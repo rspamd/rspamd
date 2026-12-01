@@ -25,6 +25,7 @@
 #include "re_cache.h"
 #include "khash.h"
 #include "libserver/word.h"
+#include "libserver/scan_identity.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -252,6 +253,9 @@ struct rspamd_task {
 	ucl_object_t *settings;                            /**< Settings applied to task						*/
 	struct rspamd_config_settings_elt *settings_elt;   /**< preprocessed settings id elt				*/
 	struct rspamd_settings_merge_ctx *settings_layers; /**< collected settings layers (or NULL)		*/
+
+	struct rspamd_identity_peer identity_peer; /**< what the accepted socket says about the client	*/
+	struct rspamd_scan_identity *identity;     /**< who the scan is for; use rspamd_task_get_identity()	*/
 
 	const char *classifier;                /**< Classifier to learn (if needed)				*/
 	struct rspamd_lang_detector *lang_det; /**< Languages detector								*/

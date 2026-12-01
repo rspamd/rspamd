@@ -18,7 +18,11 @@
 #include "scan_identity.h"
 #include "cfg_file.h"
 #include "cfg_rcl.h"
+#include "task.h"
+#include "logger.h"
 #include "mailbox_canon.h"
+#include "mempool_vars_internal.h"
+#include "libmime/email_addr.h"
 #include "radix.h"
 #include "maps/map.h"
 #include "maps/map_helpers.h"
@@ -36,6 +40,13 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#define msg_debug_identity(...) rspamd_conditional_debug_fast(NULL, task->from_addr,                                        \
+															  rspamd_identity_log_id, "identity", task->task_pool->tag.uid, \
+															  RSPAMD_LOG_FUNC,                                              \
+															  __VA_ARGS__)
+
+INIT_LOG_MODULE(identity)
 
 /*
  * A connector as it is configured. The C side sees it as an opaque type.
@@ -1629,4 +1640,431 @@ rspamd_identity_trust_from_string(const char *str, gsize len,
 	}
 
 	return FALSE;
+}
+
+/*
+ * The identity of a task
+ */
+
+namespace rspamd::identity {
+
+namespace {
+
+constexpr std::array<std::string_view, 6> status_names{
+	"implicit"sv,
+	"resolved"sv,
+	"unresolved"sv,
+	"cross"sv,
+	"ambiguous"sv,
+	"error"sv,
+};
+
+constexpr std::array<std::string_view, 11> source_names{
+	"implicit"sv,
+	"asserted"sv,
+	"connector"sv,
+	"cert"sv,
+	"auth"sv,
+	"auth_domain"sv,
+	"ip_sender"sv,
+	"deliver_to"sv,
+	"rcpt_addr"sv,
+	"rcpt_domain"sv,
+	"none"sv,
+};
+
+struct flag_name {
+	std::string_view name;
+	enum rspamd_identity_flags flag;
+};
+
+constexpr std::array<flag_name, 5> flag_names{{
+	{"authoritative"sv, RSPAMD_IDENTITY_FLAG_AUTHORITATIVE},
+	{"multi_account"sv, RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT},
+	{"disabled"sv, RSPAMD_IDENTITY_FLAG_DISABLED},
+	{"sender_mismatch"sv, RSPAMD_IDENTITY_FLAG_SENDER_MISMATCH},
+	{"sealed"sv, RSPAMD_IDENTITY_FLAG_SEALED},
+}};
+
+/*
+ * What a task keeps: the public record comes first, so task->identity
+ * points to both. The implicit account is stored right after the structure,
+ * which makes one pool allocation per task.
+ */
+struct task_state {
+	struct rspamd_scan_identity id;
+};
+
+/*
+ * What is known about a request before any lookup. Only what the source of
+ * the request is trusted to tell gets here: the lane and the account are
+ * decided from these facts and from nothing else.
+ */
+struct facts {
+	const rspamd_identity_connector *connector = nullptr;
+	/* Authenticated user */
+	std::string_view login;
+	std::string_view deliver_to;
+	/* `Identity-Lane` of a source that may assert it */
+	enum rspamd_identity_lane asserted_lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+
+	/* A login or a client certificate */
+	[[nodiscard]] auto has_credential() const noexcept -> bool
+	{
+		return !login.empty();
+	}
+};
+
+auto collect_facts(struct rspamd_task *task) -> facts
+{
+	facts f;
+
+	f.connector = rspamd_task_get_connector(task);
+
+	if (task->auth_user != nullptr && task->auth_user[0] != '\0' &&
+		rspamd_task_identity_trusts(task, RSPAMD_IDENTITY_TRUST_USER)) {
+		f.login = task->auth_user;
+	}
+
+	if (task->deliver_to != nullptr && task->deliver_to[0] != '\0' &&
+		rspamd_task_identity_trusts(task, RSPAMD_IDENTITY_TRUST_DELIVER_TO)) {
+		f.deliver_to = task->deliver_to;
+	}
+
+	return f;
+}
+
+/*
+ * The lane: an asserted one, else the connector's, else outbound for a
+ * request with a trusted credential and inbound for everything else.
+ * Addresses and the locality of an IP never take part.
+ */
+auto decide_lane(const facts &f) noexcept -> enum rspamd_identity_lane
+{
+	if (f.asserted_lane != RSPAMD_IDENTITY_LANE_UNKNOWN) {
+		return f.asserted_lane;
+	}
+
+	if (const auto lane = rspamd_identity_connector_lane(f.connector);
+		lane != RSPAMD_IDENTITY_LANE_UNKNOWN) {
+		return lane;
+	}
+
+	return f.has_credential() ? RSPAMD_IDENTITY_LANE_OUTBOUND : RSPAMD_IDENTITY_LANE_INBOUND;
+}
+
+/*
+ * The first envelope recipient as it was received: when a rewrite has kept
+ * the original addresses, these are the wire ones.
+ */
+auto first_wire_rcpt(struct rspamd_task *task) noexcept -> const struct rspamd_email_address *
+{
+	if (task->rcpt_envelope == nullptr) {
+		return nullptr;
+	}
+
+	const struct rspamd_email_address *first = nullptr;
+
+	for (auto i = 0u; i < task->rcpt_envelope->len; i++) {
+		const auto *addr = static_cast<const struct rspamd_email_address *>(
+			g_ptr_array_index(task->rcpt_envelope, i));
+
+		if (addr->flags & RSPAMD_EMAIL_ADDR_ORIGINAL) {
+			return addr;
+		}
+
+		if (first == nullptr) {
+			first = addr;
+		}
+	}
+
+	return first;
+}
+
+/* What the implicit account is made of */
+struct account_source {
+	std::string_view local;
+	std::string_view domain;
+	/* A login that is not a mailbox is taken as it is */
+	bool bare_login = false;
+	bool exact = false;
+
+	/* Bytes that always hold the account, 0 if there is none */
+	[[nodiscard]] auto capacity() const noexcept -> std::size_t
+	{
+		return local.empty() ? 0 : local.size() + domain.size() + 2;
+	}
+};
+
+/*
+ * With no directory: the canonical Deliver-To, else the canonical first wire
+ * envelope recipient on inbound; the canonical login on outbound.
+ */
+auto implicit_account_source(struct rspamd_task *task, const facts &f,
+							 enum rspamd_identity_lane lane) noexcept -> account_source
+{
+	account_source src;
+
+	auto split = [&](std::string_view addr) {
+		const char *local, *domain;
+		gsize local_len, domain_len;
+
+		rspamd_mailbox_split(addr.data(), addr.size(), &local, &local_len,
+							 &domain, &domain_len);
+		src.local = {local, local_len};
+		src.domain = {domain, domain_len};
+	};
+
+	if (lane == RSPAMD_IDENTITY_LANE_OUTBOUND) {
+		if (!f.login.empty()) {
+			split(f.login);
+
+			if (src.local.empty() || src.domain.empty()) {
+				src.local = f.login;
+				src.domain = {};
+				src.bare_login = true;
+				src.exact = rspamd_identity_connector_auth_exact(f.connector);
+			}
+		}
+	}
+	else if (lane == RSPAMD_IDENTITY_LANE_INBOUND) {
+		if (!f.deliver_to.empty()) {
+			split(f.deliver_to);
+		}
+		else if (const auto *addr = first_wire_rcpt(task); addr != nullptr) {
+			/* The parts, not the string: the parser has unquoted them */
+			src.local = {addr->user != nullptr ? addr->user : "", addr->user_len};
+			src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
+		}
+	}
+
+	return src;
+}
+
+/*
+ * Writes the account into `buf` (src.capacity() bytes).
+ * @return the account or nullptr if the source has no canonical form
+ */
+auto write_account(struct rspamd_task *task, const account_source &src,
+				   char *buf, std::size_t buflen) -> const char *
+{
+	if (src.local.empty() || buflen < src.capacity()) {
+		return nullptr;
+	}
+
+	if (src.bare_login) {
+		std::memcpy(buf, src.local.data(), src.local.size());
+		buf[src.local.size()] = '\0';
+
+		if (!src.exact) {
+			std::transform(buf, buf + src.local.size(), buf, ascii_lower);
+		}
+
+		return buf;
+	}
+
+	struct rspamd_mailbox_canon_result res;
+	const auto *opts = rspamd_identity_get_canon_opts(task->cfg);
+
+	switch (rspamd_mailbox_canon_buf(src.local.data(), src.local.size(),
+									 src.domain.data(), src.domain.size(),
+									 opts, buf, buflen, &res)) {
+	case RSPAMD_MAILBOX_CANON_OK:
+		if (res.domain_len == 0) {
+			/* `local@`: a mailbox with no domain is its local part */
+			buf[res.local_len] = '\0';
+		}
+
+		return buf;
+	case RSPAMD_MAILBOX_CANON_NO_SPACE:
+		/* An equivalent domain that is longer than the one it replaces */
+		if (rspamd_mailbox_canon_pool(src.local.data(), src.local.size(),
+									  src.domain.data(), src.domain.size(),
+									  opts, task->task_pool, &res)) {
+			return res.canon;
+		}
+
+		return nullptr;
+	default:
+		return nullptr;
+	}
+}
+
+auto seal(struct rspamd_task *task, task_state *st) -> void
+{
+	st->id.flags |= RSPAMD_IDENTITY_FLAG_SEALED;
+
+	msg_debug_identity("identity: status=%s, lane=%s, source=%s, tenant=%s, "
+					   "account=%s, connector=%s, flags=0x%xd",
+					   rspamd_identity_status_to_string(st->id.status),
+					   rspamd_identity_lane_to_string(st->id.lane),
+					   rspamd_identity_source_to_string(st->id.source),
+					   st->id.tenant != nullptr ? st->id.tenant : "-",
+					   st->id.account != nullptr ? st->id.account : "-",
+					   st->id.connector != nullptr ? st->id.connector : "-",
+					   st->id.flags);
+}
+
+/*
+ * Resolves the identity of a task that has none yet. With no directory the
+ * identity is implicit: no tenant, the lane of the transport, the account of
+ * the recipient or of the login.
+ */
+auto resolve(struct rspamd_task *task) -> task_state *
+{
+	const auto f = collect_facts(task);
+	const auto lane = decide_lane(f);
+	const auto src = implicit_account_source(task, f, lane);
+	const auto cap = src.capacity();
+
+	auto *st = static_cast<task_state *>(
+		rspamd_mempool_alloc0(task->task_pool, sizeof(task_state) + cap));
+
+	st->id.lane = lane;
+	st->id.status = RSPAMD_IDENTITY_STATUS_IMPLICIT;
+	st->id.source = RSPAMD_IDENTITY_SOURCE_IMPLICIT;
+	/* The name belongs to the configuration, which the task holds */
+	st->id.connector = rspamd_identity_connector_name(f.connector);
+
+	if (cap > 0) {
+		st->id.account = write_account(task, src, reinterpret_cast<char *>(st + 1), cap);
+	}
+
+	task->identity = &st->id;
+	seal(task, st);
+
+	return st;
+}
+
+}// namespace
+
+}// namespace rspamd::identity
+
+const struct rspamd_scan_identity *
+rspamd_task_get_identity(struct rspamd_task *task)
+{
+	if (task->identity != nullptr) {
+		return task->identity;
+	}
+
+	/* The task never went through the CONNECT stage */
+	return &resolve(task)->id;
+}
+
+void rspamd_task_resolve_identity(struct rspamd_task *task)
+{
+	if (task->identity == nullptr) {
+		resolve(task);
+	}
+}
+
+void rspamd_task_set_identity_peer(struct rspamd_task *task,
+								   const struct rspamd_identity_peer *peer)
+{
+	task->identity_peer = *peer;
+	/* Every request chooses its connector on its own */
+	task->identity_peer.connector = nullptr;
+	task->identity_peer.flags &= ~RSPAMD_IDENTITY_PEER_BOUND;
+}
+
+const struct rspamd_identity_connector *
+rspamd_task_get_connector(struct rspamd_task *task)
+{
+	auto *peer = &task->identity_peer;
+
+	if (peer->flags & RSPAMD_IDENTITY_PEER_BOUND) {
+		return peer->connector;
+	}
+
+	const char *tag = nullptr, *name = nullptr;
+
+	if (peer->candidates != nullptr) {
+		/* Only a peer that has a choice needs the request for it */
+		tag = static_cast<const char *>(
+			rspamd_mempool_get_variable(task->task_pool, RSPAMD_MEMPOOL_MTA_TAG));
+		name = static_cast<const char *>(
+			rspamd_mempool_get_variable(task->task_pool, RSPAMD_MEMPOOL_MTA_NAME));
+	}
+
+	return rspamd_identity_peer_bind(peer,
+									 tag, tag != nullptr ? strlen(tag) : 0,
+									 name, name != nullptr ? strlen(name) : 0);
+}
+
+gboolean
+rspamd_task_identity_trusts(struct rspamd_task *task, enum rspamd_identity_trust bit)
+{
+	rspamd_task_get_connector(task);
+
+	return rspamd_identity_peer_trusts(task->cfg, &task->identity_peer, bit);
+}
+
+const char *
+rspamd_identity_status_to_string(enum rspamd_identity_status status)
+{
+	const auto idx = static_cast<std::size_t>(status);
+
+	return idx < status_names.size() ? status_names[idx].data() : "error";
+}
+
+gboolean
+rspamd_identity_status_from_string(const char *str, gsize len,
+								   enum rspamd_identity_status *status)
+{
+	if (str == nullptr) {
+		return FALSE;
+	}
+
+	const std::string_view sv{str, len};
+
+	for (std::size_t i = 0; i < status_names.size(); i++) {
+		if (status_names[i] == sv) {
+			*status = static_cast<enum rspamd_identity_status>(i);
+
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+const char *
+rspamd_identity_source_to_string(enum rspamd_identity_source source)
+{
+	const auto idx = static_cast<std::size_t>(source);
+
+	return idx < source_names.size() ? source_names[idx].data() : "none";
+}
+
+gboolean
+rspamd_identity_source_from_string(const char *str, gsize len,
+								   enum rspamd_identity_source *source)
+{
+	if (str == nullptr) {
+		return FALSE;
+	}
+
+	const std::string_view sv{str, len};
+
+	for (std::size_t i = 0; i < source_names.size(); i++) {
+		if (source_names[i] == sv) {
+			*source = static_cast<enum rspamd_identity_source>(i);
+
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+const char *
+rspamd_identity_flag_to_string(enum rspamd_identity_flags flag)
+{
+	for (const auto &elt: flag_names) {
+		if (elt.flag == flag) {
+			return elt.name.data();
+		}
+	}
+
+	return nullptr;
 }

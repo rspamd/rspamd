@@ -583,6 +583,26 @@ LUA_FUNCTION_DEF(task, get_recipients);
  */
 LUA_FUNCTION_DEF(task, get_principal_recipient);
 /***
+ * @method task:get_identity()
+ * Returns the scan identity of a task: who the scan is for. The identity is
+ * resolved once, before any rule runs, and never changes afterwards. A task
+ * that did not pass the connect stage (e.g. one built from Lua) gets its
+ * identity resolved by this call.
+ *
+ * The fields are:
+ *
+ * - `tenant` - tenant id (string) or `nil` if the scan has no single tenant
+ * - `account` - canonical mailbox or login the scan is for or `nil`; this is a lookup key, not an address
+ * - `lane` - `inbound`, `outbound` or `unknown`
+ * - `status` - `implicit`, `resolved`, `unresolved`, `cross`, `ambiguous` or `error`
+ * - `source` - what decided the identity: `implicit`, `asserted`, `connector`, `cert`, `auth`, `auth_domain`, `ip_sender`, `deliver_to`, `rcpt_addr`, `rcpt_domain` or `none`
+ * - `connector` - name of the matched connector or `nil`
+ * - `flags` - table of booleans: `authoritative`, `multi_account`, `disabled`, `sender_mismatch`, `sealed`
+ * - `n_tenants`, `n_unowned` - how many tenants and unowned recipients a cross tenant scan has
+ * @return {table} identity of the task
+ */
+LUA_FUNCTION_DEF(task, get_identity);
+/***
  * @method task:get_reply_sender()
  * Returns a single string with address that should be used to reply on a message
  *
@@ -1629,6 +1649,7 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_recipients),
 	LUA_INTERFACE_DEF(task, set_recipients),
 	LUA_INTERFACE_DEF(task, get_principal_recipient),
+	LUA_INTERFACE_DEF(task, get_identity),
 	LUA_INTERFACE_DEF(task, get_reply_sender),
 	LUA_INTERFACE_DEF(task, has_from),
 	LUA_INTERFACE_DEF(task, get_from),
@@ -4869,6 +4890,65 @@ lua_task_set_from(lua_State *L)
 	else {
 		return luaL_error(L, "invalid arguments");
 	}
+
+	return 1;
+}
+
+static int
+lua_task_get_identity(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const struct rspamd_scan_identity *id;
+	static const enum rspamd_identity_flags all_flags[] = {
+		RSPAMD_IDENTITY_FLAG_AUTHORITATIVE,
+		RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT,
+		RSPAMD_IDENTITY_FLAG_DISABLED,
+		RSPAMD_IDENTITY_FLAG_SENDER_MISMATCH,
+		RSPAMD_IDENTITY_FLAG_SEALED,
+	};
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	id = rspamd_task_get_identity(task);
+	lua_createtable(L, 0, 9);
+
+	if (id->tenant != NULL) {
+		lua_pushstring(L, id->tenant);
+		lua_setfield(L, -2, "tenant");
+	}
+
+	if (id->account != NULL) {
+		lua_pushstring(L, id->account);
+		lua_setfield(L, -2, "account");
+	}
+
+	if (id->connector != NULL) {
+		lua_pushstring(L, id->connector);
+		lua_setfield(L, -2, "connector");
+	}
+
+	lua_pushstring(L, rspamd_identity_lane_to_string(id->lane));
+	lua_setfield(L, -2, "lane");
+	lua_pushstring(L, rspamd_identity_status_to_string(id->status));
+	lua_setfield(L, -2, "status");
+	lua_pushstring(L, rspamd_identity_source_to_string(id->source));
+	lua_setfield(L, -2, "source");
+	lua_pushinteger(L, id->n_tenants);
+	lua_setfield(L, -2, "n_tenants");
+	lua_pushinteger(L, id->n_unowned);
+	lua_setfield(L, -2, "n_unowned");
+
+	lua_createtable(L, 0, G_N_ELEMENTS(all_flags));
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(all_flags); i++) {
+		lua_pushboolean(L, (id->flags & all_flags[i]) != 0);
+		lua_setfield(L, -2, rspamd_identity_flag_to_string(all_flags[i]));
+	}
+
+	lua_setfield(L, -2, "flags");
 
 	return 1;
 }

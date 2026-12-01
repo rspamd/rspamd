@@ -25,6 +25,8 @@
 #include "libserver/cfg_file.h"
 #include "libserver/scan_identity.h"
 #include "libserver/mailbox_canon.h"
+#include "libserver/task.h"
+#include "libmime/email_addr.h"
 #include "libutil/addr.h"
 #include <ucl.h>
 
@@ -164,6 +166,96 @@ public:
 	struct rspamd_config *cfg = nullptr;
 	ucl_object_t *top = nullptr;
 	std::string error;
+};
+
+/*
+ * A task of a configuration. Its fields are set the way the protocol code
+ * sets them.
+ */
+class identity_task {
+public:
+	explicit identity_task(const identity_config &conf, const char *peer_addr = nullptr)
+	{
+		task = rspamd_task_new(nullptr, conf.cfg, nullptr, nullptr, nullptr, FALSE);
+
+		if (peer_addr != nullptr) {
+			const auto peer = conf.accept(peer_addr);
+
+			rspamd_task_set_identity_peer(task, &peer);
+		}
+	}
+
+	identity_task(const identity_task &) = delete;
+	identity_task &operator=(const identity_task &) = delete;
+
+	~identity_task()
+	{
+		rspamd_task_free(task);
+	}
+
+	identity_task &user(const char *login)
+	{
+		task->auth_user = rspamd_mempool_strdup(task->task_pool, login);
+
+		return *this;
+	}
+
+	identity_task &deliver_to(const char *addr)
+	{
+		task->deliver_to = rspamd_mempool_strdup(task->task_pool, addr);
+
+		return *this;
+	}
+
+	identity_task &rcpt(const char *addr)
+	{
+		/* As the `Rcpt` request header is processed */
+		auto *parsed = rspamd_email_address_from_smtp(addr, strlen(addr));
+
+		REQUIRE(parsed != nullptr);
+
+		if (task->rcpt_envelope == nullptr) {
+			task->rcpt_envelope = g_ptr_array_sized_new(2);
+		}
+
+		g_ptr_array_add(task->rcpt_envelope, parsed);
+
+		return *this;
+	}
+
+	identity_task &mta_tag(const char *tag)
+	{
+		rspamd_mempool_set_variable(task->task_pool, "MTA-Tag",
+									rspamd_mempool_strdup(task->task_pool, tag), nullptr);
+
+		return *this;
+	}
+
+	const struct rspamd_scan_identity *identity()
+	{
+		return rspamd_task_get_identity(task);
+	}
+
+	std::string account()
+	{
+		const auto *id = identity();
+
+		return id->account != nullptr ? id->account : "(null)";
+	}
+
+	std::string connector()
+	{
+		const auto *id = identity();
+
+		return id->connector != nullptr ? id->connector : "(null)";
+	}
+
+	enum rspamd_identity_lane lane()
+	{
+		return identity()->lane;
+	}
+
+	struct rspamd_task *task = nullptr;
 };
 
 /* The example of the specification */
@@ -908,6 +1000,354 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(rspamd_identity_peer_trusts(c.cfg, &stranger, RSPAMD_IDENTITY_TRUST_DELIVER_TO));
 			CHECK_FALSE(rspamd_identity_peer_trusts(c.cfg, &stranger, RSPAMD_IDENTITY_TRUST_USER));
 		}
+	}
+
+	TEST_CASE("identity: a plain install")
+	{
+		identity_config c{"options { }"};
+
+		SUBCASE("nothing is known")
+		{
+			identity_task t{c};
+			const auto *id = t.identity();
+
+			REQUIRE(id != nullptr);
+			CHECK(id->tenant == nullptr);
+			CHECK(id->account == nullptr);
+			CHECK(id->connector == nullptr);
+			CHECK(id->lane == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(id->source == RSPAMD_IDENTITY_SOURCE_IMPLICIT);
+			CHECK(id->flags == RSPAMD_IDENTITY_FLAG_SEALED);
+			CHECK(id->n_tenants == 0);
+			CHECK(id->n_unowned == 0);
+		}
+
+		SUBCASE("inbound: the first envelope recipient in its canonical form")
+		{
+			identity_task t{c};
+
+			t.rcpt("<First.Last+tag@GMail.com>").rcpt("<second@example.com>");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(t.account() == "firstlast@gmail.com");
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(t.identity()->tenant == nullptr);
+			/* The address itself is not touched */
+			const auto *addr = static_cast<const struct rspamd_email_address *>(
+				g_ptr_array_index(t.task->rcpt_envelope, 0));
+			CHECK(std::string_view{addr->addr, addr->addr_len} == "First.Last+tag@GMail.com");
+		}
+
+		SUBCASE("inbound: Deliver-To goes first")
+		{
+			identity_task t{c};
+
+			t.rcpt("<rcpt@example.com>").deliver_to("Mailbox+folder@Example.COM");
+			CHECK(t.account() == "mailbox@example.com");
+		}
+
+		SUBCASE("inbound: a mailbox with no domain is its local part")
+		{
+			identity_task t{c};
+
+			t.deliver_to("PostMaster+x");
+			CHECK(t.account() == "postmaster");
+		}
+
+		SUBCASE("inbound: a recipient with no local part has no account")
+		{
+			identity_task t{c};
+
+			t.deliver_to("@example.com");
+			CHECK(t.identity()->account == nullptr);
+		}
+
+		SUBCASE("a login makes the scan outbound")
+		{
+			identity_task t{c};
+
+			t.rcpt("<stranger@example.net>").user("Bob.Smith+imap@Example.COM");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			/* The login, never the recipient */
+			CHECK(t.account() == "bob.smith@example.com");
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(t.identity()->source == RSPAMD_IDENTITY_SOURCE_IMPLICIT);
+		}
+
+		SUBCASE("a login that is not a mailbox is lowercased and kept whole")
+		{
+			identity_task t{c};
+
+			t.user("Bob+Smith");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.account() == "bob+smith");
+		}
+
+		SUBCASE("an empty login is no credential")
+		{
+			identity_task t{c};
+
+			t.rcpt("<rcpt@example.com>").user("");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(t.account() == "rcpt@example.com");
+		}
+
+		SUBCASE("the wire recipient counts after a rewrite")
+		{
+			identity_task t{c};
+
+			t.rcpt("<alias@example.com>").rcpt("<target@example.net>");
+			/* What an alias rewrite leaves: the new address first, the one
+			 * that was received kept as the original */
+			auto *rewritten = static_cast<struct rspamd_email_address *>(
+				g_ptr_array_index(t.task->rcpt_envelope, 0));
+			auto *original = static_cast<struct rspamd_email_address *>(
+				g_ptr_array_index(t.task->rcpt_envelope, 1));
+			rewritten->flags |= RSPAMD_EMAIL_ADDR_ALIASED;
+			original->flags |= RSPAMD_EMAIL_ADDR_ORIGINAL;
+			CHECK(t.account() == "target@example.net");
+		}
+	}
+
+	TEST_CASE("identity: sealed once")
+	{
+		identity_config c{"options { }"};
+		identity_task t{c};
+
+		t.rcpt("<first@example.com>");
+
+		const auto *id = t.identity();
+		REQUIRE(id != nullptr);
+		CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+		CHECK(t.account() == "first@example.com");
+
+		/* Whatever happens to the task later, the identity stays */
+		t.user("late@example.com").deliver_to("late@example.com");
+		rspamd_task_resolve_identity(t.task);
+		CHECK(t.identity() == id);
+		CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+		CHECK(t.account() == "first@example.com");
+	}
+
+	TEST_CASE("identity: the connect stage resolves once")
+	{
+		identity_config c{"options { }"};
+		identity_task t{c};
+
+		t.user("user@example.com");
+		CHECK(t.task->identity == nullptr);
+		rspamd_task_resolve_identity(t.task);
+
+		const auto *id = t.task->identity;
+		REQUIRE(id != nullptr);
+		CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+		CHECK(id->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+
+		/* Entered again */
+		rspamd_task_resolve_identity(t.task);
+		CHECK(t.task->identity == id);
+		CHECK(t.identity() == id);
+	}
+
+	TEST_CASE("identity: canonicaliser options of the section")
+	{
+		identity_config c{R"(identity {
+			tag_delimiters = "-";
+			equivalent_domains { "short.example" = "a-much-longer-domain-name.example"; }
+		})"};
+
+		REQUIRE_MESSAGE(c.ok(), c.error);
+
+		SUBCASE("tag delimiters")
+		{
+			identity_task t{c};
+
+			t.rcpt("<user-tag+plus@example.com>");
+			CHECK(t.account() == "user@example.com");
+		}
+
+		SUBCASE("a fold that makes the address longer")
+		{
+			identity_task t{c};
+
+			t.rcpt("<u@Short.example>");
+			CHECK(t.account() == "u@a-much-longer-domain-name.example");
+		}
+
+		SUBCASE("logins are folded too")
+		{
+			identity_task t{c};
+
+			t.user("Who-tag@short.example");
+			CHECK(t.account() == "who@a-much-longer-domain-name.example");
+		}
+	}
+
+	TEST_CASE("identity: connectors decide the lane and what is believed")
+	{
+		identity_config c{R"(identity { connectors {
+			mx    { clients = ["192.0.2.10"]; lane = "inbound";  trust = ["ip", "deliver_to", "user"]; }
+			msa   { clients = ["192.0.2.10"]; mta_tags = ["msa"]; lane = "outbound"; trust = ["ip", "user"]; }
+			plain { clients = ["192.0.2.20"]; trust = ["user"]; auth_canon = "exact"; }
+			blind { clients = ["192.0.2.30"]; }
+		} })"};
+
+		REQUIRE_MESSAGE(c.ok(), c.error);
+
+		SUBCASE("the lane of the connector wins over a login")
+		{
+			identity_task t{c, "192.0.2.10"};
+
+			t.rcpt("<rcpt@example.com>").user("user@example.com");
+			CHECK(t.connector() == "mx");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(t.account() == "rcpt@example.com");
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			/* A static tenant or a directory is what makes a tenant, not here */
+			CHECK(t.identity()->tenant == nullptr);
+		}
+
+		SUBCASE("the tag of the request chooses the connector")
+		{
+			identity_task t{c, "192.0.2.10"};
+
+			t.mta_tag("msa").rcpt("<rcpt@example.com>").user("user@example.com");
+			CHECK(t.connector() == "msa");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.account() == "user@example.com");
+		}
+
+		SUBCASE("an outbound lane with no login has no account")
+		{
+			identity_task t{c, "192.0.2.10"};
+
+			t.mta_tag("msa").rcpt("<rcpt@example.com>");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.identity()->account == nullptr);
+		}
+
+		SUBCASE("no lane: a trusted login decides")
+		{
+			identity_task t{c, "192.0.2.20"};
+
+			t.rcpt("<rcpt@example.com>").user("BoB");
+			CHECK(t.connector() == "plain");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			/* auth_canon = exact */
+			CHECK(t.account() == "BoB");
+		}
+
+		SUBCASE("a login from a source that is not trusted for it is no credential")
+		{
+			for (const auto *addr: {"192.0.2.30", "203.0.113.1", "127.0.0.1"}) {
+				CAPTURE(addr);
+				identity_task t{c, addr};
+
+				t.rcpt("<rcpt@example.com>").user("user@example.com");
+				CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+				CHECK(t.account() == "rcpt@example.com");
+			}
+		}
+
+		SUBCASE("Deliver-To from a source that is not trusted for it is ignored")
+		{
+			identity_task untrusted{c, "192.0.2.20"};
+
+			untrusted.rcpt("<rcpt@example.com>").deliver_to("victim@example.org");
+			CHECK(untrusted.account() == "rcpt@example.com");
+
+			identity_task trusted{c, "192.0.2.10"};
+
+			trusted.rcpt("<rcpt@example.com>").deliver_to("mailbox@example.org");
+			CHECK(trusted.account() == "mailbox@example.org");
+		}
+
+		SUBCASE("a client of no connector")
+		{
+			identity_task t{c, "203.0.113.1"};
+
+			t.rcpt("<rcpt@example.com>");
+			CHECK(t.identity()->connector == nullptr);
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+		}
+
+		SUBCASE("a unix socket")
+		{
+			identity_task t{c, "/tmp/rspamd-test.sock"};
+
+			t.rcpt("<rcpt@example.com>").user("user@example.com");
+			CHECK(t.connector() == "unix");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.account() == "user@example.com");
+		}
+
+		SUBCASE("a task that no client is behind is believed")
+		{
+			identity_task t{c};
+
+			t.rcpt("<rcpt@example.com>").user("user@example.com");
+			CHECK(t.identity()->connector == nullptr);
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+		}
+
+		SUBCASE("the connector is chosen once per task")
+		{
+			identity_task t{c, "192.0.2.10"};
+
+			CHECK(rspamd_identity_connector_name(rspamd_task_get_connector(t.task)) == "mx"sv);
+			/* A tag that shows up later cannot move the task */
+			t.mta_tag("msa");
+			CHECK(t.connector() == "mx");
+			CHECK(rspamd_task_identity_trusts(t.task, RSPAMD_IDENTITY_TRUST_DELIVER_TO));
+			CHECK_FALSE(rspamd_task_identity_trusts(t.task, RSPAMD_IDENTITY_TRUST_IDENTITY));
+		}
+
+		SUBCASE("each task of a connection chooses for itself")
+		{
+			auto peer = c.accept("192.0.2.10");
+
+			/* The session copy is bound by the first request... */
+			rspamd_identity_peer_bind(&peer, "msa", 3, nullptr, 0);
+
+			/* ...which must not leak into the next one */
+			identity_task t{c};
+			rspamd_task_set_identity_peer(t.task, &peer);
+			CHECK(t.connector() == "mx");
+		}
+	}
+
+	TEST_CASE("identity: names")
+	{
+		for (const auto *name: {"implicit", "resolved", "unresolved", "cross", "ambiguous", "error"}) {
+			auto status = RSPAMD_IDENTITY_STATUS_IMPLICIT;
+
+			CAPTURE(name);
+			REQUIRE(rspamd_identity_status_from_string(name, strlen(name), &status));
+			CHECK(rspamd_identity_status_to_string(status) == std::string_view{name});
+		}
+
+		for (const auto *name: {"implicit", "asserted", "connector", "cert", "auth", "auth_domain",
+								"ip_sender", "deliver_to", "rcpt_addr", "rcpt_domain", "none"}) {
+			auto source = RSPAMD_IDENTITY_SOURCE_IMPLICIT;
+
+			CAPTURE(name);
+			REQUIRE(rspamd_identity_source_from_string(name, strlen(name), &source));
+			CHECK(rspamd_identity_source_to_string(source) == std::string_view{name});
+		}
+
+		auto status = RSPAMD_IDENTITY_STATUS_IMPLICIT;
+		auto source = RSPAMD_IDENTITY_SOURCE_IMPLICIT;
+
+		CHECK_FALSE(rspamd_identity_status_from_string("ok", 2, &status));
+		CHECK_FALSE(rspamd_identity_status_from_string("Resolved", 8, &status));
+		CHECK_FALSE(rspamd_identity_source_from_string("header_from", 11, &source));
+		CHECK(rspamd_identity_status_to_string(static_cast<enum rspamd_identity_status>(99)) == "error"sv);
+		CHECK(rspamd_identity_source_to_string(static_cast<enum rspamd_identity_source>(99)) == "none"sv);
+		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_SEALED) == "sealed"sv);
+		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_AUTHORITATIVE) == "authoritative"sv);
+		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT) == "multi_account"sv);
+		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_DISABLED) == "disabled"sv);
+		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_SENDER_MISMATCH) == "sender_mismatch"sv);
 	}
 
 	TEST_CASE("names of lanes and trust bits")
