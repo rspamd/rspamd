@@ -28,6 +28,7 @@
 #include "libserver/html/html.h"
 #include "libserver/hyperscan_tools.h"
 #include "libserver/async_session.h"
+#include "libserver/mailbox_canon.h"
 
 #include "lua_parsers.h"
 
@@ -841,6 +842,69 @@ LUA_FUNCTION_DEF(util, btc_polymod);
  */
 LUA_FUNCTION_DEF(util, parse_smtp_date);
 
+/***
+ * @function util.mailbox_identity(addr[, opts])
+ * Canonical form of a mailbox: a key to compare and to look up mailboxes
+ * with. It is not an address: never write it back to a task and never send
+ * mail to it.
+ *
+ * The domain is lowercased and folded through `equivalent_domains` (if any);
+ * the dots of the local part are dropped when the resulting domain is one of
+ * `dotless_domains`; the local part is cut at the first tag delimiter and
+ * lowercased. Only ASCII letters are lowercased, and domains are always
+ * compared without case.
+ *
+ * - An empty local part has no canonical form: the function returns `nil`.
+ *   No rule empties a local part either: a delimiter in the first position is
+ *   not a tag (`+tag@example.com` is left alone) and a local part made of dots
+ *   only keeps them.
+ * - Without a domain the result is `local@` and the domain is an empty string.
+ * - A string is cut at the last `@`. Quotes are ordinary characters there:
+ *   `"a+b"@example.com` gives `"a@example.com`. Addresses that come from a task
+ *   are unquoted already, so pass these tables as they are.
+ * - Non-ASCII bytes are copied as they are: there is no Unicode case folding
+ *   and no conversion between the U-label and the A-label form of a domain.
+ *
+ * Options:
+ *
+ * - `tag_delimiters`: string, each character is a delimiter (default `+`, an
+ *   empty string disables tag stripping)
+ * - `dotless_domains`: list of domains where dots in the local part mean
+ *   nothing (default `gmail.com` and `googlemail.com`, an empty list disables
+ *   dot removal)
+ * - `equivalent_domains`: a table `{ ['alias.domain'] = 'canonical.domain' }`
+ *   with lowercase keys, or a function that gets a lowercased domain and
+ *   returns the domain to use instead (or nil). There is no default: only
+ *   what the caller passes is used
+ * - `lowercase`: set to `false` to keep the case of the local part and of a
+ *   domain that is not folded (default `true`)
+ *
+ * @param {string|table|text} addr address string or a table with `user` and `domain` fields
+ * @param {table} opts optional options
+ * @return {string} canonical form `local@domain`, or nil if there is no local part
+ * @return {table} list of the stripped tags as they were written: what follows
+ * the first delimiter cut at every delimiter, empty pieces included
+ * (`user+a++b` gives `{'a', '', 'b'}`); nil if no tag was stripped
+ * @return {string} canonical local part
+ * @return {string} canonical domain
+ * @return {boolean} true if the canonical form differs from the input in any way
+ * @example
+ * local id, tags = rspamd_util.mailbox_identity('First.Last+news@GMail.com')
+ * -- id = 'firstlast@gmail.com', tags = {'news'}
+ */
+LUA_FUNCTION_DEF(util, mailbox_identity);
+
+/***
+ * @function util.mailbox_canonical_domain(domain[, opts])
+ * Canonical form of a domain as `rspamd_util.mailbox_identity` makes it:
+ * lowercased and folded through `equivalent_domains` of the options
+ * @param {string} domain domain name
+ * @param {table} opts optional options, the same as for `mailbox_identity`
+ * @return {string} canonical domain (nil if `domain` is not a string)
+ * @return {boolean} true if the domain was replaced by an equivalent one
+ */
+LUA_FUNCTION_DEF(util, mailbox_canonical_domain);
+
 
 static const struct luaL_reg utillib_f[] = {
 	LUA_INTERFACE_DEF(util, create_event_base),
@@ -922,6 +986,8 @@ static const struct luaL_reg utillib_f[] = {
 	LUA_INTERFACE_DEF(util, packsize),
 	LUA_INTERFACE_DEF(util, btc_polymod),
 	LUA_INTERFACE_DEF(util, parse_smtp_date),
+	LUA_INTERFACE_DEF(util, mailbox_identity),
+	LUA_INTERFACE_DEF(util, mailbox_canonical_domain),
 	{NULL, NULL}};
 
 LUA_FUNCTION_DEF(int64, tostring);
@@ -4644,6 +4710,325 @@ static int
 lua_util_parse_smtp_date(lua_State *L)
 {
 	return lua_parsers_parse_smtp_date(L);
+}
+
+struct lua_mailbox_canon_ctx {
+	lua_State *L;
+	int fold_idx;         /* equivalent_domains (table or function), 0 if none */
+	int dotless_idx;      /* dotless_domains, 0 for the defaults */
+	gboolean fold_failed; /* the error object is on the top of the stack */
+};
+
+static const char *
+lua_mailbox_canon_fold(const char *domain, gsize len, gsize *outlen, void *ud)
+{
+	struct lua_mailbox_canon_ctx *ctx = (struct lua_mailbox_canon_ctx *) ud;
+	lua_State *L = ctx->L;
+
+	if (ctx->fold_failed) {
+		return NULL;
+	}
+
+	if (lua_type(L, ctx->fold_idx) == LUA_TFUNCTION) {
+		lua_pushvalue(L, ctx->fold_idx);
+		lua_pushlstring(L, domain, len);
+
+		if (lua_pcall(L, 1, 1, 0) != 0) {
+			/* Raised by the caller when no C++ frame is in the way */
+			ctx->fold_failed = TRUE;
+
+			return NULL;
+		}
+	}
+	else {
+		lua_pushlstring(L, domain, len);
+		lua_rawget(L, ctx->fold_idx);
+	}
+
+	if (lua_type(L, -1) == LUA_TSTRING) {
+		/* Left on the stack: the canonicaliser reads it after we return */
+		return lua_tolstring(L, -1, outlen);
+	}
+
+	lua_pop(L, 1);
+
+	return NULL;
+}
+
+static gboolean
+lua_mailbox_canon_is_dotless(const char *domain, gsize len, void *ud)
+{
+	struct lua_mailbox_canon_ctx *ctx = (struct lua_mailbox_canon_ctx *) ud;
+	lua_State *L = ctx->L;
+	unsigned int n = rspamd_lua_table_size(L, ctx->dotless_idx);
+
+	for (unsigned int i = 1; i <= n; i++) {
+		gboolean found = FALSE;
+
+		lua_rawgeti(L, ctx->dotless_idx, i);
+
+		if (lua_type(L, -1) == LUA_TSTRING) {
+			gsize slen;
+			const char *s = lua_tolstring(L, -1, &slen);
+
+			found = (slen == len && g_ascii_strncasecmp(s, domain, len) == 0);
+		}
+
+		lua_pop(L, 1);
+
+		if (found) {
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+/*
+ * Reads the options table at `idx` (an absolute index). The values that the
+ * options point to are left on the stack, so they live for as long as the
+ * caller's frame does.
+ */
+static void
+lua_mailbox_canon_get_opts(lua_State *L, int idx,
+						   struct rspamd_mailbox_canon_opts *opts,
+						   struct lua_mailbox_canon_ctx *ctx)
+{
+	memset(opts, 0, sizeof(*opts));
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->L = L;
+
+	if (lua_isnoneornil(L, idx)) {
+		return;
+	}
+
+	luaL_checktype(L, idx, LUA_TTABLE);
+	luaL_checkstack(L, 16, "mailbox canonicaliser options");
+
+	lua_pushliteral(L, "tag_delimiters");
+	lua_rawget(L, idx);
+
+	if (lua_type(L, -1) == LUA_TSTRING) {
+		opts->tag_delimiters = lua_tostring(L, -1);
+	}
+	else if (!lua_isnil(L, -1)) {
+		luaL_error(L, "invalid options: tag_delimiters must be a string");
+	}
+
+	lua_pushliteral(L, "dotless_domains");
+	lua_rawget(L, idx);
+
+	if (lua_type(L, -1) == LUA_TTABLE) {
+		ctx->dotless_idx = lua_gettop(L);
+		opts->is_dotless = lua_mailbox_canon_is_dotless;
+		opts->dotless_ud = ctx;
+	}
+	else if (!lua_isnil(L, -1)) {
+		luaL_error(L, "invalid options: dotless_domains must be a list of strings");
+	}
+
+	lua_pushliteral(L, "equivalent_domains");
+	lua_rawget(L, idx);
+
+	if (lua_type(L, -1) == LUA_TTABLE || lua_type(L, -1) == LUA_TFUNCTION) {
+		ctx->fold_idx = lua_gettop(L);
+		opts->fold = lua_mailbox_canon_fold;
+		opts->fold_ud = ctx;
+	}
+	else if (!lua_isnil(L, -1)) {
+		luaL_error(L, "invalid options: equivalent_domains must be a table or a function");
+	}
+
+	lua_pushliteral(L, "lowercase");
+	lua_rawget(L, idx);
+
+	if (lua_isboolean(L, -1)) {
+		if (!lua_toboolean(L, -1)) {
+			opts->flags |= RSPAMD_MAILBOX_CANON_KEEP_CASE;
+		}
+	}
+	else if (!lua_isnil(L, -1)) {
+		luaL_error(L, "invalid options: lowercase must be a boolean");
+	}
+
+	lua_pop(L, 1);
+}
+
+/*
+ * The output goes to a buffer on the stack. An address that does not fit
+ * (and no valid address is that long) costs one heap allocation.
+ */
+#define LUA_MAILBOX_CANON_BUFLEN 512
+/* The input, then a fold that returns a longer domain */
+#define LUA_MAILBOX_CANON_MAX_GROW 2
+
+static int
+lua_util_mailbox_identity(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_mailbox_canon_opts opts;
+	struct rspamd_mailbox_canon_result res;
+	struct lua_mailbox_canon_ctx ctx;
+	enum rspamd_mailbox_canon_status st;
+	const char *local = NULL, *domain = NULL;
+	gsize local_len = 0, domain_len = 0, buflen = LUA_MAILBOX_CANON_BUFLEN;
+	char sbuf[LUA_MAILBOX_CANON_BUFLEN], *buf = sbuf, *heap = NULL;
+
+	lua_settop(L, 2);
+
+	switch (lua_type(L, 1)) {
+	case LUA_TSTRING: {
+		gsize len;
+		const char *addr = lua_tolstring(L, 1, &len);
+
+		rspamd_mailbox_split(addr, len, &local, &local_len, &domain, &domain_len);
+		break;
+	}
+	case LUA_TUSERDATA: {
+		struct rspamd_lua_text *t = lua_check_text_or_string(L, 1);
+
+		if (t != NULL) {
+			rspamd_mailbox_split(t->start, t->len, &local, &local_len, &domain, &domain_len);
+		}
+		break;
+	}
+	case LUA_TTABLE:
+		/* Both stay on the stack until we return */
+		lua_pushliteral(L, "user");
+		lua_rawget(L, 1);
+		if (lua_type(L, -1) == LUA_TSTRING) {
+			local = lua_tolstring(L, -1, &local_len);
+		}
+
+		lua_pushliteral(L, "domain");
+		lua_rawget(L, 1);
+		if (lua_type(L, -1) == LUA_TSTRING) {
+			domain = lua_tolstring(L, -1, &domain_len);
+		}
+		break;
+	default:
+		break;
+	}
+
+	lua_mailbox_canon_get_opts(L, 2, &opts, &ctx);
+
+	if (local_len == 0) {
+		lua_pushnil(L);
+
+		return 1;
+	}
+
+	for (unsigned int grown = 0;; grown++) {
+		st = rspamd_mailbox_canon_buf(local, local_len, domain, domain_len,
+									  &opts, buf, buflen, &res);
+
+		if (st != RSPAMD_MAILBOX_CANON_NO_SPACE || ctx.fold_failed ||
+			grown >= LUA_MAILBOX_CANON_MAX_GROW) {
+			break;
+		}
+
+		g_free(heap);
+		buflen = res.needed;
+		heap = g_malloc(buflen);
+		buf = heap;
+	}
+
+	if (ctx.fold_failed) {
+		g_free(heap);
+
+		return lua_error(L);
+	}
+
+	if (st != RSPAMD_MAILBOX_CANON_OK) {
+		g_free(heap);
+		lua_pushnil(L);
+
+		return 1;
+	}
+
+	lua_pushlstring(L, res.canon, res.canon_len);
+
+	if (res.flags & RSPAMD_MAILBOX_CANON_TAG_STRIPPED) {
+		const char *tag;
+		gsize tag_len, pos = 0;
+		int ntags = 0;
+
+		lua_createtable(L, 1, 0);
+
+		while (rspamd_mailbox_next_tag(res.tags, res.tags_len, opts.tag_delimiters,
+									   &pos, &tag, &tag_len)) {
+			lua_pushlstring(L, tag, tag_len);
+			lua_rawseti(L, -2, ++ntags);
+		}
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	lua_pushlstring(L, res.local, res.local_len);
+	lua_pushlstring(L, res.domain, res.domain_len);
+	lua_pushboolean(L, res.flags != 0);
+	g_free(heap);
+
+	return 5;
+}
+
+static int
+lua_util_mailbox_canonical_domain(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_mailbox_canon_opts opts;
+	struct lua_mailbox_canon_ctx ctx;
+	enum rspamd_mailbox_canon_status st;
+	const char *domain, *out = NULL;
+	gsize len, outlen = 0, buflen = LUA_MAILBOX_CANON_BUFLEN;
+	unsigned int flags = 0;
+	char sbuf[LUA_MAILBOX_CANON_BUFLEN], *buf = sbuf, *heap = NULL;
+
+	lua_settop(L, 2);
+	lua_mailbox_canon_get_opts(L, 2, &opts, &ctx);
+
+	if (lua_type(L, 1) != LUA_TSTRING) {
+		lua_pushnil(L);
+
+		return 1;
+	}
+
+	domain = lua_tolstring(L, 1, &len);
+
+	for (unsigned int grown = 0;; grown++) {
+		st = rspamd_mailbox_canon_domain_buf(domain, len, &opts, buf, buflen,
+											 &out, &outlen, &flags);
+
+		if (st != RSPAMD_MAILBOX_CANON_NO_SPACE || ctx.fold_failed ||
+			grown >= LUA_MAILBOX_CANON_MAX_GROW) {
+			break;
+		}
+
+		g_free(heap);
+		buflen = outlen;
+		heap = g_malloc(buflen);
+		buf = heap;
+	}
+
+	if (ctx.fold_failed) {
+		g_free(heap);
+
+		return lua_error(L);
+	}
+
+	if (st != RSPAMD_MAILBOX_CANON_OK) {
+		g_free(heap);
+		lua_pushnil(L);
+
+		return 1;
+	}
+
+	lua_pushlstring(L, out, outlen);
+	lua_pushboolean(L, (flags & RSPAMD_MAILBOX_CANON_DOMAIN_FOLDED) != 0);
+	g_free(heap);
+
+	return 2;
 }
 
 
