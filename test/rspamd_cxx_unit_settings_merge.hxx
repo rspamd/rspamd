@@ -24,7 +24,11 @@
 #include "libserver/cfg_file.h"
 #include "mem_pool.h"
 #include <ucl.h>
+#include <algorithm>
+#include <array>
 #include <string>
+#include <utility>
+#include <vector>
 
 /* Helper to parse UCL from string */
 static ucl_object_t *
@@ -536,6 +540,115 @@ TEST_SUITE("settings_merge")
 		auto *subject = ucl_object_lookup(result, "subject");
 		REQUIRE(subject != nullptr);
 		CHECK(std::string(ucl_object_tostring(subject)) == "[JUNK] %s");
+
+		ucl_object_unref(result);
+		rspamd_config_free(cfg);
+	}
+
+	/*
+	 * Layers of the same level merge in the order they were collected, so the
+	 * last collected one wins. Enough layers are used for an unstable sort to
+	 * leave its small-input path and reorder equal elements.
+	 */
+	TEST_CASE("equal levels merge in collection order")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		auto *pool = cfg->cfg_pool;
+		constexpr int nlayers = 40;
+
+		auto *ctx = rspamd_settings_merge_ctx_create(pool, cfg);
+
+		for (int i = 0; i < nlayers; i++) {
+			auto json = "{\"tenant\":\"t" + std::to_string(i) +
+						"\",\"subject\":\"s" + std::to_string(i) +
+						"\",\"actions\":{\"reject\":" + std::to_string(i) + "}}";
+			auto *layer = ucl_parse_string(json.c_str());
+			REQUIRE(layer != nullptr);
+			auto name = "l" + std::to_string(i);
+			rspamd_settings_merge_add_layer(ctx, RSPAMD_SETTINGS_LAYER_RULE,
+											name.c_str(), 0, layer);
+			ucl_object_unref(layer);
+		}
+
+		auto *result = rspamd_settings_merge_finalize(ctx);
+		REQUIRE(result != nullptr);
+
+		CHECK(std::string(ucl_object_tostring(ucl_object_lookup(result, "tenant"))) == "t39");
+		CHECK(std::string(ucl_object_tostring(ucl_object_lookup(result, "subject"))) == "s39");
+		auto *actions = ucl_object_lookup(result, "actions");
+		REQUIRE(actions != nullptr);
+		CHECK(ucl_object_toint(ucl_object_lookup(actions, "reject")) == 39);
+
+		/* Merge metadata lists the layers in merge order */
+		auto *meta = ucl_object_lookup(result, "_merge_info");
+		REQUIRE(meta != nullptr);
+		std::vector<std::string> names;
+		ucl_object_iter_t it = nullptr;
+		const ucl_object_t *cur;
+		while ((cur = ucl_object_iterate(meta, &it, true)) != nullptr) {
+			names.emplace_back(ucl_object_tostring(ucl_object_lookup(cur, "name")));
+		}
+		REQUIRE(names.size() == nlayers);
+		for (int i = 0; i < nlayers; i++) {
+			CHECK(names[i] == "l" + std::to_string(i));
+		}
+
+		ucl_object_unref(result);
+		rspamd_config_free(cfg);
+	}
+
+	TEST_CASE("levels order first, collection order breaks ties")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		auto *pool = cfg->cfg_pool;
+		constexpr int nlayers = 42;
+		constexpr std::array<rspamd_settings_layer, 3> levels{
+			RSPAMD_SETTINGS_LAYER_HTTP,
+			RSPAMD_SETTINGS_LAYER_RULE,
+			RSPAMD_SETTINGS_LAYER_PER_USER,
+		};
+
+		auto *ctx = rspamd_settings_merge_ctx_create(pool, cfg);
+		/* Expected merge order (level:name): by level, then by collection */
+		std::vector<std::pair<int, std::string>> order;
+
+		for (int i = 0; i < nlayers; i++) {
+			auto level = levels[i % levels.size()];
+			auto name = "l" + std::to_string(i);
+			auto json = "{\"tenant\":\"" + name + "\"}";
+			auto *layer = ucl_parse_string(json.c_str());
+			REQUIRE(layer != nullptr);
+			rspamd_settings_merge_add_layer(ctx, level, name.c_str(), 0, layer);
+			ucl_object_unref(layer);
+			order.emplace_back((int) level, name);
+		}
+
+		std::stable_sort(order.begin(), order.end(),
+						 [](const auto &a, const auto &b) { return a.first < b.first; });
+		std::vector<std::string> expected;
+		for (const auto &[level, name]: order) {
+			expected.emplace_back(std::to_string(level) + ":" + name);
+		}
+
+		auto *result = rspamd_settings_merge_finalize(ctx);
+		REQUIRE(result != nullptr);
+
+		/* The last collected HTTP layer wins */
+		CHECK(std::string(ucl_object_tostring(ucl_object_lookup(result, "tenant"))) == "l39");
+
+		auto *meta = ucl_object_lookup(result, "_merge_info");
+		REQUIRE(meta != nullptr);
+		std::vector<std::string> got;
+		ucl_object_iter_t it = nullptr;
+		const ucl_object_t *cur;
+		while ((cur = ucl_object_iterate(meta, &it, true)) != nullptr) {
+			got.emplace_back(std::to_string(ucl_object_toint(ucl_object_lookup(cur, "layer"))) +
+							 ":" + ucl_object_tostring(ucl_object_lookup(cur, "name")));
+		}
+		REQUIRE(got.size() == expected.size());
+		for (std::size_t i = 0; i < expected.size(); i++) {
+			CHECK(got[i] == expected[i]);
+		}
 
 		ucl_object_unref(result);
 		rspamd_config_free(cfg);

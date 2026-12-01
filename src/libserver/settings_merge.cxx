@@ -48,14 +48,16 @@ struct symbol_resolution {
 
 struct layer_entry {
 	enum rspamd_settings_layer level;
+	/* Collection order: breaks ties between layers of the same level */
+	std::size_t sequence;
 	std::string name;
 	uint32_t settings_id;
 	const ucl_object_t *settings;
 
-	layer_entry(enum rspamd_settings_layer _level, std::string _name,
-				uint32_t _id, const ucl_object_t *_settings)
-		: level(_level), name(std::move(_name)), settings_id(_id),
-		  settings(ucl_object_ref(_settings))
+	layer_entry(enum rspamd_settings_layer _level, std::size_t _sequence,
+				std::string _name, uint32_t _id, const ucl_object_t *_settings)
+		: level(_level), sequence(_sequence), name(std::move(_name)),
+		  settings_id(_id), settings(ucl_object_ref(_settings))
 	{
 	}
 	~layer_entry()
@@ -67,7 +69,7 @@ struct layer_entry {
 	layer_entry(const layer_entry &) = delete;
 	layer_entry &operator=(const layer_entry &) = delete;
 	layer_entry(layer_entry &&other) noexcept
-		: level(other.level), name(std::move(other.name)),
+		: level(other.level), sequence(other.sequence), name(std::move(other.name)),
 		  settings_id(other.settings_id), settings(other.settings)
 	{
 		other.settings = nullptr;
@@ -79,6 +81,7 @@ struct layer_entry {
 				ucl_object_unref(const_cast<ucl_object_t *>(settings));
 			}
 			level = other.level;
+			sequence = other.sequence;
 			name = std::move(other.name);
 			settings_id = other.settings_id;
 			settings = other.settings;
@@ -122,6 +125,7 @@ rspamd_settings_merge_add_layer(struct rspamd_settings_merge_ctx *ctx,
 	}
 
 	ctx->layers.emplace_back(level,
+							 ctx->layers.size(),
 							 name ? std::string(name) : std::string("unknown"),
 							 settings_id,
 							 settings);
@@ -491,11 +495,18 @@ rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 		return nullptr;
 	}
 
-	/* Sort layers by priority (lowest first, so higher layers override) */
-	std::sort(ctx->layers.begin(), ctx->layers.end(),
-			  [](const layer_entry &a, const layer_entry &b) {
-				  return a.level < b.level;
-			  });
+	/*
+	 * Sort layers by priority (lowest first, so higher layers override); among
+	 * layers of the same level the one collected later overrides
+	 */
+	std::stable_sort(ctx->layers.begin(), ctx->layers.end(),
+					 [](const layer_entry &a, const layer_entry &b) {
+						 if (a.level != b.level) {
+							 return a.level < b.level;
+						 }
+
+						 return a.sequence < b.sequence;
+					 });
 
 	/* Single layer: just ref and return */
 	if (ctx->layers.size() == 1) {
