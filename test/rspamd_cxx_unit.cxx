@@ -63,6 +63,7 @@
 #include "rspamd_cxx_unit_http_pipelined.hxx"
 #include "rspamd_cxx_unit_http_parser.hxx"
 #include "rspamd_cxx_unit_milter_lifecycle.hxx"
+#include "rspamd_cxx_unit_milter_macros.hxx"
 #include "rspamd_cxx_unit_task_input.hxx"
 #include "rspamd_cxx_unit_esmtp_args.hxx"
 #include "rspamd_cxx_unit_ucl_limits.hxx"
