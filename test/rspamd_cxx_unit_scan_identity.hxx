@@ -29,6 +29,7 @@
 #include "libserver/async_session.h"
 #include "libmime/email_addr.h"
 #include "libutil/addr.h"
+#include "libserver/maps/map.h"
 #include "lua/lua_common.h"
 #include "contrib/libev/ev.h"
 #include <ucl.h>
@@ -567,6 +568,39 @@ identity {
 			CHECK(c.canon("user", "b.example") == "user@a.example");
 			/* One step only */
 			CHECK(c.canon("user", "a.example") == "user@a.example");
+		}
+
+		SUBCASE("equivalent domains from a local file")
+		{
+			auto path = std::string{g_get_tmp_dir()} + "/rspamd-identity-eq-XXXXXX";
+			const auto fd = g_mkstemp(path.data());
+
+			REQUIRE(fd != -1);
+			const auto content = "# alias canonical\nfile-alias.example file-main.example\n"
+								 "Other-Alias.example other-main.example\n"sv;
+			REQUIRE(write(fd, content.data(), content.size()) == static_cast<ssize_t>(content.size()));
+			close(fd);
+
+			{
+				const auto text = "identity { equivalent_domains = [\"inline.example main.example\", \"" +
+								  path + "\"]; }";
+				identity_config c{text.c_str()};
+
+				REQUIRE_MESSAGE(c.ok(), c.error);
+				/* The file is not read yet: nothing is folded by it */
+				CHECK(c.canon("user", "file-alias.example") == "user@file-alias.example");
+				CHECK(c.canon("user", "inline.example") == "user@main.example");
+
+				/* What a starting rspamd does with its file maps */
+				rspamd_map_preload(c.cfg);
+				CHECK(c.canon("User+tag", "File-Alias.example") == "user@file-main.example");
+				CHECK(c.canon("user", "other-alias.example") == "user@other-main.example");
+				CHECK(c.canon("user", "unrelated.example") == "user@unrelated.example");
+				/* The pairs of the section go first */
+				CHECK(c.canon("user", "inline.example") == "user@main.example");
+			}
+
+			unlink(path.c_str());
 		}
 
 		SUBCASE("an empty tag_delimiters keeps the tags")
