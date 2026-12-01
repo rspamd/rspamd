@@ -152,6 +152,46 @@ TEST_SUITE("settings_id")
 
 		rspamd_config_free(cfg);
 	}
+
+	TEST_CASE("re-registering a settings id drops the old pending operations")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		REQUIRE(cfg->cache != nullptr);
+
+		/* No listed symbol exists yet, so every operation is left pending */
+		register_id(cfg, "sid_pending", {"SID_LATE_OLD", "SID_LATE_VIRT"},
+					{"SID_LATE_OLD_DENIED"});
+		register_id(cfg, "sid_pending", {"SID_LATE_NEW"}, {"SID_LATE_NEW_DENIED"});
+		auto id = rspamd_config_name_to_id("sid_pending", strlen("sid_pending"));
+
+		for (const auto *sym: {"SID_LATE_OLD", "SID_LATE_OLD_DENIED",
+							   "SID_LATE_NEW", "SID_LATE_NEW_DENIED"}) {
+			REQUIRE(rspamd_symcache_add_symbol(cfg->cache, sym, 0, dummy_callback,
+											   nullptr, SYMBOL_TYPE_NORMAL, -1) >= 0);
+		}
+
+		/*
+		 * An enabled virtual symbol makes the deferred operation read the
+		 * disabled list of its element, which the replace has released
+		 */
+		auto parent = rspamd_symcache_add_symbol(cfg->cache, "SID_LATE_PARENT", 0,
+												 dummy_callback, nullptr,
+												 SYMBOL_TYPE_NORMAL, -1);
+		REQUIRE(parent >= 0);
+		REQUIRE(rspamd_symcache_add_symbol(cfg->cache, "SID_LATE_VIRT", 0, nullptr,
+										   nullptr, SYMBOL_TYPE_VIRTUAL, parent) >= 0);
+
+		/* Only the old element listed these */
+		CHECK_FALSE(allowed_for(cfg, "SID_LATE_OLD", id));
+		CHECK_FALSE(allowed_for(cfg, "SID_LATE_VIRT", id));
+		CHECK_FALSE(forbidden_for(cfg, "SID_LATE_OLD_DENIED", id));
+
+		/* The pending operations of the replacing element still apply */
+		CHECK(allowed_for(cfg, "SID_LATE_NEW", id));
+		CHECK(forbidden_for(cfg, "SID_LATE_NEW_DENIED", id));
+
+		rspamd_config_free(cfg);
+	}
 }
 
 #endif//RSPAMD_CXX_UNIT_SETTINGS_ID_HXX

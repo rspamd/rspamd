@@ -1690,6 +1690,19 @@ auto symcache::process_settings_elt(struct rspamd_config_settings_elt *elt) -> v
 	}
 }
 
+auto symcache::forget_settings_elt(const struct rspamd_config_settings_elt *elt) -> void
+{
+	for (auto &[sym, ops]: pending_settings_ops) {
+		std::erase_if(ops, [elt](const pending_settings_op &op) {
+			return op.elt == elt;
+		});
+	}
+
+	std::erase_if(pending_settings_ops, [](const auto &kv) {
+		return kv.second.empty();
+	});
+}
+
 auto symcache::apply_pending_settings(cache_item *item) -> void
 {
 	auto it = pending_settings_ops.find(std::string(item->get_name()));

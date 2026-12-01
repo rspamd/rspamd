@@ -576,6 +576,15 @@ void rspamd_symcache_process_settings_elt(struct rspamd_symcache *cache,
 										  struct rspamd_config_settings_elt *elt);
 
 /**
+ * Forgets a settings_elt that is about to be released: drops the operations
+ * that it left pending for symbols not registered yet
+ * @param cache
+ * @param elt
+ */
+void rspamd_symcache_forget_settings_elt(struct rspamd_symcache *cache,
+										 const struct rspamd_config_settings_elt *elt);
+
+/**
  * Check if a symbol is allowed for execution/insertion, this does not involve
  * condition scripts to be checked (so it is intended to be fast).
  * @param task
