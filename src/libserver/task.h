@@ -256,6 +256,7 @@ struct rspamd_task {
 
 	struct rspamd_identity_peer identity_peer; /**< what the accepted socket says about the client	*/
 	struct rspamd_scan_identity *identity;     /**< who the scan is for; use rspamd_task_get_identity()	*/
+	struct rspamd_identity_claims *identity_claims; /**< honoured identity assertions and credentials	*/
 
 	const char *classifier;                /**< Classifier to learn (if needed)				*/
 	struct rspamd_lang_detector *lang_det; /**< Languages detector								*/

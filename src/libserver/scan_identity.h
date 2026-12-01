@@ -124,13 +124,14 @@ struct rspamd_scan_identity {
 enum rspamd_identity_trust {
 	/* `Identity-*` assertions and the hop headers */
 	RSPAMD_IDENTITY_TRUST_IDENTITY = 1u << 0,
-	/* `User` */
+	/* `User` and `TLS-Cert-Subject` */
 	RSPAMD_IDENTITY_TRUST_USER = 1u << 1,
 	/* `IP` */
 	RSPAMD_IDENTITY_TRUST_IP = 1u << 2,
 	/* `Deliver-To` */
 	RSPAMD_IDENTITY_TRUST_DELIVER_TO = 1u << 3,
-	/* `Settings-ID`, `Settings-ID-Override` and `Settings` */
+	/* `Settings-ID`, `Settings-ID-Override`, `Settings`, `Maxscore` and
+	 * `Softscore` */
 	RSPAMD_IDENTITY_TRUST_SETTINGS = 1u << 4,
 	RSPAMD_IDENTITY_TRUST_ALL = (1u << 5) - 1,
 };
@@ -157,6 +158,12 @@ struct rspamd_identity_connector;
  */
 struct rspamd_identity_candidates;
 
+/**
+ * What a request has asserted about its identity and has been honoured for,
+ * see rspamd_task_assert_identity. Owned by the task.
+ */
+struct rspamd_identity_claims;
+
 enum rspamd_identity_peer_flags {
 	/* The peer was matched at accept time: without this flag the task was not
 	 * created from a network connection (Lua, rspamadm, tests) */
@@ -165,6 +172,15 @@ enum rspamd_identity_peer_flags {
 	RSPAMD_IDENTITY_PEER_UNIX = 1u << 1,
 	/* The connector has been chosen, see rspamd_identity_peer_bind */
 	RSPAMD_IDENTITY_PEER_BOUND = 1u << 2,
+	/* The connector is the one that a trusted hop in front has named, see
+	 * rspamd_identity_peer_apply_hop */
+	RSPAMD_IDENTITY_PEER_HOP = 1u << 3,
+	/* The hop has named no connector that is configured here */
+	RSPAMD_IDENTITY_PEER_HOP_UNKNOWN = 1u << 4,
+	/* The proxy of this very process has chosen the connector and gated the
+	 * request, see rspamd_identity_peer_set_gated: the request parser takes
+	 * no hop header and does not choose again */
+	RSPAMD_IDENTITY_PEER_GATED = 1u << 5,
 };
 
 /**
@@ -183,8 +199,87 @@ struct rspamd_identity_peer {
 	/* enum rspamd_identity_trust granted by the transport itself, on top of
 	 * what the connector gives */
 	unsigned int trust;
+	/* enum rspamd_identity_trust: the request headers and query arguments
+	 * guarded by these bits have passed the gate of a trusted hop in front
+	 * (or of the proxy of this process) and are honoured as they come */
+	unsigned int vouched;
 	/* enum rspamd_identity_peer_flags */
 	unsigned int flags;
+};
+
+/**
+ * How a request input has reached this process
+ */
+enum rspamd_identity_carrier {
+	/* A request header or a query argument: what a hop in front can see,
+	 * drop and write */
+	RSPAMD_IDENTITY_CARRIER_HEADER = 0,
+	/* A key of the /checkv3 metadata: always the words of the client, as no
+	 * hop rewrites the body */
+	RSPAMD_IDENTITY_CARRIER_METADATA,
+};
+
+/**
+ * The request inputs that the trust gate knows, by the name of the request
+ * header (a query argument has the same name)
+ */
+enum rspamd_identity_input {
+	/* Not a gated input */
+	RSPAMD_IDENTITY_INPUT_NONE = 0,
+	/* `User` */
+	RSPAMD_IDENTITY_INPUT_USER,
+	/* `TLS-Cert-Subject` */
+	RSPAMD_IDENTITY_INPUT_CERT_SUBJECT,
+	/* `IP` */
+	RSPAMD_IDENTITY_INPUT_IP,
+	/* `Deliver-To` */
+	RSPAMD_IDENTITY_INPUT_DELIVER_TO,
+	/* `Settings-ID` */
+	RSPAMD_IDENTITY_INPUT_SETTINGS_ID,
+	/* `Settings-ID-Override` */
+	RSPAMD_IDENTITY_INPUT_SETTINGS_ID_OVERRIDE,
+	/* `Settings` */
+	RSPAMD_IDENTITY_INPUT_SETTINGS,
+	/* `Maxscore` and `Softscore`: the action thresholds of one request */
+	RSPAMD_IDENTITY_INPUT_MAXSCORE,
+	RSPAMD_IDENTITY_INPUT_SOFTSCORE,
+	/* `Identity-Tenant`, `Identity-Account`, `Identity-Lane` */
+	RSPAMD_IDENTITY_INPUT_TENANT,
+	RSPAMD_IDENTITY_INPUT_ACCOUNT,
+	RSPAMD_IDENTITY_INPUT_LANE,
+	/* Any other `Identity-` name: the prefix is reserved as a whole */
+	RSPAMD_IDENTITY_INPUT_RESERVED,
+	/* `Identity-Connector`, the hop header */
+	RSPAMD_IDENTITY_INPUT_CONNECTOR,
+};
+
+/*
+ * `Identity-Connector: <name>` is written by a proxy for the rspamd behind
+ * it and names the connector of the client as the proxy has matched it. The
+ * values below are no connector names: a unix socket client that got the
+ * implicit connector, a client of no connector, and any client of a proxy
+ * that has no connectors configured. The last one tells that the proxy has
+ * gated the identity assertions only, as that is all its mode gates.
+ */
+#define RSPAMD_IDENTITY_CONNECTOR_HEADER "Identity-Connector"
+#define RSPAMD_IDENTITY_HOP_UNIX "(unix)"
+#define RSPAMD_IDENTITY_HOP_NONE "(none)"
+#define RSPAMD_IDENTITY_HOP_LEGACY "(legacy)"
+
+/**
+ * What rspamd_identity_peer_apply_hop() has made of a hop header
+ */
+enum rspamd_identity_hop_result {
+	/* The peer is no trusted hop: the header means nothing */
+	RSPAMD_IDENTITY_HOP_IGNORED = 0,
+	/* The named connector is configured here */
+	RSPAMD_IDENTITY_HOP_KNOWN,
+	/* The hop has said that its client has no (configured) connector */
+	RSPAMD_IDENTITY_HOP_NO_CONNECTOR,
+	/* The name is not configured here: the client gets no connector */
+	RSPAMD_IDENTITY_HOP_UNKNOWN,
+	/* Several different names: nothing of the request is believed */
+	RSPAMD_IDENTITY_HOP_CONFLICT,
 };
 
 /**
@@ -215,9 +310,11 @@ void rspamd_identity_config_free(struct rspamd_config *cfg);
  *
  * The core calls `func(task, ctx, done)` in the CONNECT stage of every scan
  * and learn request. `ctx` is a table of what the core knows: `lane` and
- * `account` (what it would decide alone), `login` and `deliver_to` (only if
- * the source is trusted for them), `trust` (what is honoured from this
- * request), `connector` (a table or nil), `timeout` and `sync`. The function
+ * `account` (what it would decide alone), `login`, `deliver_to` and
+ * `cert_subject` (only if the source is trusted for them), `asserted` (a
+ * table of the `tenant`, `account` and `lane` that a source trusted for
+ * `identity` has asserted, or nil), `trust` (what the source is trusted
+ * for), `connector` (a table or nil), `timeout` and `sync`. The function
  * answers with a table of `status`, `tenant`, `account`, `lane`, `source`,
  * `flags`, `n_tenants`, `n_unowned`: it either returns it, or returns nothing
  * and calls `done(result)` later. With `ctx.sync` set only a returned table
@@ -335,22 +432,114 @@ const struct rspamd_identity_connector *rspamd_identity_peer_bind(
 
 /**
  * Trust bits of a bound peer: the connector's and the transport's own. A
- * peer with no RSPAMD_IDENTITY_PEER_SET (a local task) has every bit.
+ * peer with no RSPAMD_IDENTITY_PEER_SET (a local task) has every bit. For a
+ * request that came through a trusted hop these are the bits of the client
+ * of the hop, not of the hop.
  */
 unsigned int rspamd_identity_peer_trust(const struct rspamd_identity_peer *peer);
 
 /**
- * Whether a request input guarded by `bit` is honoured from this peer:
+ * Whether the source of a request is trusted for `bit`:
  * - a local task: always;
  * - RSPAMD_IDENTITY_TRUST_IDENTITY: only with the bit, in every mode;
  * - no connectors configured (legacy mode): the other bits are open to
  *   everyone;
  * - otherwise only with the bit.
- * The peer must be bound.
+ * This is about the source, see rspamd_identity_peer_honours for the fate of
+ * one input. The peer must be bound.
  */
 gboolean rspamd_identity_peer_trusts(const struct rspamd_config *cfg,
 									 const struct rspamd_identity_peer *peer,
 									 enum rspamd_identity_trust bit);
+
+/**
+ * The trust gate: whether a request input guarded by `bit` that came in
+ * `carrier` is honoured from this peer. An input that is not honoured must
+ * be dropped before it reaches the task.
+ *
+ * - a task with no network client behind it: always;
+ * - a header or a query argument that a trusted hop in front has gated
+ *   already (the bit is in `vouched`): always. The hop has dropped what its
+ *   client may not send, the rest is what it lets through and what its own
+ *   configuration adds;
+ * - RSPAMD_IDENTITY_TRUST_IDENTITY: only with the bit, in every mode;
+ * - no connectors configured (legacy mode): the other bits are open to
+ *   everyone, as they were before connectors existed;
+ * - otherwise only with the bit of the connector (the one that a trusted
+ *   hop has named, if it did).
+ * The peer must be bound.
+ */
+gboolean rspamd_identity_peer_honours(const struct rspamd_config *cfg,
+									  const struct rspamd_identity_peer *peer,
+									  enum rspamd_identity_trust bit,
+									  enum rspamd_identity_carrier carrier);
+
+/**
+ * Takes the hop header (`Identity-Connector`) of a request. It counts only
+ * from a peer that is trusted for `identity`: its own connector has the bit,
+ * or one of the connectors that list the peer has it. The second rule is
+ * there because the tag that has chosen the connector of the peer comes, on
+ * a proxied request, from the client of the proxy: it must not lead away
+ * from the connector that makes the peer a hop.
+ *
+ * When the header counts, the request is judged as one of the named
+ * connector: its lane, its options and, for what the hop has not gated, its
+ * trust bits. A hop with connectors gates every guarded header and query
+ * argument, so only the /checkv3 metadata is left; a hop with no connectors
+ * (RSPAMD_IDENTITY_HOP_LEGACY) gates the identity assertions only. What the
+ * transport of this hop is trusted for does not pass to the client behind
+ * it. A name that is not configured here gives no connector and no bits
+ * (fail closed).
+ * @param name value of the header, NULL if the request has several
+ * different ones
+ * The peer must be bound.
+ */
+enum rspamd_identity_hop_result rspamd_identity_peer_apply_hop(
+	const struct rspamd_config *cfg,
+	struct rspamd_identity_peer *peer,
+	const char *name, gsize len);
+
+/**
+ * Called by a proxy when it has gated a request of this (bound) peer: the
+ * headers and query arguments that are left have passed the gate. With
+ * connectors configured that is every guarded input, without them the
+ * identity assertions only (and what a hop in front has vouched for).
+ */
+void rspamd_identity_peer_set_gated(const struct rspamd_config *cfg,
+									struct rspamd_identity_peer *peer);
+
+/**
+ * What a proxy writes into the hop header for the rspamd behind it, after
+ * rspamd_identity_peer_set_gated(): the name of the connector of the peer,
+ * RSPAMD_IDENTITY_HOP_UNIX, RSPAMD_IDENTITY_HOP_NONE or, when not every
+ * guarded input was gated, RSPAMD_IDENTITY_HOP_LEGACY
+ */
+const char *rspamd_identity_peer_hop_name(const struct rspamd_identity_peer *peer);
+
+/**
+ * Tells what request input a header (or a query argument) name is; the names
+ * are compared without case
+ */
+enum rspamd_identity_input rspamd_identity_classify_input(const char *name, gsize len);
+
+/**
+ * The trust bit that guards an input, 0 for RSPAMD_IDENTITY_INPUT_NONE. The
+ * hop header is guarded by RSPAMD_IDENTITY_TRUST_IDENTITY, but it is never
+ * honoured as an input: see rspamd_identity_peer_apply_hop.
+ */
+unsigned int rspamd_identity_input_bit(enum rspamd_identity_input input);
+
+/**
+ * Rate limit for the log line about dropped inputs: TRUE if one may be
+ * written now for this kind of input (the first one, then one in a while per
+ * process).
+ * @param bit the trust bit that guards the input, or 0 for the hop header of
+ * a peer that is no hop
+ * @param now seconds
+ * @param suppressed output: lines that were held back since the last TRUE
+ */
+gboolean rspamd_identity_drop_log_allowed(unsigned int bit, double now,
+										  unsigned int *suppressed);
 
 /**
  * The identity of a task. Never NULL.
@@ -381,6 +570,50 @@ void rspamd_task_resolve_identity(struct rspamd_task *task);
  */
 void rspamd_task_set_identity_peer(struct rspamd_task *task,
 								   const struct rspamd_identity_peer *peer);
+
+/**
+ * The same for a request that the proxy of this process scans itself: the
+ * proxy has chosen the connector and gated the headers
+ * (rspamd_identity_peer_set_gated), so the peer is taken as it is and the
+ * request parser neither chooses again nor looks for a hop header.
+ */
+void rspamd_task_set_identity_gated_peer(struct rspamd_task *task,
+										 const struct rspamd_identity_peer *peer);
+
+/**
+ * rspamd_identity_peer_honours() for a task. Binds the connector.
+ */
+gboolean rspamd_task_identity_honours(struct rspamd_task *task,
+									  enum rspamd_identity_trust bit,
+									  enum rspamd_identity_carrier carrier);
+
+/**
+ * Records an identity assertion (`Identity-Tenant`, `Identity-Account`,
+ * `Identity-Lane`, or the same key of the /checkv3 metadata) that has passed
+ * the gate. Must be called before the identity is resolved. An empty value
+ * asserts nothing. A value that is not valid, and a second value that
+ * differs from the first one, make the identity of the task ambiguous.
+ * @param input RSPAMD_IDENTITY_INPUT_TENANT, _ACCOUNT or _LANE
+ * @return NULL, or why the assertion has made the identity ambiguous
+ */
+const char *rspamd_task_assert_identity(struct rspamd_task *task,
+										enum rspamd_identity_input input,
+										const char *value, gsize len);
+
+/**
+ * Records that the request carries an identity assertion that cannot be read
+ * (the /checkv3 metadata `identity` is not an object, a field of it is not a
+ * string): the identity of the task becomes ambiguous.
+ * @param why a static string for the log
+ */
+void rspamd_task_assert_identity_failed(struct rspamd_task *task, const char *why);
+
+/**
+ * Records a client certificate subject (`TLS-Cert-Subject`) that has passed
+ * the gate: a credential, as a login is
+ */
+void rspamd_task_set_cert_subject(struct rspamd_task *task,
+								  const char *subject, gsize len);
 
 /**
  * The connector of a task or NULL. The first call binds it (see

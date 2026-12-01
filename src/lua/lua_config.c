@@ -1019,8 +1019,9 @@ LUA_FUNCTION_DEF(config, set_peak_cb);
  * learn request, before any rule, as `func(task, ctx, done)`:
  *
  * - `ctx.lane`, `ctx.account` - what the core would decide on its own
- * - `ctx.login`, `ctx.deliver_to` - the authenticated user and the Deliver-To value, present only when the source of the request is trusted for them
- * - `ctx.trust` - table of booleans (`identity`, `user`, `ip`, `deliver_to`, `settings`): what is honoured from this request
+ * - `ctx.login`, `ctx.deliver_to`, `ctx.cert_subject` - the authenticated user, the Deliver-To value and the subject of the client certificate, present only when the source of the request is trusted for them
+ * - `ctx.asserted` - `nil` or a table of the `tenant`, `account` and `lane` that the request asserts (`Identity-Tenant`, `Identity-Account`, `Identity-Lane`), present only when the source is trusted for `identity`
+ * - `ctx.trust` - table of booleans (`identity`, `user`, `ip`, `deliver_to`, `settings`): what the source of the request is trusted for
  * - `ctx.connector` - `nil` or a table: `name`, `lane`, `tenant`, `profile`, `trust`, `auth_domain`, `per_recipient`, `auth_canon`, `implicit`
  * - `ctx.timeout` - seconds the function may take
  * - `ctx.sync` - `true` when the caller cannot wait: only a returned table counts

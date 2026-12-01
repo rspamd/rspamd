@@ -81,6 +81,23 @@ struct rspamd_identity_candidates {
 	std::vector<const rspamd_identity_connector *> list;
 };
 
+/*
+ * What a request has said about its identity, after the trust gate: only
+ * honoured values get here. Allocated from the task pool, zeroed.
+ */
+struct rspamd_identity_claims {
+	/* A valid tenant id */
+	const char *tenant;
+	/* In the canonical form */
+	const char *account;
+	/* Subject of a client certificate */
+	const char *cert_subject;
+	enum rspamd_identity_lane lane;
+	bool has_lane;
+	/* Why the assertions cannot be used, nullptr if they can */
+	const char *ambiguous;
+};
+
 namespace rspamd::identity {
 
 using namespace std::literals;
@@ -106,6 +123,35 @@ constexpr std::array<trust_name, 5> trust_names{{
 	{"deliver_to"sv, RSPAMD_IDENTITY_TRUST_DELIVER_TO},
 	{"settings"sv, RSPAMD_IDENTITY_TRUST_SETTINGS},
 }};
+
+struct input_name {
+	/* Lowercase */
+	std::string_view name;
+	enum rspamd_identity_input input;
+};
+
+/* The request headers (and query arguments) that the trust gate guards */
+constexpr std::array<input_name, 13> input_names{{
+	{"user"sv, RSPAMD_IDENTITY_INPUT_USER},
+	{"tls-cert-subject"sv, RSPAMD_IDENTITY_INPUT_CERT_SUBJECT},
+	{"ip"sv, RSPAMD_IDENTITY_INPUT_IP},
+	{"deliver-to"sv, RSPAMD_IDENTITY_INPUT_DELIVER_TO},
+	{"settings-id"sv, RSPAMD_IDENTITY_INPUT_SETTINGS_ID},
+	{"settings-id-override"sv, RSPAMD_IDENTITY_INPUT_SETTINGS_ID_OVERRIDE},
+	{"settings"sv, RSPAMD_IDENTITY_INPUT_SETTINGS},
+	{"maxscore"sv, RSPAMD_IDENTITY_INPUT_MAXSCORE},
+	{"softscore"sv, RSPAMD_IDENTITY_INPUT_SOFTSCORE},
+	{"identity-tenant"sv, RSPAMD_IDENTITY_INPUT_TENANT},
+	{"identity-account"sv, RSPAMD_IDENTITY_INPUT_ACCOUNT},
+	{"identity-lane"sv, RSPAMD_IDENTITY_INPUT_LANE},
+	{"identity-connector"sv, RSPAMD_IDENTITY_INPUT_CONNECTOR},
+}};
+
+/* Every name that starts with this belongs to the gate */
+constexpr auto identity_prefix = "identity-"sv;
+
+/* Seconds between two log lines about inputs dropped for one trust bit */
+constexpr auto drop_log_interval = 60.0;
 
 constexpr std::array<std::string_view, n_lanes> lane_names{
 	"unknown"sv,
@@ -1547,6 +1593,254 @@ rspamd_identity_peer_trusts(const struct rspamd_config *cfg,
 	return (rspamd_identity_peer_trust(peer) & bit) != 0;
 }
 
+gboolean
+rspamd_identity_peer_honours(const struct rspamd_config *cfg,
+							 const struct rspamd_identity_peer *peer,
+							 enum rspamd_identity_trust bit,
+							 enum rspamd_identity_carrier carrier)
+{
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_SET)) {
+		return TRUE;
+	}
+
+	if (carrier == RSPAMD_IDENTITY_CARRIER_HEADER && (peer->vouched & bit) != 0) {
+		/* A trusted hop has let it through, or has written it itself */
+		return TRUE;
+	}
+
+	return rspamd_identity_peer_trusts(cfg, peer, bit);
+}
+
+enum rspamd_identity_hop_result
+rspamd_identity_peer_apply_hop(const struct rspamd_config *cfg,
+							   struct rspamd_identity_peer *peer,
+							   const char *name, gsize len)
+{
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_SET) ||
+		(peer->flags & (RSPAMD_IDENTITY_PEER_HOP | RSPAMD_IDENTITY_PEER_GATED))) {
+		/* No network peer to be a hop, or the hop is known already */
+		return RSPAMD_IDENTITY_HOP_IGNORED;
+	}
+
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_BOUND)) {
+		rspamd_identity_peer_bind(peer, nullptr, 0, nullptr, 0);
+	}
+
+	auto is_hop = (rspamd_identity_peer_trust(peer) & RSPAMD_IDENTITY_TRUST_IDENTITY) != 0;
+
+	if (!is_hop && peer->candidates != nullptr) {
+		/*
+		 * The tag of a proxied request is the word of the client of the
+		 * proxy: it has chosen among the connectors of the proxy's address
+		 * and must not lead away from the one that makes the proxy a hop
+		 */
+		const auto &list = peer->candidates->list;
+
+		is_hop = std::any_of(list.begin(), list.end(), [](const auto *conn) {
+			return (conn->trust & RSPAMD_IDENTITY_TRUST_IDENTITY) != 0;
+		});
+	}
+
+	if (!is_hop) {
+		return RSPAMD_IDENTITY_HOP_IGNORED;
+	}
+
+	/* From here on the request is the one of the client of the hop */
+	peer->flags |= RSPAMD_IDENTITY_PEER_HOP;
+	peer->connector = nullptr;
+	peer->trust = 0;
+	peer->vouched = 0;
+
+	if (name == nullptr) {
+		peer->flags |= RSPAMD_IDENTITY_PEER_HOP_UNKNOWN;
+
+		return RSPAMD_IDENTITY_HOP_CONFLICT;
+	}
+
+	std::string_view sv{name, len};
+
+	while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+		sv.remove_prefix(1);
+	}
+
+	while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+		sv.remove_suffix(1);
+	}
+
+	if (sv == RSPAMD_IDENTITY_HOP_LEGACY) {
+		/* A hop with no connectors: only the assertions have met a gate */
+		peer->vouched = RSPAMD_IDENTITY_TRUST_IDENTITY;
+
+		return RSPAMD_IDENTITY_HOP_NO_CONNECTOR;
+	}
+
+	/* What a hop with connectors has let through has passed its gate */
+	peer->vouched = RSPAMD_IDENTITY_TRUST_ALL;
+
+	if (sv.empty() || sv == RSPAMD_IDENTITY_HOP_NONE || sv == RSPAMD_IDENTITY_HOP_UNIX) {
+		return RSPAMD_IDENTITY_HOP_NO_CONNECTOR;
+	}
+
+	if (const auto *conf = get_config(cfg); conf != nullptr) {
+		for (const auto &conn: conf->connectors) {
+			if (conn->name == sv) {
+				peer->connector = conn.get();
+
+				return RSPAMD_IDENTITY_HOP_KNOWN;
+			}
+		}
+	}
+
+	peer->flags |= RSPAMD_IDENTITY_PEER_HOP_UNKNOWN;
+
+	return RSPAMD_IDENTITY_HOP_UNKNOWN;
+}
+
+void rspamd_identity_peer_set_gated(const struct rspamd_config *cfg,
+									struct rspamd_identity_peer *peer)
+{
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_SET)) {
+		return;
+	}
+
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_BOUND)) {
+		rspamd_identity_peer_bind(peer, nullptr, 0, nullptr, 0);
+	}
+
+	peer->flags |= RSPAMD_IDENTITY_PEER_GATED;
+
+	if (rspamd_identity_has_connectors(cfg)) {
+		peer->vouched = RSPAMD_IDENTITY_TRUST_ALL;
+	}
+	else {
+		/* The other inputs are open in this mode: nothing has judged them */
+		peer->vouched |= RSPAMD_IDENTITY_TRUST_IDENTITY;
+	}
+}
+
+const char *
+rspamd_identity_peer_hop_name(const struct rspamd_identity_peer *peer)
+{
+	if ((peer->vouched & RSPAMD_IDENTITY_TRUST_ALL) != RSPAMD_IDENTITY_TRUST_ALL) {
+		return RSPAMD_IDENTITY_HOP_LEGACY;
+	}
+
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_BOUND) || peer->connector == nullptr) {
+		return RSPAMD_IDENTITY_HOP_NONE;
+	}
+
+	if (peer->connector->implicit) {
+		return RSPAMD_IDENTITY_HOP_UNIX;
+	}
+
+	return peer->connector->name.c_str();
+}
+
+enum rspamd_identity_input
+rspamd_identity_classify_input(const char *name, gsize len)
+{
+	if (name == nullptr || len < 2) {
+		return RSPAMD_IDENTITY_INPUT_NONE;
+	}
+
+	/* Most headers of a request are none of ours: tell by the first letter */
+	switch (ascii_lower(name[0])) {
+	case 'u':
+	case 't':
+	case 'i':
+	case 'd':
+	case 's':
+	case 'm':
+		break;
+	default:
+		return RSPAMD_IDENTITY_INPUT_NONE;
+	}
+
+	const std::string_view sv{name, len};
+
+	for (const auto &elt: input_names) {
+		if (equal_nocase(elt.name, sv)) {
+			return elt.input;
+		}
+	}
+
+	if (sv.size() > identity_prefix.size() &&
+		equal_nocase(identity_prefix, sv.substr(0, identity_prefix.size()))) {
+		return RSPAMD_IDENTITY_INPUT_RESERVED;
+	}
+
+	return RSPAMD_IDENTITY_INPUT_NONE;
+}
+
+unsigned int
+rspamd_identity_input_bit(enum rspamd_identity_input input)
+{
+	switch (input) {
+	case RSPAMD_IDENTITY_INPUT_USER:
+	case RSPAMD_IDENTITY_INPUT_CERT_SUBJECT:
+		return RSPAMD_IDENTITY_TRUST_USER;
+	case RSPAMD_IDENTITY_INPUT_IP:
+		return RSPAMD_IDENTITY_TRUST_IP;
+	case RSPAMD_IDENTITY_INPUT_DELIVER_TO:
+		return RSPAMD_IDENTITY_TRUST_DELIVER_TO;
+	case RSPAMD_IDENTITY_INPUT_SETTINGS_ID:
+	case RSPAMD_IDENTITY_INPUT_SETTINGS_ID_OVERRIDE:
+	case RSPAMD_IDENTITY_INPUT_SETTINGS:
+	case RSPAMD_IDENTITY_INPUT_MAXSCORE:
+	case RSPAMD_IDENTITY_INPUT_SOFTSCORE:
+		return RSPAMD_IDENTITY_TRUST_SETTINGS;
+	case RSPAMD_IDENTITY_INPUT_TENANT:
+	case RSPAMD_IDENTITY_INPUT_ACCOUNT:
+	case RSPAMD_IDENTITY_INPUT_LANE:
+	case RSPAMD_IDENTITY_INPUT_RESERVED:
+	case RSPAMD_IDENTITY_INPUT_CONNECTOR:
+		return RSPAMD_IDENTITY_TRUST_IDENTITY;
+	case RSPAMD_IDENTITY_INPUT_NONE:
+		break;
+	}
+
+	return 0;
+}
+
+gboolean
+rspamd_identity_drop_log_allowed(unsigned int bit, double now,
+								 unsigned int *suppressed)
+{
+	struct slot {
+		double last = 0;
+		unsigned int held = 0;
+		bool used = false;
+	};
+	/* Per process: one slot for each trust bit and one for the hop header */
+	static std::array<slot, trust_names.size() + 1> slots{};
+
+	for (std::size_t i = 0; i <= trust_names.size(); i++) {
+		if ((i < trust_names.size() ? static_cast<unsigned int>(trust_names[i].bit) : 0u) != bit) {
+			continue;
+		}
+
+		auto &sl = slots[i];
+
+		if (!sl.used || now < sl.last || now - sl.last >= drop_log_interval) {
+			if (suppressed != nullptr) {
+				*suppressed = sl.held;
+			}
+
+			sl.used = true;
+			sl.last = now;
+			sl.held = 0;
+
+			return TRUE;
+		}
+
+		sl.held++;
+
+		return FALSE;
+	}
+
+	return FALSE;
+}
+
 const char *
 rspamd_identity_connector_name(const struct rspamd_identity_connector *c)
 {
@@ -1760,13 +2054,20 @@ struct facts {
 	/* Authenticated user */
 	std::string_view login;
 	std::string_view deliver_to;
+	/* Subject of a client certificate */
+	std::string_view cert_subject;
 	/* `Identity-Lane` of a source that may assert it */
 	enum rspamd_identity_lane asserted_lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+	/* `Identity-Tenant` and `Identity-Account` of such a source, or nullptr */
+	const char *asserted_tenant = nullptr;
+	const char *asserted_account = nullptr;
+	/* The assertions disagree or are not valid: nothing of them is used */
+	bool ambiguous = false;
 
 	/* A login or a client certificate */
 	[[nodiscard]] auto has_credential() const noexcept -> bool
 	{
-		return !login.empty();
+		return !login.empty() || !cert_subject.empty();
 	}
 };
 
@@ -1776,14 +2077,44 @@ auto collect_facts(struct rspamd_task *task) -> facts
 
 	f.connector = rspamd_task_get_connector(task);
 
+	/*
+	 * The request parser has dropped what the source is not trusted for, so
+	 * what the task holds has passed the gate. A task whose fields were set
+	 * in another way is judged here once more, by the bits of its source;
+	 * what a trusted hop has vouched for cannot be, as the hop has decided
+	 * for its headers.
+	 */
+	const auto believed = [&](enum rspamd_identity_trust bit) {
+		return (task->identity_peer.vouched & bit) != 0 ||
+			   rspamd_task_identity_trusts(task, bit);
+	};
+
 	if (task->auth_user != nullptr && task->auth_user[0] != '\0' &&
-		rspamd_task_identity_trusts(task, RSPAMD_IDENTITY_TRUST_USER)) {
+		believed(RSPAMD_IDENTITY_TRUST_USER)) {
 		f.login = task->auth_user;
 	}
 
 	if (task->deliver_to != nullptr && task->deliver_to[0] != '\0' &&
-		rspamd_task_identity_trusts(task, RSPAMD_IDENTITY_TRUST_DELIVER_TO)) {
+		believed(RSPAMD_IDENTITY_TRUST_DELIVER_TO)) {
 		f.deliver_to = task->deliver_to;
+	}
+
+	if (const auto *claims = task->identity_claims; claims != nullptr) {
+		if (claims->cert_subject != nullptr) {
+			f.cert_subject = claims->cert_subject;
+		}
+
+		if (claims->ambiguous != nullptr) {
+			f.ambiguous = true;
+		}
+		else {
+			f.asserted_tenant = claims->tenant;
+			f.asserted_account = claims->account;
+
+			if (claims->has_lane) {
+				f.asserted_lane = claims->lane;
+			}
+		}
 	}
 
 	return f;
@@ -2428,7 +2759,7 @@ auto push_trust_table(lua_State *L, unsigned int bits) -> void
 auto push_resolve_context(lua_State *L, struct rspamd_task *task, const task_state *st,
 						  const facts &f, bool may_wait) -> void
 {
-	lua_createtable(L, 0, 8);
+	lua_createtable(L, 0, 10);
 
 	lua_pushstring(L, rspamd_identity_lane_to_string(st->id.lane));
 	lua_setfield(L, -2, "lane");
@@ -2448,7 +2779,35 @@ auto push_resolve_context(lua_State *L, struct rspamd_task *task, const task_sta
 		lua_setfield(L, -2, "deliver_to");
 	}
 
-	/* What is honoured from this request, the mode taken into account */
+	if (!f.cert_subject.empty()) {
+		lua_pushlstring(L, f.cert_subject.data(), f.cert_subject.size());
+		lua_setfield(L, -2, "cert_subject");
+	}
+
+	/* What a source that is trusted for `identity` has asserted */
+	if (f.asserted_tenant != nullptr || f.asserted_account != nullptr ||
+		f.asserted_lane != RSPAMD_IDENTITY_LANE_UNKNOWN) {
+		lua_createtable(L, 0, 3);
+
+		if (f.asserted_tenant != nullptr) {
+			lua_pushstring(L, f.asserted_tenant);
+			lua_setfield(L, -2, "tenant");
+		}
+
+		if (f.asserted_account != nullptr) {
+			lua_pushstring(L, f.asserted_account);
+			lua_setfield(L, -2, "account");
+		}
+
+		if (f.asserted_lane != RSPAMD_IDENTITY_LANE_UNKNOWN) {
+			lua_pushstring(L, rspamd_identity_lane_to_string(f.asserted_lane));
+			lua_setfield(L, -2, "lane");
+		}
+
+		lua_setfield(L, -2, "asserted");
+	}
+
+	/* What the source is trusted for, the mode taken into account */
 	auto honoured = 0u;
 
 	for (const auto &elt: trust_names) {
@@ -2606,13 +2965,44 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 		st->implicit_account = write_account(task, src, reinterpret_cast<char *>(st + 1), cap);
 	}
 
+	if (f.asserted_account != nullptr) {
+		/* A trusted source has told who the scan is for */
+		st->implicit_account = f.asserted_account;
+	}
+
 	task->identity = &st->id;
+
+	if (f.ambiguous) {
+		/*
+		 * A trusted source has asserted two different things, or something
+		 * that cannot be: there is nothing to choose from, and no resolver
+		 * is asked to. The lane and the connector are facts and stay.
+		 */
+		msg_info_task("identity: the assertions of the request cannot be used (%s), "
+					  "the identity is ambiguous",
+					  task->identity_claims->ambiguous);
+		st->id.status = RSPAMD_IDENTITY_STATUS_AMBIGUOUS;
+		st->id.source = RSPAMD_IDENTITY_SOURCE_NONE;
+		seal(task, st);
+
+		return st;
+	}
 
 	const auto *conf = get_config(task->cfg);
 
 	if (conf == nullptr || conf->resolver_cbref == -1) {
-		st->id.status = RSPAMD_IDENTITY_STATUS_IMPLICIT;
-		st->id.source = RSPAMD_IDENTITY_SOURCE_IMPLICIT;
+		if (f.asserted_tenant != nullptr) {
+			/* The tenant is what the source says it is; nothing is looked up */
+			st->id.tenant = f.asserted_tenant;
+			st->id.status = RSPAMD_IDENTITY_STATUS_RESOLVED;
+			st->id.source = RSPAMD_IDENTITY_SOURCE_ASSERTED;
+			st->id.flags |= RSPAMD_IDENTITY_FLAG_AUTHORITATIVE;
+		}
+		else {
+			st->id.status = RSPAMD_IDENTITY_STATUS_IMPLICIT;
+			st->id.source = RSPAMD_IDENTITY_SOURCE_IMPLICIT;
+		}
+
 		st->id.account = st->implicit_account;
 		seal(task, st);
 
@@ -2634,9 +3024,199 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 	return st;
 }
 
+auto get_claims(struct rspamd_task *task) -> rspamd_identity_claims *
+{
+	if (task->identity_claims == nullptr) {
+		task->identity_claims = static_cast<rspamd_identity_claims *>(
+			rspamd_mempool_alloc0(task->task_pool, sizeof(rspamd_identity_claims)));
+	}
+
+	return task->identity_claims;
+}
+
+auto pool_dup(struct rspamd_task *task, std::string_view what) -> char *
+{
+	auto *copy = static_cast<char *>(rspamd_mempool_alloc(task->task_pool, what.size() + 1));
+
+	std::memcpy(copy, what.data(), what.size());
+	copy[what.size()] = '\0';
+
+	return copy;
+}
+
+auto trim(std::string_view sv) noexcept -> std::string_view
+{
+	const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+
+	while (!sv.empty() && blank(sv.front())) {
+		sv.remove_prefix(1);
+	}
+
+	while (!sv.empty() && blank(sv.back())) {
+		sv.remove_suffix(1);
+	}
+
+	return sv;
+}
+
+/*
+ * The canonical form of an asserted account: the one of a mailbox, and a
+ * name that is no mailbox is lowercased and kept whole, as a login is
+ */
+auto canonical_asserted_account(struct rspamd_task *task, std::string_view value) -> const char *
+{
+	if (value.size() > max_account_len ||
+		std::any_of(value.begin(), value.end(), [](char c) {
+			const auto uc = static_cast<unsigned char>(c);
+
+			return uc < 0x20 || uc == 0x7f;
+		})) {
+		return nullptr;
+	}
+
+	account_source src;
+	const char *local, *domain;
+	gsize local_len, domain_len;
+
+	rspamd_mailbox_split(value.data(), value.size(), &local, &local_len,
+						 &domain, &domain_len);
+	src.local = {local, local_len};
+	src.domain = {domain, domain_len};
+
+	if (src.local.empty() && !src.domain.empty()) {
+		/* `@domain` is nobody */
+		return nullptr;
+	}
+
+	if (src.domain.empty()) {
+		src.local = value;
+		src.domain = {};
+		src.bare_login = true;
+	}
+
+	const auto cap = src.capacity();
+	auto *buf = static_cast<char *>(rspamd_mempool_alloc(task->task_pool, cap));
+
+	return write_account(task, src, buf, cap);
+}
+
+auto assert_identity(struct rspamd_task *task, enum rspamd_identity_input input,
+					 std::string_view value) -> const char *
+{
+	value = trim(value);
+
+	if (value.empty()) {
+		return nullptr;
+	}
+
+	auto *claims = get_claims(task);
+
+	const auto refuse = [&](const char *why) {
+		claims->ambiguous = why;
+
+		return why;
+	};
+
+	if (task->identity != nullptr) {
+		/* Nothing changes an identity that is resolved */
+		return "the identity is resolved already";
+	}
+
+	switch (input) {
+	case RSPAMD_IDENTITY_INPUT_TENANT:
+		if (!rspamd_identity_tenant_is_valid(value.data(), value.size())) {
+			return refuse("a tenant id that is not valid");
+		}
+
+		if (claims->tenant != nullptr) {
+			if (value != claims->tenant) {
+				return refuse("two different tenants");
+			}
+		}
+		else {
+			claims->tenant = pool_dup(task, value);
+		}
+		break;
+	case RSPAMD_IDENTITY_INPUT_ACCOUNT: {
+		const auto *canon = canonical_asserted_account(task, value);
+
+		if (canon == nullptr) {
+			return refuse("an account that is not valid");
+		}
+
+		if (claims->account != nullptr) {
+			if (std::strcmp(canon, claims->account) != 0) {
+				return refuse("two different accounts");
+			}
+		}
+		else {
+			claims->account = canon;
+		}
+		break;
+	}
+	case RSPAMD_IDENTITY_INPUT_LANE: {
+		auto lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+		const auto lowered = lowercase(value);
+
+		if (!rspamd_identity_lane_from_string(lowered.data(), lowered.size(), &lane)) {
+			return refuse("a lane that is not known");
+		}
+
+		if (claims->has_lane) {
+			if (lane != claims->lane) {
+				return refuse("two different lanes");
+			}
+		}
+		else {
+			claims->has_lane = true;
+			claims->lane = lane;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+
+	return nullptr;
+}
+
 }// namespace
 
 }// namespace rspamd::identity
+
+const char *
+rspamd_task_assert_identity(struct rspamd_task *task,
+							enum rspamd_identity_input input,
+							const char *value, gsize len)
+{
+	if (value == nullptr) {
+		return nullptr;
+	}
+
+	return assert_identity(task, input, std::string_view{value, len});
+}
+
+void rspamd_task_assert_identity_failed(struct rspamd_task *task, const char *why)
+{
+	if (task->identity == nullptr) {
+		get_claims(task)->ambiguous = why != nullptr ? why : "an assertion that cannot be read";
+	}
+}
+
+void rspamd_task_set_cert_subject(struct rspamd_task *task,
+								  const char *subject, gsize len)
+{
+	if (subject == nullptr) {
+		return;
+	}
+
+	const auto value = trim(std::string_view{subject, len});
+
+	if (!value.empty()) {
+		/* Of a repeated header the last value counts, as for `User` */
+		get_claims(task)->cert_subject = pool_dup(task, value);
+	}
+}
 
 const struct rspamd_scan_identity *
 rspamd_task_get_identity(struct rspamd_task *task)
@@ -2663,7 +3243,21 @@ void rspamd_task_set_identity_peer(struct rspamd_task *task,
 	task->identity_peer = *peer;
 	/* Every request chooses its connector on its own */
 	task->identity_peer.connector = nullptr;
-	task->identity_peer.flags &= ~RSPAMD_IDENTITY_PEER_BOUND;
+	task->identity_peer.vouched = 0;
+	task->identity_peer.flags &= ~(RSPAMD_IDENTITY_PEER_BOUND |
+								   RSPAMD_IDENTITY_PEER_HOP |
+								   RSPAMD_IDENTITY_PEER_HOP_UNKNOWN |
+								   RSPAMD_IDENTITY_PEER_GATED);
+}
+
+void rspamd_task_set_identity_gated_peer(struct rspamd_task *task,
+										 const struct rspamd_identity_peer *peer)
+{
+	task->identity_peer = *peer;
+
+	if (!(task->identity_peer.flags & RSPAMD_IDENTITY_PEER_GATED)) {
+		rspamd_identity_peer_set_gated(task->cfg, &task->identity_peer);
+	}
 }
 
 const struct rspamd_identity_connector *
@@ -2696,6 +3290,16 @@ rspamd_task_identity_trusts(struct rspamd_task *task, enum rspamd_identity_trust
 	rspamd_task_get_connector(task);
 
 	return rspamd_identity_peer_trusts(task->cfg, &task->identity_peer, bit);
+}
+
+gboolean
+rspamd_task_identity_honours(struct rspamd_task *task,
+							 enum rspamd_identity_trust bit,
+							 enum rspamd_identity_carrier carrier)
+{
+	rspamd_task_get_connector(task);
+
+	return rspamd_identity_peer_honours(task->cfg, &task->identity_peer, bit, carrier);
 }
 
 const char *

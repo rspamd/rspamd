@@ -34,9 +34,11 @@
 #include "contrib/libev/ev.h"
 #include <ucl.h>
 
+#include <array>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace rspamd_scan_identity_test {
 
@@ -2303,6 +2305,977 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK_FALSE(rspamd_identity_has_resolver(f.conf.cfg));
 			CHECK(f.eval("pcall(test_cfg.set_identity_resolver, test_cfg, 'not a function')") == "false");
 			f.run("test_cfg = nil");
+		}
+	}
+
+	/*
+	 * The trust gate
+	 */
+
+	TEST_CASE("gate: names of the guarded inputs")
+	{
+		const auto classify = [](std::string_view name) {
+			return rspamd_identity_classify_input(name.data(), name.size());
+		};
+
+		CHECK(classify("User") == RSPAMD_IDENTITY_INPUT_USER);
+		CHECK(classify("TLS-Cert-Subject") == RSPAMD_IDENTITY_INPUT_CERT_SUBJECT);
+		CHECK(classify("IP") == RSPAMD_IDENTITY_INPUT_IP);
+		CHECK(classify("Deliver-To") == RSPAMD_IDENTITY_INPUT_DELIVER_TO);
+		CHECK(classify("Settings-ID") == RSPAMD_IDENTITY_INPUT_SETTINGS_ID);
+		CHECK(classify("Settings-ID-Override") == RSPAMD_IDENTITY_INPUT_SETTINGS_ID_OVERRIDE);
+		CHECK(classify("Settings") == RSPAMD_IDENTITY_INPUT_SETTINGS);
+		CHECK(classify("Maxscore") == RSPAMD_IDENTITY_INPUT_MAXSCORE);
+		CHECK(classify("Softscore") == RSPAMD_IDENTITY_INPUT_SOFTSCORE);
+		CHECK(classify("Identity-Tenant") == RSPAMD_IDENTITY_INPUT_TENANT);
+		CHECK(classify("Identity-Account") == RSPAMD_IDENTITY_INPUT_ACCOUNT);
+		CHECK(classify("Identity-Lane") == RSPAMD_IDENTITY_INPUT_LANE);
+		CHECK(classify("Identity-Connector") == RSPAMD_IDENTITY_INPUT_CONNECTOR);
+
+		SUBCASE("names are compared without case")
+		{
+			CHECK(classify("user") == RSPAMD_IDENTITY_INPUT_USER);
+			CHECK(classify("USER") == RSPAMD_IDENTITY_INPUT_USER);
+			CHECK(classify("uSeR") == RSPAMD_IDENTITY_INPUT_USER);
+			CHECK(classify("ip") == RSPAMD_IDENTITY_INPUT_IP);
+			CHECK(classify("deliver-to") == RSPAMD_IDENTITY_INPUT_DELIVER_TO);
+			CHECK(classify("settings-id") == RSPAMD_IDENTITY_INPUT_SETTINGS_ID);
+			CHECK(classify("SETTINGS-ID-OVERRIDE") == RSPAMD_IDENTITY_INPUT_SETTINGS_ID_OVERRIDE);
+			CHECK(classify("sEtTiNgS") == RSPAMD_IDENTITY_INPUT_SETTINGS);
+			CHECK(classify("maxscore") == RSPAMD_IDENTITY_INPUT_MAXSCORE);
+			CHECK(classify("MAXSCORE") == RSPAMD_IDENTITY_INPUT_MAXSCORE);
+			CHECK(classify("softscore") == RSPAMD_IDENTITY_INPUT_SOFTSCORE);
+			CHECK(classify("identity-tenant") == RSPAMD_IDENTITY_INPUT_TENANT);
+			CHECK(classify("IDENTITY-ACCOUNT") == RSPAMD_IDENTITY_INPUT_ACCOUNT);
+			CHECK(classify("iDENTITY-lANE") == RSPAMD_IDENTITY_INPUT_LANE);
+			CHECK(classify("identity-connector") == RSPAMD_IDENTITY_INPUT_CONNECTOR);
+			CHECK(classify("tls-cert-subject") == RSPAMD_IDENTITY_INPUT_CERT_SUBJECT);
+		}
+
+		SUBCASE("the whole Identity- prefix is reserved")
+		{
+			CHECK(classify("Identity-Whatever") == RSPAMD_IDENTITY_INPUT_RESERVED);
+			CHECK(classify("identity-x") == RSPAMD_IDENTITY_INPUT_RESERVED);
+			CHECK(classify("IDENTITY-TENANT-2") == RSPAMD_IDENTITY_INPUT_RESERVED);
+			CHECK(classify("Identity-Tenantx") == RSPAMD_IDENTITY_INPUT_RESERVED);
+			/* The prefix alone names nothing */
+			CHECK(classify("Identity-") == RSPAMD_IDENTITY_INPUT_NONE);
+			CHECK(classify("Identity") == RSPAMD_IDENTITY_INPUT_NONE);
+			CHECK(classify("Identity_Tenant") == RSPAMD_IDENTITY_INPUT_NONE);
+		}
+
+		SUBCASE("other names are not guarded")
+		{
+			for (const auto *name: {"From", "Rcpt", "Helo", "Hostname", "Queue-Id",
+									"MTA-Tag", "MTA-Name", "Flags", "Pass", "User-Agent",
+									"Users", "Use", "I", "IPs", "Deliver", "Deliver-To2",
+									"Settings-", "Settings-IDs", "Setting", "Max-Score",
+									"X-User", "X-Identity-Tenant", "TLS-Cipher",
+									"TLS-Cert-Issuer", " User", "User ", ""}) {
+				CAPTURE(name);
+				CHECK(classify(name) == RSPAMD_IDENTITY_INPUT_NONE);
+			}
+
+			CHECK(rspamd_identity_classify_input(nullptr, 0) == RSPAMD_IDENTITY_INPUT_NONE);
+			/* The length counts, not a terminator */
+			CHECK(rspamd_identity_classify_input("Username", 4) == RSPAMD_IDENTITY_INPUT_USER);
+			CHECK(classify("User\0x"sv) == RSPAMD_IDENTITY_INPUT_NONE);
+		}
+
+		SUBCASE("the bit that guards each input")
+		{
+			CHECK(rspamd_identity_input_bit(RSPAMD_IDENTITY_INPUT_NONE) == 0);
+			CHECK(rspamd_identity_input_bit(RSPAMD_IDENTITY_INPUT_USER) == RSPAMD_IDENTITY_TRUST_USER);
+			CHECK(rspamd_identity_input_bit(RSPAMD_IDENTITY_INPUT_CERT_SUBJECT) == RSPAMD_IDENTITY_TRUST_USER);
+			CHECK(rspamd_identity_input_bit(RSPAMD_IDENTITY_INPUT_IP) == RSPAMD_IDENTITY_TRUST_IP);
+			CHECK(rspamd_identity_input_bit(RSPAMD_IDENTITY_INPUT_DELIVER_TO) == RSPAMD_IDENTITY_TRUST_DELIVER_TO);
+
+			for (auto input: {RSPAMD_IDENTITY_INPUT_SETTINGS_ID, RSPAMD_IDENTITY_INPUT_SETTINGS_ID_OVERRIDE,
+							  RSPAMD_IDENTITY_INPUT_SETTINGS, RSPAMD_IDENTITY_INPUT_MAXSCORE,
+							  RSPAMD_IDENTITY_INPUT_SOFTSCORE}) {
+				CHECK(rspamd_identity_input_bit(input) == RSPAMD_IDENTITY_TRUST_SETTINGS);
+			}
+
+			for (auto input: {RSPAMD_IDENTITY_INPUT_TENANT, RSPAMD_IDENTITY_INPUT_ACCOUNT,
+							  RSPAMD_IDENTITY_INPUT_LANE, RSPAMD_IDENTITY_INPUT_RESERVED,
+							  RSPAMD_IDENTITY_INPUT_CONNECTOR}) {
+				CHECK(rspamd_identity_input_bit(input) == RSPAMD_IDENTITY_TRUST_IDENTITY);
+			}
+		}
+	}
+
+	TEST_CASE("gate: the decision")
+	{
+		constexpr std::array all_bits{
+			RSPAMD_IDENTITY_TRUST_IDENTITY,
+			RSPAMD_IDENTITY_TRUST_USER,
+			RSPAMD_IDENTITY_TRUST_IP,
+			RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+			RSPAMD_IDENTITY_TRUST_SETTINGS,
+		};
+		constexpr std::array carriers{
+			RSPAMD_IDENTITY_CARRIER_HEADER,
+			RSPAMD_IDENTITY_CARRIER_METADATA,
+		};
+
+		/* The honoured bits of a bound peer as a mask, for one carrier */
+		const auto honoured = [&](const identity_config &c, const struct rspamd_identity_peer &peer,
+								  enum rspamd_identity_carrier carrier) {
+			auto mask = 0u;
+
+			for (auto bit: all_bits) {
+				if (rspamd_identity_peer_honours(c.cfg, &peer, bit, carrier)) {
+					mask |= bit;
+				}
+			}
+
+			return mask;
+		};
+		const auto bound = [](const identity_config &c, const char *addr, const char *tag = nullptr) {
+			auto peer = c.accept(addr);
+
+			rspamd_identity_peer_bind(&peer, tag, tag != nullptr ? strlen(tag) : 0, nullptr, 0);
+
+			return peer;
+		};
+		constexpr auto legacy_bits = RSPAMD_IDENTITY_TRUST_USER | RSPAMD_IDENTITY_TRUST_IP |
+									 RSPAMD_IDENTITY_TRUST_DELIVER_TO | RSPAMD_IDENTITY_TRUST_SETTINGS;
+
+		SUBCASE("legacy mode: everything but the assertions is open to anyone")
+		{
+			for (const auto *text: {"", "identity { timeout = 1s; }"}) {
+				identity_config c{text};
+
+				REQUIRE_MESSAGE(c.ok(), c.error);
+
+				for (auto carrier: carriers) {
+					CAPTURE(carrier);
+
+					for (const auto *addr: {"203.0.113.1", "127.0.0.1", "::1", "10.0.0.1"}) {
+						CAPTURE(addr);
+						CHECK(honoured(c, bound(c, addr), carrier) == legacy_bits);
+					}
+
+					/* A unix socket may assert as well */
+					CHECK(honoured(c, bound(c, "/tmp/rspamd-test.sock"), carrier) == RSPAMD_IDENTITY_TRUST_ALL);
+				}
+			}
+		}
+
+		SUBCASE("legacy mode: a privileged controller request may assert")
+		{
+			identity_config c{""};
+			auto peer = c.accept("203.0.113.1");
+
+			/* What rspamd_controller_task_set_identity adds */
+			peer.trust |= RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_USER |
+						  RSPAMD_IDENTITY_TRUST_DELIVER_TO;
+			rspamd_identity_peer_bind(&peer, nullptr, 0, nullptr, 0);
+
+			for (auto carrier: carriers) {
+				CHECK(honoured(c, peer, carrier) == RSPAMD_IDENTITY_TRUST_ALL);
+			}
+		}
+
+		SUBCASE("connector mode: only the bits of the connector")
+		{
+			identity_config c{spec_connectors};
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+
+			for (auto carrier: carriers) {
+				CAPTURE(carrier);
+				CHECK(honoured(c, bound(c, "192.0.2.10"), carrier) ==
+					  (RSPAMD_IDENTITY_TRUST_IP | RSPAMD_IDENTITY_TRUST_DELIVER_TO));
+				CHECK(honoured(c, bound(c, "192.0.2.10", "msa"), carrier) ==
+					  (RSPAMD_IDENTITY_TRUST_IP | RSPAMD_IDENTITY_TRUST_USER));
+				CHECK(honoured(c, bound(c, "10.1.0.5"), carrier) == RSPAMD_IDENTITY_TRUST_ALL);
+				/* A connector with no trust list */
+				CHECK(honoured(c, bound(c, "198.51.100.7"), carrier) == 0);
+				/* A client of no connector gets no bits, loopback included */
+				CHECK(honoured(c, bound(c, "203.0.113.1"), carrier) == 0);
+				CHECK(honoured(c, bound(c, "127.0.0.1"), carrier) == 0);
+				CHECK(honoured(c, bound(c, "::1"), carrier) == 0);
+				/* A unix socket that no connector takes */
+				CHECK(honoured(c, bound(c, "/tmp/rspamd-test.sock"), carrier) == RSPAMD_IDENTITY_TRUST_ALL);
+			}
+		}
+
+		SUBCASE("connector mode: a connector for unix sockets replaces the implicit one")
+		{
+			identity_config c{R"(identity { connectors {
+				local { clients = ["unix"]; trust = ["user"]; }
+			} })"};
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			CHECK(honoured(c, bound(c, "/tmp/rspamd-test.sock"), RSPAMD_IDENTITY_CARRIER_HEADER) ==
+				  RSPAMD_IDENTITY_TRUST_USER);
+		}
+
+		SUBCASE("a task that no network client is behind")
+		{
+			identity_config c{spec_connectors};
+			struct rspamd_identity_peer local{};
+
+			for (auto carrier: carriers) {
+				CHECK(honoured(c, local, carrier) == RSPAMD_IDENTITY_TRUST_ALL);
+			}
+		}
+
+		SUBCASE("a peer with no address is a stranger")
+		{
+			identity_config c{spec_connectors};
+			struct rspamd_identity_peer peer;
+
+			rspamd_identity_match_peer(c.cfg, nullptr, &peer);
+			rspamd_identity_peer_bind(&peer, nullptr, 0, nullptr, 0);
+
+			for (auto carrier: carriers) {
+				CHECK(honoured(c, peer, carrier) == 0);
+			}
+		}
+
+		SUBCASE("the task wrapper binds and decides the same")
+		{
+			identity_config c{spec_connectors};
+			identity_task t{c, "192.0.2.10"};
+
+			t.mta_tag("msa");
+			CHECK(rspamd_task_identity_honours(t.task, RSPAMD_IDENTITY_TRUST_USER,
+											   RSPAMD_IDENTITY_CARRIER_HEADER));
+			CHECK_FALSE(rspamd_task_identity_honours(t.task, RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+													 RSPAMD_IDENTITY_CARRIER_HEADER));
+			CHECK_FALSE(rspamd_task_identity_honours(t.task, RSPAMD_IDENTITY_TRUST_IDENTITY,
+													 RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK(t.connector() == "msa");
+		}
+	}
+
+	TEST_CASE("gate: the hop header")
+	{
+		identity_config c{R"(identity { connectors {
+			mx     { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip", "deliver_to"]; }
+			msa    { clients = ["192.0.2.10"]; mta_tags = ["msa"]; lane = "outbound"; trust = ["ip", "user"]; }
+			api    { clients = ["10.1.0.0/28"]; trust = ["identity", "settings", "ip", "user", "deliver_to"]; }
+			proxy  { clients = ["192.0.2.50"]; trust = ["identity"]; }
+			# One host runs a proxy and a mail server that talks to us itself
+			proxy2 { clients = ["192.0.2.60"]; trust = ["identity"]; }
+			direct { clients = ["192.0.2.60"]; mta_tags = ["direct"]; lane = "outbound"; trust = ["user", "ip"]; }
+		} })"};
+
+		REQUIRE_MESSAGE(c.ok(), c.error);
+
+		const auto hop = [&](const char *addr, const char *name, const char *tag = nullptr) {
+			auto peer = c.accept(addr);
+
+			rspamd_identity_peer_bind(&peer, tag, tag != nullptr ? strlen(tag) : 0, nullptr, 0);
+
+			const auto res = rspamd_identity_peer_apply_hop(c.cfg, &peer, name,
+															name != nullptr ? strlen(name) : 0);
+
+			return std::pair{res, peer};
+		};
+		const auto name_of = [](const struct rspamd_identity_peer &peer) -> std::string {
+			return peer.connector != nullptr ? rspamd_identity_connector_name(peer.connector) : "";
+		};
+		const auto honours = [&](const struct rspamd_identity_peer &peer, enum rspamd_identity_trust bit,
+								 enum rspamd_identity_carrier carrier) {
+			return rspamd_identity_peer_honours(c.cfg, &peer, bit, carrier) != FALSE;
+		};
+
+		SUBCASE("a trusted hop names the connector of its client")
+		{
+			auto [res, peer] = hop("192.0.2.50", "mx");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			CHECK(name_of(peer) == "mx");
+			CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP) != 0);
+			CHECK(peer.vouched == RSPAMD_IDENTITY_TRUST_ALL);
+			CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP_UNKNOWN) == 0);
+			/* The bits are the ones of the client: the hop's own do not pass on */
+			CHECK(rspamd_identity_peer_trust(&peer) ==
+				  (RSPAMD_IDENTITY_TRUST_IP | RSPAMD_IDENTITY_TRUST_DELIVER_TO));
+			CHECK(rspamd_identity_connector_lane(peer.connector) == RSPAMD_IDENTITY_LANE_INBOUND);
+
+			/* What the hop cannot gate is judged by these bits */
+			CHECK(honours(peer, RSPAMD_IDENTITY_TRUST_IP, RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK(honours(peer, RSPAMD_IDENTITY_TRUST_DELIVER_TO, RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_SETTINGS, RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
+
+			/* Its headers have passed the gate of the hop */
+			for (auto bit: {RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_TRUST_USER,
+							RSPAMD_IDENTITY_TRUST_IP, RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+							RSPAMD_IDENTITY_TRUST_SETTINGS}) {
+				CHECK(honours(peer, bit, RSPAMD_IDENTITY_CARRIER_HEADER));
+			}
+		}
+
+		SUBCASE("the named connector may be one that needs a tag here")
+		{
+			auto [res, peer] = hop("192.0.2.50", "msa");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			CHECK(name_of(peer) == "msa");
+			CHECK(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+		}
+
+		SUBCASE("a peer that is no hop: the header means nothing")
+		{
+			for (const auto *addr: {"192.0.2.10", "198.51.100.1", "127.0.0.1"}) {
+				CAPTURE(addr);
+				auto [res, peer] = hop(addr, "api");
+
+				CHECK(res == RSPAMD_IDENTITY_HOP_IGNORED);
+				CHECK((peer.flags & (RSPAMD_IDENTITY_PEER_HOP | RSPAMD_IDENTITY_PEER_GATED)) == 0);
+				CHECK(peer.vouched == 0);
+				CHECK(name_of(peer) != "api");
+				CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_HEADER));
+				CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_SETTINGS, RSPAMD_IDENTITY_CARRIER_HEADER));
+				CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_HEADER));
+			}
+
+			/* The connector of the peer stays what it was */
+			auto [res, peer] = hop("192.0.2.10", "api", "msa");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_IGNORED);
+			CHECK(name_of(peer) == "msa");
+		}
+
+		SUBCASE("a name that is not configured here: fail closed")
+		{
+			for (const auto *name: {"nosuch", "MX", "mx ,api", "mx,api", "*", "unix"}) {
+				CAPTURE(name);
+				auto [res, peer] = hop("192.0.2.50", name);
+
+				CHECK(res == RSPAMD_IDENTITY_HOP_UNKNOWN);
+				CHECK(peer.connector == nullptr);
+				CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP_UNKNOWN) != 0);
+				CHECK(rspamd_identity_peer_trust(&peer) == 0);
+
+				for (auto bit: {RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_TRUST_USER,
+								RSPAMD_IDENTITY_TRUST_IP, RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+								RSPAMD_IDENTITY_TRUST_SETTINGS}) {
+					CHECK_FALSE(honours(peer, bit, RSPAMD_IDENTITY_CARRIER_METADATA));
+				}
+
+				/* The hop has gated the headers under its own configuration */
+				CHECK(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_HEADER));
+			}
+		}
+
+		SUBCASE("the hop says that its client has no connector")
+		{
+			for (const auto *name: {RSPAMD_IDENTITY_HOP_NONE, RSPAMD_IDENTITY_HOP_UNIX, "", "  "}) {
+				CAPTURE(name);
+				auto [res, peer] = hop("192.0.2.50", name);
+
+				CHECK(res == RSPAMD_IDENTITY_HOP_NO_CONNECTOR);
+				CHECK(peer.connector == nullptr);
+				CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP_UNKNOWN) == 0);
+				CHECK(rspamd_identity_peer_trust(&peer) == 0);
+				CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
+				CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+			}
+		}
+
+		SUBCASE("a hop with no connectors vouches for the assertions only")
+		{
+			/* It has gated nothing else: its mode leaves the rest open */
+			auto [res, peer] = hop("192.0.2.50", RSPAMD_IDENTITY_HOP_LEGACY);
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_NO_CONNECTOR);
+			CHECK(peer.connector == nullptr);
+			CHECK(peer.vouched == RSPAMD_IDENTITY_TRUST_IDENTITY);
+			CHECK(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_HEADER));
+
+			/* Here connectors are configured, and its client has none */
+			for (auto bit: {RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_TRUST_IP,
+							RSPAMD_IDENTITY_TRUST_DELIVER_TO, RSPAMD_IDENTITY_TRUST_SETTINGS}) {
+				CHECK_FALSE(honours(peer, bit, RSPAMD_IDENTITY_CARRIER_HEADER));
+				CHECK_FALSE(honours(peer, bit, RSPAMD_IDENTITY_CARRIER_METADATA));
+			}
+
+			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
+		}
+
+		SUBCASE("spaces around the name do not count")
+		{
+			auto [res, peer] = hop("192.0.2.50", " \tmx ");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			CHECK(name_of(peer) == "mx");
+		}
+
+		SUBCASE("several different names: nothing is believed")
+		{
+			auto [res, peer] = hop("192.0.2.50", nullptr);
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_CONFLICT);
+			CHECK(peer.connector == nullptr);
+			CHECK(peer.vouched == 0);
+
+			for (auto carrier: {RSPAMD_IDENTITY_CARRIER_HEADER, RSPAMD_IDENTITY_CARRIER_METADATA}) {
+				for (auto bit: {RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_TRUST_USER,
+								RSPAMD_IDENTITY_TRUST_IP, RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+								RSPAMD_IDENTITY_TRUST_SETTINGS}) {
+					CHECK_FALSE(honours(peer, bit, carrier));
+				}
+			}
+
+			/* From a peer that is no hop even that means nothing */
+			CHECK(hop("192.0.2.10", nullptr).first == RSPAMD_IDENTITY_HOP_IGNORED);
+		}
+
+		SUBCASE("the tag of the client cannot lead away from the hop connector")
+		{
+			/* `direct` is tried first for this tag and has no identity bit */
+			CHECK(c.match("192.0.2.60", "direct") == "direct");
+
+			auto [res, peer] = hop("192.0.2.60", RSPAMD_IDENTITY_HOP_NONE, "direct");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_NO_CONNECTOR);
+			CHECK(peer.connector == nullptr);
+			/* The client of the proxy does not get what `direct` is trusted for */
+			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IP, RSPAMD_IDENTITY_CARRIER_METADATA));
+
+			/* Without the header the tag chooses as before */
+			auto plain = c.accept("192.0.2.60");
+
+			rspamd_identity_peer_bind(&plain, "direct", 6, nullptr, 0);
+			CHECK(honours(plain, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+		}
+
+		SUBCASE("a connector with the identity bit can be named: its client may assert")
+		{
+			auto [res, peer] = hop("192.0.2.50", "api");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			CHECK(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
+		}
+
+		SUBCASE("the header counts once")
+		{
+			auto [res, peer] = hop("192.0.2.50", "api");
+
+			REQUIRE(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			/* `api` has the identity bit, but its client is no hop for us */
+			CHECK(rspamd_identity_peer_apply_hop(c.cfg, &peer, "mx", 2) == RSPAMD_IDENTITY_HOP_IGNORED);
+			CHECK(name_of(peer) == "api");
+		}
+
+		SUBCASE("a unix socket and a privileged controller request are hops")
+		{
+			auto [res, peer] = hop("/tmp/rspamd-test.sock", "mx");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			CHECK(name_of(peer) == "mx");
+			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
+
+			auto ctl = c.accept("198.51.100.1");
+
+			ctl.trust |= RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_USER;
+			rspamd_identity_peer_bind(&ctl, nullptr, 0, nullptr, 0);
+			CHECK(rspamd_identity_peer_apply_hop(c.cfg, &ctl, "mx", 2) == RSPAMD_IDENTITY_HOP_KNOWN);
+			/* The bits of the password do not pass to the client behind */
+			CHECK_FALSE(honours(ctl, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+		}
+
+		SUBCASE("a task with no client has no hop")
+		{
+			struct rspamd_identity_peer local{};
+
+			CHECK(rspamd_identity_peer_apply_hop(c.cfg, &local, "mx", 2) == RSPAMD_IDENTITY_HOP_IGNORED);
+			CHECK(local.connector == nullptr);
+		}
+
+		SUBCASE("legacy mode: only a unix socket is a hop")
+		{
+			identity_config legacy{""};
+			auto tcp = legacy.accept("127.0.0.1");
+
+			rspamd_identity_peer_bind(&tcp, nullptr, 0, nullptr, 0);
+			CHECK(rspamd_identity_peer_apply_hop(legacy.cfg, &tcp, "mx", 2) == RSPAMD_IDENTITY_HOP_IGNORED);
+
+			auto local = legacy.accept("/tmp/rspamd-test.sock");
+
+			rspamd_identity_peer_bind(&local, nullptr, 0, nullptr, 0);
+			CHECK(rspamd_identity_peer_apply_hop(legacy.cfg, &local, RSPAMD_IDENTITY_HOP_LEGACY,
+												 strlen(RSPAMD_IDENTITY_HOP_LEGACY)) ==
+				  RSPAMD_IDENTITY_HOP_NO_CONNECTOR);
+			/* A remote client of the proxy does not become a unix socket one */
+			CHECK_FALSE(rspamd_identity_peer_honours(legacy.cfg, &local, RSPAMD_IDENTITY_TRUST_IDENTITY,
+													 RSPAMD_IDENTITY_CARRIER_METADATA));
+			/* What the proxy has let through or added as a header is believed */
+			CHECK(rspamd_identity_peer_honours(legacy.cfg, &local, RSPAMD_IDENTITY_TRUST_IDENTITY,
+											   RSPAMD_IDENTITY_CARRIER_HEADER));
+
+			/* The legacy inputs stay open, as for a direct client */
+			for (auto carrier: {RSPAMD_IDENTITY_CARRIER_HEADER, RSPAMD_IDENTITY_CARRIER_METADATA}) {
+				for (auto bit: {RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_TRUST_IP,
+								RSPAMD_IDENTITY_TRUST_DELIVER_TO, RSPAMD_IDENTITY_TRUST_SETTINGS}) {
+					CHECK(rspamd_identity_peer_honours(legacy.cfg, &local, bit, carrier));
+				}
+			}
+		}
+
+		SUBCASE("what a proxy writes for the rspamd behind it")
+		{
+			const auto written_by = [](const identity_config &conf, const char *addr,
+									   const char *tag = nullptr) -> std::string {
+				auto peer = conf.accept(addr);
+
+				rspamd_identity_peer_bind(&peer, tag, tag != nullptr ? strlen(tag) : 0, nullptr, 0);
+				rspamd_identity_peer_set_gated(conf.cfg, &peer);
+
+				return rspamd_identity_peer_hop_name(&peer);
+			};
+			const auto written = [&](const char *addr, const char *tag = nullptr) {
+				return written_by(c, addr, tag);
+			};
+
+			CHECK(written("192.0.2.10") == "mx");
+			CHECK(written("192.0.2.10", "msa") == "msa");
+			CHECK(written("203.0.113.1") == RSPAMD_IDENTITY_HOP_NONE);
+			CHECK(written("/tmp/rspamd-test.sock") == RSPAMD_IDENTITY_HOP_UNIX);
+
+			/* The markers are no connector names */
+			/* A proxy with no connectors has gated the assertions only */
+			identity_config legacy{""};
+
+			CHECK(written_by(legacy, "203.0.113.1") == RSPAMD_IDENTITY_HOP_LEGACY);
+			CHECK(written_by(legacy, "/tmp/rspamd-test.sock") == RSPAMD_IDENTITY_HOP_LEGACY);
+
+			for (const auto *marker: {RSPAMD_IDENTITY_HOP_NONE, RSPAMD_IDENTITY_HOP_UNIX,
+									  RSPAMD_IDENTITY_HOP_LEGACY}) {
+				const auto text = "identity { connectors { \""s + marker +
+								  "\" { clients = [\"192.0.2.1\"]; } } }";
+				identity_config bad{text.c_str()};
+
+				CHECK_FALSE(bad.ok());
+			}
+
+			/* A proxy in a chain passes on what the first one has said */
+			auto [res, peer] = hop("192.0.2.50", "msa");
+
+			rspamd_identity_peer_set_gated(c.cfg, &peer);
+			CHECK(rspamd_identity_peer_hop_name(&peer) == "msa"sv);
+
+			auto [res2, peer2] = hop("192.0.2.50", "nosuch");
+
+			rspamd_identity_peer_set_gated(c.cfg, &peer2);
+			CHECK(rspamd_identity_peer_hop_name(&peer2) == RSPAMD_IDENTITY_HOP_NONE ""sv);
+
+			/* With connectors here, what a legacy proxy in front has left
+			 * open has now met a gate */
+			auto [res3, peer3] = hop("192.0.2.50", RSPAMD_IDENTITY_HOP_LEGACY);
+
+			rspamd_identity_peer_set_gated(c.cfg, &peer3);
+			CHECK(peer3.vouched == RSPAMD_IDENTITY_TRUST_ALL);
+			CHECK(rspamd_identity_peer_hop_name(&peer3) == RSPAMD_IDENTITY_HOP_NONE ""sv);
+
+			/* A peer that nothing has gated yet */
+			auto ungated = c.accept("192.0.2.10");
+
+			CHECK(rspamd_identity_peer_hop_name(&ungated) == RSPAMD_IDENTITY_HOP_LEGACY ""sv);
+		}
+
+		SUBCASE("a session copy does not keep the hop of a request")
+		{
+			auto [res, peer] = hop("192.0.2.50", "api");
+
+			REQUIRE(res == RSPAMD_IDENTITY_HOP_KNOWN);
+
+			identity_task t{c};
+
+			rspamd_task_set_identity_peer(t.task, &peer);
+			CHECK((t.task->identity_peer.flags & (RSPAMD_IDENTITY_PEER_HOP | RSPAMD_IDENTITY_PEER_GATED |
+												  RSPAMD_IDENTITY_PEER_BOUND)) == 0);
+			CHECK(t.task->identity_peer.vouched == 0);
+		}
+
+		SUBCASE("a request that the proxy scans itself keeps what the proxy has decided")
+		{
+			auto peer = c.accept("192.0.2.10");
+
+			rspamd_identity_peer_bind(&peer, "msa", 3, nullptr, 0);
+
+			identity_task t{c};
+
+			rspamd_task_set_identity_gated_peer(t.task, &peer);
+			/* A tag in the request does not choose again */
+			t.mta_tag("nosuch");
+			CHECK(t.connector() == "msa");
+			CHECK(rspamd_task_identity_honours(t.task, RSPAMD_IDENTITY_TRUST_SETTINGS,
+											   RSPAMD_IDENTITY_CARRIER_HEADER));
+			CHECK_FALSE(rspamd_task_identity_honours(t.task, RSPAMD_IDENTITY_TRUST_SETTINGS,
+													 RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK(rspamd_task_identity_honours(t.task, RSPAMD_IDENTITY_TRUST_USER,
+											   RSPAMD_IDENTITY_CARRIER_METADATA));
+			/* And a hop header in it is not looked at */
+			CHECK(rspamd_identity_peer_apply_hop(c.cfg, &t.task->identity_peer, "api", 3) ==
+				  RSPAMD_IDENTITY_HOP_IGNORED);
+		}
+	}
+
+	TEST_CASE("gate: the log line about dropped inputs is rate limited")
+	{
+		auto held = 99u;
+		/* Far from anything that another test may have left in the slots */
+		const auto t0 = 4.0e9;
+
+		CHECK(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_USER, t0, &held));
+		CHECK_FALSE(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_USER, t0 + 1, &held));
+		CHECK_FALSE(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_USER, t0 + 59, &held));
+		/* Each bit has a line of its own */
+		CHECK(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_SETTINGS, t0 + 1, &held));
+		CHECK(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_USER, t0 + 60, &held));
+		CHECK(held == 2);
+		CHECK(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_USER, t0 + 120, &held));
+		CHECK(held == 0);
+		/* A clock that went back does not silence the line for ever */
+		CHECK(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_USER, t0 - 1000, nullptr));
+		/* The hop header of a peer that is no hop has a line of its own */
+		CHECK(rspamd_identity_drop_log_allowed(0, t0, &held));
+		CHECK_FALSE(rspamd_identity_drop_log_allowed(0, t0 + 1, &held));
+		/* Not a single bit */
+		CHECK_FALSE(rspamd_identity_drop_log_allowed(RSPAMD_IDENTITY_TRUST_ALL, t0, &held));
+	}
+
+	TEST_CASE("assertions: a trusted tenant, account and lane")
+	{
+		identity_config c{spec_connectors};
+
+		REQUIRE_MESSAGE(c.ok(), c.error);
+
+		const auto assert_one = [](identity_task &t, enum rspamd_identity_input input, std::string_view value) {
+			return rspamd_task_assert_identity(t.task, input, value.data(), value.size());
+		};
+
+		SUBCASE("a tenant alone: resolved, asserted, authoritative")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			t.rcpt("<Rcpt+tag@example.com>");
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "acme") == nullptr);
+
+			const auto *id = t.identity();
+
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(id->source == RSPAMD_IDENTITY_SOURCE_ASSERTED);
+			CHECK(id->tenant == "acme"sv);
+			CHECK((id->flags & RSPAMD_IDENTITY_FLAG_AUTHORITATIVE) != 0);
+			CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+			/* No asserted account: the one of the lane rules */
+			CHECK(t.account() == "rcpt@example.com");
+			CHECK(id->lane == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(t.connector() == "api");
+		}
+
+		SUBCASE("a tenant and an account: the account in its canonical form")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			t.rcpt("<rcpt@example.com>");
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, " acme ") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_ACCOUNT, "First.Last+tag@GMail.com") == nullptr);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(t.identity()->tenant == "acme"sv);
+			CHECK(t.account() == "firstlast@gmail.com");
+		}
+
+		SUBCASE("an account that is no mailbox is lowercased and kept whole")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_ACCOUNT, "BobSmith+x") == nullptr);
+			CHECK(t.account() == "bobsmith+x");
+			/* No tenant was asserted: nothing is resolved */
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(t.identity()->source == RSPAMD_IDENTITY_SOURCE_IMPLICIT);
+			CHECK(t.identity()->tenant == nullptr);
+			CHECK((t.identity()->flags & RSPAMD_IDENTITY_FLAG_AUTHORITATIVE) == 0);
+		}
+
+		SUBCASE("an asserted lane wins over the connector and over a login")
+		{
+			identity_task inbound{c, "198.51.100.7"};
+
+			/* The connector says outbound */
+			inbound.rcpt("<rcpt@example.com>");
+			CHECK(assert_one(inbound, RSPAMD_IDENTITY_INPUT_LANE, "inbound") == nullptr);
+			CHECK(inbound.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(inbound.account() == "rcpt@example.com");
+
+			identity_task outbound{c, "10.1.0.5"};
+
+			outbound.rcpt("<rcpt@example.com>");
+			CHECK(assert_one(outbound, RSPAMD_IDENTITY_INPUT_LANE, "Outbound") == nullptr);
+			CHECK(outbound.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			/* Outbound with no login has no account */
+			CHECK(outbound.identity()->account == nullptr);
+
+			identity_task login{c, "10.1.0.5"};
+
+			login.rcpt("<rcpt@example.com>").user("user@example.com");
+			CHECK(assert_one(login, RSPAMD_IDENTITY_INPUT_LANE, "inbound") == nullptr);
+			CHECK(login.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(login.account() == "rcpt@example.com");
+		}
+
+		SUBCASE("a lane of `unknown` asserts nothing")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			t.rcpt("<rcpt@example.com>").user("user@example.com");
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_LANE, "unknown") == nullptr);
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+		}
+
+		SUBCASE("the same value twice is one assertion")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "acme") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "acme") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_LANE, "outbound") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_LANE, "OUTBOUND") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_ACCOUNT, "User+a@Example.com") == nullptr);
+			/* Another spelling of the same account */
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_ACCOUNT, "user+b@example.COM") == nullptr);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(t.account() == "user@example.com");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+		}
+
+		SUBCASE("an empty value asserts nothing")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			t.rcpt("<rcpt@example.com>");
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_ACCOUNT, "  ") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_LANE, "\t") == nullptr);
+			CHECK(rspamd_task_assert_identity(t.task, RSPAMD_IDENTITY_INPUT_TENANT, nullptr, 0) == nullptr);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(t.account() == "rcpt@example.com");
+		}
+
+		SUBCASE("conflicting values make the identity ambiguous")
+		{
+			struct conflict {
+				enum rspamd_identity_input input;
+				const char *first;
+				const char *second;
+			};
+
+			for (const auto &[input, first, second]: {
+					 conflict{RSPAMD_IDENTITY_INPUT_TENANT, "acme", "umbrella"},
+					 conflict{RSPAMD_IDENTITY_INPUT_ACCOUNT, "a@example.com", "b@example.com"},
+					 conflict{RSPAMD_IDENTITY_INPUT_LANE, "inbound", "outbound"},
+					 conflict{RSPAMD_IDENTITY_INPUT_LANE, "outbound", "unknown"},
+				 }) {
+				CAPTURE(first);
+				CAPTURE(second);
+				identity_task t{c, "10.1.0.5"};
+
+				t.rcpt("<rcpt@example.com>").user("user@example.com");
+				CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "acme") == nullptr);
+				CHECK(assert_one(t, input, first) == nullptr);
+				CHECK(assert_one(t, input, second) != nullptr);
+
+				const auto *id = t.identity();
+
+				CHECK(id->status == RSPAMD_IDENTITY_STATUS_AMBIGUOUS);
+				CHECK(id->source == RSPAMD_IDENTITY_SOURCE_NONE);
+				CHECK(id->tenant == nullptr);
+				CHECK(id->account == nullptr);
+				CHECK((id->flags & RSPAMD_IDENTITY_FLAG_AUTHORITATIVE) == 0);
+				CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+				/* The lane is a fact of the transport: no asserted one is used */
+				CHECK(id->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+				CHECK(t.connector() == "api");
+			}
+		}
+
+		SUBCASE("a later good value does not heal a conflict")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "acme") == nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "umbrella") != nullptr);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "acme") == nullptr);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_AMBIGUOUS);
+		}
+
+		SUBCASE("values that are not valid make the identity ambiguous")
+		{
+			struct bad {
+				enum rspamd_identity_input input;
+				std::string_view value;
+			};
+
+			for (const auto &[input, value]: {
+					 bad{RSPAMD_IDENTITY_INPUT_TENANT, "Acme"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_TENANT, "default"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_TENANT, "a b"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_TENANT, "acme,umbrella"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_TENANT, "-acme"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_TENANT, "a\0b"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_TENANT, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_LANE, "sideways"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_LANE, "in bound"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_ACCOUNT, "user\x01@example.com"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_ACCOUNT, "a\0b@example.com"sv},
+					 bad{RSPAMD_IDENTITY_INPUT_ACCOUNT, "@example.com"sv},
+				 }) {
+				CAPTURE(value);
+				identity_task t{c, "10.1.0.5"};
+
+				t.rcpt("<rcpt@example.com>");
+				CHECK(assert_one(t, input, value) != nullptr);
+				CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_AMBIGUOUS);
+				CHECK(t.identity()->tenant == nullptr);
+				CHECK(t.identity()->account == nullptr);
+			}
+
+			identity_task longer{c, "10.1.0.5"};
+			const std::string too_long(600, 'a');
+
+			CHECK(assert_one(longer, RSPAMD_IDENTITY_INPUT_ACCOUNT, too_long) != nullptr);
+			CHECK(longer.identity()->status == RSPAMD_IDENTITY_STATUS_AMBIGUOUS);
+		}
+
+		SUBCASE("nothing changes an identity that is resolved")
+		{
+			identity_task t{c, "10.1.0.5"};
+
+			t.rcpt("<rcpt@example.com>");
+			REQUIRE(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(assert_one(t, RSPAMD_IDENTITY_INPUT_TENANT, "acme") != nullptr);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(t.identity()->tenant == nullptr);
+		}
+
+		SUBCASE("a certificate subject is a credential")
+		{
+			identity_task t{c, "203.0.113.1"};
+
+			t.rcpt("<rcpt@example.com>");
+			rspamd_task_set_cert_subject(t.task, " CN=client.example.com ", 23);
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			/* A subject is no login: it gives no account on its own */
+			CHECK(t.identity()->account == nullptr);
+
+			identity_task empty{c, "203.0.113.1"};
+
+			empty.rcpt("<rcpt@example.com>");
+			rspamd_task_set_cert_subject(empty.task, "  ", 2);
+			rspamd_task_set_cert_subject(empty.task, nullptr, 0);
+			CHECK(empty.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+
+			/* The lane of the connector still goes first */
+			identity_task mx{c, "192.0.2.10"};
+
+			rspamd_task_set_cert_subject(mx.task, "CN=x", 4);
+			CHECK(mx.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+		}
+	}
+
+	TEST_CASE("assertions: what a hop has gated is believed")
+	{
+		identity_config c{R"(identity { connectors {
+			mx    { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip"]; }
+			proxy { clients = ["192.0.2.50"]; trust = ["identity"]; }
+		} })"};
+
+		REQUIRE_MESSAGE(c.ok(), c.error);
+
+		auto peer = c.accept("192.0.2.50");
+
+		rspamd_identity_peer_bind(&peer, nullptr, 0, nullptr, 0);
+		REQUIRE(rspamd_identity_peer_apply_hop(c.cfg, &peer, "mx", 2) == RSPAMD_IDENTITY_HOP_KNOWN);
+
+		identity_task t{c};
+
+		t.task->identity_peer = peer;
+		/*
+		 * `mx` is not trusted for Deliver-To here, but the header has passed
+		 * the gate of the hop, which is the one that decides for headers
+		 */
+		t.rcpt("<rcpt@example.com>").deliver_to("mailbox@example.org");
+		CHECK(t.connector() == "mx");
+		CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+		CHECK(t.account() == "mailbox@example.org");
+	}
+
+	TEST_CASE("assertions: the resolver is told and decides")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			seen = ctx
+			calls = calls + 1
+			if ctx.asserted and ctx.asserted.tenant then
+				return { status = 'resolved', tenant = ctx.asserted.tenant, source = 'asserted',
+				         flags = { 'authoritative' }, account = ctx.account }
+			end
+			return { status = 'implicit', account = ctx.account }
+		end)",
+						   R"(identity { connectors {
+			api { clients = ["10.1.0.0/28"]; trust = ["identity", "user"]; }
+		} })"};
+
+		SUBCASE("a tenant, an account and a lane")
+		{
+			f.new_task("10.1.0.5");
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_TENANT, "acme", 4) == nullptr);
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_ACCOUNT, "Bob+x@Example.com", 17) == nullptr);
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_LANE, "outbound", 8) == nullptr);
+			rspamd_task_set_cert_subject(f.task, "CN=bob", 6);
+			f.process();
+
+			CHECK(f.eval("seen.asserted.tenant") == "acme");
+			CHECK(f.eval("seen.asserted.account") == "bob@example.com");
+			CHECK(f.eval("seen.asserted.lane") == "outbound");
+			CHECK(f.eval("seen.lane") == "outbound");
+			/* What the core would decide alone */
+			CHECK(f.eval("seen.account") == "bob@example.com");
+			CHECK(f.eval("seen.cert_subject") == "CN=bob");
+			CHECK(f.eval("seen.trust.identity") == "true");
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(f.str(id->tenant) == "acme");
+			CHECK(f.str(id->account) == "bob@example.com");
+			CHECK(id->source == RSPAMD_IDENTITY_SOURCE_ASSERTED);
+		}
+
+		SUBCASE("nothing asserted")
+		{
+			f.new_task("10.1.0.5");
+			f.process();
+			CHECK(f.eval("seen.asserted") == "nil");
+			CHECK(f.eval("seen.cert_subject") == "nil");
+		}
+
+		SUBCASE("a conflict is sealed by the core, the resolver is not asked")
+		{
+			f.new_task("10.1.0.5");
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_TENANT, "acme", 4) == nullptr);
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_TENANT, "umbrella", 8) != nullptr);
+			f.process();
+
+			CHECK(f.eval("calls") == "0");
+			CHECK(f.sealed());
+			CHECK(f.processed());
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_AMBIGUOUS);
+			CHECK(id->tenant == nullptr);
 		}
 	}
 
