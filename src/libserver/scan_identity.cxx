@@ -1,0 +1,1632 @@
+/*
+ * Copyright 2026 Vsevolod Stakhov
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "config.h"
+#include "scan_identity.h"
+#include "cfg_file.h"
+#include "cfg_rcl.h"
+#include "mailbox_canon.h"
+#include "radix.h"
+#include "maps/map.h"
+#include "maps/map_helpers.h"
+#include "contrib/ankerl/unordered_dense.h"
+#include "libutil/cxx/hash_util.hxx"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstdarg>
+#include <cstring>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+/*
+ * A connector as it is configured. The C side sees it as an opaque type.
+ */
+struct rspamd_identity_connector {
+	std::string name;
+	/* Both lists are lowercased; a request is compared without case */
+	std::vector<std::string> mta_tags;
+	std::vector<std::string> mta_names;
+	enum rspamd_identity_lane lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+	unsigned int trust = 0;
+	std::string tenant;
+	std::string profile;
+	bool auth_domain = false;
+	bool per_recipient = false;
+	bool auth_exact = false;
+	bool implicit = false;
+
+	/* Whether the request can refuse this connector */
+	[[nodiscard]] auto narrowed() const -> bool
+	{
+		return !mta_tags.empty() || !mta_names.empty();
+	}
+
+	[[nodiscard]] auto accepts(std::string_view tag, std::string_view mta_name) const -> bool;
+};
+
+struct rspamd_identity_candidates {
+	/* In the order they are tried */
+	std::vector<const rspamd_identity_connector *> list;
+};
+
+namespace rspamd::identity {
+
+using namespace std::literals;
+
+namespace {
+
+constexpr auto default_timeout = 0.2;
+constexpr auto max_timeout = 60.0;
+constexpr auto default_max_rcpts = 64u;
+constexpr auto max_name_len = 64u;
+constexpr auto max_tenant_len = 64u;
+constexpr auto n_lanes = 3u;
+
+struct trust_name {
+	std::string_view name;
+	enum rspamd_identity_trust bit;
+};
+
+constexpr std::array<trust_name, 5> trust_names{{
+	{"identity"sv, RSPAMD_IDENTITY_TRUST_IDENTITY},
+	{"user"sv, RSPAMD_IDENTITY_TRUST_USER},
+	{"ip"sv, RSPAMD_IDENTITY_TRUST_IP},
+	{"deliver_to"sv, RSPAMD_IDENTITY_TRUST_DELIVER_TO},
+	{"settings"sv, RSPAMD_IDENTITY_TRUST_SETTINGS},
+}};
+
+constexpr std::array<std::string_view, n_lanes> lane_names{
+	"unknown"sv,
+	"inbound"sv,
+	"outbound"sv,
+};
+
+constexpr auto ascii_lower(char c) noexcept -> char
+{
+	return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+auto lowercase(std::string_view in) -> std::string
+{
+	std::string out{in};
+	std::transform(out.begin(), out.end(), out.begin(), ascii_lower);
+
+	return out;
+}
+
+/* `lowered` is lowercase already */
+auto equal_nocase(std::string_view lowered, std::string_view other) noexcept -> bool
+{
+	return lowered.size() == other.size() &&
+		   std::equal(lowered.begin(), lowered.end(), other.begin(),
+					  [](char a, char b) { return a == ascii_lower(b); });
+}
+
+auto list_has(const std::vector<std::string> &lowered, std::string_view what) noexcept -> bool
+{
+	return std::any_of(lowered.begin(), lowered.end(),
+					   [&](const auto &elt) { return equal_nocase(elt, what); });
+}
+
+auto lists_intersect(const std::vector<std::string> &a,
+					 const std::vector<std::string> &b) noexcept -> bool
+{
+	return std::any_of(a.begin(), a.end(),
+					   [&](const auto &elt) { return list_has(b, elt); });
+}
+
+/*
+ * One element of `clients`: a prefix in the 128 bit space that the radix
+ * uses (IPv4 is mapped to ::ffff:a.b.c.d), or the keyword `unix`.
+ */
+struct client_entry {
+	std::array<unsigned char, 16> key{};
+	/* Prefix length, 0..128 */
+	unsigned int bits = 0;
+	bool is_unix = false;
+	/* Index in config::connectors */
+	std::size_t connector = 0;
+	/* As it was written, for the messages */
+	std::string text;
+
+	[[nodiscard]] auto same_prefix(const client_entry &other) const noexcept -> bool
+	{
+		if (is_unix || other.is_unix) {
+			return is_unix && other.is_unix;
+		}
+
+		return bits == other.bits && key == other.key;
+	}
+
+	/* This prefix covers every address of the other one */
+	[[nodiscard]] auto contains(const client_entry &other) const noexcept -> bool
+	{
+		if (is_unix || other.is_unix) {
+			return is_unix && other.is_unix;
+		}
+
+		if (bits > other.bits) {
+			return false;
+		}
+
+		const auto bytes = bits / 8;
+		const auto rem = bits % 8;
+
+		if (bytes > 0 && std::memcmp(key.data(), other.key.data(), bytes) != 0) {
+			return false;
+		}
+
+		if (rem > 0) {
+			const auto mask = static_cast<unsigned char>(0xffu << (8 - rem));
+
+			return (key[bytes] & mask) == (other.key[bytes] & mask);
+		}
+
+		return true;
+	}
+};
+
+using string_set = ankerl::unordered_dense::set<std::string,
+												rspamd::smart_str_hash, rspamd::smart_str_equal>;
+
+struct config {
+	std::vector<std::unique_ptr<rspamd_identity_connector>> connectors;
+	std::vector<client_entry> clients;
+	/* Built by finalize() */
+	std::vector<std::unique_ptr<rspamd_identity_candidates>> groups;
+	const rspamd_identity_candidates *unix_group = nullptr;
+	radix_compressed_t *radix = nullptr;
+
+	double timeout = default_timeout;
+	unsigned int max_rcpts = default_max_rcpts;
+	std::array<enum rspamd_identity_on_error, n_lanes> on_error{
+		RSPAMD_IDENTITY_ON_ERROR_NEUTRAL, /* unknown */
+		RSPAMD_IDENTITY_ON_ERROR_NEUTRAL, /* inbound */
+		RSPAMD_IDENTITY_ON_ERROR_DEFER,   /* outbound */
+	};
+	bool learn_on_error = false;
+	bool verify_tenant = false;
+	std::array<std::string, n_lanes> profiles;
+	ucl_object_t *directory = nullptr;
+
+	/* Canonicaliser settings */
+	bool has_tag_delimiters = false;
+	std::string tag_delimiters;
+	bool has_dotless = false;
+	string_set dotless;
+	ankerl::unordered_dense::map<std::string, std::string,
+								 rspamd::smart_str_hash, rspamd::smart_str_equal>
+		equivalent;
+	/* File maps of equivalent domains; the map code writes the pointers */
+	std::vector<std::unique_ptr<struct rspamd_hash_map_helper *>> equivalent_maps;
+	struct rspamd_mailbox_canon_opts canon_opts{};
+
+	config() = default;
+	config(const config &) = delete;
+	auto operator=(const config &) -> config & = delete;
+
+	~config()
+	{
+		if (radix != nullptr) {
+			radix_destroy_compressed(radix);
+		}
+
+		if (directory != nullptr) {
+			ucl_object_unref(directory);
+		}
+	}
+
+	auto update_canon_opts() -> void;
+};
+
+auto get_config(const struct rspamd_config *cfg) noexcept -> config *
+{
+	return cfg != nullptr ? static_cast<config *>(cfg->identity_ctx) : nullptr;
+}
+
+auto get_or_create_config(struct rspamd_config *cfg) -> config *
+{
+	if (cfg->identity_ctx == nullptr) {
+		cfg->identity_ctx = new config;
+	}
+
+	return static_cast<config *>(cfg->identity_ctx);
+}
+
+auto dotless_cb(const char *domain, gsize len, void *ud) -> gboolean
+{
+	const auto *conf = static_cast<const config *>(ud);
+
+	return conf->dotless.contains(std::string_view{domain, len});
+}
+
+/*
+ * Equivalent domains of the operator: the inline pairs first, then the local
+ * maps in the order they are listed. No remote data can get here.
+ */
+auto fold_cb(const char *domain, gsize len, gsize *outlen, void *ud) -> const char *
+{
+	const auto *conf = static_cast<const config *>(ud);
+
+	if (auto it = conf->equivalent.find(std::string_view{domain, len});
+		it != conf->equivalent.end()) {
+		*outlen = it->second.size();
+
+		return it->second.data();
+	}
+
+	for (const auto &map: conf->equivalent_maps) {
+		if (*map == nullptr) {
+			/* Not loaded (yet) */
+			continue;
+		}
+
+		const auto *val = static_cast<const char *>(rspamd_match_hash_map(*map, domain, len));
+
+		if (val != nullptr && *val != '\0') {
+			*outlen = std::strlen(val);
+
+			return val;
+		}
+	}
+
+	return nullptr;
+}
+
+auto config::update_canon_opts() -> void
+{
+	canon_opts = {};
+	canon_opts.tag_delimiters = has_tag_delimiters ? tag_delimiters.c_str() : nullptr;
+
+	if (has_dotless) {
+		canon_opts.is_dotless = dotless_cb;
+		canon_opts.dotless_ud = this;
+	}
+
+	if (!equivalent.empty() || !equivalent_maps.empty()) {
+		canon_opts.fold = fold_cb;
+		canon_opts.fold_ud = this;
+	}
+}
+
+G_GNUC_PRINTF(2, 3)
+auto set_error(GError **err, const char *fmt, ...) -> gboolean
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+
+	if (err != nullptr && *err == nullptr) {
+		*err = g_error_new_valist(CFG_RCL_ERROR, EINVAL, fmt, ap);
+	}
+
+	va_end(ap);
+
+	return FALSE;
+}
+
+/* A domain as it is written in the configuration: lowercased, no spaces */
+auto parse_domain(std::string_view in, std::string &out) -> bool
+{
+	if (in.empty() || in.size() > 255) {
+		return false;
+	}
+
+	for (auto c: in) {
+		if (static_cast<unsigned char>(c) <= 0x20 || c == '@' || c == 0x7f) {
+			return false;
+		}
+	}
+
+	out = lowercase(in);
+
+	return true;
+}
+
+/*
+ * A key that is written twice in one block is a chain of values in UCL
+ * (`clients = [..]; clients = [..];`, or a block and its local.d addition).
+ * A list option takes all of them; a scalar option takes the last one.
+ */
+auto last_value(const ucl_object_t *obj) noexcept -> const ucl_object_t *
+{
+	while (obj->next != nullptr) {
+		obj = obj->next;
+	}
+
+	return obj;
+}
+
+/*
+ * Calls func for every string of a string, of a list of strings and of a
+ * chain of these. Returns false if anything else is found or func refuses.
+ */
+template<typename F>
+auto for_each_string(const ucl_object_t *obj, F &&func) -> bool
+{
+	const auto one = [&](const ucl_object_t *elt) -> bool {
+		if (ucl_object_type(elt) != UCL_STRING) {
+			return false;
+		}
+
+		std::size_t len = 0;
+		const auto *str = ucl_object_tolstring(elt, &len);
+
+		return func(std::string_view{str, len});
+	};
+
+	for (const auto *part = obj; part != nullptr; part = part->next) {
+		if (ucl_object_type(part) == UCL_ARRAY) {
+			ucl_object_iter_t it = nullptr;
+			const ucl_object_t *cur;
+
+			while ((cur = ucl_object_iterate(part, &it, true)) != nullptr) {
+				if (!one(cur)) {
+					return false;
+				}
+			}
+		}
+		else if (!one(part)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+auto read_bool(const ucl_object_t *obj, bool &out) -> bool
+{
+	if (ucl_object_type(obj) != UCL_BOOLEAN) {
+		return false;
+	}
+
+	out = ucl_object_toboolean(obj);
+
+	return true;
+}
+
+auto valid_name(std::string_view name) noexcept -> bool
+{
+	if (name.empty() || name.size() > max_name_len) {
+		return false;
+	}
+
+	return std::all_of(name.begin(), name.end(), [](char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			   (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+	});
+}
+
+auto parse_client(std::string_view in, client_entry &out, std::string &why) -> bool
+{
+	out = {};
+	out.text = std::string{in};
+
+	if (equal_nocase("unix"sv, in)) {
+		out.is_unix = true;
+
+		return true;
+	}
+
+	auto addr_part = in;
+	auto mask_part = std::string_view{};
+	auto has_mask = false;
+
+	if (auto slash = in.rfind('/'); slash != std::string_view::npos) {
+		addr_part = in.substr(0, slash);
+		mask_part = in.substr(slash + 1);
+		has_mask = true;
+	}
+
+	rspamd_inet_addr_t *addr = nullptr;
+
+	if (addr_part.empty() ||
+		!rspamd_parse_inet_address(&addr, addr_part.data(), addr_part.size(),
+								   static_cast<enum rspamd_inet_address_parse_flags>(
+									   RSPAMD_INET_ADDRESS_PARSE_NO_UNIX |
+									   RSPAMD_INET_ADDRESS_PARSE_NO_PORT)) ||
+		addr == nullptr) {
+		why = "not an IP address, a network or `unix`";
+
+		return false;
+	}
+
+	unsigned int klen = 0;
+	const auto *key = rspamd_inet_address_get_hash_key(addr, &klen);
+	const auto af_bits = klen * 8;
+
+	if (key == nullptr || (klen != 4 && klen != 16)) {
+		rspamd_inet_address_free(addr);
+		why = "not an IP address, a network or `unix`";
+
+		return false;
+	}
+
+	auto mask = af_bits;
+
+	if (has_mask) {
+		if (mask_part.empty() || mask_part.size() > 3 ||
+			!std::all_of(mask_part.begin(), mask_part.end(),
+						 [](char c) { return c >= '0' && c <= '9'; })) {
+			rspamd_inet_address_free(addr);
+			why = "bad network mask";
+
+			return false;
+		}
+
+		mask = 0;
+
+		for (auto c: mask_part) {
+			mask = mask * 10 + static_cast<unsigned int>(c - '0');
+		}
+
+		if (mask > af_bits) {
+			rspamd_inet_address_free(addr);
+			why = "network mask is too long";
+
+			return false;
+		}
+	}
+
+	if (klen == 4) {
+		/* The same mapping as radix_find_compressed_addr */
+		out.key[10] = 0xff;
+		out.key[11] = 0xff;
+		std::memcpy(out.key.data() + 12, key, 4);
+		out.bits = 96 + mask;
+	}
+	else {
+		std::memcpy(out.key.data(), key, 16);
+		out.bits = mask;
+	}
+
+	rspamd_inet_address_free(addr);
+
+	/* Clear the host bits: 10.1.2.3/8 and 10.0.0.0/8 are one prefix */
+	for (auto bit = out.bits; bit < 128; bit++) {
+		out.key[bit / 8] &= static_cast<unsigned char>(~(0x80u >> (bit % 8)));
+	}
+
+	return true;
+}
+
+auto parse_connector_part(rspamd_identity_connector &connector, std::size_t idx,
+						  std::vector<client_entry> &clients,
+						  const ucl_object_t *obj, GError **err) -> gboolean
+{
+	auto *conn = &connector;
+	ucl_object_iter_t it = nullptr;
+	const ucl_object_t *head;
+
+	while ((head = ucl_object_iterate(obj, &it, true)) != nullptr) {
+		const std::string_view key{ucl_object_key(head)};
+		const auto *key_s = ucl_object_key(head);
+		/* Lists take the whole chain of a repeated key, scalars the last value */
+		const auto *cur = last_value(head);
+
+		if (key == "clients"sv) {
+			std::string why;
+			std::string bad;
+
+			auto ok = for_each_string(head, [&](std::string_view elt) {
+				client_entry entry;
+
+				if (!parse_client(elt, entry, why)) {
+					bad = std::string{elt};
+
+					return false;
+				}
+
+				entry.connector = idx;
+				clients.push_back(std::move(entry));
+
+				return true;
+			});
+
+			if (!ok) {
+				if (why.empty()) {
+					return set_error(err, "identity: connector `%s': `clients' must be "
+										  "a list of strings",
+									 conn->name.c_str());
+				}
+
+				return set_error(err, "identity: connector `%s': bad client `%s': %s",
+								 conn->name.c_str(), bad.c_str(), why.c_str());
+			}
+		}
+		else if (key == "mta_tags"sv || key == "mta_names"sv) {
+			auto &target = (key == "mta_tags"sv) ? conn->mta_tags : conn->mta_names;
+
+			auto ok = for_each_string(head, [&](std::string_view elt) {
+				if (elt.empty()) {
+					return false;
+				}
+
+				target.push_back(lowercase(elt));
+
+				return true;
+			});
+
+			if (!ok) {
+				return set_error(err, "identity: connector `%s': `%s' must be a list "
+									  "of non-empty strings",
+								 conn->name.c_str(), key_s);
+			}
+		}
+		else if (key == "lane"sv) {
+			std::size_t len = 0;
+			const auto *str = ucl_object_type(cur) == UCL_STRING ? ucl_object_tolstring(cur, &len) : nullptr;
+			auto lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+
+			if (str == nullptr || !rspamd_identity_lane_from_string(str, len, &lane) ||
+				lane == RSPAMD_IDENTITY_LANE_UNKNOWN) {
+				return set_error(err, "identity: connector `%s': bad lane `%s': "
+									  "`inbound' or `outbound' is expected",
+								 conn->name.c_str(), str != nullptr ? str : "(not a string)");
+			}
+
+			conn->lane = lane;
+		}
+		else if (key == "trust"sv) {
+			std::string bad;
+
+			auto ok = for_each_string(head, [&](std::string_view elt) {
+				auto bit = RSPAMD_IDENTITY_TRUST_IDENTITY;
+
+				if (!rspamd_identity_trust_from_string(elt.data(), elt.size(), &bit)) {
+					bad = std::string{elt};
+
+					return false;
+				}
+
+				conn->trust |= bit;
+
+				return true;
+			});
+
+			if (!ok) {
+				if (bad.empty()) {
+					return set_error(err, "identity: connector `%s': `trust' must be "
+										  "a list of strings",
+									 conn->name.c_str());
+				}
+
+				return set_error(err, "identity: connector `%s': unknown trust bit `%s': "
+									  "the bits are identity, user, ip, deliver_to and settings",
+								 conn->name.c_str(), bad.c_str());
+			}
+		}
+		else if (key == "tenant"sv) {
+			std::size_t len = 0;
+			const auto *str = ucl_object_type(cur) == UCL_STRING ? ucl_object_tolstring(cur, &len) : nullptr;
+
+			if (str == nullptr || !rspamd_identity_tenant_is_valid(str, len)) {
+				return set_error(err, "identity: connector `%s': bad tenant id `%s': an id "
+									  "matches ^[a-z0-9][a-z0-9_-]{0,63}$ and `default' is reserved",
+								 conn->name.c_str(), str != nullptr ? str : "(not a string)");
+			}
+
+			conn->tenant = std::string{str, len};
+		}
+		else if (key == "profile"sv) {
+			std::size_t len = 0;
+			const auto *str = ucl_object_type(cur) == UCL_STRING ? ucl_object_tolstring(cur, &len) : nullptr;
+
+			if (str == nullptr || len == 0) {
+				return set_error(err, "identity: connector `%s': `profile' must be "
+									  "a settings id name",
+								 conn->name.c_str());
+			}
+
+			conn->profile = std::string{str, len};
+		}
+		else if (key == "auth_canon"sv) {
+			const std::string_view val{ucl_object_type(cur) == UCL_STRING ? ucl_object_tostring(cur) : ""};
+
+			if (val == "exact"sv) {
+				conn->auth_exact = true;
+			}
+			else if (val == "lower"sv) {
+				conn->auth_exact = false;
+			}
+			else {
+				return set_error(err, "identity: connector `%s': `auth_canon' must be "
+									  "`lower' or `exact'",
+								 conn->name.c_str());
+			}
+		}
+		else if (key == "auth_domain"sv || key == "per_recipient"sv) {
+			auto &target = (key == "auth_domain"sv) ? conn->auth_domain : conn->per_recipient;
+
+			if (!read_bool(cur, target)) {
+				return set_error(err, "identity: connector `%s': `%s' must be a boolean",
+								 conn->name.c_str(), key_s);
+			}
+		}
+		else {
+			return set_error(err, "identity: connector `%s': unknown option `%s'",
+							 conn->name.c_str(), key_s);
+		}
+	}
+
+	return TRUE;
+}
+
+auto parse_connector(struct rspamd_config *cfg, config &conf,
+					 std::string_view name, const ucl_object_t *obj,
+					 GError **err) -> gboolean
+{
+	const auto name_len = static_cast<int>(name.size());
+
+	if (!valid_name(name)) {
+		return set_error(err, "identity: bad connector name `%.*s': a name is 1 to %d "
+							  "characters of [A-Za-z0-9_.-]",
+						 name_len, name.data(), static_cast<int>(max_name_len));
+	}
+
+	for (const auto &other: conf.connectors) {
+		if (other->name == name) {
+			return set_error(err, "identity: connector `%.*s' is defined twice",
+							 name_len, name.data());
+		}
+	}
+
+	auto conn = std::make_unique<rspamd_identity_connector>();
+	const auto idx = conf.connectors.size();
+	std::vector<client_entry> clients;
+	conn->name = std::string{name};
+
+	/* A connector written twice in one block is a chain: the parts add up */
+	for (const auto *part = obj; part != nullptr; part = part->next) {
+		if (ucl_object_type(part) != UCL_OBJECT) {
+			return set_error(err, "identity: connector `%.*s' must be an object",
+							 name_len, name.data());
+		}
+
+		if (!parse_connector_part(*conn, idx, clients, part, err)) {
+			return FALSE;
+		}
+	}
+
+	if (clients.empty()) {
+		/* mta_tags and mta_names narrow a match of the peer, they never make one */
+		return set_error(err, "identity: connector `%s' has no `clients': a connector "
+							  "is matched from the socket peer only",
+						 conn->name.c_str());
+	}
+
+	msg_info_config("identity: connector %s: %d clients, lane %s, trust 0x%xd%s%s",
+					conn->name.c_str(), static_cast<int>(clients.size()),
+					rspamd_identity_lane_to_string(conn->lane), conn->trust,
+					conn->tenant.empty() ? "" : ", tenant ",
+					conn->tenant.c_str());
+
+	conf.connectors.push_back(std::move(conn));
+	std::move(clients.begin(), clients.end(), std::back_inserter(conf.clients));
+
+	return TRUE;
+}
+
+auto parse_on_error_value(const ucl_object_t *obj, enum rspamd_identity_on_error &out) -> bool
+{
+	const std::string_view val{ucl_object_type(obj) == UCL_STRING ? ucl_object_tostring(obj) : ""};
+
+	if (val == "neutral"sv) {
+		out = RSPAMD_IDENTITY_ON_ERROR_NEUTRAL;
+	}
+	else if (val == "defer"sv) {
+		out = RSPAMD_IDENTITY_ON_ERROR_DEFER;
+	}
+	else {
+		return false;
+	}
+
+	return true;
+}
+
+auto parse_equivalent(struct rspamd_config *cfg, config &conf,
+					  const ucl_object_t *obj, GError **err) -> gboolean
+{
+	auto add_pair = [&](std::string_view alias, std::string_view canonical) -> gboolean {
+		std::string from, to;
+
+		if (!parse_domain(alias, from) || !parse_domain(canonical, to)) {
+			return set_error(err, "identity: bad equivalent domains pair `%.*s' -> `%.*s'",
+							 static_cast<int>(alias.size()), alias.data(),
+							 static_cast<int>(canonical.size()), canonical.data());
+		}
+
+		conf.equivalent.insert_or_assign(std::move(from), std::move(to));
+
+		return TRUE;
+	};
+
+	const auto add_source = [&](const ucl_object_t *cur) -> gboolean {
+		if (ucl_object_type(cur) != UCL_STRING) {
+			return set_error(err, "identity: `equivalent_domains' must be an object, "
+								  "or a list of pairs and local map files");
+		}
+
+		const std::string_view elt{ucl_object_tostring(cur)};
+
+		if (elt.starts_with('/') || elt.starts_with("file://"sv)) {
+			/* A local map: `alias canonical` per line, reloaded when it changes */
+			auto target = std::make_unique<struct rspamd_hash_map_helper *>(nullptr);
+
+			if (rspamd_map_add(cfg, ucl_object_tostring(cur),
+							   "identity equivalent domains",
+							   rspamd_kv_list_read,
+							   rspamd_kv_list_fin,
+							   rspamd_kv_list_dtor,
+							   reinterpret_cast<void **>(target.get()),
+							   nullptr, RSPAMD_MAP_DEFAULT) == nullptr) {
+				return set_error(err, "identity: cannot add the equivalent domains map `%s'",
+								 ucl_object_tostring(cur));
+			}
+
+			conf.equivalent_maps.push_back(std::move(target));
+
+			return TRUE;
+		}
+
+		if (auto sep = elt.find_first_of(" \t"sv); sep != std::string_view::npos) {
+			auto rest = elt.substr(sep);
+
+			rest.remove_prefix(std::min(rest.find_first_not_of(" \t"sv), rest.size()));
+
+			return add_pair(elt.substr(0, sep), rest);
+		}
+
+		/*
+		 * Everything else, a remote map first of all: folding decides whose
+		 * mail it is, so only the operator's own data may do it
+		 */
+		return set_error(err, "identity: `equivalent_domains': `%s' is neither an "
+							  "`alias canonical' pair nor a local file: only "
+							  "operator-local sources are allowed here",
+						 ucl_object_tostring(cur));
+	};
+
+	for (const auto *part = obj; part != nullptr; part = part->next) {
+		ucl_object_iter_t it = nullptr;
+		const ucl_object_t *cur;
+
+		if (ucl_object_type(part) == UCL_OBJECT) {
+			/* alias = "canonical"; */
+			while ((cur = ucl_object_iterate(part, &it, true)) != nullptr) {
+				cur = last_value(cur);
+
+				if (ucl_object_type(cur) != UCL_STRING) {
+					return set_error(err, "identity: `equivalent_domains': the value of `%s' "
+										  "must be a domain",
+									 ucl_object_key(cur));
+				}
+
+				if (!add_pair(ucl_object_key(cur), ucl_object_tostring(cur))) {
+					return FALSE;
+				}
+			}
+		}
+		else if (ucl_object_type(part) == UCL_ARRAY) {
+			while ((cur = ucl_object_iterate(part, &it, true)) != nullptr) {
+				if (!add_source(cur)) {
+					return FALSE;
+				}
+			}
+		}
+		else if (!add_source(part)) {
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+/* A directory key that names at least one source */
+auto directory_is_set(const ucl_object_t *obj) noexcept -> bool
+{
+	for (; obj != nullptr; obj = obj->next) {
+		switch (ucl_object_type(obj)) {
+		case UCL_NULL:
+			break;
+		case UCL_BOOLEAN:
+			if (ucl_object_toboolean(obj)) {
+				return true;
+			}
+			break;
+		case UCL_OBJECT:
+		case UCL_ARRAY: {
+			ucl_object_iter_t it = nullptr;
+
+			if (ucl_object_iterate(obj, &it, true) != nullptr) {
+				return true;
+			}
+			break;
+		}
+		case UCL_STRING:
+			if (obj->len > 0) {
+				return true;
+			}
+			break;
+		default:
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Two connectors on one and the same client prefix must never both accept
+ * a request: either exactly one of them is narrowed (it is tried first and
+ * the other one takes the rest), or both are and their `mta_tags` (or their
+ * `mta_names`) have nothing in common.
+ */
+auto distinguishable(const rspamd_identity_connector &a,
+					 const rspamd_identity_connector &b) noexcept -> bool
+{
+	if (a.narrowed() != b.narrowed()) {
+		return true;
+	}
+
+	if (!a.narrowed()) {
+		return false;
+	}
+
+	if (!a.mta_tags.empty() && !b.mta_tags.empty() &&
+		!lists_intersect(a.mta_tags, b.mta_tags)) {
+		return true;
+	}
+
+	return !a.mta_names.empty() && !b.mta_names.empty() &&
+		   !lists_intersect(a.mta_names, b.mta_names);
+}
+
+/* The order candidates are tried in: the most specific prefix first, and on
+ * one prefix the narrowed connector first */
+auto build_group(const config &conf, const client_entry &for_prefix)
+	-> std::unique_ptr<rspamd_identity_candidates>
+{
+	std::vector<const client_entry *> matching;
+
+	for (const auto &entry: conf.clients) {
+		if (entry.contains(for_prefix)) {
+			matching.push_back(&entry);
+		}
+	}
+
+	std::stable_sort(matching.begin(), matching.end(),
+					 [&](const client_entry *a, const client_entry *b) {
+						 if (a->bits != b->bits) {
+							 return a->bits > b->bits;
+						 }
+
+						 const auto an = conf.connectors[a->connector]->narrowed();
+						 const auto bn = conf.connectors[b->connector]->narrowed();
+
+						 return an && !bn;
+					 });
+
+	auto group = std::make_unique<rspamd_identity_candidates>();
+
+	for (const auto *entry: matching) {
+		const auto *conn = conf.connectors[entry->connector].get();
+
+		if (std::find(group->list.begin(), group->list.end(), conn) == group->list.end()) {
+			group->list.push_back(conn);
+		}
+	}
+
+	return group;
+}
+
+/* What a unix socket gets when no configured connector takes it */
+auto implicit_unix_connector() -> const rspamd_identity_connector *
+{
+	static const auto conn = [] {
+		rspamd_identity_connector c;
+		c.name = "unix";
+		c.trust = RSPAMD_IDENTITY_TRUST_ALL;
+		c.implicit = true;
+
+		return c;
+	}();
+
+	return &conn;
+}
+
+}// namespace
+
+}// namespace rspamd::identity
+
+auto rspamd_identity_connector::accepts(std::string_view tag, std::string_view mta_name) const -> bool
+{
+	using rspamd::identity::list_has;
+
+	if (!mta_tags.empty() && (tag.empty() || !list_has(mta_tags, tag))) {
+		return false;
+	}
+
+	if (!mta_names.empty() && (mta_name.empty() || !list_has(mta_names, mta_name))) {
+		return false;
+	}
+
+	return true;
+}
+
+using namespace rspamd::identity;
+
+gboolean
+rspamd_identity_config_parse(struct rspamd_config *cfg, const ucl_object_t *obj,
+							 GError **err)
+{
+	if (cfg == nullptr || obj == nullptr || ucl_object_type(obj) != UCL_OBJECT) {
+		return set_error(err, "identity: the section must be an object");
+	}
+
+	ucl_object_iter_t it = nullptr;
+	const ucl_object_t *head;
+	config *conf = nullptr;
+
+	while ((head = ucl_object_iterate(obj, &it, true)) != nullptr) {
+		const std::string_view key{ucl_object_key(head)};
+		const auto *key_s = ucl_object_key(head);
+		/* Lists and objects take the whole chain of a repeated key, scalars
+		 * the last value */
+		const auto *cur = last_value(head);
+
+		/* An empty section configures nothing and costs nothing */
+		if (conf == nullptr) {
+			conf = get_or_create_config(cfg);
+		}
+
+		if (key == "connectors"sv) {
+			for (const auto *part = head; part != nullptr; part = part->next) {
+				if (ucl_object_type(part) != UCL_OBJECT) {
+					return set_error(err, "identity: `connectors' must be an object");
+				}
+
+				ucl_object_iter_t cit = nullptr;
+				const ucl_object_t *conn;
+
+				while ((conn = ucl_object_iterate(part, &cit, true)) != nullptr) {
+					if (!parse_connector(cfg, *conf, ucl_object_key(conn), conn, err)) {
+						return FALSE;
+					}
+				}
+			}
+		}
+		else if (key == "timeout"sv) {
+			auto val = 0.0;
+
+			if (!ucl_object_todouble_safe(cur, &val) || !std::isfinite(val) ||
+				val <= 0 || val > max_timeout) {
+				return set_error(err, "identity: `timeout' must be a time between 0 "
+									  "and %d seconds",
+								 static_cast<int>(max_timeout));
+			}
+
+			conf->timeout = val;
+		}
+		else if (key == "max_rcpts"sv) {
+			int64_t val = 0;
+
+			if (ucl_object_type(cur) != UCL_INT || !ucl_object_toint_safe(cur, &val) ||
+				val < 1 || val > 65535) {
+				return set_error(err, "identity: `max_rcpts' must be a number "
+									  "between 1 and 65535");
+			}
+
+			conf->max_rcpts = static_cast<unsigned int>(val);
+		}
+		else if (key == "on_error"sv) {
+			for (const auto *part = head; part != nullptr; part = part->next) {
+				if (ucl_object_type(part) != UCL_OBJECT) {
+					auto val = RSPAMD_IDENTITY_ON_ERROR_NEUTRAL;
+
+					if (!parse_on_error_value(part, val)) {
+						return set_error(err, "identity: `on_error' must be `neutral', "
+											  "`defer' or an object of these per lane");
+					}
+
+					conf->on_error.fill(val);
+
+					continue;
+				}
+
+				ucl_object_iter_t lit = nullptr;
+				const ucl_object_t *elt;
+
+				while ((elt = ucl_object_iterate(part, &lit, true)) != nullptr) {
+					auto lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+					const auto *lane_s = ucl_object_key(elt);
+
+					if (!rspamd_identity_lane_from_string(lane_s, strlen(lane_s), &lane)) {
+						return set_error(err, "identity: `on_error': unknown lane `%s'", lane_s);
+					}
+
+					if (!parse_on_error_value(last_value(elt), conf->on_error[lane])) {
+						return set_error(err, "identity: `on_error' of the lane `%s' must "
+											  "be `neutral' or `defer'",
+										 lane_s);
+					}
+				}
+			}
+		}
+		else if (key == "learn_on_error"sv || key == "verify_tenant"sv) {
+			auto &target = (key == "learn_on_error"sv) ? conf->learn_on_error : conf->verify_tenant;
+
+			if (!read_bool(cur, target)) {
+				return set_error(err, "identity: `%s' must be a boolean", key_s);
+			}
+		}
+		else if (key == "tag_delimiters"sv) {
+			std::string delims;
+
+			auto ok = for_each_string(head, [&](std::string_view elt) {
+				for (auto c: elt) {
+					const auto uc = static_cast<unsigned char>(c);
+
+					if (uc <= 0x20 || uc >= 0x7f || c == '@' ||
+						g_ascii_isalnum(c)) {
+						return false;
+					}
+
+					if (delims.find(c) == std::string::npos) {
+						delims.push_back(c);
+					}
+				}
+
+				return true;
+			});
+
+			if (!ok) {
+				return set_error(err, "identity: `tag_delimiters' must be a string (or "
+									  "a list of strings) of ASCII punctuation "
+									  "characters other than `@'");
+			}
+
+			conf->has_tag_delimiters = true;
+			conf->tag_delimiters = std::move(delims);
+		}
+		else if (key == "dotless_domains"sv) {
+			string_set domains;
+
+			auto ok = for_each_string(head, [&](std::string_view elt) {
+				std::string dom;
+
+				if (!parse_domain(elt, dom)) {
+					return false;
+				}
+
+				domains.insert(std::move(dom));
+
+				return true;
+			});
+
+			if (!ok) {
+				return set_error(err, "identity: `dotless_domains' must be a list "
+									  "of domains");
+			}
+
+			conf->has_dotless = true;
+			conf->dotless = std::move(domains);
+		}
+		else if (key == "equivalent_domains"sv) {
+			if (!parse_equivalent(cfg, *conf, head, err)) {
+				return FALSE;
+			}
+		}
+		else if (key == "profiles"sv) {
+			for (const auto *part = head; part != nullptr; part = part->next) {
+				if (ucl_object_type(part) != UCL_OBJECT) {
+					return set_error(err, "identity: `profiles' must be an object of "
+										  "settings id names per lane");
+				}
+
+				ucl_object_iter_t pit = nullptr;
+				const ucl_object_t *elt;
+
+				while ((elt = ucl_object_iterate(part, &pit, true)) != nullptr) {
+					auto lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+					const auto *lane_s = ucl_object_key(elt);
+
+					elt = last_value(elt);
+
+					if (!rspamd_identity_lane_from_string(lane_s, strlen(lane_s), &lane)) {
+						return set_error(err, "identity: `profiles': unknown lane `%s'", lane_s);
+					}
+
+					if (ucl_object_type(elt) != UCL_STRING || elt->len == 0) {
+						return set_error(err, "identity: `profiles': the profile of the lane "
+											  "`%s' must be a settings id name",
+										 lane_s);
+					}
+
+					conf->profiles[lane] = ucl_object_tostring(elt);
+				}
+			}
+		}
+		else if (key == "directory"sv) {
+			/* Kept as it is written: the directory backends read it */
+			if (conf->directory != nullptr) {
+				ucl_object_unref(conf->directory);
+			}
+
+			conf->directory = ucl_object_ref(head);
+		}
+		else {
+			return set_error(err, "identity: unknown option `%s'", key_s);
+		}
+	}
+
+	return TRUE;
+}
+
+gboolean
+rspamd_identity_config_finalize(struct rspamd_config *cfg, GError **err)
+{
+	auto *conf = get_config(cfg);
+
+	if (conf == nullptr) {
+		return TRUE;
+	}
+
+	conf->groups.clear();
+	conf->unix_group = nullptr;
+
+	if (conf->radix != nullptr) {
+		radix_destroy_compressed(conf->radix);
+		conf->radix = nullptr;
+	}
+
+	conf->update_canon_opts();
+
+	if (directory_is_set(conf->directory) && conf->connectors.empty()) {
+		return set_error(err, "identity: a directory is configured but no connector is. "
+							  "With a directory, a `User' or `Deliver-To' request header "
+							  "chooses a tenant, so these headers must not be taken from "
+							  "everyone: define `identity { connectors { ... } }' for the "
+							  "sources that are trusted to send them");
+	}
+
+	const auto &clients = conf->clients;
+
+	for (std::size_t i = 0; i < clients.size(); i++) {
+		for (auto j = i + 1; j < clients.size(); j++) {
+			const auto &a = clients[i], &b = clients[j];
+
+			if (a.connector == b.connector || !a.same_prefix(b)) {
+				continue;
+			}
+
+			const auto &ca = *conf->connectors[a.connector];
+			const auto &cb = *conf->connectors[b.connector];
+
+			if (!distinguishable(ca, cb)) {
+				return set_error(err, "identity: connectors `%s' and `%s' both list the "
+									  "client `%s' and nothing tells them apart: give one of "
+									  "them `mta_tags' or `mta_names', or give both lists "
+									  "that have no value in common",
+								 ca.name.c_str(), cb.name.c_str(), a.text.c_str());
+			}
+		}
+	}
+
+	/* One group per distinct prefix; a radix value is its index plus one */
+	std::vector<const client_entry *> prefixes;
+
+	for (const auto &entry: clients) {
+		const auto seen = std::any_of(prefixes.begin(), prefixes.end(),
+									  [&](const auto *p) { return p->same_prefix(entry); });
+
+		if (!seen) {
+			prefixes.push_back(&entry);
+		}
+	}
+
+	for (const auto *prefix: prefixes) {
+		conf->groups.push_back(build_group(*conf, *prefix));
+
+		if (prefix->is_unix) {
+			conf->unix_group = conf->groups.back().get();
+		}
+		else {
+			if (conf->radix == nullptr) {
+				conf->radix = radix_create_compressed("identity_clients");
+			}
+
+			radix_insert_compressed(conf->radix, prefix->key.data(), prefix->key.size(),
+									128 - prefix->bits, conf->groups.size());
+		}
+	}
+
+	return TRUE;
+}
+
+void rspamd_identity_config_free(struct rspamd_config *cfg)
+{
+	if (cfg != nullptr && cfg->identity_ctx != nullptr) {
+		delete static_cast<config *>(cfg->identity_ctx);
+		cfg->identity_ctx = nullptr;
+	}
+}
+
+gboolean
+rspamd_identity_has_connectors(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr && !conf->connectors.empty();
+}
+
+gboolean
+rspamd_identity_has_directory(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr && directory_is_set(conf->directory);
+}
+
+const ucl_object_t *
+rspamd_identity_get_directory(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr ? conf->directory : nullptr;
+}
+
+double
+rspamd_identity_get_timeout(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr ? conf->timeout : default_timeout;
+}
+
+unsigned int
+rspamd_identity_get_max_rcpts(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr ? conf->max_rcpts : default_max_rcpts;
+}
+
+enum rspamd_identity_on_error
+rspamd_identity_get_on_error(const struct rspamd_config *cfg,
+							 enum rspamd_identity_lane lane)
+{
+	const auto *conf = get_config(cfg);
+	const auto idx = static_cast<unsigned int>(lane) < n_lanes ? static_cast<unsigned int>(lane) : 0u;
+
+	if (conf != nullptr) {
+		return conf->on_error[idx];
+	}
+
+	return lane == RSPAMD_IDENTITY_LANE_OUTBOUND ? RSPAMD_IDENTITY_ON_ERROR_DEFER : RSPAMD_IDENTITY_ON_ERROR_NEUTRAL;
+}
+
+gboolean
+rspamd_identity_get_learn_on_error(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr && conf->learn_on_error;
+}
+
+gboolean
+rspamd_identity_get_verify_tenant(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr && conf->verify_tenant;
+}
+
+const char *
+rspamd_identity_get_profile(const struct rspamd_config *cfg,
+							enum rspamd_identity_lane lane)
+{
+	const auto *conf = get_config(cfg);
+
+	if (conf == nullptr || static_cast<unsigned int>(lane) >= n_lanes ||
+		conf->profiles[lane].empty()) {
+		return nullptr;
+	}
+
+	return conf->profiles[lane].c_str();
+}
+
+const struct rspamd_mailbox_canon_opts *
+rspamd_identity_get_canon_opts(const struct rspamd_config *cfg)
+{
+	static const struct rspamd_mailbox_canon_opts defaults{};
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr ? &conf->canon_opts : &defaults;
+}
+
+unsigned int
+rspamd_identity_connectors_count(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr ? static_cast<unsigned int>(conf->connectors.size()) : 0u;
+}
+
+const struct rspamd_identity_connector *
+rspamd_identity_find_connector(const struct rspamd_config *cfg, const char *name)
+{
+	const auto *conf = get_config(cfg);
+
+	if (conf == nullptr || name == nullptr) {
+		return nullptr;
+	}
+
+	for (const auto &conn: conf->connectors) {
+		if (conn->name == name) {
+			return conn.get();
+		}
+	}
+
+	return nullptr;
+}
+
+void rspamd_identity_match_peer(const struct rspamd_config *cfg,
+								const rspamd_inet_addr_t *addr,
+								struct rspamd_identity_peer *peer)
+{
+	const auto *conf = get_config(cfg);
+
+	*peer = {};
+	peer->flags = RSPAMD_IDENTITY_PEER_SET;
+
+	if (addr == nullptr) {
+		return;
+	}
+
+	if (rspamd_inet_address_get_af(addr) == AF_UNIX) {
+		peer->flags |= RSPAMD_IDENTITY_PEER_UNIX;
+
+		if (conf != nullptr) {
+			peer->candidates = conf->unix_group;
+		}
+
+		return;
+	}
+
+	if (conf != nullptr && conf->radix != nullptr) {
+		const auto val = radix_find_compressed_addr(conf->radix, addr);
+
+		if (val != RADIX_NO_VALUE && val >= 1 && val <= conf->groups.size()) {
+			peer->candidates = conf->groups[val - 1].get();
+		}
+	}
+}
+
+const struct rspamd_identity_connector *
+rspamd_identity_peer_bind(struct rspamd_identity_peer *peer,
+						  const char *mta_tag, gsize tag_len,
+						  const char *mta_name, gsize name_len)
+{
+	if (peer->flags & RSPAMD_IDENTITY_PEER_BOUND) {
+		return peer->connector;
+	}
+
+	peer->flags |= RSPAMD_IDENTITY_PEER_BOUND;
+	peer->connector = nullptr;
+
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_SET)) {
+		/* Not a network client: there is nothing to match */
+		return nullptr;
+	}
+
+	const std::string_view tag{mta_tag != nullptr ? mta_tag : "", mta_tag != nullptr ? tag_len : 0};
+	const std::string_view name{mta_name != nullptr ? mta_name : "", mta_name != nullptr ? name_len : 0};
+
+	if (peer->candidates != nullptr) {
+		for (const auto *conn: peer->candidates->list) {
+			if (conn->accepts(tag, name)) {
+				peer->connector = conn;
+
+				return conn;
+			}
+		}
+	}
+
+	if (peer->flags & RSPAMD_IDENTITY_PEER_UNIX) {
+		peer->connector = implicit_unix_connector();
+	}
+
+	return peer->connector;
+}
+
+unsigned int
+rspamd_identity_peer_trust(const struct rspamd_identity_peer *peer)
+{
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_SET)) {
+		return RSPAMD_IDENTITY_TRUST_ALL;
+	}
+
+	auto trust = peer->trust;
+
+	if ((peer->flags & RSPAMD_IDENTITY_PEER_BOUND) && peer->connector != nullptr) {
+		trust |= peer->connector->trust;
+	}
+
+	return trust & RSPAMD_IDENTITY_TRUST_ALL;
+}
+
+gboolean
+rspamd_identity_peer_trusts(const struct rspamd_config *cfg,
+							const struct rspamd_identity_peer *peer,
+							enum rspamd_identity_trust bit)
+{
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_SET)) {
+		return TRUE;
+	}
+
+	if (bit != RSPAMD_IDENTITY_TRUST_IDENTITY && !rspamd_identity_has_connectors(cfg)) {
+		/* Legacy mode: these headers are honoured from anyone, as before */
+		return TRUE;
+	}
+
+	return (rspamd_identity_peer_trust(peer) & bit) != 0;
+}
+
+const char *
+rspamd_identity_connector_name(const struct rspamd_identity_connector *c)
+{
+	return c != nullptr ? c->name.c_str() : nullptr;
+}
+
+enum rspamd_identity_lane
+rspamd_identity_connector_lane(const struct rspamd_identity_connector *c)
+{
+	return c != nullptr ? c->lane : RSPAMD_IDENTITY_LANE_UNKNOWN;
+}
+
+unsigned int
+rspamd_identity_connector_trust(const struct rspamd_identity_connector *c)
+{
+	return c != nullptr ? c->trust : 0u;
+}
+
+const char *
+rspamd_identity_connector_tenant(const struct rspamd_identity_connector *c)
+{
+	return (c != nullptr && !c->tenant.empty()) ? c->tenant.c_str() : nullptr;
+}
+
+const char *
+rspamd_identity_connector_profile(const struct rspamd_identity_connector *c)
+{
+	return (c != nullptr && !c->profile.empty()) ? c->profile.c_str() : nullptr;
+}
+
+gboolean
+rspamd_identity_connector_auth_domain(const struct rspamd_identity_connector *c)
+{
+	return c != nullptr && c->auth_domain;
+}
+
+gboolean
+rspamd_identity_connector_per_recipient(const struct rspamd_identity_connector *c)
+{
+	return c != nullptr && c->per_recipient;
+}
+
+gboolean
+rspamd_identity_connector_auth_exact(const struct rspamd_identity_connector *c)
+{
+	return c != nullptr && c->auth_exact;
+}
+
+gboolean
+rspamd_identity_connector_is_implicit(const struct rspamd_identity_connector *c)
+{
+	return c != nullptr && c->implicit;
+}
+
+gboolean
+rspamd_identity_tenant_is_valid(const char *id, gsize len)
+{
+	if (id == nullptr || len == 0 || len > max_tenant_len) {
+		return FALSE;
+	}
+
+	const std::string_view sv{id, len};
+
+	if (sv == "default"sv) {
+		return FALSE;
+	}
+
+	const auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+
+	if (!alnum(sv.front())) {
+		return FALSE;
+	}
+
+	return std::all_of(sv.begin() + 1, sv.end(),
+					   [&](char c) { return alnum(c) || c == '_' || c == '-'; });
+}
+
+const char *
+rspamd_identity_lane_to_string(enum rspamd_identity_lane lane)
+{
+	const auto idx = static_cast<unsigned int>(lane);
+
+	return lane_names[idx < n_lanes ? idx : 0].data();
+}
+
+gboolean
+rspamd_identity_lane_from_string(const char *str, gsize len,
+								 enum rspamd_identity_lane *lane)
+{
+	if (str == nullptr) {
+		return FALSE;
+	}
+
+	const std::string_view sv{str, len};
+
+	for (auto i = 0u; i < n_lanes; i++) {
+		if (lane_names[i] == sv) {
+			*lane = static_cast<enum rspamd_identity_lane>(i);
+
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+const char *
+rspamd_identity_trust_to_string(enum rspamd_identity_trust bit)
+{
+	for (const auto &elt: trust_names) {
+		if (elt.bit == bit) {
+			return elt.name.data();
+		}
+	}
+
+	return nullptr;
+}
+
+gboolean
+rspamd_identity_trust_from_string(const char *str, gsize len,
+								  enum rspamd_identity_trust *bit)
+{
+	if (str == nullptr) {
+		return FALSE;
+	}
+
+	const std::string_view sv{str, len};
+
+	for (const auto &elt: trust_names) {
+		if (elt.name == sv) {
+			*bit = elt.bit;
+
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}

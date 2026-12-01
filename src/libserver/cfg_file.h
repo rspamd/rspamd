@@ -532,6 +532,8 @@ struct rspamd_config {
 	double dyn_next_check;   /**< dynconf: absolute time of the next check, 0 if disarmed	*/
 	uint64_t dyn_generation; /**< dynconf: bumped on every applied dynamic change		*/
 
+	void *identity_ctx; /**< scan identity configuration (see scan_identity.h), NULL if not configured	*/
+
 	ref_entry_t ref; /**< reference counter									*/
 };
 

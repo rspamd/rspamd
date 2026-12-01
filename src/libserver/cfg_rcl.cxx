@@ -23,6 +23,7 @@
 #include "expression.h"
 #include "src/libserver/composites/composites.h"
 #include "libserver/worker_util.h"
+#include "libserver/scan_identity.h"
 #include "unix-std.h"
 #include "cryptobox.h"
 #include "libutil/multipattern.h"
@@ -1642,6 +1643,31 @@ rspamd_rcl_composites_handler(rspamd_mempool_t *pool,
 }
 
 static gboolean
+rspamd_rcl_identity_handler(rspamd_mempool_t *pool,
+							const ucl_object_t *obj,
+							const char *key,
+							gpointer ud,
+							struct rspamd_rcl_section *section,
+							GError **err)
+{
+	auto *cfg = static_cast<rspamd_config *>(ud);
+
+	if (!rspamd_identity_config_parse(cfg, obj, err)) {
+		return FALSE;
+	}
+
+	/*
+	 * Several `identity {}` blocks arrive one by one; the connectors can be
+	 * checked against each other only when the last one has been read
+	 */
+	if (obj->next == nullptr) {
+		return rspamd_identity_config_finalize(cfg, err);
+	}
+
+	return TRUE;
+}
+
+static gboolean
 rspamd_rcl_neighbours_handler(rspamd_mempool_t *pool,
 							  const ucl_object_t *obj,
 							  const char *key,
@@ -2827,6 +2853,20 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
 								   TRUE,
 								   cfg->doc_strings,
 								   "Rspamd composite symbols");
+	}
+
+	if (!(skip_sections && g_hash_table_lookup(skip_sections, "identity"))) {
+		/**
+		 * Scan identity: connectors and the options of the resolver
+		 */
+		rspamd_rcl_add_section_doc(&top, nullptr,
+								   "identity", nullptr,
+								   rspamd_rcl_identity_handler,
+								   UCL_OBJECT,
+								   FALSE,
+								   TRUE,
+								   cfg->doc_strings,
+								   "Scan identity: trusted sources (connectors) and resolver options");
 	}
 
 	if (!(skip_sections && g_hash_table_lookup(skip_sections, "lua"))) {

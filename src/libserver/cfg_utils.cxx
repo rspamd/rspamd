@@ -27,6 +27,7 @@
 #include "maps/map_helpers.h"
 #include "maps/map_private.h"
 #include "cfg_dynamic.h"
+#include "scan_identity.h"
 #include "utlist.h"
 #include "stat_api.h"
 #include "unix-std.h"
@@ -425,6 +426,8 @@ void rspamd_config_free(struct rspamd_config *cfg)
 	}
 
 	rspamd_map_remove_all(cfg);
+	/* After the maps: the equivalent domains maps write into this state */
+	rspamd_identity_config_free(cfg);
 	rspamd_mempool_destructors_enforce(cfg->cfg_pool);
 
 	g_list_free(cfg->classifiers);
