@@ -1018,6 +1018,14 @@ rspamd_proxy_parse_mirror(rspamd_mempool_t *pool,
 		up->settings_id = rspamd_mempool_strdup(pool, ucl_object_tostring(elt));
 	}
 
+	elt = ucl_object_lookup(obj, "extra_headers");
+	if (elt && ucl_object_type(elt) == UCL_OBJECT) {
+		up->extra_headers = ucl_object_ref(elt);
+		rspamd_mempool_add_destructor(pool,
+									  (rspamd_mempool_destruct_t) ucl_object_unref,
+									  up->extra_headers);
+	}
+
 	elt = ucl_object_lookup_any(obj, "log_tag", "log_tag_type", NULL);
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
 		up->log_tag_type = rspamd_proxy_parse_log_tag_type(ucl_object_tostring(elt));

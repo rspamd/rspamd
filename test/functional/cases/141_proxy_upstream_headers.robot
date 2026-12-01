@@ -159,7 +159,20 @@ CHAINED CHECKV2 KEEPS THE FIRST PROXY SETTINGS ID
   Scan File  ${MESSAGE}  Host=chain  IP=192.0.2.10  Settings-ID=client_profile
   Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
 
+MIRROR GETS ITS EXTRA HEADERS
+  [Documentation]  The second proxy mirrors each request to the normal worker
+  ...  with its own X-Upstream-Tag, which only the mirror scan reports
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File  ${MESSAGE}  Host=chain  IP=192.0.2.10
+  Do Not Expect Symbol  UPSTREAM_TAG
+  Wait Until Keyword Succeeds  30x  1s  Mirror Scan Is Logged  ${TEST NAME}
+
 *** Keywords ***
+Mirror Scan Is Logged
+  [Arguments]  ${qid}
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  Should Match Regexp  ${log}  qid: <${qid}>.*UPSTREAM_TAG\\(0\\.00\\)\\{mirror;\\}
+
 Upstream Headers Setup
   Rspamd Setup
   # The startup check only waits for the normal worker
