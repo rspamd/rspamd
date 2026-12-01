@@ -1361,6 +1361,32 @@ TEST_SUITE("settings_merge")
 			CHECK(fx.json("symbols") == R"({"SYM_A":1.0})");
 		}
 	}
+
+	/*
+	 * A layer can come from a client (the `Settings` header) or from a database:
+	 * a list of names that holds something else must not break the merge
+	 */
+	TEST_CASE("list entries that are not strings are left out")
+	{
+		settings_merge_fixture fx;
+
+		fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule",
+			   R"({"flags":["no_stat",1,null,{"k":"v"}],
+				"symbols_enabled":["SYM_A",2,true],"symbols_disabled":[3.5,"SYM_B"],
+				"groups_enabled":[4,"grp"],"groups_disabled":[{"g":1}]})");
+		fx.add(RSPAMD_SETTINGS_LAYER_HTTP, 0, "http",
+			   R"({"flags":[5,"skip"],"symbols_enabled":[6],"symbols_disabled":[7],
+				"groups_enabled":[8],"groups_disabled":[9]})");
+		REQUIRE(fx.merge() != nullptr);
+
+		CHECK(fx.json("flags") == R"(["no_stat","skip"])");
+		CHECK(fx.enabled("SYM_A"));
+		CHECK(fx.enabled("SYM_G1"));
+		CHECK(fx.enabled("SYM_G2"));
+		CHECK(fx.disabled("SYM_B"));
+		CHECK(ucl_array_size(ucl_object_lookup(fx.result, "symbols_enabled")) == 3);
+		CHECK(ucl_array_size(ucl_object_lookup(fx.result, "symbols_disabled")) == 1);
+	}
 }
 
 #endif//RSPAMD_CXX_UNIT_SETTINGS_MERGE_HXX

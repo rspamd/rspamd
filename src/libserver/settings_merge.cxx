@@ -268,6 +268,16 @@ merge_override_object(ucl_object_t *result, const char *key,
 }
 
 /**
+ * The name that an entry of a list of names holds: nullptr for an entry that
+ * is not a string, which is not a name and takes no part in a merge
+ */
+static const char *
+list_entry_name(const ucl_object_t *entry)
+{
+	return ucl_object_type(entry) == UCL_STRING ? ucl_object_tostring(entry) : nullptr;
+}
+
+/**
  * Expand a group name to its symbol names using the config
  */
 static void
@@ -339,7 +349,11 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 			ucl_object_iter_t it = nullptr;
 			const ucl_object_t *cur;
 			while ((cur = ucl_object_iterate(se, &it, true)) != nullptr) {
-				auto name = std::string(ucl_object_tostring(cur));
+				const char *entry = list_entry_name(cur);
+				if (entry == nullptr) {
+					continue;
+				}
+				auto name = std::string(entry);
 				auto existing = resolutions.find(name);
 				if (existing == resolutions.end()) {
 					resolutions[name] = symbol_resolution{
@@ -370,7 +384,11 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 			ucl_object_iter_t it = nullptr;
 			const ucl_object_t *cur;
 			while ((cur = ucl_object_iterate(sd, &it, true)) != nullptr) {
-				auto name = std::string(ucl_object_tostring(cur));
+				const char *entry = list_entry_name(cur);
+				if (entry == nullptr) {
+					continue;
+				}
+				auto name = std::string(entry);
 				auto existing = resolutions.find(name);
 				if (existing == resolutions.end()) {
 					resolutions[name] = symbol_resolution{
@@ -405,8 +423,10 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 			ucl_object_iter_t it = nullptr;
 			const ucl_object_t *cur;
 			while ((cur = ucl_object_iterate(ge, &it, true)) != nullptr) {
-				expand_group_symbols(cfg, ucl_object_tostring(cur),
-									 resolutions, order, true);
+				const char *group = list_entry_name(cur);
+				if (group != nullptr) {
+					expand_group_symbols(cfg, group, resolutions, order, true);
+				}
 			}
 		}
 
@@ -416,8 +436,10 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 			ucl_object_iter_t it = nullptr;
 			const ucl_object_t *cur;
 			while ((cur = ucl_object_iterate(gd, &it, true)) != nullptr) {
-				expand_group_symbols(cfg, ucl_object_tostring(cur),
-									 resolutions, order, false);
+				const char *group = list_entry_name(cur);
+				if (group != nullptr) {
+					expand_group_symbols(cfg, group, resolutions, order, false);
+				}
 			}
 		}
 	}
@@ -491,7 +513,7 @@ merge_boolean_any(ucl_object_t *result, const char *key,
 }
 
 /**
- * Merge array fields with union semantics
+ * Merge array fields with union semantics: a list of strings
  */
 static void
 merge_array_union(ucl_object_t *result, const char *key,
@@ -506,7 +528,11 @@ merge_array_union(ucl_object_t *result, const char *key,
 			ucl_object_iter_t it = nullptr;
 			const ucl_object_t *cur;
 			while ((cur = ucl_object_iterate(arr, &it, true)) != nullptr) {
-				auto val = std::string(ucl_object_tostring(cur));
+				const char *entry = list_entry_name(cur);
+				if (entry == nullptr) {
+					continue;
+				}
+				auto val = std::string(entry);
 				if (seen.insert(val).second) {
 					if (!merged) {
 						merged = ucl_object_typed_new(UCL_ARRAY);
