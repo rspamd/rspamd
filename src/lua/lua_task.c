@@ -1085,6 +1085,10 @@ LUA_FUNCTION_DEF(task, learn);
  * @method task:set_settings(obj)
  * Set users settings object for a task. The format of this object is described
  * [here](https://rspamd.com/doc/configuration/settings.html).
+ * String values of its `variables` become task mempool variables, except the
+ * reserved names `principal_recipient`, `stat_user` and anything starting
+ * with `identity_`, which are refused with a warning (the same holds for
+ * `task:merge_and_apply_settings`).
  * @param {any} obj any lua object that corresponds to the settings format
  */
 LUA_FUNCTION_DEF(task, set_settings);
@@ -6922,14 +6926,58 @@ lua_task_settings_apply_actions(struct rspamd_task *task, const ucl_object_t *ac
 	}
 }
 
+/*
+ * Mempool variables that the core owns: they attribute the scan (principal
+ * recipient, per user statistics, scan identity), so settings must not be
+ * able to set them
+ */
+static gboolean
+lua_task_settings_variable_reserved(const char *name)
+{
+	return strcmp(name, RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT) == 0 ||
+		   strcmp(name, RSPAMD_MEMPOOL_STAT_USER) == 0 ||
+		   g_str_has_prefix(name, RSPAMD_MEMPOOL_IDENTITY_PREFIX);
+}
+
+/* Turns the string values of settings `variables` into mempool variables */
+static void
+lua_task_settings_apply_variables(struct rspamd_task *task,
+								  const ucl_object_t *vars)
+{
+	ucl_object_iter_t it = NULL;
+	const ucl_object_t *cur;
+
+	if (vars == NULL || ucl_object_type(vars) != UCL_OBJECT) {
+		return;
+	}
+
+	while ((cur = ucl_object_iterate(vars, &it, true)) != NULL) {
+		const char *name = ucl_object_key(cur);
+
+		if (name == NULL || ucl_object_type(cur) != UCL_STRING) {
+			continue;
+		}
+
+		if (lua_task_settings_variable_reserved(name)) {
+			msg_warn_task("settings: refuse to set reserved variable %s", name);
+			continue;
+		}
+
+		rspamd_mempool_set_variable(task->task_pool,
+									name,
+									rspamd_mempool_strdup(task->task_pool,
+														  ucl_object_tostring(cur)),
+									NULL);
+	}
+}
+
 static int
 lua_task_set_settings(lua_State *L)
 {
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
 	ucl_object_t *settings;
-	const ucl_object_t *act, *metric_elt, *vars, *cur;
-	ucl_object_iter_t it = NULL;
+	const ucl_object_t *act, *metric_elt;
 
 	settings = ucl_object_lua_import(L, 2);
 
@@ -6954,19 +7002,8 @@ lua_task_set_settings(lua_State *L)
 
 		act = ucl_object_lookup(task->settings, "actions");
 		lua_task_settings_apply_actions(task, act);
-
-		vars = ucl_object_lookup(task->settings, "variables");
-		if (vars && ucl_object_type(vars) == UCL_OBJECT) {
-			/* Set memory pool variables */
-			it = NULL;
-
-			while ((cur = ucl_object_iterate(vars, &it, true)) != NULL) {
-				if (ucl_object_type(cur) == UCL_STRING) {
-					rspamd_mempool_set_variable(task->task_pool,
-												ucl_object_key(cur), rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(cur)), NULL);
-				}
-			}
-		}
+		lua_task_settings_apply_variables(task,
+										  ucl_object_lookup(task->settings, "variables"));
 
 		rspamd_symcache_process_settings(task, task->cfg->cache);
 	}
@@ -7036,22 +7073,8 @@ lua_task_merge_and_apply_settings(lua_State *L)
 		lua_task_settings_apply_actions(task,
 										ucl_object_lookup(task->settings, "actions"));
 
-		/* Apply variables */
-		const ucl_object_t *vars = ucl_object_lookup(task->settings, "variables");
-		if (vars && ucl_object_type(vars) == UCL_OBJECT) {
-			ucl_object_iter_t it = NULL;
-			const ucl_object_t *cur;
-
-			while ((cur = ucl_object_iterate(vars, &it, true)) != NULL) {
-				if (ucl_object_type(cur) == UCL_STRING) {
-					rspamd_mempool_set_variable(task->task_pool,
-												ucl_object_key(cur),
-												rspamd_mempool_strdup(task->task_pool,
-																	  ucl_object_tostring(cur)),
-												NULL);
-				}
-			}
-		}
+		lua_task_settings_apply_variables(task,
+										  ucl_object_lookup(task->settings, "variables"));
 
 		rspamd_symcache_process_settings(task, task->cfg->cache);
 		lua_pushboolean(L, 1);
