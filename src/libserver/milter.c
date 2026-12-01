@@ -1907,6 +1907,14 @@ rspamd_milter_macro_http(struct rspamd_milter_session *session,
 				msg_debug_milter("process certificate issued by %T", found);
 				IF_MACRO("{cert_subject}")
 				{
+					/*
+					 * A certificate of our CA is a credential of its own
+					 * kind: it gets its own header, so that it is not taken
+					 * for a login. The login header is still written, as it
+					 * always was, for the rules that know nothing else.
+					 */
+					rspamd_http_message_add_header_len(msg, CERT_SUBJECT_HEADER,
+													   found->begin, found->len);
 					rspamd_http_message_add_header_len(msg, USER_HEADER,
 													   found->begin, found->len);
 				}

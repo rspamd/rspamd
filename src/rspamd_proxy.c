@@ -1670,7 +1670,8 @@ init_rspamd_proxy(struct rspamd_config *cfg)
 									  ctx,
 									  G_STRUCT_OFFSET(struct rspamd_proxy_ctx, client_ca_name),
 									  0,
-									  "Allow certificates issued by this CA to be treated as client certificates");
+									  "Allow certificates issued by this CA to be treated as client certificates: "
+									  "in milter mode their subject is passed as TLS-Cert-Subject and as User");
 	rspamd_rcl_register_worker_option(cfg,
 									  type,
 									  "reject_message",

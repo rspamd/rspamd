@@ -101,6 +101,7 @@ extern "C" {
 #define FILENAME_HEADER "Filename"
 #define FLAGS_HEADER "Flags"
 #define CERT_ISSUER_HEADER "TLS-Cert-Issuer"
+#define CERT_SUBJECT_HEADER "TLS-Cert-Subject"
 #define MAILER_HEADER "Mailer"
 #define RAW_DATA_HEADER "Raw"
 #define COMPRESSION_HEADER "Compression"
