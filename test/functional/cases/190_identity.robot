@@ -211,6 +211,97 @@ LEARN GOES THROUGH THE CONNECT STAGE
   Expect Symbol  BAYES_SPAM
   Expect Identity  status=implicit  sealed=true
 
+SELECTORS - AN IMPLICIT IDENTITY
+  [Documentation]  `tenant`, `account`, `lane` and `identity(field)` read the
+  ...  sealed identity. A scan with no tenant makes `tenant` produce nothing,
+  ...  and a key that has the tenant as one of its parts is not there at all.
+  Scan File  ${MESSAGE}  Rcpt=First.Last+tag@GMail.com,second@example.com
+  Expect Selectors  tenant=-  account=firstlast@gmail.com  lane=inbound
+  ...  status=implicit  source=implicit  connector=mx  account_domain=gmail.com
+  ...  authoritative=false  key=-
+
+SELECTORS - NO ACCOUNT
+  Scan File  ${MESSAGE}
+  Expect Selectors  tenant=-  account=-  account_domain=-  lane=inbound  key=-
+
+SELECTORS - A LOGIN IS AN ACCOUNT WITH NO DOMAIN
+  Scan File Over Unix Socket  ${SCAN_SOCKET}  ${MESSAGE}  User=BobSmith
+  Expect Selectors  account=bobsmith  account_domain=-  lane=outbound  connector=unix
+
+SELECTORS - A TENANT
+  [Documentation]  A unix socket client is trusted for assertions, which is
+  ...  how a scan of this suite gets a tenant
+  Scan File Over Unix Socket  ${SCAN_SOCKET}  ${MESSAGE}  Rcpt=rcpt@example.net
+  ...  Identity-Tenant=acme  Identity-Account=Box+folder@Example.COM  Identity-Lane=outbound
+  Expect Selectors  tenant=acme  account=box@example.com  lane=outbound
+  ...  status=resolved  source=asserted  connector=unix  account_domain=example.com
+  ...  authoritative=true  key=rs:acme:outbound
+
+SELECTORS - AN ASSERTION THAT IS NOT TRUSTED GIVES NO TENANT
+  [Documentation]  `mx` has no `identity` bit: the selectors read the identity
+  ...  that was sealed, not the request
+  Scan File  ${MESSAGE}  Rcpt=rcpt@example.com  Identity-Tenant=acme
+  Expect Selectors  tenant=-  account=rcpt@example.com  status=implicit  key=-
+
+SELECTORS - MAILBOX_IDENTITY IS THE FORM OF AN ACCOUNT
+  [Documentation]  The transform uses the options of the identity section:
+  ...  here the operator's equivalent domain, which no default has
+  Scan File  ${MESSAGE}  Rcpt=Some.User+tag@Alias.Example
+  Expect Selectors  account=some.user@canonical.example
+  ...  canon_rcpt=some.user@canonical.example  account_domain=canonical.example
+  Scan File  ${MESSAGE}  Rcpt=First.Last+tag@GMail.com  Deliver-To=mailbox@example.org
+  Expect Selectors  account=mailbox@example.org  canon_rcpt=firstlast@gmail.com
+
+KEY TEMPLATES - TENANT, LANE, ACCOUNT AND ITS DOMAIN
+  [Documentation]  lua_redis expands the identity variables in the keys of a
+  ...  request (`expand_keys`)
+  Scan File Over Unix Socket  ${SCAN_SOCKET}  ${MESSAGE}  Rcpt=rcpt@example.net
+  ...  Identity-Tenant=acme  Identity-Account=Box+folder@Example.COM  Identity-Lane=outbound
+  ...  Key-Template-Test=with-tenant
+  Expect Symbol With Exact Options  IDENTITY_KEY_TEMPLATE  stored
+  Redis Key Should Be  idread:acme:outbound:box@example.com:example.com  with-tenant
+
+KEY TEMPLATES - AN UNSET TENANT IS NO PLACEHOLDER
+  [Documentation]  The key of a scan with no tenant has an empty tenant part:
+  ...  never the name of the variable (a tenant may be called `tenant`) and
+  ...  never `default`
+  Scan File  ${MESSAGE}  Rcpt=Key.Rcpt+tag@example.com  Key-Template-Test=no-tenant
+  Expect Symbol With Exact Options  IDENTITY_KEY_TEMPLATE  stored
+  Redis Key Should Be  idread::inbound:key.rcpt@example.com:example.com  no-tenant
+  Redis Key Should Not Exist  idread:tenant:inbound:key.rcpt@example.com:example.com
+  Redis Key Should Not Exist  idread:default:inbound:key.rcpt@example.com:example.com
+
+KEY TEMPLATES - NO ACCOUNT
+  Scan File  ${MESSAGE}  Key-Template-Test=no-account
+  Expect Symbol With Exact Options  IDENTITY_KEY_TEMPLATE  stored
+  Redis Key Should Be  idread::inbound::  no-account
+  Redis Key Should Not Exist  idread:tenant:inbound:account:account_domain
+  # A login that is no mailbox: an account with no domain
+  Scan File Over Unix Socket  ${SCAN_SOCKET}  ${MESSAGE}  User=KeyLogin
+  ...  Key-Template-Test=no-domain
+  Expect Symbol With Exact Options  IDENTITY_KEY_TEMPLATE  stored
+  Redis Key Should Be  idread::outbound:keylogin:  no-domain
+
+LOG LINE - IDENTITY VARIABLES
+  [Documentation]  `$tenant`, `$account` and `$lane` of the task log format; a
+  ...  scan leaves its queue id (the name of the test) in the same line
+  Scan File Over Unix Socket  ${SCAN_SOCKET}  ${MESSAGE}  Rcpt=rcpt@example.net
+  ...  Identity-Tenant=acme  Identity-Account=Box+folder@Example.COM  Identity-Lane=outbound
+  Wait Until Keyword Succeeds  30x  1s  Rspamd Log Should Contain
+  ...  IDLOG <${TEST_NAME}> lane=outbound tenant=acme account=box@example.com; L=<outbound> T=<acme> A=<box@example.com> end
+
+LOG LINE - UNSET IDENTITY VARIABLES
+  [Documentation]  An unset variable is `undef`, as every other variable of
+  ...  the log format, and its condition does not hold
+  Scan File  ${MESSAGE}  Rcpt=Log.Rcpt+tag@example.com
+  Wait Until Keyword Succeeds  30x  1s  Rspamd Log Should Contain
+  ...  IDLOG <${TEST_NAME}> lane=inbound tenant=undef account=log.rcpt@example.com; L=<inbound> A=<log.rcpt@example.com> end
+
+LOG LINE - NO TENANT AND NO ACCOUNT
+  Scan File  ${MESSAGE}
+  Wait Until Keyword Succeeds  30x  1s  Rspamd Log Should Contain
+  ...  IDLOG <${TEST_NAME}> lane=inbound tenant=undef account=undef; L=<inbound> end
+
 *** Keywords ***
 Identity Setup
   Rspamd Redis Setup
@@ -228,6 +319,28 @@ Expect Identity
   FOR  ${field}  IN  @{fields}
     Expect Symbol With Option  IDENTITY_DUMP  ${field}
   END
+
+Expect Selectors
+  [Documentation]  Every `name=value` must be an option of IDENTITY_SELECTORS;
+  ...  `name=-` stands for a selector that has produced nothing
+  [Arguments]  @{fields}
+  FOR  ${field}  IN  @{fields}
+    Expect Symbol With Option  IDENTITY_SELECTORS  ${field}
+  END
+
+Redis Key Should Be
+  [Arguments]  ${key}  ${value}
+  ${result} =  Run Process  redis-cli  -h  ${RSPAMD_REDIS_ADDR}  -p  ${RSPAMD_REDIS_PORT}
+  ...  GET  ${key}
+  Should Be Equal As Integers  ${result.rc}  0  msg=${result.stderr}  values=false
+  Should Be Equal  ${result.stdout}  ${value}  msg=the key '${key}' has '${result.stdout}', not '${value}'  values=false
+
+Redis Key Should Not Exist
+  [Arguments]  ${key}
+  ${result} =  Run Process  redis-cli  -h  ${RSPAMD_REDIS_ADDR}  -p  ${RSPAMD_REDIS_PORT}
+  ...  EXISTS  ${key}
+  Should Be Equal As Integers  ${result.rc}  0  msg=${result.stderr}  values=false
+  Should Be Equal As Integers  ${result.stdout}  0  msg=the key '${key}' exists  values=false
 
 Scan File Via Controller
   [Arguments]  ${password}  &{headers}
