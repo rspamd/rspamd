@@ -315,6 +315,36 @@ PRIORITY
   Scan File  ${MESSAGE_PRIORITY}  Settings-Id=id_virtual_group  From=user@test.com
   Expect Symbol  PRIORITY_2
 
+# A single matched rule is one collected layer that SETTINGS_APPLY applies. The
+# symbol that the rule asks for is inserted once the settings of the rule are
+# in force: it gets the score from them, not the registered one
+ONE LAYER - RULE SYMBOL IS SCORED BY THE RULE SETTINGS
+  Scan File  ${SPAM_MESSAGE}  IP=5.5.5.7
+  Expect Symbol With Score  RULE_SYMBOL  4.5
+  Expect Added Header  X-Settings-Rule  rule_symbols  1
+  Expect Symbol  SIMPLE_TEST
+  Expect Symbol  SIMPLE_PRE
+
+# A whitelisting rule still stops everything else, and its symbol is inserted
+ONE LAYER - WHITELIST RULE
+  Scan File  ${SPAM_MESSAGE}  IP=5.5.5.8
+  Expect Symbol  WHITELIST_SYMBOL
+  Check Everything Disabled
+  Do Not Expect Symbol  SIMPLE_TEST
+
+# The same shortcut from the request
+ONE LAYER - WHITELIST FROM THE REQUEST
+  Scan File  ${SPAM_MESSAGE}  Settings={whitelist = true}
+  Check Everything Disabled
+  Do Not Expect Symbol  SIMPLE_TEST
+
+# Subject and actions of a single layer
+ONE LAYER - SUBJECT AND ACTIONS
+  Scan File  ${SPAM_MESSAGE}  Settings={subject = "one layer: %s"; actions { "rewrite subject" = 0.1; reject = 5000.0; }}
+  Expect Action  rewrite subject
+  Expect Required Score  5000
+  Should Start With  ${SCAN_RESULT}[subject]  one layer:${SPACE}
+
 
 *** Keywords ***
 Settings Setup

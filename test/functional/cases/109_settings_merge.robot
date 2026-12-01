@@ -12,6 +12,18 @@ ${RSPAMD_LUA_SCRIPT}    ${RSPAMD_TESTDIR}/lua/settings_merge.lua
 ${REDIS_SCOPE}          Suite
 ${RSPAMD_SCOPE}         Suite
 ${RSPAMD_URL_TLD}       ${RSPAMD_TESTDIR}/../lua/unit/test_tld.dat
+# Layers for the Merge-Layers request header (see lua/settings_merge.lua)
+${L_TENANT}             {"level":"per_user","rank":0,"name":"tenant","apply":{"shared":"tenant","mode":"tenant","actions":{"reject":10}}}
+${L_ACCOUNT}            {"level":"per_user","rank":20,"name":"account","apply":{"shared":"account","actions":{"reject":20}}}
+${L_ENABLE_LOW}         {"level":"per_user","rank":0,"name":"enable_low","apply":{"symbols_enabled":["MERGE_TEST_BASIC","MERGE_GROUP_SYM"]}}
+${L_ENABLE_HIGH}        {"level":"per_user","rank":10,"name":"enable_high","apply":{"symbols_enabled":["MERGE_TEST_BASIC","MERGE_GROUP_SYM"]}}
+${L_DISABLE_LOW}        {"level":"per_user","rank":0,"name":"disable_low","apply":{"symbols_disabled":["MERGE_TEST_BASIC"]}}
+${L_DISABLE_HIGH}       {"level":"per_user","rank":10,"name":"disable_high","apply":{"symbols_disabled":["MERGE_TEST_BASIC"]}}
+${L_ID_LOW}             {"level":"per_user","rank":0,"name":"id_low","settings_id":"merge_group_ctl","apply":{"mode":"low"}}
+${L_ID_HIGH}            {"level":"per_user","rank":10,"name":"id_high","settings_id":"merge_profile","apply":{"mode":"high"}}
+${L_ID_RULE}            {"level":"rule","rank":100,"name":"id_rule","settings_id":"merge_group_ctl","apply":{"mode":"rule"}}
+${L_ID_USER}            {"level":"per_user","rank":-5,"name":"id_user","settings_id":"merge_profile","apply":{"mode":"user"}}
+${L_ONLY}               {"level":"per_user","name":"only","apply":{"mode":"only","actions":{"reject":123}}}
 
 *** Test Cases ***
 # Basic: no settings, all symbols fire
@@ -162,3 +174,157 @@ SETTINGS ID - REDIS SETTINGS STILL APPLY
   Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
   Expect Symbol  MERGE_TEST_BASIC
   Do Not Expect Symbol  MERGE_GROUP_SYM
+
+# From here on: the layers are only collected, and SETTINGS_APPLY merges and
+# applies them once, a single layer included
+
+# A layer that another plugin collects and never applies itself is applied
+ONE LAYER - COLLECTED BY ANOTHER PLUGIN IS APPLIED
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ONLY}]
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=only
+  Expect Required Score  123
+
+# The settings id of a single layer becomes the settings id of the task
+ONE LAYER - SETTINGS ID OF THE LAYER IS SET
+  Scan File  ${MESSAGE}  Merge-Extra-Layer=3:merge_group_ctl
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=extra
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_group_ctl
+  Expect Symbol  MERGE_GROUP_SYM
+  Do Not Expect Symbol  MERGE_HARD_DEP
+
+# The symbols and the headers that a layer asks for are added once
+ONE LAYER - SIDE EFFECTS HAPPEN ONCE
+  Scan File  ${MESSAGE}  IP=8.8.8.11
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=inject_one
+  Expect Symbol With Score  MERGE_INJECTED  5
+  Expect Added Header  X-Merge-Injected  yes  1
+
+# With two layers they are not added for the layer and again for the merge
+MULTI LAYER - SIDE EFFECTS HAPPEN ONCE
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.12
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=inject_two
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Symbol With Score  MERGE_INJECTED  5
+  Expect Added Header  X-Merge-Injected  yes  1
+
+# Rank orders the layers of a level: the higher rank overrides a field
+# whatever the order of collection is
+RANK - HIGHER RANK OVERRIDES WHEN COLLECTED LAST
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_TENANT},${L_ACCOUNT}]
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=account
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=tenant
+  Expect Required Score  20
+
+RANK - HIGHER RANK OVERRIDES WHEN COLLECTED FIRST
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ACCOUNT},${L_TENANT}]
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=account
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=tenant
+  Expect Required Score  20
+
+# A level still outranks any rank: the static rule is RULE, the layer with
+# the high rank is below PER_USER
+RANK - A LEVEL OUTRANKS ANY RANK
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.8
+  ...  Merge-Layers=[{"level":"rule","rank":1000,"name":"ranked","apply":{"shared":"ranked","mode":"ranked"}}]
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_redis
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=acme
+
+# An enable of a higher rank beats a disable of a lower one
+RANK - ENABLE OF A HIGHER RANK WINS
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ENABLE_HIGH},${L_DISABLE_LOW}]
+  Expect Symbol  MERGE_TEST_BASIC
+  Expect Symbol  MERGE_GROUP_SYM
+  Do Not Expect Symbol  MERGE_GROUP_SYM2
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_DISABLE_LOW},${L_ENABLE_HIGH}]
+  Expect Symbol  MERGE_TEST_BASIC
+  Expect Symbol  MERGE_GROUP_SYM
+  Do Not Expect Symbol  MERGE_GROUP_SYM2
+
+# A disable of a higher rank beats an enable of a lower one
+RANK - DISABLE OF A HIGHER RANK WINS
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ENABLE_LOW},${L_DISABLE_HIGH}]
+  Do Not Expect Symbol  MERGE_TEST_BASIC
+  Expect Symbol  MERGE_GROUP_SYM
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_DISABLE_HIGH},${L_ENABLE_LOW}]
+  Do Not Expect Symbol  MERGE_TEST_BASIC
+  Expect Symbol  MERGE_GROUP_SYM
+
+# Inside one rank the disable wins, as it does inside one level
+RANK - DISABLE WINS INSIDE A RANK
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_DISABLE_LOW},${L_ENABLE_LOW}]
+  Do Not Expect Symbol  MERGE_TEST_BASIC
+  Expect Symbol  MERGE_GROUP_SYM
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ENABLE_LOW},${L_DISABLE_LOW}]
+  Do Not Expect Symbol  MERGE_TEST_BASIC
+  Expect Symbol  MERGE_GROUP_SYM
+
+# The settings id is the one of the highest (level, rank) layer that has one
+SETTINGS ID - FROM THE HIGHEST RANK OF A LEVEL
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ID_HIGH},${L_ID_LOW}]
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ID_LOW},${L_ID_HIGH}]
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile
+
+SETTINGS ID - A LEVEL OUTRANKS ANY RANK
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ID_USER},${L_ID_RULE}]
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile
+  Scan File  ${MESSAGE}  Merge-Layers=[${L_ID_RULE},${L_ID_USER}]
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile
+
+# The probes only record that they have been executed
+NO SETTINGS - PROBES ARE EXECUTED
+  Scan File  ${MESSAGE}
+  Expect Symbol With Exact Options  MERGE_PROBES
+  ...  pre=run  same=run  dep=run  filter=run  var=unset
+
+# What a collected layer disables is not executed, although nothing is applied
+# before SETTINGS_APPLY any more: neither a later prefilter, nor a prefilter of
+# the priority of the settings symbols, nor a filter
+ONE LAYER - DISABLED SYMBOLS ARE NOT EXECUTED
+  Scan File  ${MESSAGE}  IP=8.8.8.13
+  Expect Symbol With Exact Options  MERGE_PROBES
+  ...  pre=off  same=off  dep=off  filter=off  var=unset
+
+# The same while SETTINGS_APPLY waits for the redis layer. MERGE_PROBE_SAME is
+# left out: a prefilter of the settings priority that does not depend on
+# SETTINGS_APPLY is not ordered against it
+MULTI LAYER - DISABLED SYMBOLS ARE NOT EXECUTED
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.14
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Symbol With Option  MERGE_PROBES  pre=off
+  Expect Symbol With Option  MERGE_PROBES  dep=off
+  Expect Symbol With Option  MERGE_PROBES  filter=off
+
+# Settings variables are set by the single applier, and a reserved one is
+# refused with one warning, not with one per application
+MULTI LAYER - RESERVED VARIABLE IS REFUSED ONCE
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.15
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Symbol With Option  MERGE_PROBES  var=from_rule
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  ${count} =  Get Count  ${log}  refuse to set reserved variable identity_merge_once
+  Should Be Equal As Integers  ${count}  1
+
+# REDIS_SETTINGS does not run on a passthrough result: what SETTINGS_CHECK has
+# collected is still applied
+PASSTHROUGH - COLLECTED SETTINGS ARE STILL APPLIED
+  Scan File  ${MESSAGE}  IP=8.8.8.16  Merge-Passthrough=yes
+  Expect Required Score  77
+
+# A collector that is disabled does not take SETTINGS_APPLY with it: the
+# layers of the other collectors are still applied
+COLLECTOR DISABLED - REDIS SETTINGS
+  Scan File  ${MESSAGE}  IP=8.8.8.16  Merge-Disable=REDIS_SETTINGSmerge_user
+  Expect Required Score  77
+  Do Not Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+
+COLLECTOR DISABLED - SETTINGS CHECK
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.8  Merge-Disable=SETTINGS_CHECK
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Do Not Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=acme

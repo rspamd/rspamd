@@ -42,32 +42,44 @@ local settings_initialized = false
 local max_pri = 0
 local module_sym_id -- Main module symbol
 
--- Settings layer levels (must match enum rspamd_settings_layer in C)
-local SETTINGS_LAYER = {
-  CONFIG = 0,
-  PROFILE = 1,
-  RULE = 2,
-  PER_USER = 3,
-  HTTP = 4,
-}
-
--- Collect a settings layer for later merging
+-- Collects a settings layer. Nothing is applied here: SETTINGS_APPLY merges
+-- whatever has been collected for the task and applies the result once.
+-- `level` is the name of a layer level, see lua_settings.collect_layer
 local function collect_settings_layer(task, level, name, settings_id, to_apply)
-  local layers = task:cache_get('settings_layers')
-  if not layers then
-    layers = {}
+  name = name or 'unknown'
+
+  local ok, err = lua_settings.collect_layer(task, {
+    level = level,
+    name = name,
+    settings_id = settings_id,
+    apply = to_apply,
+  })
+
+  if not ok then
+    rspamd_logger.errx(task, 'cannot collect settings layer %s: %s', name, err)
+
+    return false
   end
 
-  layers[#layers + 1] = {
-    level = level,
-    name = name or 'unknown',
-    settings_id = settings_id or 0,
-    apply = to_apply,
-  }
-
-  task:cache_set('settings_layers', layers)
+  -- The name of the last collected layer, as it has always been
+  task:cache_set('settings_name', name)
   lua_util.debugm(N, task, "collected settings layer %s (level=%s, id=%s)",
       name, level, settings_id)
+
+  return true
+end
+
+-- Symbols that a matched rule asks to insert (its own `symbols`, not the ones
+-- of its `apply`) are inserted by SETTINGS_APPLY as well: under the settings
+-- and the settings id that the scan ends up with
+local function defer_rule_symbols(task, symbols)
+  local pending = task:cache_get('settings_rule_symbols') or {}
+
+  fun.each(function(val)
+    pending[#pending + 1] = val
+  end, symbols)
+
+  task:cache_set('settings_rule_symbols', pending)
 end
 
 -- Apply Lua-side effects from merged settings (headers, flags, symbols, etc.)
@@ -116,26 +128,6 @@ local function apply_settings_side_effects(task, to_apply)
       task:append_message(message, category)
     end, to_apply.messages)
   end
-end
-
--- Apply settings immediately AND collect for potential merge
-local function apply_settings(task, to_apply, id, name)
-  -- Collect for potential multi-layer merge
-  collect_settings_layer(task, SETTINGS_LAYER.RULE, name, id, to_apply)
-
-  -- Also apply immediately for backward compatibility
-  -- (SETTINGS_APPLY will re-apply merged result if multiple layers exist)
-  task:set_settings(to_apply)
-  task:cache_set('settings', to_apply)
-  task:cache_set('settings_name', name or 'unknown')
-
-  if id then
-    task:set_settings_id(id)
-  end
-
-  apply_settings_side_effects(task, to_apply)
-
-  return true
 end
 
 -- Checks for overridden settings within query params and returns 3 values:
@@ -362,20 +354,15 @@ local function check_settings(task)
   -- Check if we have override as query argument
   local query_apply, id_elt, priority = check_query_settings(task)
 
-  local function maybe_apply_query_settings()
+  local function maybe_collect_query_settings()
     if query_apply then
       if id_elt then
-        apply_settings(task, query_apply, id_elt.id, id_elt.name)
-        rspamd_logger.infox(task, "applied settings id %s(%s); priority %s",
+        collect_settings_layer(task, 'rule', id_elt.name, id_elt.id, query_apply)
+        rspamd_logger.infox(task, "apply settings id %s(%s); priority %s",
             id_elt.name, id_elt.id, priority_to_string(priority))
       else
-        -- Collect at HTTP layer + apply immediately
-        collect_settings_layer(task, SETTINGS_LAYER.HTTP, 'HTTP query', 0, query_apply)
-        task:set_settings(query_apply)
-        task:cache_set('settings', query_apply)
-        task:cache_set('settings_name', 'HTTP query')
-        apply_settings_side_effects(task, query_apply)
-        rspamd_logger.infox(task, "applied settings from query; priority %s",
+        collect_settings_layer(task, 'http', 'HTTP query', nil, query_apply)
+        rspamd_logger.infox(task, "apply settings from query; priority %s",
             priority_to_string(priority))
       end
     end
@@ -390,7 +377,7 @@ local function check_settings(task)
 
     if priority > max_pri then
       -- Our internal priorities are lower then a priority from query, so no need to check
-      maybe_apply_query_settings()
+      maybe_collect_query_settings()
 
       return
     end
@@ -409,7 +396,7 @@ local function check_settings(task)
 
   -- Do not waste resources
   if not settings_initialized then
-    maybe_apply_query_settings()
+    maybe_collect_query_settings()
     return
   end
 
@@ -439,14 +426,15 @@ local function check_settings(task)
                     cached.name, s.rule.id,
                     table.concat(matched, ','),
                     priority_to_string(pri))
-                apply_settings(task, cached.settings.apply, s.rule.id, s.name)
+                collect_settings_layer(task, 'rule', s.name, s.rule.id,
+                    cached.settings.apply)
               end
 
             else
               -- Dynamic settings
               rspamd_logger.infox(task, "<%s> apply settings according to rule %s (%s matched)",
                   task:get_message_id(), s.name, table.concat(matched, ','))
-              apply_settings(task, s.rule.apply, nil, s.name)
+              collect_settings_layer(task, 'rule', s.name, nil, s.rule.apply)
             end
 
             applied = true
@@ -469,9 +457,7 @@ local function check_settings(task)
           end
           if s.rule['symbols'] then
             -- Add symbols, specified in the settings
-            fun.each(function(val)
-              task:insert_result(val, 1.0)
-            end, s.rule['symbols'])
+            defer_rule_symbols(task, s.rule['symbols'])
           end
         end
       end
@@ -479,7 +465,7 @@ local function check_settings(task)
   end
 
   if not applied then
-    maybe_apply_query_settings()
+    maybe_collect_query_settings()
   end
 
 end
@@ -505,12 +491,7 @@ local function gen_settings_external_cb(name)
         local obj = parser:get_object()
         rspamd_logger.infox(task, "<%s> apply settings from external map %s",
             name, task:get_message_id())
-        -- Collect for merge AND apply immediately
-        collect_settings_layer(task, SETTINGS_LAYER.RULE, 'external_map:' .. name, 0, obj)
-        task:set_settings(obj)
-        task:cache_set('settings', obj)
-        task:cache_set('settings_name', 'external_map:' .. name)
-        apply_settings_side_effects(task, obj)
+        collect_settings_layer(task, 'rule', 'external_map:' .. name, nil, obj)
       end
     else
       rspamd_logger.infox(task, "<%s> no settings returned from the external map %s: %s (code = %s)",
@@ -1337,12 +1318,7 @@ local function gen_redis_callback(handler, id)
               local obj = parser:get_object()
               rspamd_logger.infox(task, "<%s> apply settings from redis rule %s",
                   task:get_message_id(), id)
-              -- Collect for merge AND apply immediately
-              collect_settings_layer(task, SETTINGS_LAYER.PER_USER, 'redis:' .. tostring(id), 0, obj)
-              task:set_settings(obj)
-              task:cache_set('settings', obj)
-              task:cache_set('settings_name', 'redis:' .. tostring(id))
-              apply_settings_side_effects(task, obj)
+              collect_settings_layer(task, 'per_user', 'redis:' .. tostring(id), nil, obj)
               break
             end
           end
@@ -1429,61 +1405,52 @@ module_sym_id = rspamd_config:register_symbol({
   flags = 'empty,nostat,explicit_disable,ignore_passthrough',
 })
 
--- SETTINGS_APPLY runs after all settings collectors (SETTINGS_CHECK, REDIS_SETTINGS*)
--- via explicit dependencies. It merges multiple layers when present.
--- Each collector also applies immediately for backward compat (single-layer case).
--- SETTINGS_APPLY only re-applies when multiple layers need merging.
+-- SETTINGS_APPLY is the only place where the settings plugin applies settings.
+-- The collectors (SETTINGS_CHECK, REDIS_SETTINGS* and whatever other plugins
+-- collect with lua_settings.collect_layer) only collect layers; here they are
+-- merged in the order of (level, rank) and the result is applied once, a
+-- single layer included. The settings id of the task comes from the merge:
+-- the id of the highest layer that has one.
 rspamd_config:register_symbol({
   name = 'SETTINGS_APPLY',
   type = 'prefilter',
   callback = function(task)
-    local layers = task:cache_get('settings_layers')
-    if not layers or #layers <= 1 then
-      -- Single layer (or none): already applied immediately by the collector
-      return
+    local applied, nlayers = task:apply_settings_layers()
+
+    if applied then
+      local merged = task:get_settings()
+
+      if nlayers > 1 then
+        rspamd_logger.infox(task, "merged %s settings layers", nlayers)
+      end
+
+      -- Other plugins read their part of the settings from here
+      task:cache_set('settings', merged)
+      -- Lua-side effects of the result: headers, flags, symbols, subject
+      apply_settings_side_effects(task, merged)
     end
 
-    -- Multiple layers: merge via C infrastructure and re-apply
-    rspamd_logger.infox(task, "merging %s settings layers", #layers)
+    local rule_symbols = task:cache_get('settings_rule_symbols')
 
-    -- Take settings_id from the highest level layer that has one; within a
-    -- level the layer collected later wins, as it does in the merge
-    local best_settings_id, best_level = nil, nil
-    for _, layer in ipairs(layers) do
-      if layer.settings_id and layer.settings_id ~= 0 then
-        local level = tonumber(layer.level) or 0
-        if not best_level or level >= best_level then
-          best_settings_id = layer.settings_id
-          best_level = level
-        end
+    if rule_symbols then
+      for _, sym in ipairs(rule_symbols) do
+        task:insert_result(sym, 1.0)
       end
-    end
-
-    local merged = task:merge_and_apply_settings(layers)
-    if merged then
-      if best_settings_id then
-        task:set_settings_id(best_settings_id)
-      end
-      -- Apply Lua-side effects from the merged result
-      local merged_settings = task:get_settings()
-      if merged_settings then
-        apply_settings_side_effects(task, merged_settings)
-      end
-    else
-      rspamd_logger.warnx(task, "settings merge returned no result")
     end
   end,
   priority = lua_util.symbols_priorities.top,
   flags = 'empty,nostat,explicit_disable,ignore_passthrough',
 })
 
--- Hard dep: SETTINGS_APPLY must wait for SETTINGS_CHECK to finish collecting
-rspamd_config:register_dependency('SETTINGS_APPLY', 'SETTINGS_CHECK', true)
+-- SETTINGS_APPLY waits for every collector of its priority. The dependencies
+-- are not hard ones: a collector that is disabled (task:disable_symbol) or
+-- skipped (a passthrough result) must not take SETTINGS_APPLY with it, as the
+-- layers of the other collectors still have to be applied
+rspamd_config:register_dependency('SETTINGS_APPLY', 'SETTINGS_CHECK')
 
--- Also hard-depend on REDIS_SETTINGS symbols if redis is configured
 if redis_sym_names then
   for _, sym_name in ipairs(redis_sym_names) do
-    rspamd_config:register_dependency('SETTINGS_APPLY', sym_name, true)
+    rspamd_config:register_dependency('SETTINGS_APPLY', sym_name)
   end
 end
 
