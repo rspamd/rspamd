@@ -276,97 +276,78 @@ exports.jinja_template_file = function(filename, env, skip_global_env, is_orig, 
   return result
 end
 
+-- Options of the canonicaliser (rspamd_util.mailbox_identity) for
+-- remove_email_aliases: the case is kept, as the result is written back to
+-- the address, and googlemail.com is the only domain that is replaced
+local remove_aliases_opts = {
+  lowercase = false,
+  equivalent_domains = {
+    ['googlemail.com'] = 'gmail.com',
+  },
+}
+
+--[[[
+-- @function lua_util.remove_email_aliases(email_addr)
+-- Removes service specific aliases from an address in place: `+tags` of the
+-- user part, dots of the user part for gmail.com and googlemail.com, and
+-- googlemail.com itself becomes gmail.com. The `addr` and `raw` fields are
+-- rebuilt when something changes.
+-- This is a wrapper over the canonicaliser in the core
+-- (`rspamd_util.mailbox_identity`) that keeps the historic shape of the result.
+-- @param {table} email_addr address table with `user`, `domain` and optional `name` fields
+-- @return {string} new user part if it has changed, or nil
+-- @return {table} tags removed from the user part: a list that starts with an empty element
+--]]
 exports.remove_email_aliases = function(email_addr)
-  local function check_gmail_user(addr)
-    -- Remove all points
-    local no_dots_user = string.gsub(addr.user, '%.', '')
-    local cap, pluses = string.match(no_dots_user, '^([^%+][^%+]*)(%+.*)$')
-    if cap then
-      return cap, rspamd_str_split(pluses, '+'), nil
-    elseif no_dots_user ~= addr.user then
-      return no_dots_user, {}, nil
-    end
-
+  if type(email_addr) ~= 'table' then
     return nil
   end
 
-  local function check_address(addr)
-    if addr.user then
-      local cap, pluses = string.match(addr.user, '^([^%+][^%+]*)(%+.*)$')
-      if cap then
-        return cap, rspamd_str_split(pluses, '+'), nil
-      end
-    end
+  local user, domain = email_addr.user, email_addr.domain
+  local _, tags, nu, nd = rspamd_util.mailbox_identity(email_addr, remove_aliases_opts)
 
+  if not nu and user == '' and type(domain) == 'string' then
+    -- An empty user part has no canonical form, but its domain still has one
+    nd = rspamd_util.mailbox_canonical_domain(domain, remove_aliases_opts)
+  end
+
+  local new_user = nu ~= user and nu or nil
+  local new_domain = domain and nd ~= domain and nd or nil
+
+  if not new_user and not new_domain then
     return nil
   end
 
-  local function set_addr(addr, new_user, new_domain)
-    if new_user then
-      addr.user = new_user
-    end
-    if new_domain then
-      addr.domain = new_domain
-    end
-
-    if addr.domain then
-      addr.addr = string.format('%s@%s', addr.user, addr.domain)
-    else
-      addr.addr = string.format('%s@', addr.user)
-    end
-
-    if addr.name and #addr.name > 0 then
-      addr.raw = string.format('"%s" <%s>', addr.name, addr.addr)
-    else
-      addr.raw = string.format('<%s>', addr.addr)
-    end
+  if new_user then
+    email_addr.user = new_user
+  end
+  if new_domain then
+    email_addr.domain = new_domain
   end
 
-  local function check_gmail(addr)
-    local nu, tags, nd = check_gmail_user(addr)
+  if email_addr.domain then
+    email_addr.addr = string.format('%s@%s', email_addr.user, email_addr.domain)
+  else
+    email_addr.addr = string.format('%s@', email_addr.user)
+  end
 
-    if nu then
-      return nu, tags, nd
-    end
+  if email_addr.name and #email_addr.name > 0 then
+    email_addr.raw = string.format('"%s" <%s>', email_addr.name, email_addr.addr)
+  else
+    email_addr.raw = string.format('<%s>', email_addr.addr)
+  end
 
+  if not new_user then
     return nil
   end
 
-  local function check_googlemail(addr)
-    local nd = 'gmail.com'
-    local nu, tags = check_gmail_user(addr)
-
-    if nu then
-      return nu, tags, nd
-    end
-
-    return nil, nil, nd
+  if tags then
+    table.insert(tags, 1, '')
+  else
+    tags = {}
   end
 
-  local specific_domains = {
-    ['gmail.com'] = check_gmail,
-    ['googlemail.com'] = check_googlemail,
-  }
-
-  if email_addr then
-    if email_addr.domain and specific_domains[email_addr.domain] then
-      local nu, tags, nd = specific_domains[email_addr.domain](email_addr)
-      if nu or nd then
-        set_addr(email_addr, nu, nd)
-
-        return nu, tags
-      end
-    else
-      local nu, tags, nd = check_address(email_addr)
-      if nu or nd then
-        set_addr(email_addr, nu, nd)
-
-        return nu, tags
-      end
-    end
-
-    return nil
-  end
+  return new_user, tags
 end
 
 exports.is_rspamc_or_controller = function(task)

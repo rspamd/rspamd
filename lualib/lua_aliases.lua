@@ -27,6 +27,7 @@ limitations under the License.
 --]]
 
 local rspamd_logger = require "rspamd_logger"
+local rspamd_util = require "rspamd_util"
 local lua_util = require "lua_util"
 local lua_maps = require "lua_maps"
 
@@ -544,66 +545,39 @@ local function is_local_address(addr)
 end
 exports.is_local_address = is_local_address
 
+-- Options of the canonicaliser (rspamd_util.mailbox_identity) for the service
+-- rules: the case is kept, as the result may be written back as an address,
+-- and no domain is folded. googlemail.com shares gmail.com user-part
+-- semantics (both are dotless by default), but the domain is never rewritten:
+-- it is DNS-distinct from gmail.com (own SPF/DMARC records), so a rewrite
+-- would break alignment and policy lookups
+local service_rules_opts = {
+  lowercase = false,
+}
+
 --- Apply service-specific alias rules (Gmail, plus-aliases)
--- This replaces the old lua_util.remove_email_aliases() function
+-- A wrapper over the canonicaliser in the core that keeps the historic shape
+-- of the result: the tags list starts with an empty element
 -- @param email_addr email address table with user, domain, addr fields
--- @return new_user, tags, new_domain or nil
+-- @return new_user, tags, new_domain (always nil) or nil if nothing changes
 local function apply_service_rules(email_addr)
-  local function check_gmail_user(addr)
-    -- Remove all points
-    local no_dots_user = string.gsub(addr.user, '%.', '')
-    local cap, pluses = string.match(no_dots_user, '^([^%+][^%+]*)(%+.*)$')
-    if cap then
-      return cap, lua_util.str_split(pluses, '+'), nil
-    elseif no_dots_user ~= addr.user then
-      return no_dots_user, {}, nil
-    end
-
+  if type(email_addr) ~= 'table' then
     return nil
   end
 
-  local function check_address(addr)
-    if addr.user then
-      local cap, pluses = string.match(addr.user, '^([^%+][^%+]*)(%+.*)$')
-      if cap then
-        return cap, lua_util.str_split(pluses, '+'), nil
-      end
-    end
+  local _, tags, nu = rspamd_util.mailbox_identity(email_addr, service_rules_opts)
 
-    return nil
-  end
-
-  local function check_gmail(addr)
-    local nu, tags, nd = check_gmail_user(addr)
-    if nu then
-      return nu, tags, nd
-    end
-    return nil
-  end
-
-  local specific_domains = {
-    ['gmail.com'] = check_gmail,
-    -- googlemail.com shares gmail.com user-part semantics, but the domain is
-    -- never rewritten: it is DNS-distinct from gmail.com (own SPF/DMARC
-    -- records), so a rewrite would break alignment and policy lookups
-    ['googlemail.com'] = check_gmail,
-  }
-
-  if email_addr then
-    if email_addr.domain and specific_domains[email_addr.domain] then
-      local nu, tags, nd = specific_domains[email_addr.domain](email_addr)
-      if nu or nd then
-        return nu, tags, nd
-      end
+  if nu and nu ~= email_addr.user then
+    if tags then
+      table.insert(tags, 1, '')
     else
-      local nu, tags, nd = check_address(email_addr)
-      if nu or nd then
-        return nu, tags, nd
-      end
+      tags = {}
     end
 
-    return nil
+    return nu, tags, nil
   end
+
+  return nil
 end
 exports.apply_service_rules = apply_service_rules
 
@@ -674,6 +648,29 @@ local function init_equivalent_domains(rspamd_config, def)
 end
 exports.init_equivalent_domains = init_equivalent_domains
 
+-- Equivalent domain lookup in the sources registered above: the maps in the
+-- order of registration, then the inline pairs, then the builtin table.
+-- The canonicaliser calls it with a lowercased domain and lowercases the result
+-- @param d lowercased domain
+-- @return {string} domain to use instead, or nil
+local function fold_domain(d)
+  for _, map in ipairs(equivalent_domains_maps) do
+    local canonical = map:get_key(d)
+    if type(canonical) == 'string' and canonical ~= '' then
+      return canonical
+    end
+  end
+
+  return equivalent_domains_inline[d] or builtin_equivalent_domains[d]
+end
+
+-- Options of the canonicaliser (rspamd_util.mailbox_identity) for the mailbox
+-- identity: everything is lowercased and the domain is folded through the
+-- sources of this module
+local identity_opts = {
+  equivalent_domains = fold_domain,
+}
+
 --- Fold a domain to the canonical domain of its mailbox namespace
 -- @param domain domain string
 -- @return {string} lowercased canonical domain (the domain itself when it has no alias)
@@ -682,51 +679,25 @@ local function canonical_domain(domain)
     return domain
   end
 
-  local d = domain:lower()
-
-  for _, map in ipairs(equivalent_domains_maps) do
-    local canonical = map:get_key(d)
-    if type(canonical) == 'string' and canonical ~= '' then
-      return canonical:lower()
-    end
-  end
-
-  return equivalent_domains_inline[d] or builtin_equivalent_domains[d] or d
+  return (rspamd_util.mailbox_canonical_domain(domain, identity_opts))
 end
 exports.canonical_domain = canonical_domain
 
 --- Identity of a mailbox for comparison purposes
--- Lowercases the address, folds the domain through canonical_domain and
--- canonicalizes the user part with apply_service_rules (gmail dots and tags,
--- plus tags elsewhere). The result is a comparison key: it must never be
--- written back to a task as an address.
+-- A wrapper over the canonicaliser in the core: lowercases the address, folds
+-- the domain as canonical_domain does and canonicalizes the user part (gmail
+-- dots and tags, plus tags elsewhere). The result is a comparison key: it must
+-- never be written back to a task as an address.
 -- @param addr email address table (user/domain fields) or a 'user@domain' string
 -- @return {string} identity and its canonical domain, or nil without a user part
 local function mailbox_identity(addr)
-  local user, domain
+  local id, _, _, domain = rspamd_util.mailbox_identity(addr, identity_opts)
 
-  if type(addr) == 'string' then
-    user, domain = addr:match('^(.*)@([^@]*)$')
-    if not user then
-      user, domain = addr, ''
-    end
-  elseif type(addr) == 'table' then
-    user, domain = addr.user, addr.domain
-  end
-
-  if not user or user == '' then
+  if not id then
     return nil
   end
 
-  user = user:lower()
-  domain = canonical_domain(domain or '')
-
-  local nu = apply_service_rules({ user = user, domain = domain })
-  if nu and nu ~= '' then
-    user = nu
-  end
-
-  return user .. '@' .. domain, domain
+  return id, domain
 end
 exports.mailbox_identity = mailbox_identity
 
