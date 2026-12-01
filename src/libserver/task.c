@@ -1465,11 +1465,28 @@ rspamd_learn_task_spam(struct rspamd_task *task,
 	return TRUE;
 }
 
+/*
+ * The scan identity as the log line shows it: what the connect stage has
+ * sealed. A task that never got there (a ping, a request that failed to
+ * load) has none, and writing its log line must not resolve one.
+ */
+static const struct rspamd_scan_identity *
+rspamd_task_log_identity(struct rspamd_task *task)
+{
+	if (task->identity != NULL &&
+		(task->identity->flags & RSPAMD_IDENTITY_FLAG_SEALED)) {
+		return task->identity;
+	}
+
+	return NULL;
+}
+
 static gboolean
 rspamd_task_log_check_condition(struct rspamd_task *task,
 								struct rspamd_log_format *lf)
 {
 	gboolean ret = FALSE;
+	const struct rspamd_scan_identity *id;
 
 	switch (lf->type) {
 	case RSPAMD_LOG_MID:
@@ -1529,6 +1546,27 @@ rspamd_task_log_check_condition(struct rspamd_task *task,
 		break;
 	case RSPAMD_LOG_SETTINGS_ID:
 		if (task->settings_elt) {
+			ret = TRUE;
+		}
+		break;
+	case RSPAMD_LOG_TENANT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->tenant != NULL) {
+			ret = TRUE;
+		}
+		break;
+	case RSPAMD_LOG_ACCOUNT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->account != NULL) {
+			ret = TRUE;
+		}
+		break;
+	case RSPAMD_LOG_LANE:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->lane != RSPAMD_IDENTITY_LANE_UNKNOWN) {
 			ret = TRUE;
 		}
 		break;
@@ -1933,6 +1971,7 @@ rspamd_task_log_variable(struct rspamd_task *task,
 {
 	rspamd_fstring_t *res = logbuf;
 	rspamd_ftok_t var = {.begin = NULL, .len = 0};
+	const struct rspamd_scan_identity *id;
 	static char numbuf[128];
 	static const char undef[] = "undef";
 
@@ -2099,6 +2138,37 @@ rspamd_task_log_variable(struct rspamd_task *task,
 			var.begin = undef;
 			var.len = sizeof(undef) - 1;
 		}
+		break;
+	case RSPAMD_LOG_TENANT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->tenant != NULL) {
+			var.begin = id->tenant;
+			var.len = strlen(var.begin);
+		}
+		else {
+			var.begin = undef;
+			var.len = sizeof(undef) - 1;
+		}
+		break;
+	case RSPAMD_LOG_ACCOUNT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->account != NULL) {
+			var.begin = id->account;
+			var.len = strlen(var.begin);
+		}
+		else {
+			var.begin = undef;
+			var.len = sizeof(undef) - 1;
+		}
+		break;
+	case RSPAMD_LOG_LANE:
+		/* A lane always has a name: `unknown` is the one of no lane */
+		id = rspamd_task_log_identity(task);
+		var.begin = rspamd_identity_lane_to_string(
+			id != NULL ? id->lane : RSPAMD_IDENTITY_LANE_UNKNOWN);
+		var.len = strlen(var.begin);
 		break;
 	case RSPAMD_LOG_MEMPOOL_SIZE:
 		var.len = rspamd_snprintf(numbuf, sizeof(numbuf),

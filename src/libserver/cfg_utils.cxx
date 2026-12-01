@@ -594,6 +594,9 @@ constexpr const auto config_vars = frozen::make_unordered_map<frozen::string, st
 	{"groups", {RSPAMD_LOG_GROUPS, 0}},
 	{"public_groups", {RSPAMD_LOG_PUBLIC_GROUPS, 0}},
 	{"is_spam", {RSPAMD_LOG_ISSPAM, 0}},
+	{"tenant", {RSPAMD_LOG_TENANT, 0}},
+	{"account", {RSPAMD_LOG_ACCOUNT, 0}},
+	{"lane", {RSPAMD_LOG_LANE, 0}},
 });
 
 static gboolean

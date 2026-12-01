@@ -261,6 +261,9 @@ enum rspamd_log_format_type {
 	RSPAMD_LOG_PUBLIC_GROUPS,
 	RSPAMD_LOG_MEMPOOL_SIZE,
 	RSPAMD_LOG_MEMPOOL_WASTE,
+	RSPAMD_LOG_TENANT,
+	RSPAMD_LOG_ACCOUNT,
+	RSPAMD_LOG_LANE,
 };
 
 enum rspamd_log_format_flags {
