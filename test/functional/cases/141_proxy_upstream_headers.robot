@@ -1,7 +1,9 @@
 *** Settings ***
 Documentation   An upstream of the proxy may change the request: `settings_id` and
 ...             `extra_headers` replace what the client sent. A self-scanning
-...             upstream must change it exactly as a forwarding one does.
+...             upstream must change it exactly as a forwarding one does, and
+...             /checkv3 must honour the Settings-ID and IP headers that the
+...             proxy sets, next to its own metadata.
 Suite Setup     Upstream Headers Setup
 Suite Teardown  Rspamd Teardown
 Library         ${RSPAMD_TESTDIR}/lib/rspamd.py
@@ -45,6 +47,64 @@ SELF-SCANNED REQUEST CANNOT KEEP ITS OWN VALUES
   ...  X-Upstream-Tag=client  Settings-ID=client_profile
   Expect Symbol With Exact Options  UPSTREAM_TAG  selfscan
   Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+
+CHECKV3 APPLIES THE SETTINGS-ID HEADER
+  Scan File V3  ${MESSAGE}  Settings-ID=client_profile
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  client_profile
+
+CHECKV3 METADATA SETTINGS ID WINS OVER THE HEADER
+  &{meta} =  Create Dictionary  settings_id=meta_profile
+  Scan File V3  ${MESSAGE}  metadata=${meta}  Settings-ID=client_profile
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  meta_profile
+
+CHECKV3 OVERRIDE HEADER WINS OVER THE METADATA
+  &{meta} =  Create Dictionary  settings_id=meta_profile
+  Scan File V3  ${MESSAGE}  metadata=${meta}  Settings-ID=client_profile
+  ...  Settings-ID-Override=yes
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  client_profile
+
+CHECKV3 APPLIES THE IP HEADER
+  Scan File V3  ${MESSAGE}  IP=192.0.2.20
+  Expect Symbol With Exact Options  EFFECTIVE_FROM_IP  192.0.2.20
+
+CHECKV3 METADATA IP WINS OVER THE HEADER
+  &{meta} =  Create Dictionary  ip=198.51.100.20
+  Scan File V3  ${MESSAGE}  metadata=${meta}  IP=192.0.2.20
+  Expect Symbol With Exact Options  EFFECTIVE_FROM_IP  198.51.100.20
+
+FORWARDED CHECKV3 GETS THE UPSTREAM SETTINGS ID
+  [Documentation]  On v2 the proxy replaces the client's Settings-ID; on v3 the
+  ...  client's id is in the metadata, which the proxy cannot change
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  &{meta} =  Create Dictionary  settings_id=meta_profile  ip=198.51.100.20
+  Scan File V3  ${MESSAGE}  metadata=${meta}
+  Expect Symbol With Exact Options  UPSTREAM_TAG  forward
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+  Expect Symbol With Exact Options  EFFECTIVE_FROM_IP  198.51.100.20
+
+SELF-SCANNED CHECKV3 GETS THE UPSTREAM SETTINGS ID
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  &{meta} =  Create Dictionary  settings_id=meta_profile  ip=198.51.100.20
+  Scan File V3  ${MESSAGE}  metadata=${meta}  Host=selfscan
+  Expect Symbol With Exact Options  UPSTREAM_TAG  selfscan
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+  Expect Symbol With Exact Options  EFFECTIVE_FROM_IP  198.51.100.20
+
+FORWARDED CHECKV3 WITHOUT AN IP GETS THE PROXY ONE
+  [Documentation]  With no IP of the client the proxy sends the address of the
+  ...  connection, as for v2
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File V3  ${MESSAGE}
+  Expect Symbol With Exact Options  EFFECTIVE_FROM_IP  ${RSPAMD_LOCAL_ADDR}
+
+CLIENT CANNOT MARK ITS SETTINGS-ID THROUGH THE PROXY
+  [Documentation]  Only the proxy may say that a Settings-ID header wins over
+  ...  the metadata, so it drops that mark when the client sends it
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  &{meta} =  Create Dictionary  settings_id=meta_profile
+  Scan File V3  ${MESSAGE}  metadata=${meta}  Host=plain
+  ...  Settings-ID=client_profile  Settings-ID-Override=yes
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  meta_profile
 
 *** Keywords ***
 Upstream Headers Setup

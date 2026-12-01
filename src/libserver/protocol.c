@@ -2968,6 +2968,86 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 }
 
 /*
+ * /checkv3 takes the scan facts from its metadata and only records the HTTP
+ * headers. Settings-ID and IP are applied from the headers as well, as these
+ * two are what the proxy sets for every request it passes on, but a header
+ * never replaces a value that the metadata gives, with one exception:
+ *
+ * - IP: the metadata `ip`, else the IP header. The proxy keeps an IP header
+ *   that its client sent and otherwise puts the address of the connection,
+ *   which is the MTA, not the SMTP client that the metadata names;
+ * - Settings-ID: a header marked by the proxy with Settings-ID-Override (its
+ *   upstream configures the settings id, and on v2 it replaces the client's
+ *   header in the same way), else the metadata `settings_id`, else the header.
+ *
+ * Of a repeated header the first value counts, as for get_request_header():
+ * the proxy puts its own value before anything a query string appends.
+ */
+static void
+rspamd_protocol_v3_apply_http_headers(struct rspamd_task *task,
+									  struct rspamd_http_message *msg,
+									  const ucl_object_t *metadata)
+{
+	const rspamd_ftok_t *hv, *override_hv;
+	const ucl_object_t *meta_elt;
+
+	hv = rspamd_http_message_find_header(msg, IP_ADDR_HEADER);
+
+	if (hv != NULL && hv->len > 0) {
+		meta_elt = ucl_object_lookup(metadata, "ip");
+
+		if (meta_elt == NULL || ucl_object_type(meta_elt) != UCL_STRING) {
+			gboolean has_ip = FALSE;
+
+			rspamd_protocol_set_ip(task, hv->begin, hv->len, &has_ip);
+
+			if (has_ip) {
+				task->flags &= ~RSPAMD_TASK_FLAG_NO_IP;
+			}
+		}
+		else {
+			msg_debug_protocol("ignore IP header %T: the metadata has an ip",
+							   hv);
+		}
+	}
+
+	hv = rspamd_http_message_find_header(msg, SETTINGS_ID_HEADER);
+
+	if (hv != NULL && hv->len > 0) {
+		gboolean forced = FALSE;
+
+		meta_elt = ucl_object_lookup(metadata, "settings_id");
+
+		if (meta_elt != NULL && ucl_object_type(meta_elt) != UCL_STRING) {
+			meta_elt = NULL;
+		}
+
+		override_hv = rspamd_http_message_find_header(msg,
+													  SETTINGS_ID_OVERRIDE_HEADER);
+
+		if (override_hv != NULL &&
+			rspamd_ftok_cstr_equal(override_hv, "yes", TRUE)) {
+			forced = TRUE;
+		}
+
+		if (meta_elt == NULL || forced) {
+			if (meta_elt != NULL) {
+				msg_info_protocol("settings id %T set by the proxy replaces "
+								  "the metadata settings_id %s",
+								  hv, ucl_object_tostring(meta_elt));
+			}
+
+			rspamd_protocol_set_settings_id(task, hv->begin, hv->len);
+		}
+		else {
+			msg_debug_protocol("ignore Settings-ID header %T: the metadata has "
+							   "a settings_id",
+							   hv);
+		}
+	}
+}
+
+/*
  * Handle v3 multipart/form-data request.
  */
 gboolean
@@ -3204,6 +3284,8 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 	if (!rspamd_protocol_handle_metadata(task, metadata_obj)) {
 		return FALSE;
 	}
+
+	rspamd_protocol_v3_apply_http_headers(task, msg, metadata_obj);
 
 	/* Check for file/shm in metadata (zero-copy paths) */
 	const ucl_object_t *file_elt = ucl_object_lookup(metadata_obj, "file");

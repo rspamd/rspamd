@@ -327,9 +327,15 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 						   const char *settings_id,
 						   const ucl_object_t *extra_headers)
 {
+	gboolean sets_settings_id = FALSE;
+
+	/* Only the proxy itself may mark a Settings-ID as its own */
+	rspamd_http_message_remove_header(msg, SETTINGS_ID_OVERRIDE_HEADER);
+
 	if (settings_id != NULL) {
-		rspamd_http_message_remove_header(msg, "Settings-ID");
-		rspamd_http_message_add_header(msg, "Settings-ID", settings_id);
+		rspamd_http_message_remove_header(msg, SETTINGS_ID_HEADER);
+		rspamd_http_message_add_header(msg, SETTINGS_ID_HEADER, settings_id);
+		sets_settings_id = TRUE;
 	}
 
 	if (extra_headers != NULL) {
@@ -344,8 +350,21 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 			if (key != NULL && value != NULL) {
 				rspamd_http_message_remove_header(msg, key);
 				rspamd_http_message_add_header(msg, key, value);
+
+				if (g_ascii_strcasecmp(key, SETTINGS_ID_HEADER) == 0) {
+					sets_settings_id = TRUE;
+				}
 			}
 		}
+	}
+
+	/*
+	 * A /checkv3 client passes its settings id in the metadata, which the
+	 * proxy does not rewrite, so the worker is told that this one wins
+	 */
+	if (sets_settings_id &&
+		rspamd_http_message_find_header(msg, SETTINGS_ID_OVERRIDE_HEADER) == NULL) {
+		rspamd_http_message_add_header(msg, SETTINGS_ID_OVERRIDE_HEADER, "yes");
 	}
 }
 

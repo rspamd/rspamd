@@ -15,6 +15,22 @@ rspamd_config:register_symbol({
   end
 })
 
+-- The sender IP that the scan ended up with
+rspamd_config:register_symbol({
+  name = 'EFFECTIVE_FROM_IP',
+  score = 0.0,
+  flags = 'nostat,explicit_disable',
+  callback = function(task)
+    local ip = task:get_from_ip()
+
+    if ip and ip:is_valid() then
+      return true, ip:to_string()
+    end
+
+    return true, 'none'
+  end
+})
+
 -- The name of the settings id that the scan ended up with
 rspamd_config:register_symbol({
   name = 'EFFECTIVE_SETTINGS_ID',
