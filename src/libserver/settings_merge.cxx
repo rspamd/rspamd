@@ -617,6 +617,68 @@ merge_remove_headers(ucl_object_t *result, const std::vector<layer_entry> &layer
 }
 
 /**
+ * Merge `symbols`, the symbols that the settings insert. A layer gives them
+ * as an object (`name -> score` or `name -> {score, options}`) or as a list
+ * of names, each of which is inserted with the score 1.0. The result is
+ * always an object: per symbol the higher layer wins, as it does for the
+ * other override fields, and a name from a list becomes `name -> 1.0`.
+ */
+static void
+merge_inserted_symbols(ucl_object_t *result, const std::vector<layer_entry> &layers)
+{
+	static constexpr const char *key = "symbols";
+	ucl_object_t *merged = nullptr;
+
+	auto set_symbol = [&](ucl_object_t *val, const char *name, std::size_t namelen) {
+		if (!merged) {
+			merged = ucl_object_typed_new(UCL_OBJECT);
+		}
+
+		/* Replace existing key or insert new */
+		ucl_object_replace_key(merged, val, name, namelen, true);
+	};
+
+	for (const auto &layer: layers) {
+		const auto *obj = ucl_object_lookup(layer.settings, key);
+
+		if (obj == nullptr) {
+			continue;
+		}
+
+		ucl_object_iter_t it = nullptr;
+		const ucl_object_t *cur;
+
+		if (ucl_object_type(obj) == UCL_OBJECT) {
+			while ((cur = ucl_object_iterate(obj, &it, true)) != nullptr) {
+				const char *name = ucl_object_key(cur);
+
+				if (name != nullptr) {
+					set_symbol(ucl_object_ref(cur), name, strlen(name));
+				}
+			}
+		}
+		else if (ucl_object_type(obj) == UCL_ARRAY) {
+			while ((cur = ucl_object_iterate(obj, &it, true)) != nullptr) {
+				if (ucl_object_type(cur) == UCL_STRING) {
+					std::size_t namelen;
+					const char *name = ucl_object_tolstring(cur, &namelen);
+
+					set_symbol(ucl_object_fromdouble(1.0), name, namelen);
+				}
+			}
+		}
+		else {
+			msg_debug_settings("layer %s: %s is neither an object nor a list of names, ignored",
+							   layer.name.c_str(), key);
+		}
+	}
+
+	if (merged) {
+		ucl_object_insert_key(result, merged, key, strlen(key), false);
+	}
+}
+
+/**
  * Top level keys that this file merges explicitly. Everything else in a layer
  * is an opaque operator defined extension (settings `apply` blocks are a
  * documented extension point: consumers read them back via task:get_settings()),
@@ -786,8 +848,8 @@ rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 	/* Messages: per-category override (treat as override object) */
 	merge_override_object(result, "messages", ctx->layers);
 
-	/* Symbols to inject: union */
-	merge_override_object(result, "symbols", ctx->layers);
+	/* Symbols to insert: per symbol, higher layer wins; a list or an object */
+	merge_inserted_symbols(result, ctx->layers);
 
 	/* Anything else the operator put in the apply block: per-key, higher layer wins */
 	merge_unknown_keys(result, ctx->layers);

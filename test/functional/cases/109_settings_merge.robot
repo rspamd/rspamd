@@ -234,6 +234,30 @@ MULTI LAYER - HEADERS OF ONE LAYER ARE REMOVED
   Expect Removed Header  X-Merge-Rule  0
   Expect Removed Header  X-Merge-Both  1
 
+# The symbols to insert can be a list of names: each one gets the score 1
+ONE LAYER - LISTED SYMBOLS ARE INSERTED
+  Scan File  ${MESSAGE}  IP=8.8.8.20
+  Expect Symbol With Score  MERGE_LISTED  1
+  Expect Symbol With Score  MERGE_LISTED2  1
+
+# A merge does not lose the list when another layer has no symbols
+MULTI LAYER - LISTED SYMBOLS ARE INSERTED
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.21
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Symbol With Score  MERGE_LISTED  1
+  Expect Symbol With Score  MERGE_LISTED2  1
+
+# Nor when the other layer gives its symbols as an object: the higher layer
+# wins for a symbol that both of them name
+MULTI LAYER - LISTED SYMBOLS MEET AN OBJECT
+  Redis SET  merge_user_settings  {"mode":"outbound","symbols":{"MERGE_LISTED2":2.5,"MERGE_INJECTED":3.5}}
+  Scan File  ${MESSAGE}  IP=8.8.8.21
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Symbol With Score  MERGE_LISTED  1
+  Expect Symbol With Score  MERGE_LISTED2  2.5
+  Expect Symbol With Score  MERGE_INJECTED  3.5
+
 # Rank orders the layers of a level: the higher rank overrides a field
 # whatever the order of collection is
 RANK - HIGHER RANK OVERRIDES WHEN COLLECTED LAST

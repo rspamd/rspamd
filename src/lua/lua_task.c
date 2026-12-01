@@ -1143,10 +1143,12 @@ LUA_FUNCTION_DEF(task, merge_and_apply_settings);
  * Layers are merged in the order of the tuple (level, rank) and, when both are
  * equal, in the order of collection. A higher layer overrides the keys of
  * `actions`, `scores`, `variables`, `add_headers`, `messages` and `symbols`,
- * `subject` and any custom key of a lower layer. For a symbol, an enable needs
- * a strictly higher layer than a disable to win, and a disable wins among
- * layers of equal level and rank; an entry for a symbol always wins over an
- * entry for its group. `flags` are united, and so are the header names of
+ * `subject` and any custom key of a lower layer. A layer may give `symbols` as
+ * a list of names: a merge of several layers turns it into `name = 1.0`
+ * entries. For a symbol, an enable needs a strictly higher layer than a
+ * disable to win, and a disable wins among layers of equal level and rank; an
+ * entry for a symbol always wins over an entry for its group. `flags` are
+ * united, and so are the header names of
  * `remove_headers` and the positions that the layers give for one name;
  * `whitelist` is set if any layer sets it. A layer of a higher rank relates to
  * a layer of a lower rank of the same level exactly as a layer of a higher

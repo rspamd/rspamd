@@ -1296,6 +1296,71 @@ TEST_SUITE("settings_merge")
 			CHECK(fx.json("remove_headers") == "(none)");
 		}
 	}
+
+	/*
+	 * `symbols` (what the settings insert) is an object of `name -> score` or
+	 * `name -> {score, options}`, or a list of names that are inserted with 1.0
+	 */
+	TEST_CASE("inserted symbols are merged in both forms")
+	{
+		settings_merge_fixture fx;
+
+		SUBCASE("a list next to a layer that has no symbols")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "profile", R"({"actions":{"reject":20}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"symbols":["SYM_A","SYM_B"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			const auto *syms = ucl_object_lookup(fx.result, "symbols");
+			REQUIRE(syms != nullptr);
+			CHECK(ucl_object_type(syms) == UCL_OBJECT);
+			CHECK(fx.number("symbols", "SYM_A") == doctest::Approx(1.0));
+			CHECK(fx.number("symbols", "SYM_B") == doctest::Approx(1.0));
+		}
+
+		SUBCASE("two lists are united")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"symbols":["SYM_A","SYM_B"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "user", R"({"symbols":["SYM_B","SYM_C"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("symbols") == R"({"SYM_A":1.0,"SYM_B":1.0,"SYM_C":1.0})");
+		}
+
+		SUBCASE("a list of a higher layer overrides the score of an object")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"symbols":{"SYM_A":5.5,"SYM_B":2.5}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "user", R"({"symbols":["SYM_A"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.number("symbols", "SYM_A") == doctest::Approx(1.0));
+			CHECK(fx.number("symbols", "SYM_B") == doctest::Approx(2.5));
+		}
+
+		SUBCASE("an object of a higher layer overrides a name of a list")
+		{
+			/* Collected highest first: only the level can make it win */
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "user",
+				   R"({"symbols":{"SYM_A":{"score":3.5,"options":["opt"]}}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"symbols":["SYM_A","SYM_B"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			const auto *sym_a = ucl_object_lookup(ucl_object_lookup(fx.result, "symbols"), "SYM_A");
+			REQUIRE(sym_a != nullptr);
+			REQUIRE(ucl_object_type(sym_a) == UCL_OBJECT);
+			CHECK(ucl_object_todouble(ucl_object_lookup(sym_a, "score")) == doctest::Approx(3.5));
+			CHECK(fx.number("symbols", "SYM_B") == doctest::Approx(1.0));
+		}
+
+		SUBCASE("entries of a list that are not names are left out")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"symbols":["SYM_A",1,{"k":"v"}]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "user", R"({"symbols":"SYM_STR"})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("symbols") == R"({"SYM_A":1.0})");
+		}
+	}
 }
 
 #endif//RSPAMD_CXX_UNIT_SETTINGS_MERGE_HXX
