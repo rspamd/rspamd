@@ -48,6 +48,36 @@ SELF-SCANNED REQUEST CANNOT KEEP ITS OWN VALUES
   Expect Symbol With Exact Options  UPSTREAM_TAG  selfscan
   Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
 
+FORWARDED REQUEST CANNOT KEEP ITS QUERY VALUES
+  [Documentation]  The worker turns query arguments into headers after the
+  ...  proxy's ones, and on v2 the last Settings-ID counts
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File With Query  ${MESSAGE}
+  ...  query=settings-id=client_profile&X-Upstream-Tag=client  IP=192.0.2.10
+  Expect Symbol With Exact Options  UPSTREAM_TAG  forward
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+
+SELF-SCANNED REQUEST CANNOT KEEP ITS QUERY VALUES
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File With Query  ${MESSAGE}
+  ...  query=settings-id=client_profile&X-Upstream-Tag=client
+  ...  Host=selfscan  IP=192.0.2.10
+  Expect Symbol With Exact Options  UPSTREAM_TAG  selfscan
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+
+PROXY KEEPS THE OTHER QUERY ARGUMENTS
+  [Documentation]  Only the names that the upstream sets leave the query
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File With Query  ${MESSAGE}  query=Settings-ID=client_profile&IP=192.0.2.30
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+  Expect Symbol With Exact Options  EFFECTIVE_FROM_IP  192.0.2.30
+
+PROXY PASSES ON THE QUERY OF AN UPSTREAM THAT SETS NOTHING
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File With Query  ${MESSAGE}  query=Settings-ID=client_profile
+  ...  Host=plain  IP=192.0.2.10
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  client_profile
+
 CHECKV3 APPLIES THE SETTINGS-ID HEADER
   Scan File V3  ${MESSAGE}  Settings-ID=client_profile
   Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  client_profile

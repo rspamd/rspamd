@@ -272,6 +272,8 @@ struct rspamd_proxy_session {
 
 static gboolean proxy_send_master_message(struct rspamd_proxy_session *session);
 static void proxy_close_follow_master_mirrors(struct rspamd_proxy_session *session);
+static void proxy_strip_query_args(struct rspamd_http_message *msg,
+								   const char **names, unsigned int nnames);
 
 static void
 proxy_add_client_ip_header(struct rspamd_http_message *msg,
@@ -348,8 +350,11 @@ proxy_upstream_sets_settings_id(const char *settings_id,
 /*
  * Applies the request changes configured for an upstream or a mirror: its
  * settings id and its extra headers replace whatever the client sent under
- * the same names. The master, mirror and self-scan paths all go through here,
- * so a request scanned by the proxy itself is changed exactly as a forwarded one
+ * the same names, as a header or as a query argument (a worker turns query
+ * arguments into headers that come after these, and on v2 the last value of
+ * a header such as Settings-ID counts). The master, mirror and self-scan
+ * paths all go through here, so a request scanned by the proxy itself is
+ * changed exactly as a forwarded one
  */
 static void
 proxy_add_upstream_headers(struct rspamd_http_message *msg,
@@ -358,6 +363,12 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 {
 	gboolean sets_settings_id = proxy_upstream_sets_settings_id(settings_id,
 																extra_headers);
+	/* The names that this proxy sets, to drop from the query string */
+	GPtrArray *names = g_ptr_array_new();
+
+	if (sets_settings_id) {
+		g_ptr_array_add(names, (gpointer) SETTINGS_ID_OVERRIDE_HEADER);
+	}
 
 	/*
 	 * Settings-ID-Override marks the Settings-ID it comes with as one that
@@ -374,6 +385,7 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 	if (settings_id != NULL) {
 		rspamd_http_message_remove_header(msg, SETTINGS_ID_HEADER);
 		rspamd_http_message_add_header(msg, SETTINGS_ID_HEADER, settings_id);
+		g_ptr_array_add(names, (gpointer) SETTINGS_ID_HEADER);
 	}
 
 	if (extra_headers != NULL) {
@@ -388,9 +400,16 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 			if (key != NULL && value != NULL) {
 				rspamd_http_message_remove_header(msg, key);
 				rspamd_http_message_add_header(msg, key, value);
+				g_ptr_array_add(names, (gpointer) key);
 			}
 		}
 	}
+
+	if (names->len > 0) {
+		proxy_strip_query_args(msg, (const char **) names->pdata, names->len);
+	}
+
+	g_ptr_array_free(names, TRUE);
 
 	/*
 	 * A /checkv3 client passes its settings id in the metadata, which the

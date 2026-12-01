@@ -369,11 +369,26 @@ def rspamc(addr, port, filename):
 
 
 def Scan_File(filename, **headers):
+    _scan_file_v2("/checkv2", filename, headers)
+
+
+def Scan_File_With_Query(filename, query, **headers):
+    """Like Scan_File, with `query` (already encoded, no leading '?') as the
+    query string of /checkv2. Name the argument: a bare `Name=value` would
+    become a header.
+
+    Example:
+    | Scan File With Query | ${MESSAGE} | query=Settings-ID=x&Pass=all | IP=192.0.2.1 |
+    """
+    _scan_file_v2("/checkv2?" + query, filename, headers)
+
+
+def _scan_file_v2(path, filename, headers):
     addr = BuiltIn().get_variable_value("${RSPAMD_LOCAL_ADDR}")
     port = BuiltIn().get_variable_value("${RSPAMD_PORT_NORMAL}")
     headers["Queue-Id"] = BuiltIn().get_variable_value("${TEST_NAME}")
     c = http.client.HTTPConnection("%s:%s" % (addr, port))
-    c.request("POST", "/checkv2", open(filename, "rb"), headers)
+    c.request("POST", path, open(filename, "rb"), headers)
     r = c.getresponse()
     assert r.status == 200
     d = json.JSONDecoder(strict=True).decode(r.read().decode('utf-8'))
