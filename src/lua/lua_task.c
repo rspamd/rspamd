@@ -598,10 +598,44 @@ LUA_FUNCTION_DEF(task, get_principal_recipient);
  * - `source` - what decided the identity: `implicit`, `asserted`, `connector`, `cert`, `auth`, `auth_domain`, `ip_sender`, `deliver_to`, `rcpt_addr`, `rcpt_domain` or `none`
  * - `connector` - name of the matched connector or `nil`
  * - `flags` - table of booleans: `authoritative`, `multi_account`, `disabled`, `sender_mismatch`, `sealed`
- * - `n_tenants`, `n_unowned` - how many tenants and unowned recipients a cross tenant scan has
+ * - `n_tenants`, `n_unowned` - how many tenants and unowned recipients a cross tenant scan has (numbers, 0 for any other scan)
+ *
+ * `lane`, `status`, `source`, `flags`, `n_tenants` and `n_unowned` are always
+ * there. The table is a copy: changing it changes nothing, and there is no
+ * way to set the identity of a task from Lua.
  * @return {table} identity of the task
+ * @example
+ * local id = task:get_identity()
+ * if id.status == 'resolved' and not id.flags.disabled then
+ *   -- id.tenant is a string here, id.account may still be nil
+ * end
  */
 LUA_FUNCTION_DEF(task, get_identity);
+/***
+ * @method task:get_tenant()
+ * Returns the tenant of the scan identity (see `task:get_identity()`). There
+ * is a tenant only when the identity is `resolved`: any other scan gets `nil`,
+ * never a placeholder such as `default` or an empty string.
+ * @return {string} tenant id or `nil`
+ */
+LUA_FUNCTION_DEF(task, get_tenant);
+/***
+ * @method task:get_account()
+ * Returns the account of the scan identity (see `task:get_identity()`): the
+ * canonical mailbox or the login that the scan is for. It is a key to look
+ * things up and to compare with, not an address. A scan with no single owner
+ * gets `nil`.
+ * @return {string} account or `nil`
+ */
+LUA_FUNCTION_DEF(task, get_account);
+/***
+ * @method task:get_lane()
+ * Returns the lane of the scan identity (see `task:get_identity()`). It is
+ * decided from the transport or from a trusted credential, never from the
+ * addresses of the message.
+ * @return {string} `inbound`, `outbound` or `unknown`
+ */
+LUA_FUNCTION_DEF(task, get_lane);
 /***
  * @method task:get_reply_sender()
  * Returns a single string with address that should be used to reply on a message
@@ -1650,6 +1684,9 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, set_recipients),
 	LUA_INTERFACE_DEF(task, get_principal_recipient),
 	LUA_INTERFACE_DEF(task, get_identity),
+	LUA_INTERFACE_DEF(task, get_tenant),
+	LUA_INTERFACE_DEF(task, get_account),
+	LUA_INTERFACE_DEF(task, get_lane),
 	LUA_INTERFACE_DEF(task, get_reply_sender),
 	LUA_INTERFACE_DEF(task, has_from),
 	LUA_INTERFACE_DEF(task, get_from),
@@ -4949,6 +4986,67 @@ lua_task_get_identity(lua_State *L)
 	}
 
 	lua_setfield(L, -2, "flags");
+
+	return 1;
+}
+
+static int
+lua_task_get_tenant(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const struct rspamd_scan_identity *id;
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	id = rspamd_task_get_identity(task);
+
+	if (id->tenant != NULL) {
+		lua_pushstring(L, id->tenant);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	return 1;
+}
+
+static int
+lua_task_get_account(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const struct rspamd_scan_identity *id;
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	id = rspamd_task_get_identity(task);
+
+	if (id->account != NULL) {
+		lua_pushstring(L, id->account);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	return 1;
+}
+
+static int
+lua_task_get_lane(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_pushstring(L, rspamd_identity_lane_to_string(rspamd_task_get_identity(task)->lane));
 
 	return 1;
 }

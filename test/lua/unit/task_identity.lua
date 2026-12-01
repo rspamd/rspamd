@@ -228,6 +228,126 @@ context("Task identity", function()
     task:destroy()
   end)
 
+  test("The accessors give the fields of the identity", function()
+    local task = load_task()
+    task:set_recipients('smtp', { { user = 'First.Last+tag', domain = 'GMail.com' } })
+
+    -- Nothing has asked for the identity yet: an accessor resolves it too
+    assert_equal('firstlast@gmail.com', task:get_account())
+    assert_equal('inbound', task:get_lane())
+    assert_nil(task:get_tenant())
+
+    local id = task:get_identity()
+    assert_true(id.flags.sealed)
+    assert_equal(id.account, task:get_account())
+    assert_equal(id.lane, task:get_lane())
+    task:destroy()
+  end)
+
+  test("An accessor seals the identity as get_identity does", function()
+    local task = load_task()
+    task:set_recipients('smtp', { { user = 'first', domain = 'example.com' } })
+    assert_equal('inbound', task:get_lane())
+
+    task:set_user('late@example.com')
+    assert_equal('inbound', task:get_lane())
+    assert_equal('first@example.com', task:get_account())
+    task:destroy()
+  end)
+
+  test("Unset fields are nil, never a placeholder", function()
+    local task = load_task()
+
+    -- One result each, and it is nil: not 'default', not an empty string
+    assert_equal(1, select('#', task:get_tenant()))
+    assert_equal(1, select('#', task:get_account()))
+    assert_nil(task:get_tenant())
+    assert_nil(task:get_account())
+    assert_equal('inbound', task:get_lane())
+    task:destroy()
+  end)
+
+  test("The accessors of an outbound scan", function()
+    local task = load_task()
+    task:set_recipients('smtp', { { user = 'rcpt', domain = 'example.net' } })
+    task:set_user('Some.User+box@Example.COM')
+
+    assert_equal('outbound', task:get_lane())
+    assert_equal('some.user@example.com', task:get_account())
+    assert_nil(task:get_tenant())
+    task:destroy()
+  end)
+
+  test("The accessors give what a resolver has answered", function()
+    with_resolver(function(_, ctx)
+      return { status = 'resolved', tenant = 'unit-tenant', account = ctx.account,
+               source = 'rcpt_domain' }
+    end, function()
+      local task = load_task()
+      task:set_recipients('smtp', { { user = 'Rcpt+tag', domain = 'Example.com' } })
+
+      assert_equal('unit-tenant', task:get_tenant())
+      assert_equal('rcpt@example.com', task:get_account())
+      assert_equal('inbound', task:get_lane())
+      task:destroy()
+    end)
+
+    -- A scan that is not resolved has no tenant and no account
+    for _, status in ipairs({ 'unresolved', 'cross', 'ambiguous', 'error' }) do
+      with_resolver(function()
+        return { status = status, lane = 'unknown',
+                 n_tenants = status == 'cross' and 2 or nil }
+      end, function()
+        local task = load_task()
+        task:set_recipients('smtp', { { user = 'rcpt', domain = 'example.com' } })
+
+        assert_nil(task:get_tenant(), status)
+        assert_nil(task:get_account(), status)
+        assert_equal('unknown', task:get_lane(), status)
+        assert_equal(status, task:get_identity().status)
+        task:destroy()
+      end)
+    end
+  end)
+
+  test("The shape of the identity table", function()
+    local task = load_task()
+    local id = task:get_identity()
+    local expected = {
+      lane = 'string', status = 'string', source = 'string', flags = 'table',
+      n_tenants = 'number', n_unowned = 'number',
+    }
+
+    -- What is always there, and nothing else for a task with no envelope
+    for k, v in pairs(id) do
+      assert_equal(expected[k], type(v), 'field ' .. k)
+    end
+    for k in pairs(expected) do
+      assert_not_nil(id[k], 'field ' .. k)
+    end
+
+    local n = 0
+    for k, v in pairs(id.flags) do
+      assert_equal('boolean', type(v), 'flag ' .. k)
+      n = n + 1
+    end
+    assert_equal(#all_flags, n)
+    task:destroy()
+
+    -- The optional fields are strings when they are there
+    with_resolver(function(_, ctx)
+      return { status = 'resolved', tenant = 'unit-tenant', account = ctx.account }
+    end, function()
+      local t = load_task()
+      t:set_recipients('smtp', { { user = 'rcpt', domain = 'example.com' } })
+      local rid = t:get_identity()
+
+      assert_equal('string', type(rid.tenant))
+      assert_equal('string', type(rid.account))
+      t:destroy()
+    end)
+  end)
+
   test("There is no setter", function()
     local task = load_task()
 
