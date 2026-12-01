@@ -234,6 +234,31 @@ context("rspamd_util.mailbox_identity", function()
     assert_equal(mailbox_identity('user@example.com', { unknown = true }), 'user@example.com')
   end)
 
+  test('rspamd_config in place of the options: those of the identity section', function()
+    -- The configuration of the unit tests has no identity section: these
+    -- are the defaults, and the result is the form an account has
+    local id, tags, user, domain, changed = mailbox_identity('First.Last+news@GMail.com', rspamd_config)
+    assert_equal(id, 'firstlast@gmail.com')
+    assert_rspamd_table_eq({ expect = { 'news' }, actual = tags })
+    assert_equal(user, 'firstlast')
+    assert_equal(domain, 'gmail.com')
+    assert_true(changed)
+
+    assert_equal(mailbox_identity({ user = 'User+tag', domain = 'Example.COM' }, rspamd_config),
+        'user@example.com')
+    -- No remote or built-in fold comes with it
+    assert_equal(mailbox_identity('user@googlemail.com', rspamd_config), 'user@googlemail.com')
+    assert_nil(mailbox_identity('@example.com', rspamd_config))
+
+    local d, folded = rspamd_util.mailbox_canonical_domain('GoogleMail.COM', rspamd_config)
+    assert_equal(d, 'googlemail.com')
+    assert_false(folded)
+
+    -- Any other userdata is not a set of options
+    assert_false(pcall(mailbox_identity, 'user@example.com',
+        require('rspamd_text').fromstring('opts')))
+  end)
+
   test('addresses longer than the stack buffer', function()
     local long_user = string.rep('Ab.', 300)
     local opts = { equivalent_domains = {

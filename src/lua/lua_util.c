@@ -29,6 +29,7 @@
 #include "libserver/hyperscan_tools.h"
 #include "libserver/async_session.h"
 #include "libserver/mailbox_canon.h"
+#include "libserver/scan_identity.h"
 
 #include "lua_parsers.h"
 
@@ -879,8 +880,13 @@ LUA_FUNCTION_DEF(util, parse_smtp_date);
  * - `lowercase`: set to `false` to keep the case of the local part and of a
  *   domain that is not folded (default `true`)
  *
+ * With `rspamd_config` in place of the options the function uses those of the
+ * `identity` section of the configuration (`tag_delimiters`,
+ * `dotless_domains`, `equivalent_domains`), so the result is the form that
+ * the account of a scan identity has (see `task:get_account()`).
+ *
  * @param {string|table|text} addr address string or a table with `user` and `domain` fields
- * @param {table} opts optional options
+ * @param {table|rspamd_config} opts optional options, or `rspamd_config` for the options of the `identity` section
  * @return {string} canonical form `local@domain`, or nil if there is no local part
  * @return {table} list of the stripped tags as they were written: what follows
  * the first delimiter cut at every delimiter, empty pieces included
@@ -899,7 +905,7 @@ LUA_FUNCTION_DEF(util, mailbox_identity);
  * Canonical form of a domain as `rspamd_util.mailbox_identity` makes it:
  * lowercased and folded through `equivalent_domains` of the options
  * @param {string} domain domain name
- * @param {table} opts optional options, the same as for `mailbox_identity`
+ * @param {table|rspamd_config} opts optional options, the same as for `mailbox_identity`
  * @return {string} canonical domain (nil if `domain` is not a string)
  * @return {boolean} true if the domain was replaced by an equivalent one
  */
@@ -4799,6 +4805,17 @@ lua_mailbox_canon_get_opts(lua_State *L, int idx,
 	ctx->L = L;
 
 	if (lua_isnoneornil(L, idx)) {
+		return;
+	}
+
+	if (lua_type(L, idx) == LUA_TUSERDATA) {
+		/* The options of the `identity` section; the configuration owns them */
+		struct rspamd_config *cfg = lua_check_config(L, idx);
+
+		if (cfg != NULL) {
+			*opts = *rspamd_identity_get_canon_opts(cfg);
+		}
+
 		return;
 	}
 
