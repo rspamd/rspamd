@@ -409,20 +409,37 @@ local function check_settings(task)
   -- Check if we have override as query argument
   local query_apply, id_elt, priority = check_query_settings(task)
 
-  if query_apply and id_elt then
-    -- The apply of a Settings-ID profile is a layer of its own, below the
-    -- rules: whatever rule matches later is merged over it
+  -- A whitelisting Settings-ID has no apply: all it says is that the scan is
+  -- skipped. The merge keeps a whitelist that any layer sets, so under a rule
+  -- it would switch the rule off instead of being merged with it
+  local id_whitelist = id_elt and type(id_elt.settings) == 'table'
+      and id_elt.settings.whitelist
+
+  local function collect_profile_layer()
     collect_settings_layer(task, 'profile', id_elt.name, id_elt.id, query_apply)
     rspamd_logger.infox(task, "apply settings id %s(%s); priority %s",
         id_elt.name, id_elt.id, priority_to_string(priority))
   end
 
-  -- The settings of the request itself give way to a rule of a higher priority
+  if query_apply and id_elt and not id_whitelist then
+    -- The apply of a Settings-ID profile is a layer of its own, below the
+    -- rules: whatever rule matches later is merged over it
+    collect_profile_layer()
+  end
+
+  -- What gives way to a matching rule of a higher priority, as it always has:
+  -- the settings of the request itself and the whitelist of a Settings-ID
   local function maybe_collect_query_settings()
-    if query_apply and not id_elt then
+    if not query_apply then
+      return
+    end
+
+    if not id_elt then
       collect_settings_layer(task, 'http', 'HTTP query', nil, query_apply)
       rspamd_logger.infox(task, "apply settings from query; priority %s",
           priority_to_string(priority))
+    elseif id_whitelist then
+      collect_profile_layer()
     end
   end
 
@@ -524,6 +541,10 @@ local function check_settings(task)
 
   if not applied then
     maybe_collect_query_settings()
+  elseif id_whitelist then
+    rspamd_logger.infox(task, "ignore whitelist of settings id %s(%s): " ..
+        "a rule of a higher priority has matched",
+        id_elt.name, id_elt.id)
   end
 
 end

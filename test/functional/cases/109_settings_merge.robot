@@ -432,6 +432,26 @@ SETTINGS ID - APPLY ALONE
   Expect Required Score  321
   Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile_keys
 
+# A whitelisting Settings-ID has no apply: alone it stops the scan
+SETTINGS ID - WHITELIST ALONE
+  Scan File  ${MESSAGE}  Settings-Id=merge_whitelist
+  Do Not Expect Symbol  MERGE_TEST_BASIC
+  Do Not Expect Symbol  MERGE_CUSTOM_KEYS
+
+# It gives way to a matching rule of a higher priority, as it always has: the
+# message is scanned with the settings of the rule
+SETTINGS ID - WHITELIST GIVES WAY TO A MATCHING RULE
+  Scan File  ${MESSAGE}  Settings-Id=merge_whitelist  IP=8.8.8.17
+  Expect Symbol  MERGE_TEST_BASIC
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=high_rule
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  high_rule
+
+# A rule of the default priority is not checked next to it, so it stands
+SETTINGS ID - WHITELIST STANDS NEXT TO A LOW PRIORITY RULE
+  Scan File  ${MESSAGE}  Settings-Id=merge_whitelist  IP=8.8.8.9
+  Do Not Expect Symbol  MERGE_TEST_BASIC
+  Do Not Expect Symbol  MERGE_CUSTOM_KEYS
+
 # What is checked next to a Settings-ID has not changed: the rules of the
 # default priority are not, the redis settings are
 SETTINGS ID - LOW PRIORITY RULE IS STILL NOT CHECKED
