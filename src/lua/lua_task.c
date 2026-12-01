@@ -7311,9 +7311,17 @@ lua_task_add_settings_layer(lua_State *L)
 
 		if (num != floor(num) || num < RSPAMD_SETTINGS_LAYER_CONFIG ||
 			num > RSPAMD_SETTINGS_LAYER_HTTP) {
+			/*
+			 * Not `%f` of lua_pushvfstring: the Lua versions do not agree on
+			 * how it prints a number that has no fraction
+			 */
+			char numbuf[64];
+
+			rspamd_snprintf(numbuf, sizeof(numbuf), "%g", num);
+
 			return lua_task_settings_layer_error(L,
-												 "'level' %f is not a level: use %d (%s) to %d (%s)",
-												 (lua_Number) num,
+												 "'level' %s is not a level: use %d (%s) to %d (%s)",
+												 numbuf,
 												 (int) RSPAMD_SETTINGS_LAYER_CONFIG,
 												 rspamd_settings_layer_to_string(RSPAMD_SETTINGS_LAYER_CONFIG),
 												 (int) RSPAMD_SETTINGS_LAYER_HTTP,
@@ -7353,9 +7361,13 @@ lua_task_add_settings_layer(lua_State *L)
 			rspamd_config_find_settings_id_ref(task->cfg, settings_id);
 
 		if (selt == NULL) {
+			char idbuf[32];
+
+			rspamd_snprintf(idbuf, sizeof(idbuf), "%ud", settings_id);
+
 			return lua_task_settings_layer_error(L,
-												 "'settings_id' %f is not registered",
-												 (lua_Number) settings_id);
+												 "'settings_id' %s is not registered",
+												 idbuf);
 		}
 
 		REF_RELEASE(selt);
