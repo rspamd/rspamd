@@ -127,6 +127,21 @@ SETTINGS ID - NORMAL
   Do Not Expect Symbol  SIMPLE_PRE
   Do Not Expect Symbol  SIMPLE_POST
 
+# Maxscore merged into a Settings-ID must stay in its own request: the
+# registered settings element is shared by every later request with that id
+SETTINGS ID - MAXSCORE DOES NOT LEAK
+  Scan File  ${MESSAGE}  Settings-Id=id_test
+  ${baseline} =  Set Variable  ${SCAN_RESULT}[required_score]
+  Should Not Be Equal As Numbers  ${baseline}  77
+  Scan File  ${MESSAGE}  Settings-Id=id_test  Maxscore=77  Softscore=55
+  Expect Required Score  77
+  Expect Symbol  SIMPLE_TEST
+  Do Not Expect Symbol  SIMPLE_PRE
+  Scan File  ${MESSAGE}  Settings-Id=id_test
+  Expect Required Score  ${baseline}
+  Expect Symbol  SIMPLE_TEST
+  Do Not Expect Symbol  SIMPLE_PRE
+
 SETTINGS ID - PRE
   Scan File  ${MESSAGE}  Settings-Id=id_pre
   Expect Symbol  SIMPLE_PRE

@@ -204,17 +204,18 @@ local function check_query_settings(task)
     lua_util.debugm(N, task, "check settings id for %s", settings_id)
 
     if cached then
+      -- The registered element is shared by every request with this id:
+      -- build what this request applies without writing into it
       local elt = cached.settings
+      local apply = elt.apply
       if elt['whitelist'] then
-        elt['apply'] = { whitelist = true }
+        apply = { whitelist = true }
       end
 
-      if elt.apply then
-        if nset then
-          elt.apply = lua_util.override_defaults(nset, elt.apply)
-        end
+      if apply and nset then
+        apply = lua_util.override_defaults(nset, apply)
       end
-      return elt.apply, cached, cached.priority or 1
+      return apply, cached, cached.priority or 1
     else
       rspamd_logger.warnx(task, 'no settings id "%s" has been found', settings_id)
       if nset then
