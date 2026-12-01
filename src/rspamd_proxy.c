@@ -39,6 +39,7 @@
 #include "libmime/lang_detection.h"
 #include "libmime/content_type.h"
 #include "libserver/multipart_form.h"
+#include "utlist.h"
 
 #include <math.h>
 #include <string.h>
@@ -281,15 +282,26 @@ static gboolean proxy_send_master_message(struct rspamd_proxy_session *session);
 static void proxy_close_follow_master_mirrors(struct rspamd_proxy_session *session);
 static void proxy_strip_query_args(struct rspamd_http_message *msg,
 								   const char **names, unsigned int nnames);
+typedef gboolean (*proxy_query_key_pred_t)(const char *key, gsize len,
+										   gpointer ud);
+static void proxy_strip_query_args_pred(struct rspamd_http_message *msg,
+										proxy_query_key_pred_t pred,
+										gpointer ud);
 
+/*
+ * @param ip_trusted what proxy_gate_request() has returned for this copy of
+ * the request: the address that the client reports for the SMTP client is
+ * passed on only from a source that is trusted for `ip`
+ */
 static void
 proxy_add_client_ip_header(struct rspamd_http_message *msg,
-						   struct rspamd_proxy_session *session)
+						   struct rspamd_proxy_session *session,
+						   gboolean ip_trusted)
 {
 	const rspamd_ftok_t *existing_ip_hdr = NULL;
 
 	/* Check if the client message already has an IP header (from another proxy in the chain) */
-	if (session->client_message) {
+	if (session->client_message && ip_trusted) {
 		existing_ip_hdr = rspamd_http_message_find_header(session->client_message, IP_ADDR_HEADER);
 	}
 
@@ -297,6 +309,15 @@ proxy_add_client_ip_header(struct rspamd_http_message *msg,
 	rspamd_http_message_remove_header(msg, IP_ADDR_HEADER);
 
 	if (session->client_milter_conn && session->client_milter_conn->addr) {
+		if (!ip_trusted) {
+			/*
+			 * The address of the milter CONNECT command is what the peer
+			 * says, and the socket peer is an MTA, not an SMTP client: there
+			 * is no address to pass on
+			 */
+			return;
+		}
+
 		/* For milter connections, use the address from the CONNECT command */
 		if (rspamd_inet_address_get_af(session->client_milter_conn->addr) != AF_UNIX) {
 			rspamd_http_message_add_header(msg, IP_ADDR_HEADER,
@@ -426,6 +447,319 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 		rspamd_http_message_find_header(msg, SETTINGS_ID_OVERRIDE_HEADER) == NULL) {
 		rspamd_http_message_add_header(msg, SETTINGS_ID_OVERRIDE_HEADER, "yes");
 	}
+}
+
+/* The value of a string entry of `extra_headers`, names compared without case */
+static const char *
+proxy_extra_header_value(const ucl_object_t *extra_headers, const char *name)
+{
+	ucl_object_iter_t it = NULL;
+	const ucl_object_t *cur;
+	const char *key, *res = NULL;
+
+	if (extra_headers == NULL) {
+		return NULL;
+	}
+
+	while ((cur = ucl_object_iterate(extra_headers, &it, true)) != NULL) {
+		key = ucl_object_key(cur);
+
+		if (key != NULL && ucl_object_tostring(cur) != NULL &&
+			g_ascii_strcasecmp(key, name) == 0) {
+			/* As they are applied: the last one stays */
+			res = ucl_object_tostring(cur);
+		}
+	}
+
+	return res;
+}
+
+/*
+ * The value that a worker ends up with for a header that a request can give
+ * several times and as a query argument as well: query arguments become
+ * headers after the real ones, and the last value counts
+ */
+static gboolean
+proxy_request_last_value(struct rspamd_http_message *msg, GHashTable *query_args,
+						 const char *name, rspamd_ftok_t *out)
+{
+	rspamd_ftok_t srch, *found;
+	khiter_t k;
+
+	srch.begin = name;
+	srch.len = strlen(name);
+
+	if (query_args != NULL &&
+		(found = g_hash_table_lookup(query_args, &srch)) != NULL) {
+		*out = *found;
+
+		return TRUE;
+	}
+
+	k = kh_get(rspamd_http_headers_hash, msg->headers, &srch);
+
+	if (k != kh_end(msg->headers)) {
+		/* The head of a utlist list points back to its tail */
+		*out = kh_value(msg->headers, k)->prev->value;
+
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+struct proxy_gate_cbdata {
+	struct rspamd_proxy_session *session;
+	const struct rspamd_identity_peer *peer;
+};
+
+static void
+proxy_gate_log_dropped(struct rspamd_proxy_session *session,
+					   const struct rspamd_identity_peer *peer,
+					   unsigned int bit, const char *what,
+					   const char *name, gsize name_len)
+{
+	const char *bit_name = rspamd_identity_trust_to_string((enum rspamd_identity_trust) bit);
+	const char *conn = rspamd_identity_connector_name(peer->connector);
+	unsigned int held = 0;
+
+	msg_debug_session("drop %s %*s: the source is not trusted for %s",
+					  what, (int) name_len, name, bit_name ? bit_name : "?");
+
+	if (rspamd_identity_drop_log_allowed(bit, rspamd_get_calendar_ticks(), &held)) {
+		msg_info_session("dropped %s %*s from %s (connector %s): the source is "
+						 "not trusted for `%s'; %ud more inputs of this kind "
+						 "were dropped since the last such message",
+						 what, (int) name_len, name,
+						 rspamd_inet_address_to_string_pretty(session->client_addr),
+						 conn ? conn : "none", bit_name ? bit_name : "?", held);
+	}
+}
+
+/* TRUE if a header or a query argument of this name must not be passed on */
+static gboolean
+proxy_gate_drops(struct proxy_gate_cbdata *cbd, const char *what,
+				 const char *name, gsize len)
+{
+	enum rspamd_identity_input input = rspamd_identity_classify_input(name, len);
+	unsigned int bit;
+
+	if (input == RSPAMD_IDENTITY_INPUT_NONE) {
+		return FALSE;
+	}
+
+	if (input == RSPAMD_IDENTITY_INPUT_CONNECTOR) {
+		/* Hop by hop: the one that goes on is written by this proxy */
+		return TRUE;
+	}
+
+	bit = rspamd_identity_input_bit(input);
+
+	if (rspamd_identity_peer_honours(cbd->session->ctx->cfg, cbd->peer,
+									 (enum rspamd_identity_trust) bit,
+									 RSPAMD_IDENTITY_CARRIER_HEADER)) {
+		return FALSE;
+	}
+
+	proxy_gate_log_dropped(cbd->session, cbd->peer, bit, what, name, len);
+
+	return TRUE;
+}
+
+static gboolean
+proxy_gate_query_key(const char *key, gsize len, gpointer ud)
+{
+	return proxy_gate_drops((struct proxy_gate_cbdata *) ud, "query argument",
+							key, len);
+}
+
+/*
+ * The trust gate of the proxy (see scan_identity.h), run on every copy of a
+ * request before it goes to an upstream, to a mirror or into a scan of our
+ * own, and before the upstream configuration changes it:
+ *
+ * - the connector of the client is chosen among the ones that list the
+ *   socket peer. MTA-Tag and MTA-Name are the ones that the request will go
+ *   on with: the upstream's `extra_headers` first, then the request's own;
+ * - an `Identity-Connector` header of a proxy in front is taken, if the
+ *   client is one (see rspamd_identity_peer_apply_hop);
+ * - every guarded header and query argument that the client is not trusted
+ *   for is removed: `Identity-*` in every mode, the login, the IP,
+ *   Deliver-To and what chooses settings (Settings-ID, Settings-ID-Override,
+ *   Settings, Maxscore, Softscore) when connectors are configured. What a
+ *   trusted proxy in front has gated already is passed on as it is.
+ *
+ * What the upstream configuration adds afterwards is the operator's own and
+ * is not judged. The /checkv3 metadata is in the body, which the proxy does
+ * not rewrite: whoever scans the request gates it, by the connector that is
+ * chosen here.
+ * @param peer output: the bound peer of this copy, to hand to the task
+ * (self-scan) or to name in the hop header (forwarding)
+ * @return whether the client is trusted for `ip`, for
+ * proxy_add_client_ip_header()
+ */
+static gboolean
+proxy_gate_request(struct rspamd_proxy_session *session,
+				   struct rspamd_http_message *msg,
+				   const ucl_object_t *extra_headers,
+				   struct rspamd_identity_peer *peer)
+{
+	struct rspamd_config *cfg = session->ctx->cfg;
+	struct proxy_gate_cbdata cbd = {.session = session, .peer = peer};
+	GHashTable *query_args = NULL;
+	struct http_parser_url u;
+	rspamd_ftok_t tag = {0, NULL}, mta_name = {0, NULL}, stamp = {0, NULL};
+	const char *forced;
+	gboolean has_stamp = FALSE, stamp_conflict = FALSE, ip_trusted;
+	unsigned int held = 0;
+	struct rspamd_http_header *header, *h;
+	GPtrArray *dropped = NULL;
+	rspamd_ftok_t srch;
+	khiter_t k;
+
+	*peer = session->identity_peer;
+	peer->connector = NULL;
+	peer->vouched = 0;
+	peer->flags &= ~(RSPAMD_IDENTITY_PEER_BOUND | RSPAMD_IDENTITY_PEER_HOP |
+					 RSPAMD_IDENTITY_PEER_HOP_UNKNOWN | RSPAMD_IDENTITY_PEER_GATED);
+
+	if (msg->url != NULL && msg->url->len > 0 &&
+		http_parser_parse_url(RSPAMD_FSTRING_DATA(msg->url),
+							  RSPAMD_FSTRING_LEN(msg->url), 0, &u) == 0 &&
+		(u.field_set & (1 << UF_QUERY))) {
+		query_args = rspamd_http_message_parse_query(msg);
+	}
+
+	if ((forced = proxy_extra_header_value(extra_headers, MTA_TAG_HEADER)) != NULL) {
+		tag.begin = forced;
+		tag.len = strlen(forced);
+	}
+	else {
+		proxy_request_last_value(msg, query_args, MTA_TAG_HEADER, &tag);
+	}
+
+	if ((forced = proxy_extra_header_value(extra_headers, MTA_NAME_HEADER)) != NULL) {
+		mta_name.begin = forced;
+		mta_name.len = strlen(forced);
+	}
+	else {
+		proxy_request_last_value(msg, query_args, MTA_NAME_HEADER, &mta_name);
+	}
+
+	rspamd_identity_peer_bind(peer, tag.begin, tag.len, mta_name.begin, mta_name.len);
+
+	/* The hop header of a proxy in front, in whatever form it comes */
+	RSPAMD_FTOK_ASSIGN(&srch, RSPAMD_IDENTITY_CONNECTOR_HEADER);
+	k = kh_get(rspamd_http_headers_hash, msg->headers, &srch);
+
+	if (k != kh_end(msg->headers)) {
+		DL_FOREACH(kh_value(msg->headers, k), h)
+		{
+			if (!has_stamp) {
+				stamp = h->value;
+				has_stamp = TRUE;
+			}
+			else if (rspamd_ftok_cmp(&stamp, &h->value) != 0) {
+				stamp_conflict = TRUE;
+			}
+		}
+	}
+
+	if (query_args != NULL) {
+		rspamd_ftok_t *found = g_hash_table_lookup(query_args, &srch);
+
+		if (found != NULL) {
+			if (!has_stamp) {
+				stamp = *found;
+				has_stamp = TRUE;
+			}
+			else if (rspamd_ftok_cmp(&stamp, found) != 0) {
+				stamp_conflict = TRUE;
+			}
+		}
+	}
+
+	if (has_stamp) {
+		switch (rspamd_identity_peer_apply_hop(cfg, peer,
+											   stamp_conflict ? NULL : stamp.begin,
+											   stamp_conflict ? 0 : stamp.len)) {
+		case RSPAMD_IDENTITY_HOP_IGNORED:
+			msg_debug_session("ignore the hop header %T: the client is not "
+							  "trusted for identity",
+							  &stamp);
+			break;
+		case RSPAMD_IDENTITY_HOP_UNKNOWN:
+			msg_debug_session("the proxy in front names the connector %T, "
+							  "which is not configured here",
+							  &stamp);
+
+			/* A difference between two configurations: every request has it */
+			if (rspamd_identity_drop_log_allowed(0, rspamd_get_calendar_ticks(),
+												 &held)) {
+				msg_warn_session("the proxy in front names the connector %T, "
+								 "which is not configured here: its client gets "
+								 "no connector and no trust; %ud more such "
+								 "headers were seen since the last such message",
+								 &stamp, held);
+			}
+			break;
+		case RSPAMD_IDENTITY_HOP_CONFLICT:
+			msg_warn_session("the request has several different %s headers: "
+							 "nothing of it is trusted",
+							 RSPAMD_IDENTITY_CONNECTOR_HEADER);
+			break;
+		default:
+			break;
+		}
+	}
+
+	/* The names are copied: removing a header frees it */
+	kh_foreach_value(msg->headers, header, {
+		if (proxy_gate_drops(&cbd, "request header",
+							 header->name.begin, header->name.len)) {
+			if (dropped == NULL) {
+				dropped = g_ptr_array_new_with_free_func(g_free);
+			}
+
+			g_ptr_array_add(dropped, g_strndup(header->name.begin,
+											   header->name.len));
+		}
+	});
+
+	if (dropped != NULL) {
+		for (unsigned int i = 0; i < dropped->len; i++) {
+			rspamd_http_message_remove_header(msg, g_ptr_array_index(dropped, i));
+		}
+
+		g_ptr_array_free(dropped, TRUE);
+	}
+
+	if (query_args != NULL) {
+		g_hash_table_unref(query_args);
+		proxy_strip_query_args_pred(msg, proxy_gate_query_key, &cbd);
+	}
+
+	ip_trusted = rspamd_identity_peer_honours(cfg, peer, RSPAMD_IDENTITY_TRUST_IP,
+											  RSPAMD_IDENTITY_CARRIER_HEADER);
+
+	/* What is left has passed this gate */
+	rspamd_identity_peer_set_gated(cfg, peer);
+
+	return ip_trusted;
+}
+
+/*
+ * Tells the rspamd behind this proxy what connector the client of the
+ * request has here. Always written last: no client and no `extra_headers`
+ * entry can stand in for it.
+ */
+static void
+proxy_add_hop_header(struct rspamd_http_message *msg,
+					 const struct rspamd_identity_peer *peer)
+{
+	rspamd_http_message_remove_header(msg, RSPAMD_IDENTITY_CONNECTOR_HEADER);
+	rspamd_http_message_add_header(msg, RSPAMD_IDENTITY_CONNECTOR_HEADER,
+								   rspamd_identity_peer_hop_name(peer));
 }
 
 static GQuark
@@ -2035,18 +2369,42 @@ static const char *proxy_privileged_shm_args[] = {"Shm", "Shm-Offset",
  * writes nothing for a malformed escape, so a raw key can be much longer
  * than the name it decodes to and has to be decoded in full.
  */
+struct proxy_query_names {
+	const char **names;
+	unsigned int nnames;
+};
+
+/* The predicate for a list of names */
+static gboolean
+proxy_query_key_is_named(const char *key, gsize len, gpointer ud)
+{
+	const struct proxy_query_names *qn = ud;
+	unsigned int i;
+
+	for (i = 0; i < qn->nnames; i++) {
+		if (strlen(qn->names[i]) == len &&
+			g_ascii_strncasecmp(key, qn->names[i], len) == 0) {
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+/*
+ * The same for any predicate over the decoded key
+ */
 static gboolean
 proxy_query_segment_matches(const char *seg, gsize seg_len,
-							const char **names, unsigned int nnames)
+							proxy_query_key_pred_t pred, gpointer ud)
 {
 	/* A key never starts with '=' here, as in the query parser */
 	const char *eq = seg_len > 1 ? memchr(seg + 1, '=', seg_len - 1) : NULL;
 	gsize klen = eq ? (gsize) (eq - seg) : seg_len;
 	char kbuf[64], *key = kbuf;
-	gboolean found = FALSE;
+	gboolean found;
 	const char *nul;
 	gsize dlen;
-	unsigned int i;
 
 	if (seg_len == 0) {
 		return FALSE;
@@ -2064,13 +2422,7 @@ proxy_query_segment_matches(const char *seg, gsize seg_len,
 		dlen = nul - key;
 	}
 
-	for (i = 0; i < nnames; i++) {
-		if (strlen(names[i]) == dlen &&
-			g_ascii_strncasecmp(key, names[i], dlen) == 0) {
-			found = TRUE;
-			break;
-		}
-	}
+	found = pred(key, dlen, ud);
 
 	if (key != kbuf) {
 		g_free(key);
@@ -2084,11 +2436,14 @@ static gboolean
 proxy_query_has_arg(const char *seg, const char *end,
 					const char **names, unsigned int nnames)
 {
+	struct proxy_query_names qn = {.names = names, .nnames = nnames};
+
 	while (seg < end) {
 		const char *amp = memchr(seg, '&', end - seg);
 		const char *seg_end = amp ? amp : end;
 
-		if (proxy_query_segment_matches(seg, seg_end - seg, names, nnames)) {
+		if (proxy_query_segment_matches(seg, seg_end - seg,
+										proxy_query_key_is_named, &qn)) {
 			return TRUE;
 		}
 
@@ -2109,9 +2464,9 @@ proxy_query_has_arg(const char *seg, const char *end,
  * really there. The URL has to be parsed by the caller (with is_connect = 0).
  */
 static void
-proxy_drop_query_args(struct rspamd_http_message *msg,
-					  const struct http_parser_url *u,
-					  const char **names, unsigned int nnames)
+proxy_drop_query_args_pred(struct rspamd_http_message *msg,
+						   const struct http_parser_url *u,
+						   proxy_query_key_pred_t pred, gpointer ud)
 {
 	const char *url, *seg, *end;
 	rspamd_fstring_t *new_url;
@@ -2140,7 +2495,7 @@ proxy_drop_query_args(struct rspamd_http_message *msg,
 		gboolean skip = FALSE;
 
 		if (seg_len > 0) {
-			skip = proxy_query_segment_matches(seg, seg_len, names, nnames);
+			skip = proxy_query_segment_matches(seg, seg_len, pred, ud);
 
 			if (skip) {
 				dropped = TRUE;
@@ -2174,8 +2529,18 @@ proxy_drop_query_args(struct rspamd_http_message *msg,
 }
 
 static void
-proxy_strip_query_args(struct rspamd_http_message *msg,
-					   const char **names, unsigned int nnames)
+proxy_drop_query_args(struct rspamd_http_message *msg,
+					  const struct http_parser_url *u,
+					  const char **names, unsigned int nnames)
+{
+	struct proxy_query_names qn = {.names = names, .nnames = nnames};
+
+	proxy_drop_query_args_pred(msg, u, proxy_query_key_is_named, &qn);
+}
+
+static void
+proxy_strip_query_args_pred(struct rspamd_http_message *msg,
+							proxy_query_key_pred_t pred, gpointer ud)
 {
 	struct http_parser_url u;
 
@@ -2188,7 +2553,16 @@ proxy_strip_query_args(struct rspamd_http_message *msg,
 		return;
 	}
 
-	proxy_drop_query_args(msg, &u, names, nnames);
+	proxy_drop_query_args_pred(msg, &u, pred, ud);
+}
+
+static void
+proxy_strip_query_args(struct rspamd_http_message *msg,
+					   const char **names, unsigned int nnames)
+{
+	struct proxy_query_names qn = {.names = names, .nnames = nnames};
+
+	proxy_strip_query_args_pred(msg, proxy_query_key_is_named, &qn);
 }
 
 /*
@@ -2605,14 +2979,22 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 							msg->url = rspamd_fstring_append(msg->url, "/check", strlen("/check"));
 						}
 
+						struct rspamd_identity_peer id_peer;
+						gboolean ip_trusted;
+
+						/* The same gate as on the way to the master */
+						ip_trusted = proxy_gate_request(session, msg,
+														m->extra_headers,
+														&id_peer);
 						proxy_add_upstream_headers(msg, m->settings_id,
 												   m->extra_headers);
+						proxy_add_hop_header(msg, &id_peer);
 
 						/* Add log tag header based on mirror's configuration */
 						rspamd_proxy_add_log_tag_header(msg, session, m->log_tag_type);
 
 						/* Add/overwrite IP header with the actual client IP */
-						proxy_add_client_ip_header(msg, session);
+						proxy_add_client_ip_header(msg, session, ip_trusted);
 
 						/* Set handlers for the connection */
 						conn->error_handler = proxy_backend_mirror_error_handler;
@@ -2757,13 +3139,19 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			msg->url = rspamd_fstring_append(msg->url, "/check", strlen("/check"));
 		}
 
+		struct rspamd_identity_peer id_peer;
+		gboolean ip_trusted;
+
+		/* The same gate as on the way to the master */
+		ip_trusted = proxy_gate_request(session, msg, m->extra_headers, &id_peer);
 		proxy_add_upstream_headers(msg, m->settings_id, m->extra_headers);
+		proxy_add_hop_header(msg, &id_peer);
 
 		/* Add log tag header based on mirror's configuration */
 		rspamd_proxy_add_log_tag_header(msg, session, m->log_tag_type);
 
 		/* Add/overwrite IP header with the actual client IP */
-		proxy_add_client_ip_header(msg, session);
+		proxy_add_client_ip_header(msg, session, ip_trusted);
 
 		unsigned int http_opts = RSPAMD_HTTP_CLIENT_SIMPLE;
 
@@ -3293,6 +3681,7 @@ rspamd_proxy_self_scan(struct rspamd_proxy_session *session)
 {
 	struct rspamd_task *task;
 	struct rspamd_http_message *msg;
+	struct rspamd_identity_peer id_peer;
 	const char *data;
 	gsize len;
 
@@ -3335,13 +3724,6 @@ rspamd_proxy_self_scan(struct rspamd_proxy_session *session)
 		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_LOCAL_CLIENT;
 	}
 
-	/*
-	 * The identity connector is handed over in the task itself, never in a
-	 * request header that a client could have written. It comes from the
-	 * socket that the proxy has accepted, also for a milter session.
-	 */
-	rspamd_task_set_identity_peer(task, &session->identity_peer);
-
 	task->sock = -1;
 
 	if (session->client_milter_conn) {
@@ -3358,8 +3740,20 @@ rspamd_proxy_self_scan(struct rspamd_proxy_session *session)
 										 NULL, (event_finalizer_t) rspamd_task_free);
 	data = rspamd_http_message_get_body(msg, &len);
 
+	/*
+	 * The same gate as for a request that is passed on: what the client may
+	 * not send is removed before the upstream configuration adds its own.
+	 * The connector is handed over in the task itself, never in a request
+	 * header that a client could have written. It comes from the socket that
+	 * the proxy has accepted, also for a milter session; the task takes it
+	 * as chosen and does not choose again.
+	 */
+	proxy_gate_request(session, msg, session->backend->extra_headers, &id_peer);
+	rspamd_task_set_identity_gated_peer(task, &id_peer);
 	proxy_add_upstream_headers(msg, session->backend->settings_id,
 							   session->backend->extra_headers);
+	/* No hop header is believed here, the operator's own included */
+	rspamd_http_message_remove_header(msg, RSPAMD_IDENTITY_CONNECTOR_HEADER);
 
 	/* Process message */
 	if (!rspamd_protocol_handle_request(task, msg)) {
@@ -3604,14 +3998,25 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 			msg->peer_key = rspamd_pubkey_ref(backend->key);
 		}
 
+		struct rspamd_identity_peer id_peer;
+		gboolean ip_trusted;
+
+		/*
+		 * The trust gate first: what the client may not send is gone before
+		 * the upstream configuration adds its own, and the upstream is told
+		 * what connector the client has here
+		 */
+		ip_trusted = proxy_gate_request(session, msg, backend->extra_headers,
+										&id_peer);
 		proxy_add_upstream_headers(msg, backend->settings_id,
 								   backend->extra_headers);
+		proxy_add_hop_header(msg, &id_peer);
 
 		/* Add log tag header based on backend's configuration */
 		rspamd_proxy_add_log_tag_header(msg, session, backend->log_tag_type);
 
 		/* Add/overwrite IP header with the actual client IP */
-		proxy_add_client_ip_header(msg, session);
+		proxy_add_client_ip_header(msg, session, ip_trusted);
 
 		if (master_allows_shm) {
 
