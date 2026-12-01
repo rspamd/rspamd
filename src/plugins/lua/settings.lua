@@ -409,17 +409,20 @@ local function check_settings(task)
   -- Check if we have override as query argument
   local query_apply, id_elt, priority = check_query_settings(task)
 
+  if query_apply and id_elt then
+    -- The apply of a Settings-ID profile is a layer of its own, below the
+    -- rules: whatever rule matches later is merged over it
+    collect_settings_layer(task, 'profile', id_elt.name, id_elt.id, query_apply)
+    rspamd_logger.infox(task, "apply settings id %s(%s); priority %s",
+        id_elt.name, id_elt.id, priority_to_string(priority))
+  end
+
+  -- The settings of the request itself give way to a rule of a higher priority
   local function maybe_collect_query_settings()
-    if query_apply then
-      if id_elt then
-        collect_settings_layer(task, 'rule', id_elt.name, id_elt.id, query_apply)
-        rspamd_logger.infox(task, "apply settings id %s(%s); priority %s",
-            id_elt.name, id_elt.id, priority_to_string(priority))
-      else
-        collect_settings_layer(task, 'http', 'HTTP query', nil, query_apply)
-        rspamd_logger.infox(task, "apply settings from query; priority %s",
-            priority_to_string(priority))
-      end
+    if query_apply and not id_elt then
+      collect_settings_layer(task, 'http', 'HTTP query', nil, query_apply)
+      rspamd_logger.infox(task, "apply settings from query; priority %s",
+          priority_to_string(priority))
     end
   end
 

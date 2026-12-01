@@ -152,15 +152,16 @@ MULTI LAYER - SETTINGS ID FROM THE HIGHEST LEVEL
   Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_group_ctl
   Do Not Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
 
-# A lower level layer collected first does not take the id
+# A lower level layer collected first does not take the id (the Settings-ID
+# layer is a PROFILE one, level 1)
 MULTI LAYER - SETTINGS ID NOT FROM A LOWER LEVEL
-  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=1:merge_group_ctl
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=0:merge_group_ctl
   Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
   Do Not Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_group_ctl
 
 # On the same level the layer collected last takes the id
 MULTI LAYER - SETTINGS ID FROM THE LAST OF A LEVEL
-  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=2:merge_group_ctl
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=1:merge_group_ctl
   Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
   Do Not Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_group_ctl
 
@@ -340,7 +341,7 @@ LEGACY KEY - A LAYER IN THE TASK CACHE IS STILL MERGED
 # A layer of the same level as the Settings-ID one keeps its place in the
 # order of collection: it was collected first, so the Settings-ID wins
 LEGACY KEY - COLLECTION ORDER IS KEPT
-  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Legacy-Layer=2:merge_group_ctl
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Legacy-Layer=1:merge_group_ctl
   Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile
 
 # It is applied when it is the only layer, which it never was
@@ -357,3 +358,32 @@ LEGACY KEY - DEPRECATION IS LOGGED ONCE
   ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
   ${count} =  Get Count  ${log}  a plugin collects settings layers in the 'settings_layers' task cache key
   Should Be Equal As Integers  ${count}  1
+
+# The apply of a Settings-ID profile is a layer below the rules: a rule that
+# matches is merged over it and does not make it vanish
+SETTINGS ID - APPLY IS MERGED UNDER A MATCHING RULE
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile_keys  IP=8.8.8.17
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=high_rule
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_rule
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=profile
+  Do Not Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_profile
+  Expect Required Score  321
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  high_rule
+
+# Without a matching rule the profile is the only layer
+SETTINGS ID - APPLY ALONE
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile_keys
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=profile
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_profile
+  Expect Required Score  321
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile_keys
+
+# What is checked next to a Settings-ID has not changed: the rules of the
+# default priority are not, the redis settings are
+SETTINGS ID - LOW PRIORITY RULE IS STILL NOT CHECKED
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile_keys  IP=8.8.8.8
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=profile
+  Do Not Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=acme
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_redis
+  Expect Required Score  321

@@ -315,6 +315,16 @@ PRIORITY
   Scan File  ${MESSAGE_PRIORITY}  Settings-Id=id_virtual_group  From=user@test.com
   Expect Symbol  PRIORITY_2
 
+# A rule of a high priority matches next to a Settings-ID: the apply of the
+# Settings-ID is merged under the rule instead of being dropped
+SETTINGS ID - APPLY MERGED UNDER A RULE
+  Scan File  ${MESSAGE_PRIORITY}  Settings-Id=id_profile_actions
+  Expect Required Score  321
+  Do Not Expect Symbol  PRIORITY_2
+  Scan File  ${MESSAGE_PRIORITY}  Settings-Id=id_profile_actions  From=user@test.com
+  Expect Symbol  PRIORITY_2
+  Expect Required Score  321
+
 # A single matched rule is one collected layer that SETTINGS_APPLY applies. The
 # symbol that the rule asks for is inserted once the settings of the rule are
 # in force: it gets the score from them, not the registered one
