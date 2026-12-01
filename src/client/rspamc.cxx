@@ -18,6 +18,7 @@
 #include "libserver/http/http_connection.h"
 #include "libserver/http/http_private.h"
 #include "libserver/cfg_file.h"
+#include "libserver/scan_identity.h"
 #include "rspamdclient.h"
 #include "unix-std.h"
 
@@ -55,6 +56,9 @@ static const char *password = nullptr;
 static const char *ip = nullptr;
 static const char *from = nullptr;
 static const char *deliver_to = nullptr;
+static const char *identity_tenant = nullptr;
+static const char *identity_account = nullptr;
+static const char *identity_lane = nullptr;
 static const char **rcpts = nullptr;
 static const char *user = nullptr;
 static const char *helo = nullptr;
@@ -143,6 +147,15 @@ static GOptionEntry entries[] =
 		 "Emulate that message was received from specified authenticated user", nullptr},
 		{"deliver", 'd', 0, G_OPTION_ARG_STRING, &deliver_to,
 		 "Emulate that message is delivered to specified user (for LDA/statistics)", nullptr},
+		{"identity-tenant", '\0', 0, G_OPTION_ARG_STRING, &identity_tenant,
+		 "Assert the tenant that the message is scanned for (Identity-Tenant); "
+		 "rspamd honours identity assertions only from a source that is trusted for them",
+		 nullptr},
+		{"identity-account", '\0', 0, G_OPTION_ARG_STRING, &identity_account,
+		 "Assert the account (mailbox or login) that the message is scanned for (Identity-Account)",
+		 nullptr},
+		{"identity-lane", '\0', 0, G_OPTION_ARG_STRING, &identity_lane,
+		 "Assert the lane of the message: inbound or outbound (Identity-Lane)", nullptr},
 		{"from", 'F', 0, G_OPTION_ARG_STRING, &from,
 		 "Emulate that message has specified SMTP FROM address", nullptr},
 		{"rcpt", 'r', 0, G_OPTION_ARG_STRING_ARRAY, &rcpts,
@@ -747,6 +760,35 @@ read_cmd_line(int *argc, char ***argv)
 	}
 	/* Argc and argv are shifted after this function */
 	g_option_context_free(context);
+
+	/*
+	 * An assertion that rspamd cannot read makes the identity of the scan
+	 * ambiguous there, so a typo is better caught here
+	 */
+	if (identity_tenant != nullptr &&
+		!rspamd_identity_tenant_is_valid(identity_tenant, strlen(identity_tenant))) {
+		rspamc_print(stderr, "invalid --identity-tenant '{}': a tenant id is 1 to 64 "
+							 "characters of a-z, 0-9, '_' and '-', starts with a letter or "
+							 "a digit, and is not 'default'\n",
+					 identity_tenant);
+		exit(EXIT_FAILURE);
+	}
+
+	if (identity_account != nullptr && identity_account[0] == '\0') {
+		rspamc_print(stderr, "invalid --identity-account: it is empty\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (identity_lane != nullptr) {
+		auto lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
+
+		if (!rspamd_identity_lane_from_string(identity_lane, strlen(identity_lane), &lane) ||
+			lane == RSPAMD_IDENTITY_LANE_UNKNOWN) {
+			rspamc_print(stderr, "invalid --identity-lane '{}': it is 'inbound' or 'outbound'\n",
+						 identity_lane);
+			exit(EXIT_FAILURE);
+		}
+	}
 }
 
 static auto
@@ -973,6 +1015,19 @@ add_options(GQueue *opts)
 
 	if (deliver_to != nullptr) {
 		add_client_header(opts, "Deliver-To", deliver_to);
+	}
+
+	/* Identity assertions; a /checkv3 request has them in its metadata */
+	if (identity_tenant != nullptr) {
+		add_client_header(opts, "Identity-Tenant", identity_tenant);
+	}
+
+	if (identity_account != nullptr) {
+		add_client_header(opts, "Identity-Account", identity_account);
+	}
+
+	if (identity_lane != nullptr) {
+		add_client_header(opts, "Identity-Lane", identity_lane);
 	}
 
 	if (helo != nullptr) {
@@ -2342,6 +2397,27 @@ rspamc_process_input(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 			if (deliver_to) {
 				ucl_object_insert_key(metadata, ucl_object_fromstring(deliver_to),
 									  "deliver_to", 0, false);
+			}
+			if (identity_tenant || identity_account || identity_lane) {
+				ucl_object_t *identity_obj = ucl_object_typed_new(UCL_OBJECT);
+
+				if (identity_tenant) {
+					ucl_object_insert_key(identity_obj,
+										  ucl_object_fromstring(identity_tenant),
+										  "tenant", 0, false);
+				}
+				if (identity_account) {
+					ucl_object_insert_key(identity_obj,
+										  ucl_object_fromstring(identity_account),
+										  "account", 0, false);
+				}
+				if (identity_lane) {
+					ucl_object_insert_key(identity_obj,
+										  ucl_object_fromstring(identity_lane),
+										  "lane", 0, false);
+				}
+
+				ucl_object_insert_key(metadata, identity_obj, "identity", 0, false);
 			}
 			if (queue_id) {
 				ucl_object_insert_key(metadata, ucl_object_fromstring(queue_id),

@@ -1,11 +1,12 @@
 *** Settings ***
 Documentation   What the edges put into a scan request (spec 3.3): the macros
 ...             of a milter session and how long they live, the client
-...             certificate that an MTA reports, and the macros that a proxy
+...             certificate that an MTA reports, the macros that a proxy
 ...             is configured to pass on (`milter_macros`), identity
-...             assertions included. Most cases run with connectors
-...             configured; the ones that are about the legacy mode restart
-...             rspamd with a configuration that has none.
+...             assertions included, and the assertion options of rspamc.
+...             Most cases run with connectors configured; the ones that
+...             are about the legacy mode restart rspamd with a
+...             configuration that has none.
 Suite Setup     Edge Setup
 Suite Teardown  Edge Teardown
 Test Setup      Edge Mode  connectors
@@ -15,6 +16,8 @@ Resource        ${RSPAMD_TESTDIR}/lib/rspamd.robot
 Variables       ${RSPAMD_TESTDIR}/lib/vars.py
 
 *** Variables ***
+@{ASSERT_OPTIONS}     --identity-tenant  acme  --identity-account  Bob+x@Example.com
+...                   --identity-lane  outbound
 ${ASSERT_MACROS}      {edge_tenant}=acme|{edge_account}=Bob+x@Example.com|{edge_lane}=outbound|{edge_note}=hello
 ${CERT_MACROS}        {cert_issuer}=Edge Test CA|{cert_subject}=mta-client.example.org
 ${CONFIG}             ${RSPAMD_TESTDIR}/configs/identity_edge.conf
@@ -191,6 +194,48 @@ MILTER MACROS - A GOOD OPTION PASSES THE CONFIGURATION TEST
   Should Contain  ${result.stdout}  syntax OK
 
 # ---------------------------------------------------------------------------
+# rspamc: --identity-tenant, --identity-account, --identity-lane
+# ---------------------------------------------------------------------------
+RSPAMC - ASSERTIONS OVER A UNIX SOCKET ARE HONOURED
+  Rspamc Scan  ${SCAN_SOCKET}  @{ASSERT_OPTIONS}
+  Expect Asserted Identity  unix
+  Expect Symbol With Option  EDGE_REQUEST  Identity-Tenant=acme
+  Expect Symbol With Option  EDGE_REQUEST  Identity-Account=Bob+x@Example.com
+  Expect Symbol With Option  EDGE_REQUEST  Identity-Lane=outbound
+
+RSPAMC - A CHECKV3 REQUEST HAS THE ASSERTIONS IN ITS METADATA
+  Rspamc Scan  ${SCAN_SOCKET}  --protocol-v3  @{ASSERT_OPTIONS}
+  Expect Asserted Identity  unix
+
+RSPAMC - ONE OPTION IS ENOUGH
+  Rspamc Scan  ${SCAN_SOCKET}  --identity-lane  outbound
+  Expect Symbol With Option  IDENTITY_DUMP  status=implicit
+  Expect Symbol With Option  IDENTITY_DUMP  tenant=-
+  Expect Symbol With Option  IDENTITY_DUMP  lane=outbound
+  Expect Symbol With Option  EDGE_REQUEST  Identity-Tenant=-
+  Expect Symbol With Option  EDGE_REQUEST  Identity-Lane=outbound
+
+RSPAMC - OVER TCP WITH A CONNECTOR THAT MAY ASSERT
+  Rspamc Scan  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_NORMAL}  --header  MTA-Tag\=api
+  ...  @{ASSERT_OPTIONS}
+  Expect Asserted Identity  api
+
+RSPAMC - OVER TCP WITH A CONNECTOR THAT MAY NOT ASSERT
+  Rspamc Scan  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_NORMAL}  @{ASSERT_OPTIONS}
+  Expect No Asserted Identity  mx
+  Rspamc Scan  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_NORMAL}  --protocol-v3  @{ASSERT_OPTIONS}
+  Expect No Asserted Identity  mx
+
+RSPAMC - WHAT CANNOT BE AN ASSERTION IS REFUSED BY THE CLIENT
+  [Template]  Rspamc Refuses
+  --identity-tenant   Not_A_Tenant   invalid --identity-tenant
+  --identity-tenant   default        invalid --identity-tenant
+  --identity-tenant   ${EMPTY}       invalid --identity-tenant
+  --identity-account  ${EMPTY}       invalid --identity-account
+  --identity-lane     sideways       invalid --identity-lane
+  --identity-lane     unknown        invalid --identity-lane
+
+# ---------------------------------------------------------------------------
 # Legacy mode: no connectors are configured. Kept together, as rspamd is
 # restarted for them.
 # ---------------------------------------------------------------------------
@@ -227,7 +272,73 @@ MILTER MACROS - AN MTA ON A UNIX SOCKET MAY ASSERT IN LEGACY MODE
   ...  expect_edge=Identity-Tenant=acme;X-Edge-Note=hello
   ...  expect_identity=status=resolved;source=asserted;tenant=acme;account=bob@example.com;lane=outbound;connector=unix
 
+RSPAMC - OVER A UNIX SOCKET IN LEGACY MODE THE ASSERTIONS ARE HONOURED
+  [Setup]  Edge Mode  legacy
+  Rspamc Scan  ${SCAN_SOCKET}  @{ASSERT_OPTIONS}
+  Expect Asserted Identity  unix
+  Expect Symbol With Option  EDGE_REQUEST  Identity-Tenant=acme
+  Rspamc Scan  ${SCAN_SOCKET}  --protocol-v3  @{ASSERT_OPTIONS}
+  Expect Asserted Identity  unix
+
+RSPAMC - OVER TCP IN LEGACY MODE THE ASSERTIONS ARE DROPPED
+  [Documentation]  And what legacy mode believes from anyone is believed
+  [Setup]  Edge Mode  legacy
+  Rspamc Scan  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_NORMAL}  @{ASSERT_OPTIONS}
+  Expect No Asserted Identity  -
+  Rspamc Scan  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_NORMAL}  --protocol-v3  @{ASSERT_OPTIONS}
+  Expect No Asserted Identity  -
+  Rspamc Scan  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_NORMAL}  @{ASSERT_OPTIONS}
+  ...  --user  alice@example.org
+  Expect Symbol With Option  IDENTITY_DUMP  status=implicit
+  Expect Symbol With Option  IDENTITY_DUMP  tenant=-
+  Expect Symbol With Option  IDENTITY_DUMP  account=alice@example.org
+  Expect Symbol With Option  IDENTITY_DUMP  lane=outbound
+  Expect Symbol With Option  EDGE_REQUEST  Identity-Tenant=-
+  Expect Symbol With Option  EDGE_REQUEST  User=alice@example.org
+
 *** Keywords ***
+Rspamc Scan
+  [Documentation]  One scan with rspamc, with `rcpt@example.com` as the
+  ...  envelope recipient; the reply becomes ${SCAN_RESULT}
+  [Arguments]  ${where}  @{args}
+  ${result} =  Run Process  ${RSPAMC}  -t  60  -h  ${where}  --json
+  ...  --rcpt  rcpt@example.com  @{args}  ${MESSAGE}
+  ...  env:LD_LIBRARY_PATH=${RSPAMD_TESTDIR}/../../contrib/aho-corasick
+  Log  ${result.stdout}
+  Log  ${result.stderr}
+  Should Be Equal As Integers  ${result.rc}  0  msg=${result.stdout} ${result.stderr}  values=false
+  ${reply} =  Evaluate  json.loads($result.stdout)  modules=json
+  Set Test Variable  ${SCAN_RESULT}  ${reply}
+
+Rspamc Refuses
+  [Documentation]  The client stops before it sends anything
+  [Arguments]  ${option}  ${value}  ${why}
+  ${result} =  Run Process  ${RSPAMC}  -t  5  -h  ${SCAN_SOCKET}  ${option}  ${value}
+  ...  ${MESSAGE}
+  ...  env:LD_LIBRARY_PATH=${RSPAMD_TESTDIR}/../../contrib/aho-corasick
+  Should Not Be Equal As Integers  ${result.rc}  0  msg=accepted: ${option} ${value}  values=false
+  Should Contain  ${result.stderr}  ${why}
+  Should Be Empty  ${result.stdout}
+
+Expect Asserted Identity
+  [Documentation]  What @{ASSERT_OPTIONS} give when they are honoured
+  [Arguments]  ${connector}
+  FOR  ${field}  IN  status=resolved  source=asserted  tenant=acme
+  ...  account=bob@example.com  lane=outbound  connector=${connector}
+    Expect Symbol With Option  IDENTITY_DUMP  ${field}
+  END
+
+Expect No Asserted Identity
+  [Documentation]  The scan is as if the client has asserted nothing
+  [Arguments]  ${connector}
+  FOR  ${field}  IN  status=implicit  source=implicit  tenant=-
+  ...  account=rcpt@example.com  lane=inbound  connector=${connector}
+    Expect Symbol With Option  IDENTITY_DUMP  ${field}
+  END
+  FOR  ${field}  IN  Identity-Tenant=-  Identity-Account=-  Identity-Lane=-
+    Expect Symbol With Option  EDGE_REQUEST  ${field}
+  END
+
 Milter Macros Config Test
   [Documentation]  `rspamadm configtest` of a milter proxy with this content
   ...  of the `milter_macros` option
