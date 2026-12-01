@@ -28,6 +28,7 @@
 #include "libserver/cfg_file_private.h"
 #include "libmime/scan_result.h"
 #include "libserver/worker_util.h"
+#include "libserver/scan_identity.h"
 #include "utlist.h"
 
 #define msg_err_milter(...) rspamd_default_log_function(G_LOG_LEVEL_CRITICAL,          \
@@ -1970,6 +1971,212 @@ rspamd_milter_macro_http(struct rspamd_milter_session *session,
 			}
 		}
 	}
+
+	/*
+	 * What the operator has added to the table above. These are request
+	 * headers as any other: the proxy gates them by the connector of the
+	 * milter peer before the request is scanned or passed on.
+	 */
+	if (milter_ctx->macro_headers) {
+		const struct rspamd_milter_macro_header *mh;
+		unsigned int i;
+
+		PTR_ARRAY_FOREACH(milter_ctx->macro_headers, i, mh)
+		{
+			srch.begin = mh->macro;
+			srch.len = strlen(mh->macro);
+			found = rspamd_milter_find_macro(session, &srch);
+
+			if (found == NULL && mh->alt_macro) {
+				srch.begin = mh->alt_macro;
+				srch.len = strlen(mh->alt_macro);
+				found = rspamd_milter_find_macro(session, &srch);
+			}
+
+			if (found && found->len > 0) {
+				msg_debug_milter("pass macro %s as header %s: %T",
+								 mh->macro, mh->header, found);
+				rspamd_http_message_add_header_len(msg, mh->header,
+												   found->begin, found->len);
+			}
+		}
+	}
+}
+
+/*
+ * Request headers that no macro of `milter_macros` may be mapped to
+ */
+static const struct rspamd_milter_reserved_header {
+	const char *name;
+	const char *why;
+} milter_reserved_headers[] = {
+#define MILTER_OWN "a milter session sets it itself"
+	/* The fixed table of macros */
+	{QUEUE_ID_HEADER, MILTER_OWN},
+	{USER_AGENT_HEADER, MILTER_OWN},
+	{TLS_CIPHER_HEADER, MILTER_OWN},
+	{TLS_VERSION_HEADER, MILTER_OWN},
+	{USER_HEADER, MILTER_OWN},
+	{MAILER_HEADER, MILTER_OWN},
+	{CERT_ISSUER_HEADER, MILTER_OWN},
+	{CERT_SUBJECT_HEADER, MILTER_OWN},
+	{HOSTNAME_HEADER, MILTER_OWN},
+	{MTA_NAME_HEADER, MILTER_OWN},
+	/* The envelope and the connection */
+	{HELO_HEADER, MILTER_OWN},
+	{FROM_HEADER, MILTER_OWN},
+	{RCPT_HEADER, MILTER_OWN},
+	{IP_ADDR_HEADER, MILTER_OWN},
+	{FLAGS_HEADER, MILTER_OWN},
+	{"X-Rspamd-Mail-Esmtp-Args", MILTER_OWN},
+	{"X-Rspamd-Rcpt-Esmtp-Args", MILTER_OWN},
+#undef MILTER_OWN
+#define MILTER_TRANSPORT "it belongs to the HTTP transport"
+	{"Host", MILTER_TRANSPORT},
+	{"Connection", MILTER_TRANSPORT},
+	{"Keep-Alive", MILTER_TRANSPORT},
+	{"Content-Length", MILTER_TRANSPORT},
+	{"Content-Type", MILTER_TRANSPORT},
+	{"Transfer-Encoding", MILTER_TRANSPORT},
+	{"Accept-Encoding", MILTER_TRANSPORT},
+	{"Key", MILTER_TRANSPORT},
+	{"Dictionary", MILTER_TRANSPORT},
+	{CONTENT_ENCODING_HEADER, MILTER_TRANSPORT},
+	{COMPRESSION_HEADER, MILTER_TRANSPORT},
+	{MESSAGE_OFFSET_HEADER, MILTER_TRANSPORT},
+#undef MILTER_TRANSPORT
+#define MILTER_SOURCE "it names another source of the message"
+	{FILE_HEADER, MILTER_SOURCE},
+	{PATH_HEADER, MILTER_SOURCE},
+	{SHM_HEADER, MILTER_SOURCE},
+	{SHM_OFFSET_HEADER, MILTER_SOURCE},
+	{SHM_LENGTH_HEADER, MILTER_SOURCE},
+#undef MILTER_SOURCE
+	{RSPAMD_IDENTITY_CONNECTOR_HEADER, "a proxy writes it itself"},
+};
+
+#define RSPAMD_MILTER_MACRO_NAME_MAX 64
+
+static gboolean
+rspamd_milter_macro_name_char(char c)
+{
+	return g_ascii_isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+gboolean
+rspamd_milter_macro_map_add(GPtrArray *map, rspamd_mempool_t *pool,
+							const char *macro, const char *header,
+							GError **err)
+{
+	struct rspamd_milter_macro_header *mh;
+	gsize mlen, hlen, i;
+	char *alt = NULL;
+
+	g_assert(map != NULL && pool != NULL);
+
+	if (macro == NULL || header == NULL) {
+		g_set_error(err, rspamd_milter_quark(), EINVAL,
+					"milter_macros: a macro and a header name are required");
+
+		return FALSE;
+	}
+
+	mlen = strlen(macro);
+	hlen = strlen(header);
+
+	if (mlen == 1) {
+		/* A one character macro, such as `i` or `_` */
+		if (!(g_ascii_isalnum(macro[0]) || macro[0] == '_')) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid macro `%s': a one character "
+						"macro is a letter, a digit or `_'",
+						macro);
+
+			return FALSE;
+		}
+
+		alt = rspamd_mempool_alloc(pool, 4);
+		rspamd_snprintf(alt, 4, "{%c}", macro[0]);
+	}
+	else {
+		if (mlen < 3 || macro[0] != '{' || macro[mlen - 1] != '}') {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid macro `%s': write it as the MTA "
+						"sends it, `{name}' or one character",
+						macro);
+
+			return FALSE;
+		}
+
+		if (mlen - 2 > RSPAMD_MILTER_MACRO_NAME_MAX) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid macro `%s': the name is longer "
+						"than %d characters",
+						macro, RSPAMD_MILTER_MACRO_NAME_MAX);
+
+			return FALSE;
+		}
+
+		for (i = 1; i < mlen - 1; i++) {
+			if (!rspamd_milter_macro_name_char(macro[i])) {
+				g_set_error(err, rspamd_milter_quark(), EINVAL,
+							"milter_macros: invalid macro `%s': a name is made "
+							"of letters, digits, `_', `-' and `.'",
+							macro);
+
+				return FALSE;
+			}
+		}
+
+		if (mlen == 3) {
+			/* `{i}` is also sent as `i` */
+			alt = rspamd_mempool_alloc(pool, 2);
+			alt[0] = macro[1];
+			alt[1] = '\0';
+		}
+	}
+
+	if (hlen == 0 || hlen > RSPAMD_MILTER_MACRO_NAME_MAX ||
+		!g_ascii_isalnum(header[0])) {
+		g_set_error(err, rspamd_milter_quark(), EINVAL,
+					"milter_macros: invalid header name `%s' for the macro %s: "
+					"it must have 1 to %d characters and start with a letter "
+					"or a digit",
+					header, macro, RSPAMD_MILTER_MACRO_NAME_MAX);
+
+		return FALSE;
+	}
+
+	for (i = 0; i < hlen; i++) {
+		if (!(g_ascii_isalnum(header[i]) || header[i] == '-' || header[i] == '_')) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid header name `%s' for the macro "
+						"%s: a name is made of letters, digits, `-' and `_'",
+						header, macro);
+
+			return FALSE;
+		}
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(milter_reserved_headers); i++) {
+		if (g_ascii_strcasecmp(header, milter_reserved_headers[i].name) == 0) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: the macro %s cannot be passed as the "
+						"header %s: %s",
+						macro, milter_reserved_headers[i].name,
+						milter_reserved_headers[i].why);
+
+			return FALSE;
+		}
+	}
+
+	mh = rspamd_mempool_alloc0(pool, sizeof(*mh));
+	mh->macro = rspamd_mempool_strdup(pool, macro);
+	mh->alt_macro = alt;
+	mh->header = rspamd_mempool_strdup(pool, header);
+	g_ptr_array_add(map, mh);
+
+	return TRUE;
 }
 
 struct rspamd_http_message *

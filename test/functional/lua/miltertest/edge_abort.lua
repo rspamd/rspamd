@@ -4,8 +4,9 @@ dofile './edge_lib.lua'
 
 -- Passed with -D: the scenario to play. Each one runs two transactions over
 -- one connection. The first has a login ({auth_authen}), a recipient mailer
--- ({rcpt_mailer}) and the queue id `first`; the second has neither a login
--- nor a mailer, and the scan of the second must have none of them.
+-- ({rcpt_mailer}), the queue id `first` and two macros that the proxy is
+-- configured to pass on, one of them as the tenant of the scan; the second
+-- has none of these, and neither must have the scan of the second.
 local what = scenario
 
 -- What the MTA says once per connection: these must be there for every
@@ -13,7 +14,12 @@ local what = scenario
 local connect_macros = { '{daemon_name}', 'edge-mta.example.com', 'j', 'mx.example.com' }
 local helo_macros = { '{tls_version}', 'TLSv1.3', '{cipher}', 'TLS_AES_256_GCM_SHA384' }
 
-local first_mail = { 'i', 'first', '{auth_authen}', 'alice@example.org' }
+local first_mail = {
+  'i', 'first',
+  '{auth_authen}', 'alice@example.org',
+  '{edge_tenant}', 'acme',
+  '{edge_note}', 'of the first',
+}
 local first_rcpt = { '{rcpt_mailer}', 'local' }
 local second_mail = { 'i', 'second' }
 
@@ -23,8 +29,17 @@ local expected = {
   ['User'] = '-',
   ['user'] = '-',
   ['Mailer'] = '-',
+  ['Identity-Tenant'] = '-',
+  ['X-Edge-Note'] = '-',
   ['MTA-Name'] = 'edge-mta.example.com',
   ['TLS-Version'] = 'TLSv1.3',
+}
+-- And of its identity
+local expected_identity = {
+  status = 'implicit',
+  tenant = '-',
+  lane = 'inbound',
+  account = 'edge.rcpt@example.org',
 }
 
 if what == 'abort' then
@@ -53,8 +68,11 @@ elseif what == 'completed' then
     ['Queue-ID'] = 'first',
     ['User'] = 'alice@example.org',
     ['Mailer'] = 'local',
+    ['Identity-Tenant'] = 'acme',
+    ['X-Edge-Note'] = 'of the first',
     ['MTA-Name'] = 'edge-mta.example.com',
   })
+  edge_expect('X-Identity', { status = 'resolved', tenant = 'acme', lane = 'outbound' })
   edge_transaction(second_mail)
 elseif what == 'fresh' then
   -- The macros that the second transaction does send are the ones it gets
@@ -65,6 +83,8 @@ elseif what == 'fresh' then
       { '{rcpt_mailer}', 'relay' })
   expected['User'] = 'bob@example.org'
   expected['user'] = 'bob@example.org'
+  expected_identity.lane = 'outbound'
+  expected_identity.account = 'bob@example.org'
   expected['Mailer'] = 'relay'
 elseif what == 'connection' then
   -- A macro that the MTA sends with CONNECT belongs to the connection, the
@@ -78,6 +98,8 @@ elseif what == 'connection' then
   edge_transaction(second_mail)
   expected['User'] = 'carol@example.org'
   expected['user'] = 'carol@example.org'
+  expected_identity.lane = 'outbound'
+  expected_identity.account = 'carol@example.org'
 elseif what == 'split' then
   -- Two macro commands before one MAIL FROM add up
   edge_connect(connect_macros, helo_macros)
@@ -87,9 +109,12 @@ elseif what == 'split' then
   edge_transaction({ '{auth_authen}', 'bob@example.org' })
   expected['User'] = 'bob@example.org'
   expected['user'] = 'bob@example.org'
+  expected_identity.lane = 'outbound'
+  expected_identity.account = 'bob@example.org'
 else
   edge_fail('unknown scenario: ' .. tostring(what))
 end
 
 edge_expect('X-Edge', expected)
+edge_expect('X-Identity', expected_identity)
 edge_disconnect()

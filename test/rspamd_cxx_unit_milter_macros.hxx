@@ -19,7 +19,8 @@
  * macro lives as long as the stage it came with: the ones of CONNECT and
  * HELO for the connection, all the others for one transaction, so nothing of
  * an aborted or a finished transaction reaches the scan of the next one. A
- * client certificate of the operator's CA gets its own request header.
+ * client certificate of the operator's CA gets its own request header. The
+ * `milter_macros` option of a proxy passes more macros as request headers.
  */
 
 #ifndef RSPAMD_CXX_UNIT_MILTER_MACROS_HXX
@@ -30,6 +31,7 @@
 
 #include "libserver/milter.h"
 #include "libserver/http/http_message.h"
+#include "libutil/mem_pool.h"
 #include "libutil/util.h"
 #include "contrib/libev/ev.h"
 
@@ -57,6 +59,10 @@ static const char *const watched_headers[] = {
 	"TLS-Cert-Issuer",
 	"TLS-Cert-Subject",
 	"From",
+	"MTA-Tag",
+	"Identity-Tenant",
+	"Deliver-To",
+	"X-Note",
 };
 
 /* All values of each watched header of one request, joined with `|` */
@@ -497,6 +503,245 @@ TEST_SUITE("milter_macros")
 			CHECK(t.last("TLS-Cert-Subject") == "<none>");
 			CHECK(t.last("User") == "<none>");
 		}
+	}
+
+	TEST_CASE("macro map: entries are checked")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "milter-test", 0);
+		auto *map = g_ptr_array_new();
+
+		auto add = [&](const char *macro, const char *header) -> std::string {
+			GError *err = nullptr;
+
+			if (rspamd_milter_macro_map_add(map, pool, macro, header, &err)) {
+				REQUIRE(err == nullptr);
+
+				return "ok";
+			}
+
+			REQUIRE(err != nullptr);
+			std::string msg{err->message};
+			g_error_free(err);
+
+			return msg;
+		};
+		auto refused = [&](const char *macro, const char *header, const char *why) {
+			auto len = map->len;
+			auto res = add(macro, header);
+
+			CAPTURE(macro);
+			CAPTURE(header);
+			CAPTURE(res);
+			CHECK(res.find(why) != std::string::npos);
+			/* Nothing is added for a refused entry */
+			CHECK(map->len == len);
+		};
+
+		SUBCASE("what is accepted")
+		{
+			CHECK(add("{daemon_port}", "MTA-Tag") == "ok");
+			CHECK(add("{rspamd_tenant}", "Identity-Tenant") == "ok");
+			CHECK(add("{rspamd.account-1}", "identity-account") == "ok");
+			CHECK(add("{rcpt_addr}", "Deliver-To") == "ok");
+			CHECK(add("{policy}", "Settings-ID") == "ok");
+			CHECK(add("i", "X-Queue") == "ok");
+			CHECK(add("_", "X_Client") == "ok");
+			CHECK(add("{v}", "X-Version") == "ok");
+			CHECK(add("{daemon_port}", "X-Port") == "ok");
+			CHECK(add(("{" + std::string(64, 'a') + "}").c_str(),
+					  std::string(64, 'h').c_str()) == "ok");
+			REQUIRE(map->len == 10);
+
+			const auto *first = static_cast<const rspamd_milter_macro_header *>(
+				g_ptr_array_index(map, 0));
+			CHECK(first->macro == "{daemon_port}"s);
+			CHECK(first->header == "MTA-Tag"s);
+			CHECK(first->alt_macro == nullptr);
+
+			/* A one character macro comes with or without braces */
+			const auto *bare = static_cast<const rspamd_milter_macro_header *>(
+				g_ptr_array_index(map, 5));
+			CHECK(bare->macro == "i"s);
+			REQUIRE(bare->alt_macro != nullptr);
+			CHECK(bare->alt_macro == "{i}"s);
+
+			const auto *braced = static_cast<const rspamd_milter_macro_header *>(
+				g_ptr_array_index(map, 7));
+			CHECK(braced->macro == "{v}"s);
+			REQUIRE(braced->alt_macro != nullptr);
+			CHECK(braced->alt_macro == "v"s);
+		}
+
+		SUBCASE("macro names")
+		{
+			refused(nullptr, "X-Note", "are required");
+			refused("", "X-Note", "invalid macro");
+			refused("daemon_port", "X-Note", "write it as the MTA sends it");
+			refused("{daemon_port", "X-Note", "invalid macro");
+			refused("daemon_port}", "X-Note", "invalid macro");
+			refused("{}", "X-Note", "invalid macro");
+			refused("{daemon port}", "X-Note", "a name is made of");
+			refused("{daemon}}", "X-Note", "a name is made of");
+			refused("{{daemon}", "X-Note", "a name is made of");
+			refused("{dae\nmon}", "X-Note", "a name is made of");
+			refused("{d\xc3\xa4mon}", "X-Note", "a name is made of");
+			refused("$", "X-Note", "a one character macro");
+			refused("{", "X-Note", "a one character macro");
+			refused(" ", "X-Note", "a one character macro");
+			refused(("{" + std::string(65, 'a') + "}").c_str(), "X-Note", "longer than");
+		}
+
+		SUBCASE("header names")
+		{
+			refused("{note}", nullptr, "are required");
+			refused("{note}", "", "invalid header name");
+			refused("{note}", "X Note", "invalid header name");
+			refused("{note}", "X-Note:", "invalid header name");
+			refused("{note}", "X-Note\r\nUser", "invalid header name");
+			refused("{note}", "-Note", "invalid header name");
+			refused("{note}", "_Note", "invalid header name");
+			refused("{note}", "X.Note", "invalid header name");
+			refused("{note}", "X-N\xc3\xb6te", "invalid header name");
+			refused("{note}", std::string(65, 'h').c_str(), "invalid header name");
+		}
+
+		SUBCASE("headers that a macro cannot be passed as")
+		{
+			/* What a milter session sets from the session itself */
+			for (const auto *name: {"User", "user", "USER", "Queue-ID", "User-Agent",
+									"TLS-Cipher", "TLS-Version", "Mailer", "TLS-Cert-Issuer",
+									"TLS-Cert-Subject", "Hostname", "MTA-Name", "Helo", "From",
+									"Rcpt", "IP", "ip", "Flags", "X-Rspamd-Mail-Esmtp-Args",
+									"X-Rspamd-Rcpt-Esmtp-Args"}) {
+				refused("{note}", name, "a milter session sets it itself");
+			}
+
+			for (const auto *name: {"Host", "host", "Connection", "Keep-Alive", "Content-Length",
+									"Content-Type", "Content-Encoding", "Transfer-Encoding",
+									"Accept-Encoding", "Key", "Dictionary", "Compression",
+									"Message-Offset"}) {
+				refused("{note}", name, "it belongs to the HTTP transport");
+			}
+
+			for (const auto *name: {"File", "Path", "Shm", "shm", "Shm-Offset", "Shm-Length"}) {
+				refused("{note}", name, "it names another source of the message");
+			}
+
+			refused("{note}", "Identity-Connector", "a proxy writes it itself");
+			refused("{note}", "identity-connector", "a proxy writes it itself");
+		}
+
+		g_ptr_array_free(map, TRUE);
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("macro map: macros are passed as request headers")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "milter-test", 0);
+		auto *map = g_ptr_array_new();
+		auto add = [&](const char *macro, const char *header) {
+			GError *err = nullptr;
+
+			REQUIRE(rspamd_milter_macro_map_add(map, pool, macro, header, &err));
+		};
+
+		add("{daemon_port}", "MTA-Tag");
+		add("{rspamd_tenant}", "Identity-Tenant");
+		add("{note}", "X-Note");
+		add("{other_note}", "X-Note");
+		/* One macro, two headers */
+		add("{rcpt_addr}", "Deliver-To");
+		add("{rcpt_addr}", "X-Note");
+		/* Spelled one way here, sent the other way */
+		add("{q}", "X-Note");
+		add("z", "X-Note");
+
+		{
+			macros_fixture t;
+
+			t.ctx.macro_headers = map;
+
+			SUBCASE("of the connection and of the transaction")
+			{
+				t.send(macros('C', {{"{daemon_name}", "mta.example.com"}, {"{daemon_port}", "587"}}) +
+					   cmd('C', "client.example.net\0U"s) +
+					   macros('M', {{"i", "first"}, {"{rspamd_tenant}", "acme"}, {"{note}", "one"}}) +
+					   mail("first@example.com") +
+					   macros('R', {{"{rcpt_addr}", "box@example.org"}}) + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 1);
+				CHECK(t.last("MTA-Tag") == "587");
+				CHECK(t.last("Identity-Tenant") == "acme");
+				CHECK(t.last("Deliver-To") == "box@example.org");
+				/* In the order of the option */
+				CHECK(t.last("X-Note") == "one|box@example.org");
+				/* The fixed table is as it was */
+				CHECK(t.last("MTA-Name") == "mta.example.com");
+				CHECK(t.last("Queue-ID") == "first");
+
+				/* The next transaction has what belongs to the connection */
+				t.send(macros('M', {{"i", "second"}}) + mail("second@example.com") + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 2);
+				CHECK(t.last("MTA-Tag") == "587");
+				CHECK(t.last("Identity-Tenant") == "<none>");
+				CHECK(t.last("Deliver-To") == "<none>");
+				CHECK(t.last("X-Note") == "<none>");
+			}
+
+			SUBCASE("after an aborted transaction")
+			{
+				t.send(macros('M', {{"{rspamd_tenant}", "acme"}, {"{note}", "one"}}) +
+					   mail("first@example.com") + rcpt() + cmd('A'));
+				t.send(macros('M', {{"i", "second"}}) + mail("second@example.com") + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 1);
+				CHECK(t.last("Identity-Tenant") == "<none>");
+				CHECK(t.last("X-Note") == "<none>");
+			}
+
+			SUBCASE("two macros for one header")
+			{
+				t.send(macros('M', {{"{other_note}", "two"}, {"{note}", "one"}}) +
+					   mail() + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 1);
+				CHECK(t.last("X-Note") == "one|two");
+			}
+
+			SUBCASE("a macro with no value gives no header")
+			{
+				t.send(macros('M', {{"{rspamd_tenant}", ""}, {"{note}", ""}, {"{unmapped}", "x"}}) +
+					   mail() + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 1);
+				CHECK(t.last("Identity-Tenant") == "<none>");
+				CHECK(t.last("X-Note") == "<none>");
+				CHECK(t.last("MTA-Tag") == "<none>");
+			}
+
+			SUBCASE("macro names are compared without case")
+			{
+				t.send(macros('M', {{"{RSPAMD_Tenant}", "acme"}}) + mail() + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 1);
+				CHECK(t.last("Identity-Tenant") == "acme");
+			}
+
+			SUBCASE("both spellings of a one character macro")
+			{
+				t.send(macros('M', {{"q", "bare"}, {"{z}", "braced"}}) + mail() + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 1);
+				CHECK(t.last("X-Note") == "bare|braced");
+			}
+
+			SUBCASE("a line break in a value does not make a header")
+			{
+				t.send(macros('M', {{"{note}", "one\r\nIdentity-Tenant: evil"}}) +
+					   mail() + rcpt() + body());
+				REQUIRE(t.state.requests.size() == 1);
+				CHECK(t.last("Identity-Tenant") == "<none>");
+				CHECK(t.last("X-Note").find('\n') == std::string::npos);
+				CHECK(t.last("X-Note").find('\r') == std::string::npos);
+			}
+		}
+
+		g_ptr_array_free(map, TRUE);
+		rspamd_mempool_delete(pool);
 	}
 }
 

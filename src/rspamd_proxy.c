@@ -174,6 +174,9 @@ struct rspamd_proxy_ctx {
 	char *spam_header;
 	/* CA name that can be used for client certificates */
 	char *client_ca_name;
+	/* Extra milter macros passed as request headers (`milter_macros`):
+	 * array of struct rspamd_milter_macro_header or NULL */
+	GPtrArray *milter_macros;
 	/* Milter messages */
 	char *reject_message;
 	char *quarantine_message;
@@ -1494,6 +1497,87 @@ rspamd_proxy_parse_log_tag_worker_option(rspamd_mempool_t *pool,
 	return TRUE;
 }
 
+/* One header name of a `milter_macros` entry */
+static gboolean
+rspamd_proxy_add_milter_macro(struct rspamd_proxy_ctx *ctx,
+							  rspamd_mempool_t *pool,
+							  const char *macro,
+							  const ucl_object_t *header,
+							  GError **err)
+{
+	if (ucl_object_type(header) != UCL_STRING) {
+		g_set_error(err, rspamd_proxy_quark(), EINVAL,
+					"milter_macros: the header name for the macro %s must be "
+					"a string",
+					macro ? macro : "(no name)");
+
+		return FALSE;
+	}
+
+	return rspamd_milter_macro_map_add(ctx->milter_macros, pool, macro,
+									   ucl_object_tostring(header), err);
+}
+
+/*
+ * milter_macros { "{macro}" = "Header-Name"; }: macros of the MTA that are
+ * passed as request headers on top of the fixed table. A macro may be given
+ * several headers (a list, or the same key again). Every entry is checked
+ * here, so a bad one fails the configuration load.
+ */
+static gboolean
+rspamd_proxy_parse_milter_macros(rspamd_mempool_t *pool,
+								 const ucl_object_t *obj,
+								 gpointer ud,
+								 struct rspamd_rcl_section *section,
+								 GError **err)
+{
+	struct rspamd_proxy_ctx *ctx;
+	struct rspamd_rcl_struct_parser *pd = ud;
+	ucl_object_iter_t it = NULL, vit, ait;
+	const ucl_object_t *cur, *val, *elt;
+	const char *macro;
+
+	ctx = pd->user_struct;
+
+	if (ucl_object_type(obj) != UCL_OBJECT) {
+		g_set_error(err, rspamd_proxy_quark(), EINVAL,
+					"milter_macros must be an object: "
+					"{ \"{macro}\" = \"Header-Name\"; }");
+
+		return FALSE;
+	}
+
+	if (ctx->milter_macros == NULL) {
+		ctx->milter_macros = g_ptr_array_new();
+		rspamd_mempool_add_destructor(pool,
+									  (rspamd_mempool_destruct_t) rspamd_ptr_array_free_hard,
+									  ctx->milter_macros);
+	}
+
+	while ((cur = ucl_object_iterate(obj, &it, true)) != NULL) {
+		macro = ucl_object_key(cur);
+		vit = NULL;
+
+		/* A repeated key comes here value by value, a list as one value */
+		while ((val = ucl_object_iterate(cur, &vit, false)) != NULL) {
+			if (ucl_object_type(val) == UCL_ARRAY) {
+				ait = NULL;
+
+				while ((elt = ucl_object_iterate(val, &ait, true)) != NULL) {
+					if (!rspamd_proxy_add_milter_macro(ctx, pool, macro, elt, err)) {
+						return FALSE;
+					}
+				}
+			}
+			else if (!rspamd_proxy_add_milter_macro(ctx, pool, macro, val, err)) {
+				return FALSE;
+			}
+		}
+	}
+
+	return TRUE;
+}
+
 gpointer
 init_rspamd_proxy(struct rspamd_config *cfg)
 {
@@ -1672,6 +1756,15 @@ init_rspamd_proxy(struct rspamd_config *cfg)
 									  0,
 									  "Allow certificates issued by this CA to be treated as client certificates: "
 									  "in milter mode their subject is passed as TLS-Cert-Subject and as User");
+	rspamd_rcl_register_worker_option(cfg,
+									  type,
+									  "milter_macros",
+									  rspamd_proxy_parse_milter_macros,
+									  ctx,
+									  0,
+									  0,
+									  "Extra milter macros to pass as request headers: "
+									  "{ \"{macro}\" = \"Header-Name\"; }");
 	rspamd_rcl_register_worker_option(cfg,
 									  type,
 									  "reject_message",
@@ -4590,6 +4683,12 @@ start_rspamd_proxy(struct rspamd_worker *worker)
 	ctx->milter_ctx.quarantine_on_reject = ctx->quarantine_on_reject;
 	ctx->milter_ctx.sessions_cache = ctx->sessions_cache;
 	ctx->milter_ctx.client_ca_name = ctx->client_ca_name;
+	ctx->milter_ctx.macro_headers = ctx->milter_macros;
+
+	if (!ctx->milter && ctx->milter_macros && ctx->milter_macros->len > 0) {
+		msg_warn("milter_macros is set for a proxy that is not in the milter "
+				 "mode: the option does nothing there");
+	}
 	ctx->milter_ctx.reject_message = ctx->reject_message;
 	ctx->milter_ctx.quarantine_message = ctx->quarantine_message;
 	ctx->milter_ctx.tempfail_message = ctx->tempfail_message;
