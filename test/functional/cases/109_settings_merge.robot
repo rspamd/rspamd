@@ -369,6 +369,11 @@ PASSTHROUGH - COLLECTED SETTINGS ARE STILL APPLIED
 # A collector that is disabled does not take SETTINGS_APPLY with it: the
 # layers of the other collectors are still applied
 COLLECTOR DISABLED - REDIS SETTINGS
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  # The redis layer is there for this scan unless its collector is disabled
+  Scan File  ${MESSAGE}  IP=8.8.8.16
+  Expect Required Score  77
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
   Scan File  ${MESSAGE}  IP=8.8.8.16  Merge-Disable=REDIS_SETTINGSmerge_user
   Expect Required Score  77
   Do Not Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
