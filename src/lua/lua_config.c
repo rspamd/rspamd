@@ -19,6 +19,7 @@
 #include "src/libserver/composites/composites.h"
 #include "libserver/cfg_file_private.h"
 #include "libserver/cfg_dynamic.h"
+#include "libserver/scan_identity.h"
 #include "libmime/lang_detection.h"
 #include "libserver/re_cache.h"
 #include "lua/lua_map.h"
@@ -1012,6 +1013,30 @@ end)
  */
 LUA_FUNCTION_DEF(config, set_peak_cb);
 /***
+ * @method rspamd_config:set_identity_resolver(func)
+ * Sets the function that resolves the scan identity (the tenant, the account
+ * and the lane of a scan). It is called in the connect stage of every scan and
+ * learn request, before any rule, as `func(task, ctx, done)`:
+ *
+ * - `ctx.lane`, `ctx.account` - what the core would decide on its own
+ * - `ctx.login`, `ctx.deliver_to` - the authenticated user and the Deliver-To value, present only when the source of the request is trusted for them
+ * - `ctx.trust` - table of booleans (`identity`, `user`, `ip`, `deliver_to`, `settings`): what is honoured from this request
+ * - `ctx.connector` - `nil` or a table: `name`, `lane`, `tenant`, `profile`, `trust`, `auth_domain`, `per_recipient`, `auth_canon`, `implicit`
+ * - `ctx.timeout` - seconds the function may take
+ * - `ctx.sync` - `true` when the caller cannot wait: only a returned table counts
+ *
+ * The function returns a table with `status` (required) and optionally `tenant`, `account`,
+ * `lane`, `source`, `flags`, `n_tenants`, `n_unowned`, or returns nothing and calls
+ * `done(result)` later. The result is validated and sealed by the core: a bad result,
+ * a Lua error and a timeout all give the status `error`.
+ * @param {function} func resolver or nil to remove the current one
+ * @example
+rspamd_config:set_identity_resolver(function(task, ctx, done)
+  return { status = 'implicit', lane = ctx.lane, account = ctx.account }
+end)
+ */
+LUA_FUNCTION_DEF(config, set_identity_resolver);
+/***
  *  @method rspamd_config:get_cpu_flags()
  * Returns architecture dependent flags supported by the CPU
  * Currently, only x86 flags are supported:
@@ -1207,6 +1232,7 @@ static const struct luaL_reg configlib_m[] = {
 	LUA_INTERFACE_DEF(config, add_doc),
 	LUA_INTERFACE_DEF(config, add_example),
 	LUA_INTERFACE_DEF(config, set_peak_cb),
+	LUA_INTERFACE_DEF(config, set_identity_resolver),
 	LUA_INTERFACE_DEF(config, get_cpu_flags),
 	LUA_INTERFACE_DEF(config, has_torch),
 	LUA_INTERFACE_DEF(config, is_mime_utf8),
@@ -3753,6 +3779,30 @@ lua_config_set_peak_cb(lua_State *L)
 		condref = luaL_ref(L, LUA_REGISTRYINDEX);
 		rspamd_symcache_set_peak_callback(cfg->cache,
 										  condref);
+	}
+
+	return 0;
+}
+
+static int
+lua_config_set_identity_resolver(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (lua_isnoneornil(L, 2)) {
+		rspamd_identity_set_resolver(cfg, -1);
+	}
+	else if (lua_type(L, 2) == LUA_TFUNCTION) {
+		lua_pushvalue(L, 2);
+		rspamd_identity_set_resolver(cfg, luaL_ref(L, LUA_REGISTRYINDEX));
+	}
+	else {
+		return luaL_error(L, "invalid arguments: a function or nil is expected");
 	}
 
 	return 0;

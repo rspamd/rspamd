@@ -210,6 +210,30 @@ gboolean rspamd_identity_config_finalize(struct rspamd_config *cfg,
 void rspamd_identity_config_free(struct rspamd_config *cfg);
 
 /**
+ * Sets the Lua function that resolves identities: a reference in the Lua
+ * registry that the configuration now owns, or -1 to remove the resolver.
+ *
+ * The core calls `func(task, ctx, done)` in the CONNECT stage of every scan
+ * and learn request. `ctx` is a table of what the core knows: `lane` and
+ * `account` (what it would decide alone), `login` and `deliver_to` (only if
+ * the source is trusted for them), `trust` (what is honoured from this
+ * request), `connector` (a table or nil), `timeout` and `sync`. The function
+ * answers with a table of `status`, `tenant`, `account`, `lane`, `source`,
+ * `flags`, `n_tenants`, `n_unowned`: it either returns it, or returns nothing
+ * and calls `done(result)` later. With `ctx.sync` set only a returned table
+ * counts.
+ *
+ * Every answer is checked (the tenant grammar, the names, a tenant if and
+ * only if the status is `resolved`), then the identity is sealed. A Lua
+ * error, an answer that fails a check and no answer in `identity.timeout`
+ * all give the status `error`. A second answer and an answer for a task that
+ * is gone are ignored.
+ */
+void rspamd_identity_set_resolver(struct rspamd_config *cfg, int cbref);
+
+gboolean rspamd_identity_has_resolver(const struct rspamd_config *cfg);
+
+/**
  * TRUE if at least one connector is configured: the legacy request headers
  * are then honoured only from connectors that are trusted for them
  */
@@ -334,12 +358,19 @@ gboolean rspamd_identity_peer_trusts(const struct rspamd_config *cfg,
  * A task that went through the CONNECT stage has it sealed. For a task that
  * did not (built from Lua, unit tests) it is resolved here, from what can be
  * known without waiting, and sealed.
+ *
+ * The only time the record is not sealed is while a resolver is at work in
+ * the CONNECT stage: it then has the lane and the connector, the status
+ * `error` and neither a tenant nor an account.
  */
 const struct rspamd_scan_identity *rspamd_task_get_identity(struct rspamd_task *task);
 
 /**
- * The CONNECT stage: resolves and seals the identity of a task. Does nothing
- * when the identity is sealed already, so the stage may be entered again.
+ * The CONNECT stage: resolves and seals the identity of a task. When a
+ * resolver needs time, a session event of the task is held until it answers
+ * or `identity.timeout` passes, so the stage is not left before that. Does
+ * nothing when the identity is sealed or being resolved, so the stage may be
+ * entered again.
  */
 void rspamd_task_resolve_identity(struct rspamd_task *task);
 

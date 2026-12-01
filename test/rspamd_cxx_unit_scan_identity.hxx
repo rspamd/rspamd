@@ -26,8 +26,11 @@
 #include "libserver/scan_identity.h"
 #include "libserver/mailbox_canon.h"
 #include "libserver/task.h"
+#include "libserver/async_session.h"
 #include "libmime/email_addr.h"
 #include "libutil/addr.h"
+#include "lua/lua_common.h"
+#include "contrib/libev/ev.h"
 #include <ucl.h>
 
 #include <cstring>
@@ -256,6 +259,190 @@ public:
 	}
 
 	struct rspamd_task *task = nullptr;
+};
+
+/*
+ * A configuration with a Lua resolver, and one task that goes through the
+ * stage machine the way a worker drives it: the fin callback of the session
+ * enters rspamd_task_process again with the stage mask of the entry point.
+ */
+class resolver_fixture {
+public:
+	/* Only the stages that need no worker around the task */
+	static constexpr unsigned int stages = RSPAMD_TASK_STAGE_CONNECT | RSPAMD_TASK_STAGE_DONE;
+
+	explicit resolver_fixture(const char *resolver_src,
+							  const char *conf_text = "identity { timeout = 30ms; }")
+		: conf(conf_text)
+	{
+		REQUIRE_MESSAGE(conf.ok(), conf.error);
+		L = RSPAMD_LUA_CFG_STATE(conf.cfg);
+		REQUIRE(L != nullptr);
+		/* What the resolvers of the tests keep between the calls */
+		run("calls = 0; saved_done = nil; seen = nil; done_result = nil");
+
+		if (resolver_src != nullptr) {
+			set_resolver(resolver_src);
+		}
+
+		loop = ev_loop_new(EVFLAG_AUTO);
+	}
+
+	resolver_fixture(const resolver_fixture &) = delete;
+	resolver_fixture &operator=(const resolver_fixture &) = delete;
+
+	~resolver_fixture()
+	{
+		destroy_task();
+		ev_loop_destroy(loop);
+	}
+
+	/* `src` is a chunk that returns the resolver function */
+	void set_resolver(const char *src)
+	{
+		REQUIRE_MESSAGE(luaL_loadstring(L, src) == 0, lua_tostring(L, -1));
+		REQUIRE_MESSAGE(lua_pcall(L, 0, 1, 0) == 0, lua_tostring(L, -1));
+		REQUIRE(lua_isfunction(L, -1));
+		rspamd_identity_set_resolver(conf.cfg, luaL_ref(L, LUA_REGISTRYINDEX));
+	}
+
+	/* A task with a session and an event loop, as a worker makes it */
+	struct rspamd_task *new_task(const char *peer_addr = nullptr)
+	{
+		destroy_task();
+		task = rspamd_task_new(nullptr, conf.cfg, nullptr, nullptr, loop, FALSE);
+		task->fin_arg = this;
+		task->s = rspamd_task_create_session(task, task->task_pool, session_fin,
+											 nullptr, session_cleanup);
+
+		if (peer_addr != nullptr) {
+			const auto peer = conf.accept(peer_addr);
+
+			rspamd_task_set_identity_peer(task, &peer);
+		}
+
+		fin_calls = 0;
+
+		return task;
+	}
+
+	/* A task that cannot wait: no session, no event loop */
+	struct rspamd_task *new_plain_task()
+	{
+		destroy_task();
+		task = rspamd_task_new(nullptr, conf.cfg, nullptr, nullptr, nullptr, FALSE);
+
+		return task;
+	}
+
+	void destroy_task()
+	{
+		if (task == nullptr) {
+			return;
+		}
+
+		if (task->s != nullptr) {
+			/* Ends in session_cleanup */
+			rspamd_session_destroy(task->s);
+		}
+		else {
+			rspamd_task_free(task);
+			task = nullptr;
+		}
+	}
+
+	void process()
+	{
+		rspamd_task_process(task, stages);
+	}
+
+	[[nodiscard]] bool processed() const
+	{
+		return (task->processed_stages & RSPAMD_TASK_STAGE_DONE) != 0;
+	}
+
+	[[nodiscard]] bool connect_done() const
+	{
+		return (task->processed_stages & RSPAMD_TASK_STAGE_CONNECT) != 0;
+	}
+
+	[[nodiscard]] bool sealed() const
+	{
+		return task->identity != nullptr &&
+			   (task->identity->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0;
+	}
+
+	[[nodiscard]] unsigned int pending() const
+	{
+		return rspamd_session_events_pending(task->s);
+	}
+
+	/* Runs a chunk, fails the test on an error */
+	void run(const char *chunk)
+	{
+		REQUIRE_MESSAGE(luaL_dostring(L, chunk) == 0, lua_tostring(L, -1));
+		lua_settop(L, 0);
+	}
+
+	/* Evaluates an expression to a string ("nil" for nil) */
+	std::string eval(const char *expr)
+	{
+		const auto chunk = "return tostring("s + expr + ")";
+
+		REQUIRE_MESSAGE(luaL_dostring(L, chunk.c_str()) == 0, lua_tostring(L, -1));
+
+		std::string res{lua_tostring(L, -1)};
+		lua_settop(L, 0);
+
+		return res;
+	}
+
+	static std::string str(const char *what)
+	{
+		return what != nullptr ? what : "(null)";
+	}
+
+	identity_config conf;
+	lua_State *L = nullptr;
+	struct ev_loop *loop = nullptr;
+	struct rspamd_task *task = nullptr;
+	int fin_calls = 0;
+
+	static gboolean test_fin(gpointer ud)
+	{
+		return session_fin(ud);
+	}
+
+	static void test_cleanup(gpointer ud)
+	{
+		session_cleanup(ud);
+	}
+
+private:
+	static gboolean session_fin(gpointer ud)
+	{
+		auto *task = static_cast<struct rspamd_task *>(ud);
+		auto *self = static_cast<resolver_fixture *>(task->fin_arg);
+
+		self->fin_calls++;
+
+		if (RSPAMD_TASK_IS_PROCESSED(task)) {
+			return TRUE;
+		}
+
+		rspamd_task_process(task, stages);
+
+		return RSPAMD_TASK_IS_PROCESSED(task) ? TRUE : FALSE;
+	}
+
+	static void session_cleanup(gpointer ud)
+	{
+		auto *task = static_cast<struct rspamd_task *>(ud);
+		auto *self = static_cast<resolver_fixture *>(task->fin_arg);
+
+		self->task = nullptr;
+		rspamd_task_free(task);
+	}
 };
 
 /* The example of the specification */
@@ -1348,6 +1535,741 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT) == "multi_account"sv);
 		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_DISABLED) == "disabled"sv);
 		CHECK(rspamd_identity_flag_to_string(RSPAMD_IDENTITY_FLAG_SENDER_MISMATCH) == "sender_mismatch"sv);
+	}
+
+	TEST_CASE("resolver: a result that is returned at once")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			calls = calls + 1
+			return {
+				status = 'resolved', tenant = 'acme', account = 'Boss@Example.com',
+				lane = 'outbound', source = 'rcpt_domain',
+				flags = { 'authoritative', 'disabled' },
+			}
+		end)"};
+
+		SUBCASE("in the connect stage")
+		{
+			f.new_task();
+			f.process();
+
+			/* No waiting: the stage machine went through in one call */
+			CHECK(f.processed());
+			CHECK(f.connect_done());
+			CHECK(f.fin_calls == 0);
+			CHECK(f.pending() == 0);
+			CHECK(f.eval("calls") == "1");
+
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(f.str(id->tenant) == "acme");
+			/* Taken as the resolver gives it */
+			CHECK(f.str(id->account) == "Boss@Example.com");
+			CHECK(id->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(id->source == RSPAMD_IDENTITY_SOURCE_RCPT_DOMAIN);
+			CHECK(id->flags == (RSPAMD_IDENTITY_FLAG_AUTHORITATIVE | RSPAMD_IDENTITY_FLAG_DISABLED |
+								RSPAMD_IDENTITY_FLAG_SEALED));
+			CHECK(f.eval("calls") == "1");
+		}
+
+		SUBCASE("for a task that never ran the stage")
+		{
+			f.new_plain_task();
+
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(f.str(id->tenant) == "acme");
+			CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+			/* Once */
+			CHECK(rspamd_task_get_identity(f.task) == id);
+			CHECK(f.eval("calls") == "1");
+		}
+
+		SUBCASE("the stage entered again does not call it again")
+		{
+			f.new_task();
+			rspamd_task_resolve_identity(f.task);
+			rspamd_task_resolve_identity(f.task);
+			CHECK(f.eval("calls") == "1");
+		}
+	}
+
+	TEST_CASE("resolver: what it is told")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			seen = ctx
+			seen.task_type = type(task)
+			seen.done_type = type(done)
+			return { status = 'implicit' }
+		end)",
+						   R"(identity {
+			timeout = 250ms;
+			connectors {
+				msa { clients = ["192.0.2.10"]; lane = "outbound"; trust = ["user", "ip"];
+				      tenant = "acme"; profile = "out"; auth_domain = true; auth_canon = "exact"; }
+				mx { clients = ["192.0.2.20"]; lane = "inbound"; trust = ["deliver_to"]; }
+			}
+		})"};
+
+		SUBCASE("a connector, a login")
+		{
+			f.new_task("192.0.2.10");
+			f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "Bob@Example.com");
+			f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "rcpt@example.com");
+			f.process();
+
+			CHECK(f.eval("seen.task_type") == "userdata");
+			CHECK(f.eval("seen.done_type") == "function");
+			CHECK(f.eval("seen.lane") == "outbound");
+			CHECK(f.eval("seen.account") == "bob@example.com");
+			CHECK(f.eval("seen.login") == "Bob@Example.com");
+			/* The connector is not trusted for Deliver-To: it is not a fact */
+			CHECK(f.eval("seen.deliver_to") == "nil");
+			CHECK(f.eval("seen.sync") == "false");
+			CHECK(f.eval("seen.timeout") == "0.25");
+			CHECK(f.eval("seen.trust.user") == "true");
+			CHECK(f.eval("seen.trust.ip") == "true");
+			CHECK(f.eval("seen.trust.deliver_to") == "false");
+			CHECK(f.eval("seen.trust.identity") == "false");
+			CHECK(f.eval("seen.trust.settings") == "false");
+			CHECK(f.eval("seen.connector.name") == "msa");
+			CHECK(f.eval("seen.connector.lane") == "outbound");
+			CHECK(f.eval("seen.connector.tenant") == "acme");
+			CHECK(f.eval("seen.connector.profile") == "out");
+			CHECK(f.eval("seen.connector.auth_domain") == "true");
+			CHECK(f.eval("seen.connector.per_recipient") == "false");
+			CHECK(f.eval("seen.connector.auth_canon") == "exact");
+			CHECK(f.eval("seen.connector.implicit") == "false");
+			CHECK(f.eval("seen.connector.trust.user") == "true");
+			CHECK(f.eval("seen.connector.trust.deliver_to") == "false");
+
+			/* The connector's tenant is not applied by the core */
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(id->tenant == nullptr);
+			/* What the resolver left out is what the core has decided */
+			CHECK(id->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(f.str(id->connector) == "msa");
+			/* But not the account: no account in the answer is no account */
+			CHECK(id->account == nullptr);
+			CHECK(id->source == RSPAMD_IDENTITY_SOURCE_IMPLICIT);
+		}
+
+		SUBCASE("a trusted Deliver-To")
+		{
+			f.new_task("192.0.2.20");
+			f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "bob@example.com");
+			f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "Rcpt+tag@example.com");
+			f.process();
+
+			CHECK(f.eval("seen.lane") == "inbound");
+			CHECK(f.eval("seen.account") == "rcpt@example.com");
+			CHECK(f.eval("seen.deliver_to") == "Rcpt+tag@example.com");
+			CHECK(f.eval("seen.login") == "nil");
+			CHECK(f.eval("seen.connector.name") == "mx");
+		}
+
+		SUBCASE("no connector, a task that cannot wait")
+		{
+			f.new_plain_task();
+			rspamd_task_get_identity(f.task);
+
+			CHECK(f.eval("seen.connector") == "nil");
+			CHECK(f.eval("seen.sync") == "true");
+			CHECK(f.eval("seen.lane") == "inbound");
+			CHECK(f.eval("seen.account") == "nil");
+			/* A local task is trusted */
+			CHECK(f.eval("seen.trust.identity") == "true");
+		}
+	}
+
+	TEST_CASE("resolver: results are validated")
+	{
+		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; return answer() end"};
+
+		SUBCASE("good ones")
+		{
+			struct good_case {
+				const char *answer;
+				enum rspamd_identity_status status;
+				const char *tenant;
+				const char *account;
+				unsigned int flags;
+			};
+
+			const good_case cases[] = {
+				{"{ status = 'implicit' }", RSPAMD_IDENTITY_STATUS_IMPLICIT, nullptr, nullptr, 0},
+				{"{ status = 'implicit', account = 'cool user name' }",
+				 RSPAMD_IDENTITY_STATUS_IMPLICIT, nullptr, "cool user name", 0},
+				{"{ status = 'resolved', tenant = 'a' }", RSPAMD_IDENTITY_STATUS_RESOLVED, "a", nullptr, 0},
+				{"{ status = 'resolved', tenant = '0-a_b', account = 'u@example.com' }",
+				 RSPAMD_IDENTITY_STATUS_RESOLVED, "0-a_b", "u@example.com", 0},
+				{"{ status = 'resolved', tenant = string.rep('a', 64) }", RSPAMD_IDENTITY_STATUS_RESOLVED,
+				 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nullptr, 0},
+				{"{ status = 'unresolved' }", RSPAMD_IDENTITY_STATUS_UNRESOLVED, nullptr, nullptr, 0},
+				{"{ status = 'unresolved', account = 'u@example.com', flags = { multi_account = true, disabled = false } }",
+				 RSPAMD_IDENTITY_STATUS_UNRESOLVED, nullptr, "u@example.com", RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT},
+				{"{ status = 'cross', n_tenants = 2, n_unowned = 1 }", RSPAMD_IDENTITY_STATUS_CROSS, nullptr, nullptr, 0},
+				{"{ status = 'ambiguous', flags = {} }", RSPAMD_IDENTITY_STATUS_AMBIGUOUS, nullptr, nullptr, 0},
+				{"{ status = 'error' }", RSPAMD_IDENTITY_STATUS_ERROR, nullptr, nullptr, 0},
+				{"{ status = 'resolved', tenant = 'acme', flags = { 'sender_mismatch', 'authoritative' } }",
+				 RSPAMD_IDENTITY_STATUS_RESOLVED, "acme",
+				 nullptr, RSPAMD_IDENTITY_FLAG_SENDER_MISMATCH | RSPAMD_IDENTITY_FLAG_AUTHORITATIVE},
+			};
+
+			for (const auto &tc: cases) {
+				INFO(std::string{tc.answer});
+				f.run(("function answer() return "s + tc.answer + " end").c_str());
+				f.new_plain_task();
+
+				const auto *id = rspamd_task_get_identity(f.task);
+				CHECK(id->status == tc.status);
+				CHECK(f.str(id->tenant) == f.str(tc.tenant));
+				CHECK(f.str(id->account) == f.str(tc.account));
+				CHECK(id->flags == (tc.flags | RSPAMD_IDENTITY_FLAG_SEALED));
+			}
+		}
+
+		SUBCASE("counts and defaults")
+		{
+			f.run("function answer() return { status = 'cross', n_tenants = 3, n_unowned = 2, lane = 'unknown' } end");
+			f.new_plain_task();
+
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_CROSS);
+			CHECK(id->n_tenants == 3);
+			CHECK(id->n_unowned == 2);
+			CHECK(id->lane == RSPAMD_IDENTITY_LANE_UNKNOWN);
+			/* Not implicit and nothing said: no source */
+			CHECK(id->source == RSPAMD_IDENTITY_SOURCE_NONE);
+		}
+
+		SUBCASE("bad ones give an error identity")
+		{
+			const char *cases[] = {
+				/* Not a table */
+				"'resolved'",
+				"42",
+				"true",
+				"false",
+				"function() end",
+				/* The status */
+				"{}",
+				"{ tenant = 'acme' }",
+				"{ status = 'ok' }",
+				"{ status = 'Resolved', tenant = 'acme' }",
+				"{ status = 1 }",
+				/* A tenant if and only if resolved */
+				"{ status = 'resolved' }",
+				"{ status = 'unresolved', tenant = 'acme' }",
+				"{ status = 'implicit', tenant = 'acme' }",
+				"{ status = 'cross', tenant = 'acme' }",
+				"{ status = 'ambiguous', tenant = 'acme' }",
+				"{ status = 'error', tenant = 'acme' }",
+				/* The tenant grammar */
+				"{ status = 'resolved', tenant = '' }",
+				"{ status = 'resolved', tenant = 'default' }",
+				"{ status = 'resolved', tenant = 'Acme' }",
+				"{ status = 'resolved', tenant = 'ac me' }",
+				"{ status = 'resolved', tenant = '-acme' }",
+				"{ status = 'resolved', tenant = 'acme\\0evil' }",
+				"{ status = 'resolved', tenant = string.rep('a', 65) }",
+				"{ status = 'resolved', tenant = 42 }",
+				"{ status = 'resolved', tenant = { 'acme' } }",
+				/* The other names */
+				"{ status = 'implicit', lane = 'sideways' }",
+				"{ status = 'implicit', lane = 1 }",
+				"{ status = 'implicit', source = 'header_from' }",
+				"{ status = 'implicit', flags = { 'sealed' } }",
+				"{ status = 'implicit', flags = { sealed = true } }",
+				"{ status = 'implicit', flags = { 'bogus' } }",
+				"{ status = 'implicit', flags = { bogus = true } }",
+				"{ status = 'implicit', flags = 'authoritative' }",
+				"{ status = 'implicit', flags = { 1 } }",
+				/* Counts */
+				"{ status = 'cross', n_tenants = -1 }",
+				"{ status = 'cross', n_tenants = 1.5 }",
+				"{ status = 'cross', n_tenants = '2' }",
+				"{ status = 'cross', n_unowned = 1e9 }",
+				"{ status = 'cross', n_unowned = 0/0 }",
+				/* The account */
+				"{ status = 'implicit', account = '' }",
+				"{ status = 'implicit', account = 'a\\nb@example.com' }",
+				"{ status = 'implicit', account = 'a\\0b@example.com' }",
+				"{ status = 'implicit', account = string.rep('a', 513) }",
+				"{ status = 'implicit', account = 42 }",
+				"{ status = 'cross', account = 'u@example.com' }",
+				/* Anything unknown */
+				"{ status = 'implicit', tennant = 'acme' }",
+				"{ status = 'implicit', connector = 'api' }",
+				"{ 'implicit' }",
+				"{ status = 'implicit', [1] = 'x' }",
+			};
+
+			for (const auto *answer: cases) {
+				INFO(std::string{answer});
+				f.run(("function answer() return "s + answer + " end").c_str());
+				f.new_plain_task();
+				f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "user@example.com");
+
+				const auto *id = rspamd_task_get_identity(f.task);
+				CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+				CHECK(id->tenant == nullptr);
+				CHECK(id->account == nullptr);
+				CHECK(id->source == RSPAMD_IDENTITY_SOURCE_NONE);
+				CHECK(id->flags == RSPAMD_IDENTITY_FLAG_SEALED);
+				CHECK(id->n_tenants == 0);
+				CHECK(id->n_unowned == 0);
+				/* The lane is a fact of the transport and stays */
+				CHECK(id->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+				/* The Lua stack is left as it was */
+				CHECK(lua_gettop(f.L) == 0);
+			}
+		}
+
+		SUBCASE("half of a bad result is not kept")
+		{
+			/* The tenant is fine, the flag is not: nothing of it may stay */
+			f.run("function answer() return { status = 'resolved', tenant = 'acme', "
+				  "account = 'u@example.com', n_tenants = 4, flags = { 'authoritative', 'bogus' } } end");
+			f.new_plain_task();
+
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->tenant == nullptr);
+			CHECK(id->account == nullptr);
+			CHECK(id->n_tenants == 0);
+			CHECK(id->flags == RSPAMD_IDENTITY_FLAG_SEALED);
+		}
+	}
+
+	TEST_CASE("resolver: a Lua error is an error identity")
+	{
+		resolver_fixture f{"return function(task, ctx, done) error('directory is on fire') end"};
+
+		SUBCASE("in the connect stage")
+		{
+			f.new_task();
+			f.process();
+
+			CHECK(f.processed());
+			CHECK(f.pending() == 0);
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->tenant == nullptr);
+			CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+			CHECK(lua_gettop(f.L) == 0);
+		}
+
+		SUBCASE("for a task that cannot wait")
+		{
+			f.new_plain_task();
+			CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		}
+
+		SUBCASE("an error after it has answered keeps the answer")
+		{
+			f.set_resolver("return function(task, ctx, done) "
+						   "done({ status = 'resolved', tenant = 'acme' }); error('late') end");
+			f.new_task();
+			f.process();
+
+			CHECK(f.processed());
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(f.str(id->tenant) == "acme");
+		}
+	}
+
+	TEST_CASE("resolver: the record while it is at work")
+	{
+		/* The resolver looks at the identity it is resolving */
+		resolver_fixture f{R"(return function(task, ctx, done)
+			calls = calls + 1
+			local id = task:get_identity()
+			seen = { status = id.status, sealed = id.flags.sealed, account = id.account,
+			         tenant = id.tenant, lane = id.lane }
+			return { status = 'resolved', tenant = 'acme', account = 'final@example.com' }
+		end)"};
+
+		f.new_plain_task();
+		f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "user@example.com");
+
+		const auto *id = rspamd_task_get_identity(f.task);
+
+		/* No second call from inside, and nothing to key on was visible */
+		CHECK(f.eval("calls") == "1");
+		CHECK(f.eval("seen.status") == "error");
+		CHECK(f.eval("seen.sealed") == "false");
+		CHECK(f.eval("seen.account") == "nil");
+		CHECK(f.eval("seen.tenant") == "nil");
+		CHECK(f.eval("seen.lane") == "outbound");
+		CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+		CHECK(f.str(id->account) == "final@example.com");
+	}
+
+	TEST_CASE("resolver: done() before it returns")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			done_result = { done({ status = 'unresolved', account = ctx.account }) }
+			-- A second answer in the same call
+			done_result[#done_result + 1] = select('#', done({ status = 'resolved', tenant = 'late' }))
+		end)"};
+
+		f.new_task();
+		f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "Rcpt@Example.com");
+		f.process();
+
+		/* Nothing to wait for */
+		CHECK(f.processed());
+		CHECK(f.fin_calls == 0);
+		CHECK(f.pending() == 0);
+		CHECK(f.eval("done_result[1]") == "true");
+		/* false and a reason */
+		CHECK(f.eval("done_result[2]") == "2");
+
+		const auto *id = rspamd_task_get_identity(f.task);
+		CHECK(id->status == RSPAMD_IDENTITY_STATUS_UNRESOLVED);
+		CHECK(id->tenant == nullptr);
+		CHECK(f.str(id->account) == "rcpt@example.com");
+	}
+
+	TEST_CASE("resolver: an answer that comes later")
+	{
+		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; saved_done = done end"};
+
+		f.new_task();
+		f.process();
+
+		/* The stage is open: an event of the core holds it */
+		CHECK_FALSE(f.processed());
+		CHECK_FALSE(f.connect_done());
+		CHECK(f.pending() == 1);
+		CHECK_FALSE(f.sealed());
+		CHECK(f.fin_calls == 0);
+
+		/* Whoever asks in the meantime gets a record with nothing to key on */
+		const auto *id = rspamd_task_get_identity(f.task);
+		CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		CHECK(id->tenant == nullptr);
+		CHECK(id->account == nullptr);
+		CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) == 0);
+
+		/* Entering the stage again starts nothing */
+		f.process();
+		rspamd_task_resolve_identity(f.task);
+		CHECK(f.eval("calls") == "1");
+		CHECK(f.pending() == 1);
+
+		SUBCASE("completes and the task goes on")
+		{
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'acme', account = 'u@example.com' }) }");
+			CHECK(f.eval("done_result[1]") == "true");
+
+			/* Sealed at once, the same record */
+			CHECK(f.sealed());
+			CHECK(rspamd_task_get_identity(f.task) == id);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+			CHECK(f.str(id->tenant) == "acme");
+			/* The task goes on from the event loop, not from inside done() */
+			CHECK_FALSE(f.processed());
+			CHECK(f.fin_calls == 0);
+
+			ev_run(f.loop, EVRUN_NOWAIT);
+
+			/* The fin callback entered the stage machine with its own mask */
+			CHECK(f.fin_calls == 1);
+			CHECK(f.connect_done());
+			CHECK(f.processed());
+			CHECK(f.pending() == 0);
+			CHECK(f.eval("calls") == "1");
+			CHECK(f.str(rspamd_task_get_identity(f.task)->tenant) == "acme");
+		}
+
+		SUBCASE("a second answer is ignored")
+		{
+			f.run("done_result = { saved_done({ status = 'unresolved' }) }");
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'second' }) }");
+			CHECK(f.eval("done_result[1]") == "false");
+			CHECK(f.eval("done_result[2]") == "the identity is sealed already");
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_UNRESOLVED);
+			CHECK(id->tenant == nullptr);
+
+			ev_run(f.loop, EVRUN_NOWAIT);
+			CHECK(f.processed());
+			CHECK(f.fin_calls == 1);
+
+			/* And after the task has gone on, too */
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'third' }) }");
+			CHECK(f.eval("done_result[1]") == "false");
+			CHECK(rspamd_task_get_identity(f.task)->tenant == nullptr);
+			ev_run(f.loop, EVRUN_NOWAIT);
+			CHECK(f.fin_calls == 1);
+		}
+
+		SUBCASE("a bad answer is an error identity, and the task goes on")
+		{
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'Not A Tenant' }) }");
+			CHECK(f.eval("done_result[1]") == "false");
+			CHECK(f.eval("done_result[2]") == "bad result");
+			CHECK(f.sealed());
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->tenant == nullptr);
+
+			ev_run(f.loop, EVRUN_NOWAIT);
+			CHECK(f.processed());
+		}
+
+		SUBCASE("no answer: the timeout makes it an error")
+		{
+			const auto started = ev_time();
+
+			/* Nothing but the timer of the core is in the loop */
+			ev_run(f.loop, 0);
+
+			const auto waited = ev_time() - started;
+			CHECK(waited >= 0.02);
+			CHECK(waited < 5.0);
+			CHECK(f.sealed());
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->tenant == nullptr);
+			CHECK(id->account == nullptr);
+			CHECK(f.fin_calls == 1);
+			CHECK(f.connect_done());
+			CHECK(f.processed());
+			CHECK(f.pending() == 0);
+
+			/* The answer arrives at last */
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'acme' }) }");
+			CHECK(f.eval("done_result[1]") == "false");
+			CHECK(f.eval("done_result[2]") == "the identity is sealed already");
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->tenant == nullptr);
+			ev_run(f.loop, EVRUN_NOWAIT);
+			CHECK(f.fin_calls == 1);
+		}
+
+		SUBCASE("the task is gone before the answer")
+		{
+			/* The client has hung up: the session is destroyed with the event in it */
+			f.destroy_task();
+			REQUIRE(f.task == nullptr);
+
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'acme' }) }");
+			CHECK(f.eval("done_result[1]") == "false");
+			CHECK(f.eval("done_result[2]") == "the task is gone");
+
+			/* No timer was left behind to fire into the freed task */
+			const auto started = ev_time();
+			ev_run(f.loop, 0);
+			CHECK(ev_time() - started < 0.02);
+		}
+
+		SUBCASE("the task is gone after the answer, before it went on")
+		{
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'acme' }) }");
+			CHECK(f.eval("done_result[1]") == "true");
+			f.destroy_task();
+			REQUIRE(f.task == nullptr);
+
+			/* The continuation that done() has scheduled must not run */
+			ev_run(f.loop, EVRUN_NOWAIT);
+			f.run("done_result = { saved_done({ status = 'unresolved' }) }");
+			CHECK(f.eval("done_result[2]") == "the task is gone");
+		}
+
+		SUBCASE("the task is gone but its pool is not")
+		{
+			/* A controller task lives in the pool of its connection, which
+			 * outlives it: the answer must still find nobody */
+			auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "conn", 0);
+
+			f.destroy_task();
+			f.task = rspamd_task_new(nullptr, f.conf.cfg, pool, nullptr, f.loop, FALSE);
+			f.task->fin_arg = &f;
+			f.task->s = rspamd_task_create_session(f.task, pool, resolver_fixture::test_fin,
+												   nullptr, resolver_fixture::test_cleanup);
+			f.process();
+			CHECK(f.pending() == 1);
+			CHECK(f.eval("calls") == "2");
+
+			f.destroy_task();
+			REQUIRE(f.task == nullptr);
+
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'acme' }) }");
+			CHECK(f.eval("done_result[1]") == "false");
+			CHECK(f.eval("done_result[2]") == "the task is gone");
+
+			/* Neither the timeout nor a continuation is left in the loop */
+			const auto started = ev_time();
+			ev_run(f.loop, 0);
+			CHECK(ev_time() - started < 0.02);
+
+			rspamd_mempool_delete(pool);
+			f.run("done_result = { saved_done({ status = 'unresolved' }) }");
+			CHECK(f.eval("done_result[2]") == "the task is gone");
+		}
+
+		SUBCASE("done() is dropped and collected")
+		{
+			f.run("saved_done = nil; collectgarbage(); collectgarbage()");
+
+			/* The task still times out on its own */
+			ev_run(f.loop, 0);
+			CHECK(f.processed());
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		}
+	}
+
+	TEST_CASE("resolver: an answer from a backend callback")
+	{
+		/* A timer of the task stands for a lookup that holds its own event */
+		resolver_fixture f{R"(return function(task, ctx, done)
+			task:add_timer(0.01, function()
+				done_result = { done({ status = 'resolved', tenant = 'acme', account = ctx.account }) }
+			end)
+		end)"};
+
+		f.new_task();
+		f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "Rcpt+tag@Example.com");
+		f.process();
+
+		/* The event of the core and the one of the timer */
+		CHECK_FALSE(f.processed());
+		CHECK(f.pending() == 2);
+
+		ev_run(f.loop, 0);
+
+		CHECK(f.eval("done_result[1]") == "true");
+		CHECK(f.processed());
+		CHECK(f.connect_done());
+		CHECK(f.pending() == 0);
+
+		const auto *id = rspamd_task_get_identity(f.task);
+		CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+		CHECK(f.str(id->tenant) == "acme");
+		CHECK(f.str(id->account) == "rcpt@example.com");
+	}
+
+	TEST_CASE("resolver: a backend that outlives the timeout")
+	{
+		/* The lookup takes 150 ms and never answers; the timeout is 30 ms */
+		resolver_fixture f{"return function(task, ctx, done) task:add_timer(0.15, function() end) end"};
+
+		f.new_task();
+		f.process();
+		CHECK(f.pending() == 2);
+
+		/* The first thing to happen is the timeout of the core */
+		ev_run(f.loop, EVRUN_ONCE);
+		CHECK(f.sealed());
+		CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		/* The event of the lookup is not ours to cancel: the stage is left
+		 * when that lookup gives up on its own */
+		CHECK(f.pending() == 1);
+		CHECK_FALSE(f.processed());
+
+		ev_run(f.loop, 0);
+		CHECK(f.processed());
+		CHECK(f.pending() == 0);
+	}
+
+	TEST_CASE("resolver: a task that cannot wait gets no second chance")
+	{
+		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; saved_done = done end"};
+
+		f.new_plain_task();
+
+		const auto *id = rspamd_task_get_identity(f.task);
+		CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		CHECK((id->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+		CHECK(f.eval("calls") == "1");
+
+		/* The late answer changes nothing */
+		f.run("done_result = { saved_done({ status = 'resolved', tenant = 'acme' }) }");
+		CHECK(f.eval("done_result[1]") == "false");
+		CHECK(rspamd_task_get_identity(f.task)->tenant == nullptr);
+	}
+
+	TEST_CASE("resolver: skipped tasks resolve nothing")
+	{
+		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; saved_done = done end"};
+
+		/* A ping, a metrics request, a request that failed to load */
+		f.new_task();
+		f.task->flags |= RSPAMD_TASK_FLAG_SKIP;
+		f.process();
+
+		CHECK(f.processed());
+		CHECK(f.pending() == 0);
+		CHECK(f.task->identity == nullptr);
+		CHECK(f.eval("calls") == "0");
+	}
+
+	TEST_CASE("resolver: none is registered")
+	{
+		SUBCASE("the core resolves alone")
+		{
+			resolver_fixture f{nullptr};
+
+			CHECK_FALSE(rspamd_identity_has_resolver(f.conf.cfg));
+			f.new_task();
+			f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "Rcpt@Example.com");
+			f.process();
+
+			CHECK(f.processed());
+			CHECK(f.connect_done());
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(f.str(id->account) == "rcpt@example.com");
+		}
+
+		SUBCASE("a resolver that was removed")
+		{
+			resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; "
+							   "return { status = 'unresolved' } end"};
+
+			CHECK(rspamd_identity_has_resolver(f.conf.cfg));
+			rspamd_identity_set_resolver(f.conf.cfg, -1);
+			CHECK_FALSE(rspamd_identity_has_resolver(f.conf.cfg));
+
+			f.new_plain_task();
+			CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(f.eval("calls") == "0");
+		}
+
+		SUBCASE("a resolver that was replaced")
+		{
+			resolver_fixture f{"return function(task, ctx, done) return { status = 'unresolved' } end"};
+
+			f.set_resolver("return function(task, ctx, done) return { status = 'ambiguous' } end");
+			f.new_plain_task();
+			CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_AMBIGUOUS);
+		}
+
+		SUBCASE("rspamd_config:set_identity_resolver")
+		{
+			resolver_fixture f{nullptr, "options { }"};
+
+			/* No section at all: the registration makes the state */
+			CHECK(f.conf.cfg->identity_ctx == nullptr);
+
+			auto **pcfg = static_cast<struct rspamd_config **>(lua_newuserdata(f.L, sizeof(void *)));
+			*pcfg = f.conf.cfg;
+			rspamd_lua_setclass(f.L, rspamd_config_classname, -1);
+			lua_setglobal(f.L, "test_cfg");
+
+			f.run("test_cfg:set_identity_resolver(function(task, ctx, done) "
+				  "return { status = 'resolved', tenant = 'from-lua' } end)");
+			CHECK(rspamd_identity_has_resolver(f.conf.cfg));
+			f.new_plain_task();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->tenant) == "from-lua");
+
+			f.run("test_cfg:set_identity_resolver(nil)");
+			CHECK_FALSE(rspamd_identity_has_resolver(f.conf.cfg));
+			CHECK(f.eval("pcall(test_cfg.set_identity_resolver, test_cfg, 'not a function')") == "false");
+			f.run("test_cfg = nil");
+		}
 	}
 
 	TEST_CASE("names of lanes and trust bits")

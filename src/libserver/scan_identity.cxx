@@ -23,6 +23,8 @@
 #include "mailbox_canon.h"
 #include "mempool_vars_internal.h"
 #include "libmime/email_addr.h"
+#include "lua/lua_common.h"
+#include "contrib/libev/ev.h"
 #include "radix.h"
 #include "maps/map.h"
 #include "maps/map_helpers.h"
@@ -230,6 +232,9 @@ struct config {
 	/* File maps of equivalent domains; the map code writes the pointers */
 	std::vector<std::unique_ptr<struct rspamd_hash_map_helper *>> equivalent_maps;
 	struct rspamd_mailbox_canon_opts canon_opts{};
+
+	/* The Lua function that resolves identities, -1 if there is none */
+	int resolver_cbref = -1;
 
 	config() = default;
 	config(const config &) = delete;
@@ -1212,6 +1217,12 @@ rspamd_identity_config_finalize(struct rspamd_config *cfg, GError **err)
 
 	conf->update_canon_opts();
 
+	if (cfg->task_timeout > 0 && conf->timeout >= cfg->task_timeout) {
+		msg_warn_config("identity: timeout (%.3f) is not less than task_timeout (%.3f): "
+						"a scan can be given up before its identity is known",
+						conf->timeout, cfg->task_timeout);
+	}
+
 	if (directory_is_set(conf->directory) && conf->connectors.empty()) {
 		return set_error(err, "identity: a directory is configured but no connector is. "
 							  "With a directory, a `User' or `Deliver-To' request header "
@@ -1277,9 +1288,42 @@ rspamd_identity_config_finalize(struct rspamd_config *cfg, GError **err)
 void rspamd_identity_config_free(struct rspamd_config *cfg)
 {
 	if (cfg != nullptr && cfg->identity_ctx != nullptr) {
-		delete static_cast<config *>(cfg->identity_ctx);
+		auto *conf = static_cast<config *>(cfg->identity_ctx);
+
+		if (conf->resolver_cbref != -1 && cfg->lua_state != nullptr) {
+			luaL_unref(RSPAMD_LUA_CFG_STATE(cfg), LUA_REGISTRYINDEX, conf->resolver_cbref);
+		}
+
+		delete conf;
 		cfg->identity_ctx = nullptr;
 	}
+}
+
+void rspamd_identity_set_resolver(struct rspamd_config *cfg, int cbref)
+{
+	if (cbref == -1 && get_config(cfg) == nullptr) {
+		return;
+	}
+
+	auto *conf = get_or_create_config(cfg);
+
+	if (conf->resolver_cbref != -1) {
+		if (cbref != -1) {
+			msg_info_config("identity: the resolver is replaced by another one");
+		}
+
+		luaL_unref(RSPAMD_LUA_CFG_STATE(cfg), LUA_REGISTRYINDEX, conf->resolver_cbref);
+	}
+
+	conf->resolver_cbref = cbref;
+}
+
+gboolean
+rspamd_identity_has_resolver(const struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+
+	return conf != nullptr && conf->resolver_cbref != -1;
 }
 
 gboolean
@@ -1691,8 +1735,19 @@ constexpr std::array<flag_name, 5> flag_names{{
  * points to both. The implicit account is stored right after the structure,
  * which makes one pool allocation per task.
  */
+struct resolve_ctx;
+
 struct task_state {
 	struct rspamd_scan_identity id;
+	/* What a resolver is given to start with, never changed */
+	const char *implicit_account;
+	/* The call of the Lua resolver, if there was one */
+	resolve_ctx *rctx;
+
+	[[nodiscard]] auto sealed() const noexcept -> bool
+	{
+		return (id.flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0;
+	}
 };
 
 /*
@@ -1906,11 +1961,634 @@ auto seal(struct rspamd_task *task, task_state *st) -> void
 }
 
 /*
- * Resolves the identity of a task that has none yet. With no directory the
- * identity is implicit: no tenant, the lane of the transport, the account of
- * the recipient or of the login.
+ * The identity of a scan that could not be resolved: no tenant, no account.
+ * The lane and the connector are facts of the transport and stay.
  */
-auto resolve(struct rspamd_task *task) -> task_state *
+auto seal_error(struct rspamd_task *task, task_state *st) -> void
+{
+	st->id.tenant = nullptr;
+	st->id.account = nullptr;
+	st->id.status = RSPAMD_IDENTITY_STATUS_ERROR;
+	st->id.source = RSPAMD_IDENTITY_SOURCE_NONE;
+	st->id.flags = 0;
+	st->id.n_tenants = 0;
+	st->id.n_unowned = 0;
+	seal(task, st);
+}
+
+/*
+ * One call of the Lua resolver. The task, the `done` function that the
+ * resolver gets and the timer all point here, so it is counted: the task can
+ * go away before the resolver completes, and a completion can come when the
+ * identity is sealed already. Lives on the heap only for tasks that call a
+ * resolver.
+ */
+struct resolve_ctx {
+	unsigned int refs = 1;
+	/* Both are nullptr once the task is gone */
+	struct rspamd_task *task = nullptr;
+	task_state *st = nullptr;
+	struct ev_loop *loop = nullptr;
+	ev_timer timer{};
+	bool timer_active = false;
+	/* The session event that keeps the CONNECT stage open */
+	bool has_event = false;
+	/* The resolver function has not returned yet */
+	bool in_call = false;
+
+	auto retain() noexcept -> void
+	{
+		refs++;
+	}
+
+	auto release() noexcept -> void
+	{
+		if (--refs == 0) {
+			delete this;
+		}
+	}
+
+	auto stop_timer() noexcept -> void
+	{
+		if (timer_active) {
+			ev_timer_stop(loop, &timer);
+			timer_active = false;
+		}
+	}
+
+	/*
+	 * The task can be freed while its pool lives on (a controller task is
+	 * allocated from the pool of its connection): the pool destructor that
+	 * clears `task` comes too late then, so the registry of live tasks is
+	 * asked as well. The address cannot be taken by another task meanwhile,
+	 * because the memory still belongs to that pool.
+	 */
+	[[nodiscard]] auto alive() const noexcept -> bool
+	{
+		return task != nullptr && rspamd_task_is_valid(task);
+	}
+};
+
+constexpr auto done_classname = "rspamd{identity_done}";
+constexpr auto max_account_len = 512u;
+constexpr auto max_count = 65535.0;
+
+/* The task pool is destroyed: nothing may touch the task from now on */
+auto resolve_task_gone(gpointer ud) -> void
+{
+	auto *rctx = static_cast<resolve_ctx *>(ud);
+
+	rctx->stop_timer();
+	rctx->task = nullptr;
+	rctx->st = nullptr;
+	rctx->release();
+}
+
+/* The session event is removed, by us or by a session that is torn down */
+auto resolve_event_fin(gpointer ud) -> void
+{
+	auto *rctx = static_cast<resolve_ctx *>(ud);
+
+	rctx->has_event = false;
+	rctx->stop_timer();
+}
+
+/*
+ * Lets the task go on: with the event removed and no other one pending, the
+ * session calls the fin callback of its entry point, which enters the CONNECT
+ * stage again and finds the identity sealed. The task may be freed in there.
+ */
+auto resolve_release_event(resolve_ctx *rctx) -> void
+{
+	if (!rctx->alive() || !rctx->has_event) {
+		return;
+	}
+
+	rctx->retain();
+	rspamd_session_remove_event(rctx->task->s, resolve_event_fin, rctx);
+	rctx->release();
+}
+
+auto resolve_continue_cb(EV_P_ ev_timer *w, int) -> void
+{
+	auto *rctx = static_cast<resolve_ctx *>(w->data);
+
+	/* Fed or fired, whichever came first: the other one must not follow */
+	ev_timer_stop(EV_A_ w);
+	rctx->timer_active = false;
+	resolve_release_event(rctx);
+}
+
+auto resolve_timeout_cb(EV_P_ ev_timer *w, int) -> void
+{
+	auto *rctx = static_cast<resolve_ctx *>(w->data);
+
+	rctx->timer_active = false;
+
+	if (!rctx->alive()) {
+		return;
+	}
+
+	auto *task = rctx->task;
+
+	if (!rctx->st->sealed()) {
+		msg_warn_task("identity: the resolver has not answered in %.3f seconds, "
+					  "the identity is an error",
+					  rspamd_identity_get_timeout(task->cfg));
+		seal_error(task, rctx->st);
+	}
+
+	resolve_release_event(rctx);
+}
+
+/*
+ * Reads what a resolver has answered (a table at `idx`) into the identity of
+ * the task. Everything is checked; a result that fails any check is refused
+ * as a whole and `why` tells the reason.
+ */
+auto apply_result(lua_State *L, int idx, struct rspamd_task *task, task_state *st,
+				  std::string &why) -> bool
+{
+	struct rspamd_scan_identity res = st->id;
+	std::string_view tenant, account;
+	auto has_source = false;
+	auto has_status = false;
+
+	res.tenant = nullptr;
+	res.account = nullptr;
+	res.flags = 0;
+	res.n_tenants = 0;
+	res.n_unowned = 0;
+
+	if (idx < 0) {
+		idx = lua_gettop(L) + idx + 1;
+	}
+
+	const auto read_count = [&](unsigned int &out, const char *name) -> bool {
+		if (lua_type(L, -1) != LUA_TNUMBER) {
+			why = std::string{name} + " is not a number";
+
+			return false;
+		}
+
+		const auto num = lua_tonumber(L, -1);
+
+		if (!(num >= 0) || num > max_count || num != std::floor(num)) {
+			why = std::string{name} + " is not a count";
+
+			return false;
+		}
+
+		out = static_cast<unsigned int>(num);
+
+		return true;
+	};
+
+	const auto read_flag = [&](std::string_view name) -> bool {
+		for (const auto &elt: flag_names) {
+			if (elt.name == name && elt.flag != RSPAMD_IDENTITY_FLAG_SEALED) {
+				res.flags |= elt.flag;
+
+				return true;
+			}
+		}
+
+		why = "unknown flag `" + std::string{name} + "'";
+
+		return false;
+	};
+
+	/* A list of names, or names with booleans */
+	const auto read_flags = [&]() -> bool {
+		if (lua_type(L, -1) != LUA_TTABLE) {
+			why = "flags is not a table";
+
+			return false;
+		}
+
+		const auto flags_idx = lua_gettop(L);
+
+		for (lua_pushnil(L); lua_next(L, flags_idx) != 0; lua_pop(L, 1)) {
+			auto ok = true;
+
+			if (lua_type(L, -2) == LUA_TSTRING) {
+				if (lua_toboolean(L, -1)) {
+					ok = read_flag(lua_tostring(L, -2));
+				}
+			}
+			else if (lua_type(L, -1) == LUA_TSTRING) {
+				ok = read_flag(lua_tostring(L, -1));
+			}
+			else {
+				ok = false;
+				why = "bad flags";
+			}
+
+			if (!ok) {
+				/* The key and the value of the abandoned walk */
+				lua_pop(L, 2);
+
+				return false;
+			}
+		}
+
+		return true;
+	};
+
+	for (lua_pushnil(L); lua_next(L, idx) != 0; lua_pop(L, 1)) {
+		if (lua_type(L, -2) != LUA_TSTRING) {
+			why = "a key that is not a string";
+			lua_pop(L, 2);
+
+			return false;
+		}
+
+		const std::string_view key{lua_tostring(L, -2)};
+		std::size_t len = 0;
+		const auto *str = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &len) : nullptr;
+		auto ok = true;
+
+		if (key == "status"sv) {
+			ok = str != nullptr && rspamd_identity_status_from_string(str, len, &res.status);
+			has_status = ok;
+
+			if (!ok) {
+				why = "unknown status";
+			}
+		}
+		else if (key == "tenant"sv) {
+			ok = str != nullptr && rspamd_identity_tenant_is_valid(str, len);
+
+			if (ok) {
+				tenant = {str, len};
+			}
+			else {
+				why = "bad tenant id";
+			}
+		}
+		else if (key == "account"sv) {
+			ok = str != nullptr && len > 0 && len <= max_account_len &&
+				 std::none_of(str, str + len, [](char c) {
+					 const auto uc = static_cast<unsigned char>(c);
+
+					 return uc < 0x20 || uc == 0x7f;
+				 });
+
+			if (ok) {
+				account = {str, len};
+			}
+			else {
+				why = "bad account";
+			}
+		}
+		else if (key == "lane"sv) {
+			ok = str != nullptr && rspamd_identity_lane_from_string(str, len, &res.lane);
+
+			if (!ok) {
+				why = "unknown lane";
+			}
+		}
+		else if (key == "source"sv) {
+			ok = str != nullptr && rspamd_identity_source_from_string(str, len, &res.source);
+			has_source = ok;
+
+			if (!ok) {
+				why = "unknown source";
+			}
+		}
+		else if (key == "n_tenants"sv) {
+			ok = read_count(res.n_tenants, "n_tenants");
+		}
+		else if (key == "n_unowned"sv) {
+			ok = read_count(res.n_unowned, "n_unowned");
+		}
+		else if (key == "flags"sv) {
+			ok = read_flags();
+		}
+		else {
+			ok = false;
+			why = "unknown field `" + std::string{key} + "'";
+		}
+
+		if (!ok) {
+			lua_pop(L, 2);
+
+			return false;
+		}
+	}
+
+	if (!has_status) {
+		why = "no status";
+
+		return false;
+	}
+
+	/* A tenant comes with `resolved` and with nothing else */
+	if ((res.status == RSPAMD_IDENTITY_STATUS_RESOLVED) != !tenant.empty()) {
+		why = tenant.empty() ? "the status is resolved but there is no tenant" : "a tenant with a status that is not resolved";
+
+		return false;
+	}
+
+	if (res.status == RSPAMD_IDENTITY_STATUS_CROSS && !account.empty()) {
+		why = "an account on a cross tenant scan";
+
+		return false;
+	}
+
+	if (!has_source) {
+		res.source = res.status == RSPAMD_IDENTITY_STATUS_IMPLICIT ? RSPAMD_IDENTITY_SOURCE_IMPLICIT : RSPAMD_IDENTITY_SOURCE_NONE;
+	}
+
+	const auto dup = [&](std::string_view what) -> const char * {
+		if (what.empty()) {
+			return nullptr;
+		}
+
+		auto *copy = static_cast<char *>(rspamd_mempool_alloc(task->task_pool, what.size() + 1));
+
+		std::memcpy(copy, what.data(), what.size());
+		copy[what.size()] = '\0';
+
+		return copy;
+	};
+
+	res.tenant = dup(tenant);
+	res.account = dup(account);
+	st->id = res;
+
+	return true;
+}
+
+/* Takes an answer of the resolver, a table or anything else, and seals */
+auto take_answer(lua_State *L, int idx, struct rspamd_task *task, task_state *st) -> bool
+{
+	std::string why;
+
+	if (lua_type(L, idx) != LUA_TTABLE) {
+		why = std::string{"a table is expected, got "} + lua_typename(L, lua_type(L, idx));
+	}
+	else if (apply_result(L, idx, task, st, why)) {
+		seal(task, st);
+
+		return true;
+	}
+
+	msg_err_task("identity: the resolver has given a bad result (%s), "
+				 "the identity is an error",
+				 why.c_str());
+	seal_error(task, st);
+
+	return false;
+}
+
+/*
+ * `done(result)`: what a resolver calls when it could not answer at once.
+ * Returns true, or false and a reason when the call changed nothing or the
+ * result was refused.
+ */
+auto lua_identity_done(lua_State *L) -> int
+{
+	auto **pctx = static_cast<resolve_ctx **>(lua_touserdata(L, lua_upvalueindex(1)));
+	auto *rctx = pctx != nullptr ? *pctx : nullptr;
+
+	if (rctx == nullptr || !rctx->alive()) {
+		/* The scan is over: there is nobody to tell */
+		lua_pushboolean(L, false);
+		lua_pushstring(L, "the task is gone");
+
+		return 2;
+	}
+
+	auto *task = rctx->task;
+	auto *st = rctx->st;
+
+	if (st->sealed()) {
+		/* A second completion, or the first one after the timeout */
+		msg_info_task("identity: the resolver has completed an identity that is "
+					  "sealed already, ignored");
+		lua_pushboolean(L, false);
+		lua_pushstring(L, "the identity is sealed already");
+
+		return 2;
+	}
+
+	const auto ok = take_answer(L, 1, task, st);
+
+	if (!rctx->in_call && rctx->has_event) {
+		/*
+		 * The task goes on from the event loop, not from inside this Lua
+		 * call: whoever has called us is still on the stack. The event is
+		 * fed to the loop, which runs it as soon as the callback that we are
+		 * in returns; the timer is there for a caller that is not inside
+		 * the loop at all.
+		 */
+		rctx->stop_timer();
+		rctx->timer.data = rctx;
+		ev_timer_init(&rctx->timer, resolve_continue_cb, 0.0, 0.0);
+		ev_timer_start(rctx->loop, &rctx->timer);
+		rctx->timer_active = true;
+		ev_feed_event(rctx->loop, &rctx->timer, EV_TIMER);
+	}
+
+	lua_pushboolean(L, ok);
+
+	if (!ok) {
+		lua_pushstring(L, "bad result");
+
+		return 2;
+	}
+
+	return 1;
+}
+
+auto lua_identity_done_gc(lua_State *L) -> int
+{
+	auto **pctx = static_cast<resolve_ctx **>(lua_touserdata(L, 1));
+
+	if (pctx != nullptr && *pctx != nullptr) {
+		(*pctx)->release();
+		*pctx = nullptr;
+	}
+
+	return 0;
+}
+
+auto push_trust_table(lua_State *L, unsigned int bits) -> void
+{
+	lua_createtable(L, 0, static_cast<int>(trust_names.size()));
+
+	for (const auto &elt: trust_names) {
+		lua_pushboolean(L, (bits & elt.bit) != 0);
+		lua_setfield(L, -2, elt.name.data());
+	}
+}
+
+/* What the resolver is told: the facts and what the core would decide */
+auto push_resolve_context(lua_State *L, struct rspamd_task *task, const task_state *st,
+						  const facts &f, bool may_wait) -> void
+{
+	lua_createtable(L, 0, 8);
+
+	lua_pushstring(L, rspamd_identity_lane_to_string(st->id.lane));
+	lua_setfield(L, -2, "lane");
+
+	if (st->implicit_account != nullptr) {
+		lua_pushstring(L, st->implicit_account);
+		lua_setfield(L, -2, "account");
+	}
+
+	if (!f.login.empty()) {
+		lua_pushlstring(L, f.login.data(), f.login.size());
+		lua_setfield(L, -2, "login");
+	}
+
+	if (!f.deliver_to.empty()) {
+		lua_pushlstring(L, f.deliver_to.data(), f.deliver_to.size());
+		lua_setfield(L, -2, "deliver_to");
+	}
+
+	/* What is honoured from this request, the mode taken into account */
+	auto honoured = 0u;
+
+	for (const auto &elt: trust_names) {
+		if (rspamd_task_identity_trusts(task, elt.bit)) {
+			honoured |= elt.bit;
+		}
+	}
+
+	push_trust_table(L, honoured);
+	lua_setfield(L, -2, "trust");
+
+	if (const auto *conn = f.connector; conn != nullptr) {
+		lua_createtable(L, 0, 9);
+		lua_pushstring(L, conn->name.c_str());
+		lua_setfield(L, -2, "name");
+
+		if (conn->lane != RSPAMD_IDENTITY_LANE_UNKNOWN) {
+			lua_pushstring(L, rspamd_identity_lane_to_string(conn->lane));
+			lua_setfield(L, -2, "lane");
+		}
+
+		if (!conn->tenant.empty()) {
+			lua_pushstring(L, conn->tenant.c_str());
+			lua_setfield(L, -2, "tenant");
+		}
+
+		if (!conn->profile.empty()) {
+			lua_pushstring(L, conn->profile.c_str());
+			lua_setfield(L, -2, "profile");
+		}
+
+		push_trust_table(L, conn->trust);
+		lua_setfield(L, -2, "trust");
+		lua_pushboolean(L, conn->auth_domain);
+		lua_setfield(L, -2, "auth_domain");
+		lua_pushboolean(L, conn->per_recipient);
+		lua_setfield(L, -2, "per_recipient");
+		lua_pushstring(L, conn->auth_exact ? "exact" : "lower");
+		lua_setfield(L, -2, "auth_canon");
+		lua_pushboolean(L, conn->implicit);
+		lua_setfield(L, -2, "implicit");
+		lua_setfield(L, -2, "connector");
+	}
+
+	lua_pushboolean(L, !may_wait);
+	lua_setfield(L, -2, "sync");
+	lua_pushnumber(L, rspamd_identity_get_timeout(task->cfg));
+	lua_setfield(L, -2, "timeout");
+}
+
+/*
+ * Calls the Lua resolver of the configuration. It answers by returning a
+ * table, or later by calling `done`; in the second case the task waits with
+ * a session event of its own, for `identity.timeout` at most.
+ */
+auto call_resolver(struct rspamd_task *task, task_state *st, const config &conf,
+				   const facts &f, bool may_wait) -> void
+{
+	auto *L = RSPAMD_LUA_CFG_STATE(task->cfg);
+	auto *rctx = new resolve_ctx;
+
+	rctx->task = task;
+	rctx->st = st;
+	rctx->loop = task->event_loop;
+	st->rctx = rctx;
+	rspamd_mempool_add_destructor(task->task_pool, resolve_task_gone, rctx);
+
+	const auto top = lua_gettop(L);
+
+	lua_pushcfunction(L, rspamd_lua_traceback);
+	const auto err_idx = lua_gettop(L);
+
+	lua_rawgeti(L, LUA_REGISTRYINDEX, conf.resolver_cbref);
+	rspamd_lua_task_push(L, task);
+	push_resolve_context(L, task, st, f, may_wait);
+
+	/* done(): it holds the call, whatever outlives what */
+	auto **pctx = static_cast<resolve_ctx **>(lua_newuserdata(L, sizeof(resolve_ctx *)));
+	*pctx = rctx;
+	rctx->retain();
+
+	if (luaL_newmetatable(L, done_classname)) {
+		lua_pushcfunction(L, lua_identity_done_gc);
+		lua_setfield(L, -2, "__gc");
+	}
+
+	lua_setmetatable(L, -2);
+	lua_pushcclosure(L, lua_identity_done, 1);
+
+	rctx->in_call = true;
+	const auto ret = lua_pcall(L, 3, 1, err_idx);
+	rctx->in_call = false;
+
+	if (ret != 0) {
+		msg_err_task("identity: the resolver has failed: %s", lua_tostring(L, -1));
+
+		if (!st->sealed()) {
+			seal_error(task, st);
+		}
+	}
+	else if (st->sealed()) {
+		/* It has called done() before it returned */
+		if (!lua_isnil(L, -1)) {
+			msg_info_task("identity: the resolver has completed and returned a "
+						  "result as well, the returned one is ignored");
+		}
+	}
+	else if (!lua_isnil(L, -1)) {
+		take_answer(L, -1, task, st);
+	}
+	else if (!may_wait) {
+		msg_info_task("identity: the resolver has not answered at once and this "
+					  "task cannot wait for it, the identity is an error");
+		seal_error(task, st);
+	}
+	else if (rspamd_session_add_event_full(task->s, resolve_event_fin, rctx,
+										   "identity", "resolver") == nullptr) {
+		/* The session is being destroyed */
+		seal_error(task, st);
+	}
+	else {
+		rctx->has_event = true;
+		rctx->timer.data = rctx;
+		ev_timer_init(&rctx->timer, resolve_timeout_cb, conf.timeout, 0.0);
+		ev_timer_start(rctx->loop, &rctx->timer);
+		rctx->timer_active = true;
+	}
+
+	lua_settop(L, top);
+}
+
+/*
+ * Resolves the identity of a task that has none yet.
+ *
+ * With no resolver the identity is implicit: no tenant, the lane of the
+ * transport, the account of the recipient or of the login. A resolver gets
+ * these as its starting point and may answer anything that passes the checks.
+ * @param may_wait the caller is the CONNECT stage, which can be left open
+ */
+auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 {
 	const auto f = collect_facts(task);
 	const auto lane = decide_lane(f);
@@ -1921,17 +2599,37 @@ auto resolve(struct rspamd_task *task) -> task_state *
 		rspamd_mempool_alloc0(task->task_pool, sizeof(task_state) + cap));
 
 	st->id.lane = lane;
-	st->id.status = RSPAMD_IDENTITY_STATUS_IMPLICIT;
-	st->id.source = RSPAMD_IDENTITY_SOURCE_IMPLICIT;
 	/* The name belongs to the configuration, which the task holds */
 	st->id.connector = rspamd_identity_connector_name(f.connector);
 
 	if (cap > 0) {
-		st->id.account = write_account(task, src, reinterpret_cast<char *>(st + 1), cap);
+		st->implicit_account = write_account(task, src, reinterpret_cast<char *>(st + 1), cap);
 	}
 
 	task->identity = &st->id;
-	seal(task, st);
+
+	const auto *conf = get_config(task->cfg);
+
+	if (conf == nullptr || conf->resolver_cbref == -1) {
+		st->id.status = RSPAMD_IDENTITY_STATUS_IMPLICIT;
+		st->id.source = RSPAMD_IDENTITY_SOURCE_IMPLICIT;
+		st->id.account = st->implicit_account;
+		seal(task, st);
+
+		return st;
+	}
+
+	/*
+	 * Until the resolver answers the record says nothing: whoever looks at
+	 * it in the meantime (the resolver itself, first of all) must not find a
+	 * tenant or an account there
+	 */
+	st->id.status = RSPAMD_IDENTITY_STATUS_ERROR;
+	st->id.source = RSPAMD_IDENTITY_SOURCE_NONE;
+
+	call_resolver(task, st, *conf, f,
+				  may_wait && task->s != nullptr && task->event_loop != nullptr &&
+					  !rspamd_session_blocked(task->s));
 
 	return st;
 }
@@ -1947,14 +2645,15 @@ rspamd_task_get_identity(struct rspamd_task *task)
 		return task->identity;
 	}
 
-	/* The task never went through the CONNECT stage */
-	return &resolve(task)->id;
+	/* The task never went through the CONNECT stage: it cannot wait */
+	return &resolve(task, false)->id;
 }
 
 void rspamd_task_resolve_identity(struct rspamd_task *task)
 {
+	/* Sealed, or a resolver is at work: both leave nothing to do here */
 	if (task->identity == nullptr) {
-		resolve(task);
+		resolve(task, true);
 	}
 }
 

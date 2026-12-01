@@ -4,7 +4,8 @@ dofile './lib.lua'
 dofile './data.lua'
 
 -- Passed with -D: the address that the MTA reports for its client, the name
--- of the MTA service and the identity that the scan must end with
+-- of the MTA service, the identity that the scan must end with and,
+-- optionally, the envelope recipient
 local reported_ip = client_ip
 local service = daemon_name
 local expected = expect
@@ -30,7 +31,7 @@ if mt.getreply(conn) ~= SMFIR_CONTINUE then
   error 'mt.mailfrom() unexpected reply'
 end
 
-mt.rcptto(conn, 'Milter.Rcpt+tag@example.org')
+mt.rcptto(conn, rcpt or 'Milter.Rcpt+tag@example.org')
 
 for k, v in pairs(innocuous_hdrs) do
   if mt.header(conn, k, v) then
