@@ -550,6 +550,80 @@ def Scan_File_Over_Unix_Socket(socket_path, filename, **headers):
     return
 
 
+def Scan_File_Via(filename, port=None, socket_path=None, query=None,
+                  metadata=None, repeat=None, **headers):
+    """One scan request with every carrier under the caller's control; sets
+    ${SCAN_RESULT}.
+
+    - `port` or `socket_path`: where to connect (a TCP port of
+      ${RSPAMD_LOCAL_ADDR}, or a unix socket);
+    - `query`: the query string, already encoded, no leading '?';
+    - `metadata`: makes it a /checkv3 request; a dictionary, or a string that
+      is sent as it is (for what JSON allows and a dictionary does not, such
+      as a repeated key);
+    - `repeat`: a list of "Name: value" lines that are sent after the other
+      headers, so one name can come several times;
+    - everything else is a request header.
+
+    Example:
+    | Scan File Via | ${MESSAGE} | port=${RSPAMD_PORT_PROXY} | query=User=x | Rcpt=a@b.c |
+    """
+    addr = BuiltIn().get_variable_value("${RSPAMD_LOCAL_ADDR}")
+    path = "/checkv2"
+    body = open(filename, "rb").read()
+
+    if "Queue-Id" not in headers:
+        headers["Queue-Id"] = BuiltIn().get_variable_value("${TEST_NAME}")
+
+    if metadata is not None:
+        path = "/checkv3"
+        meta_json = metadata if isinstance(metadata, str) else json.dumps(dict(metadata))
+        boundary = "----rspamd-test-%016x" % random.getrandbits(64)
+        body = _build_multipart(boundary, meta_json, body)
+        headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+
+    if query:
+        path += "?" + query
+
+    if socket_path:
+        c = _UnixHTTPConnection(socket_path)
+    else:
+        c = http.client.HTTPConnection("%s:%s" % (addr, port))
+
+    try:
+        # A Host header of the caller chooses the upstream of a proxy
+        c.putrequest("POST", path,
+                     skip_host=any(name.lower() == "host" for name in headers))
+
+        for name, value in headers.items():
+            c.putheader(name, value)
+
+        for line in (repeat or []):
+            name, value = line.split(":", 1)
+            c.putheader(name.strip(), value.strip())
+
+        c.putheader("Content-Length", str(len(body)))
+        c.endheaders(body)
+        r = c.getresponse()
+        status = r.status
+        resp_body = r.read()
+        resp_ct = r.getheader("Content-Type", "")
+    finally:
+        c.close()
+
+    assert status == 200, "Expected HTTP 200 but got %d: %s" % (
+        status, resp_body.decode('utf-8', errors='replace'))
+
+    if metadata is not None:
+        resp_body = _parse_multipart_response(resp_body, resp_ct)
+    else:
+        resp_body = resp_body.decode('utf-8')
+
+    d = json.JSONDecoder(strict=True).decode(resp_body)
+    BuiltIn().set_test_variable("${SCAN_RESULT}", d)
+    return
+
+
 def _shm_object_dir():
     """Directory backing POSIX shared memory names, or None.
 
