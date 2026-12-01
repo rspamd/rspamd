@@ -127,10 +127,54 @@ struct rspamd_settings_merge_ctx {
 	rspamd_mempool_t *pool;
 	struct rspamd_config *cfg;
 	std::vector<layer_entry> layers;
-	/* Layers are sorted in place by a merge, so their count is not a sequence */
+	/* Collection counter: independent of what a merge does to the vector */
 	std::size_t next_sequence = 0;
 };
 
+/* Indexed by enum rspamd_settings_layer */
+static constexpr std::array<std::string_view, 5> settings_layer_names = {
+	std::string_view{"config"},
+	std::string_view{"profile"},
+	std::string_view{"rule"},
+	std::string_view{"per_user"},
+	std::string_view{"http"},
+};
+
+extern "C" gboolean
+rspamd_settings_layer_from_string(const char *str, enum rspamd_settings_layer *level)
+{
+	if (str == nullptr || level == nullptr) {
+		return FALSE;
+	}
+
+	const std::string_view sv{str};
+
+	for (std::size_t i = 0; i < settings_layer_names.size(); i++) {
+		const auto &name = settings_layer_names[i];
+
+		if (sv.size() == name.size() &&
+			g_ascii_strncasecmp(sv.data(), name.data(), name.size()) == 0) {
+			*level = static_cast<enum rspamd_settings_layer>(i);
+
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+extern "C" const char *
+rspamd_settings_layer_to_string(enum rspamd_settings_layer level)
+{
+	const auto idx = static_cast<int>(level);
+
+	if (idx < 0 || idx >= static_cast<int>(settings_layer_names.size())) {
+		return nullptr;
+	}
+
+	/* The names are string literals, so they are NUL terminated */
+	return settings_layer_names[idx].data();
+}
 
 extern "C" struct rspamd_settings_merge_ctx *
 rspamd_settings_merge_ctx_create(rspamd_mempool_t *pool, struct rspamd_config *cfg)

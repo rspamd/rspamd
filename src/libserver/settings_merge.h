@@ -42,6 +42,23 @@ enum rspamd_settings_layer {
 };
 
 /**
+ * Resolves a level by its name: `config`, `profile`, `rule`, `per_user` or
+ * `http`, in any case
+ * @param str level name
+ * @param level where to store the level (untouched on failure)
+ * @return TRUE if `str` names a level
+ */
+gboolean rspamd_settings_layer_from_string(const char *str,
+										   enum rspamd_settings_layer *level);
+
+/**
+ * Name of a level
+ * @param level layer level
+ * @return static string, or NULL if the value is not one of the levels
+ */
+const char *rspamd_settings_layer_to_string(enum rspamd_settings_layer level);
+
+/**
  * Opaque merge context
  */
 struct rspamd_settings_merge_ctx;

@@ -1043,6 +1043,66 @@ TEST_SUITE("settings_merge")
 		}
 	}
 
+	TEST_CASE("levels have names")
+	{
+		const std::array<std::pair<const char *, rspamd_settings_layer>, 5> levels{{
+			{"config", RSPAMD_SETTINGS_LAYER_CONFIG},
+			{"profile", RSPAMD_SETTINGS_LAYER_PROFILE},
+			{"rule", RSPAMD_SETTINGS_LAYER_RULE},
+			{"per_user", RSPAMD_SETTINGS_LAYER_PER_USER},
+			{"http", RSPAMD_SETTINGS_LAYER_HTTP},
+		}};
+
+		/* The numbers are part of the Lua API */
+		CHECK((int) RSPAMD_SETTINGS_LAYER_CONFIG == 0);
+		CHECK((int) RSPAMD_SETTINGS_LAYER_PROFILE == 1);
+		CHECK((int) RSPAMD_SETTINGS_LAYER_RULE == 2);
+		CHECK((int) RSPAMD_SETTINGS_LAYER_PER_USER == 3);
+		CHECK((int) RSPAMD_SETTINGS_LAYER_HTTP == 4);
+
+		for (const auto &[name, level]: levels) {
+			auto parsed = RSPAMD_SETTINGS_LAYER_CONFIG;
+
+			CAPTURE(name);
+			CHECK(rspamd_settings_layer_from_string(name, &parsed));
+			CHECK(parsed == level);
+			REQUIRE(rspamd_settings_layer_to_string(level) != nullptr);
+			CHECK(std::string(rspamd_settings_layer_to_string(level)) == name);
+		}
+
+		SUBCASE("names are matched in any case")
+		{
+			auto parsed = RSPAMD_SETTINGS_LAYER_CONFIG;
+
+			CHECK(rspamd_settings_layer_from_string("PER_USER", &parsed));
+			CHECK(parsed == RSPAMD_SETTINGS_LAYER_PER_USER);
+			CHECK(rspamd_settings_layer_from_string("Http", &parsed));
+			CHECK(parsed == RSPAMD_SETTINGS_LAYER_HTTP);
+		}
+
+		SUBCASE("anything else is refused and leaves the output alone")
+		{
+			for (const auto *bad: {"", "user", "per-user", "per_user ", " rule", "rules",
+								   "htt", "2", "RSPAMD_SETTINGS_LAYER_RULE"}) {
+				auto parsed = RSPAMD_SETTINGS_LAYER_PROFILE;
+
+				CAPTURE(bad);
+				CHECK_FALSE(rspamd_settings_layer_from_string(bad, &parsed));
+				CHECK(parsed == RSPAMD_SETTINGS_LAYER_PROFILE);
+			}
+
+			auto parsed = RSPAMD_SETTINGS_LAYER_PROFILE;
+			CHECK_FALSE(rspamd_settings_layer_from_string(nullptr, &parsed));
+			CHECK_FALSE(rspamd_settings_layer_from_string("rule", nullptr));
+		}
+
+		SUBCASE("a value that is not a level has no name")
+		{
+			CHECK(rspamd_settings_layer_to_string((rspamd_settings_layer) 5) == nullptr);
+			CHECK(rspamd_settings_layer_to_string((rspamd_settings_layer) 7) == nullptr);
+		}
+	}
+
 	/*
 	 * The merged result stands for the id of the highest (level, rank) layer
 	 * that has one, whatever the collection order is
