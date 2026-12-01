@@ -127,3 +127,27 @@ MULTI LAYER - CUSTOM ACTION IS CREATED
   Scan File  ${MESSAGE}  IP=8.8.8.10
   Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=custom
   Expect Action  my_custom_action
+
+# Without other layers the task keeps the Settings-ID it was sent
+SETTINGS ID - KEPT ON A SINGLE LAYER
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile
+  Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
+
+# After a merge the settings id comes from the highest level layer that has
+# one, even when that layer was collected before the Settings-ID layer
+MULTI LAYER - SETTINGS ID FROM THE HIGHEST LEVEL
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=3:merge_group_ctl
+  Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_group_ctl
+  Do Not Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
+
+# A lower level layer collected first does not take the id
+MULTI LAYER - SETTINGS ID NOT FROM A LOWER LEVEL
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=1:merge_group_ctl
+  Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
+  Do Not Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_group_ctl
+
+# On the same level the layer collected last takes the id
+MULTI LAYER - SETTINGS ID FROM THE LAST OF A LEVEL
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=2:merge_group_ctl
+  Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
+  Do Not Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_group_ctl

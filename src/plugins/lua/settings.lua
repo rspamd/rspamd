@@ -1445,11 +1445,16 @@ rspamd_config:register_symbol({
     -- Multiple layers: merge via C infrastructure and re-apply
     rspamd_logger.infox(task, "merging %s settings layers", #layers)
 
-    -- Collect settings_id from the highest-priority layer that has one
-    local best_settings_id = nil
+    -- Take settings_id from the highest level layer that has one; within a
+    -- level the layer collected later wins, as it does in the merge
+    local best_settings_id, best_level = nil, nil
     for _, layer in ipairs(layers) do
       if layer.settings_id and layer.settings_id ~= 0 then
-        best_settings_id = layer.settings_id
+        local level = tonumber(layer.level) or 0
+        if not best_level or level >= best_level then
+          best_settings_id = layer.settings_id
+          best_level = level
+        end
       end
     end
 

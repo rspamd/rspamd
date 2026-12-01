@@ -92,3 +92,55 @@ rspamd_config:register_symbol({
     end
   end
 })
+
+local lua_settings = require "lua_settings"
+
+-- Stands for a plugin other than settings.lua that collects a layer of its
+-- own through the `settings_layers` task cache, before SETTINGS_CHECK runs.
+-- The request header `Merge-Extra-Layer: <level>:<settings id name>` says
+-- what to collect.
+rspamd_config:register_symbol({
+  name = 'MERGE_EXTRA_LAYER',
+  type = 'prefilter',
+  priority = 11, -- before SETTINGS_CHECK
+  flags = 'empty,nostat,explicit_disable,ignore_passthrough',
+  callback = function(task)
+    local hdr = task:get_request_header('Merge-Extra-Layer')
+
+    if not hdr then
+      return
+    end
+
+    local level, id_name = tostring(hdr):match('^(%d+):(.+)$')
+
+    if not level then
+      return
+    end
+
+    local layers = task:cache_get('settings_layers') or {}
+    layers[#layers + 1] = {
+      level = tonumber(level),
+      name = 'extra',
+      settings_id = lua_settings.numeric_settings_id(id_name),
+      apply = { mode = 'extra' },
+    }
+    task:cache_set('settings_layers', layers)
+  end
+})
+
+-- Reports the name of the settings id the task ends up with
+rspamd_config:register_symbol({
+  name = 'MERGE_EFFECTIVE_ID',
+  score = 0.0,
+  type = 'postfilter',
+  flags = 'nostat,explicit_disable',
+  callback = function(task)
+    local id = task:get_settings_id()
+
+    if id then
+      local known = lua_settings.settings_by_id(id)
+      task:insert_result('MERGE_EFFECTIVE_ID', 1.0,
+          known and known.name or tostring(id))
+    end
+  end
+})
