@@ -104,7 +104,10 @@ local ucl = require "ucl"
 -- * `Merge-Extra-Layer: <level>:<settings id name>` collects one layer with
 --   that id through lua_settings.collect_layer;
 -- * `Merge-Layers: <JSON array of layers>` collects each of them through
---   lua_settings.collect_layer, in the order of the array.
+--   lua_settings.collect_layer, in the order of the array;
+-- * `Merge-Legacy-Layer: <level>:<settings id name>` appends one layer to the
+--   deprecated `settings_layers` task cache key, as plugins had to do before
+--   lua_settings.collect_layer existed.
 --
 -- Nothing here applies settings: that is left to SETTINGS_APPLY.
 local function parse_extra_layer(hdr)
@@ -156,6 +159,15 @@ rspamd_config:register_symbol({
       else
         rspamd_logger.errx(task, 'cannot parse Merge-Layers: %s', err)
       end
+    end
+
+    hdr = task:get_request_header('Merge-Legacy-Layer')
+    layer = hdr and parse_extra_layer(hdr)
+
+    if layer then
+      local layers = task:cache_get('settings_layers') or {}
+      layers[#layers + 1] = layer
+      task:cache_set('settings_layers', layers)
     end
   end
 })

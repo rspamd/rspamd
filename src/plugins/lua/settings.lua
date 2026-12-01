@@ -69,6 +69,57 @@ local function collect_settings_layer(task, level, name, settings_id, to_apply)
   return true
 end
 
+-- Before lua_settings.collect_layer existed, a plugin could only add a layer
+-- of its own by appending `{level=, name=, settings_id=, apply=}` to the
+-- `settings_layers` task cache key. The key is still read for one release:
+-- what is found there is moved to the collected layers, and the worker says
+-- once that this way is going away
+local legacy_layers_warned = false
+
+local function fold_legacy_layers(task)
+  local legacy = task:cache_get('settings_layers')
+
+  if type(legacy) ~= 'table' then
+    return
+  end
+
+  -- Called more than once for a task: take what has been appended since
+  local folded = task:cache_get('settings_layers_folded') or 0
+
+  if #legacy <= folded then
+    return
+  end
+
+  if not legacy_layers_warned then
+    legacy_layers_warned = true
+    rspamd_logger.warnx(task, "a plugin collects settings layers in the 'settings_layers' " ..
+        "task cache key: this is deprecated and will stop working in the next release, " ..
+        "use lua_settings.collect_layer instead (logged once per worker)")
+  end
+
+  for i = folded + 1, #legacy do
+    local layer = legacy[i]
+
+    if type(layer) == 'table' then
+      local name = layer.name and tostring(layer.name) or 'unknown'
+      local ok, err = lua_settings.collect_layer(task, {
+        level = layer.level,
+        rank = layer.rank,
+        name = name,
+        settings_id = layer.settings_id,
+        apply = layer.apply,
+      })
+
+      if not ok then
+        rspamd_logger.errx(task, "ignore settings layer %s from the 'settings_layers' " ..
+            "task cache key: %s", name, err)
+      end
+    end
+  end
+
+  task:cache_set('settings_layers_folded', #legacy)
+end
+
 -- Symbols that a matched rule asks to insert (its own `symbols`, not the ones
 -- of its `apply`) are inserted by SETTINGS_APPLY as well: under the settings
 -- and the settings id that the scan ends up with
@@ -350,6 +401,10 @@ local function check_settings(task)
 
     return nil
   end
+
+  -- Layers of the plugins that ran before, so that they keep their place in
+  -- the order of collection
+  fold_legacy_layers(task)
 
   -- Check if we have override as query argument
   local query_apply, id_elt, priority = check_query_settings(task)
@@ -1407,7 +1462,8 @@ module_sym_id = rspamd_config:register_symbol({
 
 -- SETTINGS_APPLY is the only place where the settings plugin applies settings.
 -- The collectors (SETTINGS_CHECK, REDIS_SETTINGS* and whatever other plugins
--- collect with lua_settings.collect_layer) only collect layers; here they are
+-- collect with lua_settings.collect_layer, or still leave in the deprecated
+-- `settings_layers` task cache key) only collect layers; here they are
 -- merged in the order of (level, rank) and the result is applied once, a
 -- single layer included. The settings id of the task comes from the merge:
 -- the id of the highest layer that has one.
@@ -1415,6 +1471,8 @@ rspamd_config:register_symbol({
   name = 'SETTINGS_APPLY',
   type = 'prefilter',
   callback = function(task)
+    fold_legacy_layers(task)
+
     local applied, nlayers = task:apply_settings_layers()
 
     if applied then

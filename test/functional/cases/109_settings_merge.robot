@@ -328,3 +328,32 @@ COLLECTOR DISABLED - SETTINGS CHECK
   Scan File  ${MESSAGE}  IP=8.8.8.8  Merge-Disable=SETTINGS_CHECK
   Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
   Do Not Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=acme
+
+# The `settings_layers` task cache key is how a plugin had to collect a layer
+# before lua_settings.collect_layer: it is still honoured, here together with
+# the Settings-ID layer
+LEGACY KEY - A LAYER IN THE TASK CACHE IS STILL MERGED
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Legacy-Layer=3:merge_group_ctl
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_group_ctl
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=extra
+
+# A layer of the same level as the Settings-ID one keeps its place in the
+# order of collection: it was collected first, so the Settings-ID wins
+LEGACY KEY - COLLECTION ORDER IS KEPT
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Legacy-Layer=2:merge_group_ctl
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile
+
+# It is applied when it is the only layer, which it never was
+LEGACY KEY - A SINGLE LAYER IS APPLIED
+  Scan File  ${MESSAGE}  Merge-Legacy-Layer=3:merge_group_ctl
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_group_ctl
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=extra
+
+# The worker says once that the key is deprecated, not once per task
+LEGACY KEY - DEPRECATION IS LOGGED ONCE
+  Scan File  ${MESSAGE}  Merge-Legacy-Layer=3:merge_group_ctl
+  Scan File  ${MESSAGE}  Merge-Legacy-Layer=3:merge_profile
+  Expect Symbol With Exact Options  MERGE_EFFECTIVE_ID  merge_profile
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  ${count} =  Get Count  ${log}  a plugin collects settings layers in the 'settings_layers' task cache key
+  Should Be Equal As Integers  ${count}  1
