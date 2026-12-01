@@ -67,11 +67,12 @@ rspamd_config:register_symbol({
 
 -- Reports the custom (non-builtin) keys of the effective settings object so
 -- that the functional tests can assert they survived a multi-layer merge.
+-- explicit_disable keeps it running under a Settings-ID that lists symbols.
 rspamd_config:register_symbol({
   name = 'MERGE_CUSTOM_KEYS',
   score = 0.0,
   type = 'postfilter',
-  flags = 'nostat',
+  flags = 'nostat,explicit_disable',
   callback = function(task)
     local s = task:get_settings()
 

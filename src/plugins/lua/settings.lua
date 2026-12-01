@@ -1413,7 +1413,8 @@ if redis_section then
       type = 'prefilter',
       callback = gen_redis_callback(h, id),
       priority = lua_util.symbols_priorities.top,
-      flags = 'empty,nostat',
+      -- A Settings-ID that lists its symbols must not skip per-user settings
+      flags = 'empty,nostat,explicit_disable',
       augmentations = { string.format("timeout=%f", redis_params.timeout or 0.0) },
     })
     redis_sym_names[#redis_sym_names + 1] = redis_sym_name

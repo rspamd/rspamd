@@ -151,3 +151,14 @@ MULTI LAYER - SETTINGS ID FROM THE LAST OF A LEVEL
   Scan File  ${MESSAGE}  Settings-Id=merge_profile  Merge-Extra-Layer=2:merge_group_ctl
   Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
   Do Not Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_group_ctl
+
+# A Settings-ID that lists its symbols must not silently skip the per-user
+# Redis settings: their layer is merged on top of the Settings-ID one
+SETTINGS ID - REDIS SETTINGS STILL APPLY
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  Settings-Id=merge_profile  IP=8.8.8.8
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_redis
+  Expect Symbol With Option  MERGE_EFFECTIVE_ID  merge_profile
+  Expect Symbol  MERGE_TEST_BASIC
+  Do Not Expect Symbol  MERGE_GROUP_SYM
