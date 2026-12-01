@@ -2689,7 +2689,11 @@ void rspamd_config_register_settings_id(struct rspamd_config *cfg,
 
 		REF_INIT_RETAIN(nelt, rspamd_config_settings_elt_dtor);
 		msg_warn_config("replace settings id %ud (%s)", id, name);
-		rspamd_symcache_process_settings_elt(cfg->cache, elt);
+		/*
+		 * The lists of the replacing element must reach the symbols; the ids
+		 * that the old element put there are not removed
+		 */
+		rspamd_symcache_process_settings_elt(cfg->cache, nelt);
 		DL_APPEND(cfg->setting_ids, nelt);
 
 		/*

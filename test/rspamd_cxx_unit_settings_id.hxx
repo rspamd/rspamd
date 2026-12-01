@@ -1,0 +1,157 @@
+/*
+ * Copyright 2026 Vsevolod Stakhov
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Unit tests for the registration of static settings ids */
+
+#ifndef RSPAMD_CXX_UNIT_SETTINGS_ID_HXX
+#define RSPAMD_CXX_UNIT_SETTINGS_ID_HXX
+
+#define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
+#include "doctest/doctest.h"
+
+#include "libserver/cfg_file.h"
+#include "libserver/rspamd_symcache.h"
+#include <ucl.h>
+
+#include <cstring>
+#include <initializer_list>
+
+namespace rspamd_settings_id_test {
+
+static void
+dummy_callback(struct rspamd_task *task, struct rspamd_symcache_dynamic_item *item, gpointer ud)
+{
+}
+
+/* A symbols list in the form register_settings_id takes: {name = true} */
+static ucl_object_t *
+symbols_object(std::initializer_list<const char *> names)
+{
+	auto *obj = ucl_object_typed_new(UCL_OBJECT);
+
+	for (const auto *name: names) {
+		ucl_object_insert_key(obj, ucl_object_frombool(true), name, 0, true);
+	}
+
+	return obj;
+}
+
+static void
+register_id(struct rspamd_config *cfg, const char *name,
+			std::initializer_list<const char *> enabled,
+			std::initializer_list<const char *> disabled)
+{
+	auto *en = enabled.size() > 0 ? symbols_object(enabled) : nullptr;
+	auto *dis = disabled.size() > 0 ? symbols_object(disabled) : nullptr;
+
+	rspamd_config_register_settings_id(cfg, name, en, dis,
+									   RSPAMD_SETTINGS_POLICY_DEFAULT);
+
+	/* The callee takes its own references */
+	if (en) {
+		ucl_object_unref(en);
+	}
+	if (dis) {
+		ucl_object_unref(dis);
+	}
+}
+
+static bool
+ids_contain(const uint32_t *ids, unsigned int nids, uint32_t id)
+{
+	for (unsigned int i = 0; i < nids; i++) {
+		if (ids[i] == id) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool
+allowed_for(struct rspamd_config *cfg, const char *symbol, uint32_t id)
+{
+	unsigned int nids = 0;
+	const auto *ids = rspamd_symcache_get_allowed_settings_ids(cfg->cache, symbol, &nids);
+
+	return ids_contain(ids, nids, id);
+}
+
+static bool
+forbidden_for(struct rspamd_config *cfg, const char *symbol, uint32_t id)
+{
+	unsigned int nids = 0;
+	const auto *ids = rspamd_symcache_get_forbidden_settings_ids(cfg->cache, symbol, &nids);
+
+	return ids_contain(ids, nids, id);
+}
+
+}// namespace rspamd_settings_id_test
+
+TEST_SUITE("settings_id")
+{
+	using namespace rspamd_settings_id_test;
+
+	TEST_CASE("registering a settings id fills the symbols lists")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		REQUIRE(cfg->cache != nullptr);
+
+		for (const auto *sym: {"SID_ALLOWED", "SID_DENIED"}) {
+			REQUIRE(rspamd_symcache_add_symbol(cfg->cache, sym, 0, dummy_callback,
+											   nullptr, SYMBOL_TYPE_NORMAL, -1) >= 0);
+		}
+
+		register_id(cfg, "sid_first", {"SID_ALLOWED"}, {"SID_DENIED"});
+		auto id = rspamd_config_name_to_id("sid_first", strlen("sid_first"));
+
+		CHECK(allowed_for(cfg, "SID_ALLOWED", id));
+		CHECK(forbidden_for(cfg, "SID_DENIED", id));
+
+		rspamd_config_free(cfg);
+	}
+
+	TEST_CASE("re-registering a settings id applies the new element")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		REQUIRE(cfg->cache != nullptr);
+
+		for (const auto *sym: {"SID_OLD", "SID_NEW", "SID_NEW_DENIED"}) {
+			REQUIRE(rspamd_symcache_add_symbol(cfg->cache, sym, 0, dummy_callback,
+											   nullptr, SYMBOL_TYPE_NORMAL, -1) >= 0);
+		}
+
+		register_id(cfg, "sid_replaced", {"SID_OLD"}, {});
+		register_id(cfg, "sid_replaced", {"SID_NEW"}, {"SID_NEW_DENIED"});
+		auto id = rspamd_config_name_to_id("sid_replaced", strlen("sid_replaced"));
+
+		/* The lists of the replacing element reach the symbols */
+		CHECK(allowed_for(cfg, "SID_NEW", id));
+		CHECK(forbidden_for(cfg, "SID_NEW_DENIED", id));
+
+		/* And it is the one the config holds */
+		auto *elt = rspamd_config_find_settings_id_ref(cfg, id);
+		REQUIRE(elt != nullptr);
+		REQUIRE(elt->symbols_enabled != nullptr);
+		CHECK(ucl_object_lookup(elt->symbols_enabled, "SID_NEW") != nullptr);
+		CHECK(ucl_object_lookup(elt->symbols_enabled, "SID_OLD") == nullptr);
+		REF_RELEASE(elt);
+
+		rspamd_config_free(cfg);
+	}
+}
+
+#endif//RSPAMD_CXX_UNIT_SETTINGS_ID_HXX
