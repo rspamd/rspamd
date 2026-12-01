@@ -316,6 +316,39 @@ proxy_add_client_ip_header(struct rspamd_http_message *msg,
 	}
 }
 
+/*
+ * Applies the request changes configured for an upstream or a mirror: its
+ * settings id and its extra headers replace whatever the client sent under
+ * the same names. The master, mirror and self-scan paths all go through here,
+ * so a request scanned by the proxy itself is changed exactly as a forwarded one
+ */
+static void
+proxy_add_upstream_headers(struct rspamd_http_message *msg,
+						   const char *settings_id,
+						   const ucl_object_t *extra_headers)
+{
+	if (settings_id != NULL) {
+		rspamd_http_message_remove_header(msg, "Settings-ID");
+		rspamd_http_message_add_header(msg, "Settings-ID", settings_id);
+	}
+
+	if (extra_headers != NULL) {
+		ucl_object_iter_t it = NULL;
+		const ucl_object_t *cur;
+		const char *key, *value;
+
+		while ((cur = ucl_object_iterate(extra_headers, &it, true)) != NULL) {
+			key = ucl_object_key(cur);
+			value = ucl_object_tostring(cur);
+
+			if (key != NULL && value != NULL) {
+				rspamd_http_message_remove_header(msg, key);
+				rspamd_http_message_add_header(msg, key, value);
+			}
+		}
+	}
+}
+
 static GQuark
 rspamd_proxy_quark(void)
 {
@@ -656,14 +689,6 @@ rspamd_proxy_parse_upstream(rspamd_mempool_t *pool,
 	elt = ucl_object_lookup_any(obj, "settings", "settings_id", NULL);
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
 		up->settings_id = rspamd_mempool_strdup(pool, ucl_object_tostring(elt));
-	}
-
-	elt = ucl_object_lookup(obj, "extra_headers");
-	if (elt && ucl_object_type(elt) == UCL_OBJECT) {
-		up->extra_headers = ucl_object_ref(elt);
-		rspamd_mempool_add_destructor(pool,
-									  (rspamd_mempool_destruct_t) ucl_object_unref,
-									  up->extra_headers);
 	}
 
 	elt = ucl_object_lookup(obj, "extra_headers");
@@ -2492,27 +2517,8 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 							msg->url = rspamd_fstring_append(msg->url, "/check", strlen("/check"));
 						}
 
-						if (m->settings_id != NULL) {
-							rspamd_http_message_remove_header(msg, "Settings-ID");
-							rspamd_http_message_add_header(msg, "Settings-ID", m->settings_id);
-						}
-
-						/* Add extra headers if specified */
-						if (m->extra_headers != NULL) {
-							ucl_object_iter_t it = NULL;
-							const ucl_object_t *cur;
-							const char *key, *value;
-
-							while ((cur = ucl_object_iterate(m->extra_headers, &it, true)) != NULL) {
-								key = ucl_object_key(cur);
-								value = ucl_object_tostring(cur);
-
-								if (key != NULL && value != NULL) {
-									rspamd_http_message_remove_header(msg, key);
-									rspamd_http_message_add_header(msg, key, value);
-								}
-							}
-						}
+						proxy_add_upstream_headers(msg, m->settings_id,
+												   m->extra_headers);
 
 						/* Add log tag header based on mirror's configuration */
 						rspamd_proxy_add_log_tag_header(msg, session, m->log_tag_type);
@@ -2663,27 +2669,7 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			msg->url = rspamd_fstring_append(msg->url, "/check", strlen("/check"));
 		}
 
-		if (m->settings_id != NULL) {
-			rspamd_http_message_remove_header(msg, "Settings-ID");
-			rspamd_http_message_add_header(msg, "Settings-ID", m->settings_id);
-		}
-
-		/* Add extra headers if specified */
-		if (m->extra_headers != NULL) {
-			ucl_object_iter_t it = NULL;
-			const ucl_object_t *cur;
-			const char *key, *value;
-
-			while ((cur = ucl_object_iterate(m->extra_headers, &it, true)) != NULL) {
-				key = ucl_object_key(cur);
-				value = ucl_object_tostring(cur);
-
-				if (key != NULL && value != NULL) {
-					rspamd_http_message_remove_header(msg, key);
-					rspamd_http_message_add_header(msg, key, value);
-				}
-			}
-		}
+		proxy_add_upstream_headers(msg, m->settings_id, m->extra_headers);
 
 		/* Add log tag header based on mirror's configuration */
 		rspamd_proxy_add_log_tag_header(msg, session, m->log_tag_type);
@@ -3277,11 +3263,8 @@ rspamd_proxy_self_scan(struct rspamd_proxy_session *session)
 										 NULL, (event_finalizer_t) rspamd_task_free);
 	data = rspamd_http_message_get_body(msg, &len);
 
-	if (session->backend->settings_id) {
-		rspamd_http_message_remove_header(msg, "Settings-ID");
-		rspamd_http_message_add_header(msg, "Settings-ID",
-									   session->backend->settings_id);
-	}
+	proxy_add_upstream_headers(msg, session->backend->settings_id,
+							   session->backend->extra_headers);
 
 	/* Process message */
 	if (!rspamd_protocol_handle_request(task, msg)) {
@@ -3526,28 +3509,8 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 			msg->peer_key = rspamd_pubkey_ref(backend->key);
 		}
 
-		if (backend->settings_id != NULL) {
-			rspamd_http_message_remove_header(msg, "Settings-ID");
-			rspamd_http_message_add_header(msg, "Settings-ID",
-										   backend->settings_id);
-		}
-
-		/* Add extra headers if specified */
-		if (backend->extra_headers != NULL) {
-			ucl_object_iter_t it = NULL;
-			const ucl_object_t *cur;
-			const char *key, *value;
-
-			while ((cur = ucl_object_iterate(backend->extra_headers, &it, true)) != NULL) {
-				key = ucl_object_key(cur);
-				value = ucl_object_tostring(cur);
-
-				if (key != NULL && value != NULL) {
-					rspamd_http_message_remove_header(msg, key);
-					rspamd_http_message_add_header(msg, key, value);
-				}
-			}
-		}
+		proxy_add_upstream_headers(msg, backend->settings_id,
+								   backend->extra_headers);
 
 		/* Add log tag header based on backend's configuration */
 		rspamd_proxy_add_log_tag_header(msg, session, backend->log_tag_type);
