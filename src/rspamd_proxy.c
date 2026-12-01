@@ -262,6 +262,13 @@ struct rspamd_proxy_session {
 	gboolean allow_file_shm;
 	gboolean local_client;
 	gboolean conn_counted;
+	/*
+	 * The identity connectors that list the peer of the accepted socket. In
+	 * milter mode that peer is the MTA: the address it reports in the milter
+	 * CONNECT command (client_milter_conn->addr, which becomes
+	 * task->client_addr) is client data and must never be matched.
+	 */
+	struct rspamd_identity_peer identity_peer;
 	/* Key in ctx->conns_per_source, owned by the session, NULL if not counted */
 	char *source_key;
 
@@ -1961,6 +1968,7 @@ proxy_session_refresh(struct rspamd_proxy_session *session)
 	 */
 	nsession->allow_file_shm = session->allow_file_shm;
 	nsession->local_client = session->local_client;
+	nsession->identity_peer = session->identity_peer;
 	nsession->source_key = session->source_key;
 	session->source_key = NULL;
 	nsession->conn_counted = session->conn_counted;
@@ -3327,6 +3335,13 @@ rspamd_proxy_self_scan(struct rspamd_proxy_session *session)
 		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_LOCAL_CLIENT;
 	}
 
+	/*
+	 * The identity connector is handed over in the task itself, never in a
+	 * request header that a client could have written. It comes from the
+	 * socket that the proxy has accepted, also for a milter session.
+	 */
+	rspamd_task_set_identity_peer(task, &session->identity_peer);
+
 	task->sock = -1;
 
 	if (session->client_milter_conn) {
@@ -3979,6 +3994,8 @@ proxy_accept_socket(EV_P_ ev_io *w, int revents)
 							  ctx->allow_file_and_shm_inputs;
 	session->local_client = (rspamd_inet_address_get_af(addr) == AF_UNIX) ||
 							rspamd_worker_addr_is_loopback(addr);
+	/* Identity connectors: by the peer of this socket, HTTP and milter alike */
+	rspamd_identity_match_peer(ctx->cfg, addr, &session->identity_peer);
 
 	if (ctx->sessions_cache) {
 		rspamd_worker_session_cache_add(ctx->sessions_cache,

@@ -618,6 +618,9 @@ rspamd_controller_task_set_transport(struct rspamd_controller_session *session,
 	if (task->client_addr == NULL && session->from_addr != NULL) {
 		task->client_addr = rspamd_inet_address_copy(session->from_addr, NULL);
 	}
+
+	/* Identity: the connectors of the socket peer and the password level */
+	rspamd_controller_task_set_identity(session, task);
 }
 
 /*
@@ -758,6 +761,7 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 
 	/* Fail-safety */
 	session->is_read_only = TRUE;
+	session->enable_password_passed = FALSE;
 
 	/* Access list logic */
 	if (rspamd_inet_address_get_af(session->from_addr) == AF_UNIX) {
@@ -982,6 +986,17 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 end:
 	if (query_args != NULL) {
 		g_hash_table_unref(query_args);
+	}
+
+	/*
+	 * A password was presented and it has given the privileged rights: this
+	 * is the enable password (or the only one configured, which then plays
+	 * its role). The password-less ways in (a unix socket, secure_ip, no
+	 * password configured at all) prove nothing about the client and are
+	 * deliberately not counted.
+	 */
+	if (ret && password != NULL && !session->is_read_only) {
+		session->enable_password_passed = TRUE;
 	}
 
 	if (!ret) {
@@ -3985,6 +4000,8 @@ rspamd_controller_accept_socket(EV_P_ ev_io *w, int revents)
 	/* Decided once, from the transport, so that handlers in other modules
 	 * (e.g. fuzzy_check) can honour it without seeing our private context */
 	session->allow_file_shm_input = rspamd_controller_allow_file_shm(session);
+	/* The same for the identity connectors: the socket peer and nothing else */
+	rspamd_identity_match_peer(ctx->cfg, addr, &session->identity_peer);
 	worker->nconns++;
 
 	rspamd_http_router_handle_socket_ssl(ctx->http, nfd, session,
