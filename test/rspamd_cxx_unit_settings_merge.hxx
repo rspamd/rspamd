@@ -1042,6 +1042,104 @@ TEST_SUITE("settings_merge")
 			CHECK(fx.enabled("SYM_G2"));
 		}
 	}
+
+	/*
+	 * The merged result stands for the id of the highest (level, rank) layer
+	 * that has one, whatever the collection order is
+	 */
+	TEST_CASE("settings id of the merged layers")
+	{
+		settings_merge_fixture fx;
+
+		SUBCASE("no context and no layers give no id")
+		{
+			CHECK(rspamd_settings_merge_get_settings_id(nullptr) == 0);
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 0);
+		}
+
+		SUBCASE("no layer has an id")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"k":1})");
+			fx.add(RSPAMD_SETTINGS_LAYER_HTTP, 0, "http", R"({"k":2})");
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 0);
+			REQUIRE(fx.merge() != nullptr);
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 0);
+		}
+
+		SUBCASE("a single layer gives its id")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "profile", R"({"k":1})", 42);
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 42);
+			REQUIRE(fx.merge() != nullptr);
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 42);
+		}
+
+		SUBCASE("the higher level wins, collected first")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"k":1})", 2);
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 100, "profile", R"({"k":2})", 1);
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 2);
+		}
+
+		SUBCASE("the higher level wins, collected last")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 100, "profile", R"({"k":2})", 1);
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"k":1})", 2);
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 2);
+		}
+
+		SUBCASE("inside a level the higher rank wins, collected first")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 10, "high", R"({"k":1})", 10);
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "low", R"({"k":2})", 20);
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 5, "middle", R"({"k":3})", 30);
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 10);
+		}
+
+		SUBCASE("at an equal level and rank the layer collected later wins")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 10, "first", R"({"k":1})", 10);
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 10, "second", R"({"k":2})", 20);
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 9, "third", R"({"k":3})", 30);
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 20);
+		}
+
+		SUBCASE("a higher layer without an id does not hide a lower id")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "profile", R"({"k":1})", 1);
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 20, "account", R"({"k":2})");
+			fx.add(RSPAMD_SETTINGS_LAYER_HTTP, 0, "http", R"({"k":3})");
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 1);
+		}
+
+		SUBCASE("the id is the same before and after a merge, and after one more layer")
+		{
+			/* A merge sorts the layers in place: the answer must not move */
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 10, "first", R"({"k":1})", 10);
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 10, "second", R"({"k":2})", 20);
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "profile", R"({"k":3})", 30);
+
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 20);
+			REQUIRE(fx.merge() != nullptr);
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 20);
+
+			/* Collected after the merge, equal to the current winner */
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 10, "late", R"({"k":4})", 40);
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 40);
+			REQUIRE(fx.merge() != nullptr);
+			CHECK(rspamd_settings_merge_get_settings_id(fx.ctx) == 40);
+			/* And it merges last as well */
+			CHECK(ucl_object_toint(ucl_object_lookup(fx.result, "k")) == 4);
+			CHECK(fx.merge_info().back() == "2:10:late");
+		}
+	}
 }
 
 #endif//RSPAMD_CXX_UNIT_SETTINGS_MERGE_HXX

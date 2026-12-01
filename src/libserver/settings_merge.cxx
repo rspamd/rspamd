@@ -548,6 +548,41 @@ merge_unknown_keys(ucl_object_t *result, const std::vector<layer_entry> &layers)
 	}
 }
 
+/**
+ * Merge order of two layers: (level, rank), then the collection sequence
+ */
+static bool
+layer_merges_before(const layer_entry &a, const layer_entry &b)
+{
+	const auto ao = a.order(), bo = b.order();
+
+	if (!(ao == bo)) {
+		return ao < bo;
+	}
+
+	return a.sequence < b.sequence;
+}
+
+extern "C" uint32_t
+rspamd_settings_merge_get_settings_id(const struct rspamd_settings_merge_ctx *ctx)
+{
+	if (!ctx) {
+		return 0;
+	}
+
+	/* The layer that merges last among those that have an id */
+	const layer_entry *best = nullptr;
+
+	for (const auto &layer: ctx->layers) {
+		if (layer.settings_id != 0 &&
+			(best == nullptr || layer_merges_before(*best, layer))) {
+			best = &layer;
+		}
+	}
+
+	return best ? best->settings_id : 0;
+}
+
 extern "C" ucl_object_t *
 rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 {
@@ -559,16 +594,7 @@ rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 	 * Sort layers by (level, rank), lowest first, so higher layers override;
 	 * among layers of the same level and rank the one collected later overrides
 	 */
-	std::stable_sort(ctx->layers.begin(), ctx->layers.end(),
-					 [](const layer_entry &a, const layer_entry &b) {
-						 const auto ao = a.order(), bo = b.order();
-
-						 if (!(ao == bo)) {
-							 return ao < bo;
-						 }
-
-						 return a.sequence < b.sequence;
-					 });
+	std::stable_sort(ctx->layers.begin(), ctx->layers.end(), layer_merges_before);
 
 	/* Single layer: just ref and return */
 	if (ctx->layers.size() == 1) {

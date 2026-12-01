@@ -99,6 +99,16 @@ void rspamd_settings_merge_add_layer_ranked(
 ucl_object_t *rspamd_settings_merge_finalize(
 	struct rspamd_settings_merge_ctx *ctx);
 
+/**
+ * Settings id that the merged result stands for: the id of the highest
+ * (level, rank) layer that has one; among layers equal in both, the one added
+ * later wins. Does not depend on a merge having been done.
+ * @param ctx merge context
+ * @return numeric settings id, or 0 if no layer has an id
+ */
+uint32_t rspamd_settings_merge_get_settings_id(
+	const struct rspamd_settings_merge_ctx *ctx);
+
 #ifdef __cplusplus
 }
 #endif
