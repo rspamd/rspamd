@@ -1169,6 +1169,36 @@ local gen_meta = {
   mime_from_domain = function(task)
     return ((task:get_from('mime') or E)[1] or E)['domain']
   end,
+  -- The scan identity. A scan with no tenant or no account has these unset:
+  -- there is no placeholder value
+  tenant = function(task)
+    return task:get_tenant()
+  end,
+  account = function(task)
+    return task:get_account()
+  end,
+  account_domain = function(task)
+    local a = task:get_account()
+    if not a then
+      return
+    end
+    -- An account that is a bare login has no domain
+    return string.match(a, '.*@(.+)')
+  end,
+  lane = function(task)
+    return task:get_lane()
+  end,
+}
+
+-- An unset variable of a template is left there as its bare name (`${ip}`
+-- gives `ip`). That must not happen to these: the key of a scan with no
+-- tenant would be the key of a tenant that is called `tenant`. They expand
+-- to an empty string, which no tenant and no account can be.
+local unset_is_empty = {
+  tenant = true,
+  account = true,
+  account_domain = true,
+  lane = true,
 }
 
 local function gen_get_esld(f)
@@ -1191,7 +1221,11 @@ gen_meta.esld_mime_from_domain = gen_get_esld(gen_meta.mime_from_domain)
 gen_meta.esld_from_domain_or_helo_domain = gen_get_esld(gen_meta.from_domain_or_helo_domain)
 gen_meta.esld_smtp_from_domain_or_helo_domain = gen_meta.esld_from_domain_or_helo_domain
 
+-- Returns the lazy table of the template variables of a task and the list
+-- that gets the name of every variable that was asked for and has no value
 local function get_key_expansion_metadata(task)
+  -- Both a list and a set of the names
+  local unset = {}
 
   local md_mt = {
     __index = function(self, k)
@@ -1204,15 +1238,60 @@ local function get_key_expansion_metadata(task)
         v = gen_meta[k](task)
         rawset(self, k, v)
       end
+      if v == nil then
+        if not unset[k] then
+          unset[k] = true
+          unset[#unset + 1] = k
+        end
+        if unset_is_empty[k] then
+          return ''
+        end
+      end
       return v
     end,
   }
 
   local lazy_meta = {}
   setmetatable(lazy_meta, md_mt)
-  return lazy_meta
+  return lazy_meta, unset
 
 end
+
+--[[[
+-- @function lua_redis.expand_key(task, key)
+-- Expands the variables of a key template for a task, the way a request does
+-- with its keys when `expand_keys` is set. The variables are written as
+-- `${name}` or `$name`: `principal_recipient`, `principal_recipient_domain`,
+-- `ip`, `from`, `from_domain`, `from_domain_or_helo_domain`, `mime_from`,
+-- `mime_from_domain`, the `esld_` forms of the domains, and those of the scan
+-- identity: `tenant`, `account`, `account_domain` and `lane`.
+--
+-- A variable that has no value for the task is left as its bare name, except
+-- for the identity ones, which give an empty string: a scan with no tenant
+-- never gets the key of a tenant. The second result tells which variables
+-- had no value, for a caller that must not use such a key at all.
+-- @param {rspamd_task} task task object
+-- @param {string} key key template
+-- @return {string} the expanded key
+-- @return {table} list of the (lowercased) names of the variables of the key that have no value, nil if there is none
+--]]
+local function expand_key(task, key)
+  local m, unset = get_key_expansion_metadata(task)
+  local expanded = lutil.template(key, m)
+
+  if unset[1] then
+    -- Only the list part goes out
+    local names = {}
+    for i, name in ipairs(unset) do
+      names[i] = name
+    end
+    return expanded, names
+  end
+
+  return expanded
+end
+
+exports.expand_key = expand_key
 
 -- Performs async call to redis hiding all complexity inside function
 -- task - rspamd_task
