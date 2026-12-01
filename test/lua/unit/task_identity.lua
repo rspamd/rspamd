@@ -131,6 +131,103 @@ context("Task identity", function()
     task:destroy()
   end)
 
+  -- Runs body with a resolver set and always removes it: the configuration
+  -- is shared by every unit test
+  local function with_resolver(resolver, body)
+    rspamd_config:set_identity_resolver(resolver)
+    local ok, err = pcall(body)
+    rspamd_config:set_identity_resolver(nil)
+    if not ok then
+      error(err, 0)
+    end
+  end
+
+  test("A resolver answers for a task built from Lua", function()
+    local seen
+    with_resolver(function(_, ctx, done)
+      seen = { lane = ctx.lane, account = ctx.account, sync = ctx.sync, done = type(done),
+               connector = ctx.connector, trust_user = ctx.trust.user }
+      return { status = 'resolved', tenant = 'unit-tenant', account = ctx.account,
+               source = 'rcpt_domain', flags = { 'authoritative' } }
+    end, function()
+      local task = load_task()
+      task:set_recipients('smtp', { { user = 'Rcpt+tag', domain = 'Example.com' } })
+      local id = task:get_identity()
+
+      assert_equal('resolved', id.status)
+      assert_equal('unit-tenant', id.tenant)
+      assert_equal('rcpt@example.com', id.account)
+      assert_equal('rcpt_domain', id.source)
+      assert_equal('inbound', id.lane)
+      assert_true(id.flags.authoritative)
+      assert_true(id.flags.sealed)
+      -- The task cannot wait and the resolver is told so
+      assert_equal(true, seen.sync)
+      assert_equal('inbound', seen.lane)
+      assert_equal('rcpt@example.com', seen.account)
+      assert_equal('function', seen.done)
+      assert_nil(seen.connector)
+      assert_equal(true, seen.trust_user)
+      task:destroy()
+    end)
+  end)
+
+  test("A resolver that would answer later gives an error identity", function()
+    local calls = 0
+    with_resolver(function()
+      calls = calls + 1
+      -- Nothing returned: an answer is promised for later
+    end, function()
+      local task = load_task()
+      task:set_recipients('smtp', { { user = 'rcpt', domain = 'example.com' } })
+      local id = task:get_identity()
+
+      assert_equal('error', id.status)
+      assert_nil(id.tenant)
+      assert_nil(id.account)
+      assert_equal('inbound', id.lane)
+      assert_true(id.flags.sealed)
+      -- Sealed: the resolver is not asked again
+      assert_equal('error', task:get_identity().status)
+      assert_equal(1, calls)
+      task:destroy()
+    end)
+  end)
+
+  test("A bad result and a Lua error give an error identity", function()
+    for _, resolver in ipairs({
+      function() return { status = 'resolved', tenant = 'Not A Tenant' } end,
+      function() return { status = 'unresolved', tenant = 'acme' } end,
+      function() return 'resolved' end,
+      function() error('no directory') end,
+    }) do
+      with_resolver(resolver, function()
+        local task = load_task()
+        task:set_user('user@example.com')
+        local id = task:get_identity()
+
+        assert_equal('error', id.status)
+        assert_nil(id.tenant)
+        assert_nil(id.account)
+        assert_equal('none', id.source)
+        assert_equal('outbound', id.lane)
+        task:destroy()
+      end)
+    end
+  end)
+
+  test("With the resolver removed the identity is implicit again", function()
+    with_resolver(function() return { status = 'unresolved' } end, function()
+      local task = load_task()
+      assert_equal('unresolved', task:get_identity().status)
+      task:destroy()
+    end)
+
+    local task = load_task()
+    assert_equal('implicit', task:get_identity().status)
+    task:destroy()
+  end)
+
   test("There is no setter", function()
     local task = load_task()
 
