@@ -258,6 +258,19 @@ MULTI LAYER - LISTED SYMBOLS MEET AN OBJECT
   Expect Symbol With Score  MERGE_LISTED2  2.5
   Expect Symbol With Score  MERGE_INJECTED  3.5
 
+# Plugins read their own part of the settings from the `settings` task cache
+# key. After a merge it holds the merged settings, not the layer that happened
+# to be collected last
+MULTI LAYER - SETTINGS CACHE KEY HOLDS THE MERGED SETTINGS
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.8
+  Expect Symbol With Exact Options  MERGE_CACHED_KEYS
+  ...  tenant=acme  mode=outbound  shared=from_redis
+
+ONE LAYER - SETTINGS CACHE KEY HOLDS THE LAYER
+  Scan File  ${MESSAGE}  IP=8.8.8.9
+  Expect Symbol With Exact Options  MERGE_CACHED_KEYS  tenant=solo
+
 # Rank orders the layers of a level: the higher rank overrides a field
 # whatever the order of collection is
 RANK - HIGHER RANK OVERRIDES WHEN COLLECTED LAST

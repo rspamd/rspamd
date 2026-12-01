@@ -94,6 +94,34 @@ rspamd_config:register_symbol({
   end
 })
 
+-- The same keys of the `settings` task cache key: that is where the plugins
+-- with per-scan options (`plugins { ... }` in the settings) read them from
+rspamd_config:register_symbol({
+  name = 'MERGE_CACHED_KEYS',
+  score = 0.0,
+  type = 'postfilter',
+  flags = 'nostat,explicit_disable',
+  callback = function(task)
+    local s = task:cache_get('settings')
+
+    if type(s) ~= 'table' then
+      return
+    end
+
+    local opts = {}
+
+    for _, k in ipairs({ 'tenant', 'mode', 'shared' }) do
+      if s[k] then
+        opts[#opts + 1] = string.format('%s=%s', k, tostring(s[k]))
+      end
+    end
+
+    if #opts > 0 then
+      task:insert_result('MERGE_CACHED_KEYS', 1.0, opts)
+    end
+  end
+})
+
 local lua_settings = require "lua_settings"
 local rspamd_logger = require "rspamd_logger"
 local ucl = require "ucl"
