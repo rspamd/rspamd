@@ -90,6 +90,22 @@ allowed_for(struct rspamd_config *cfg, const char *symbol, uint32_t id)
 	return ids_contain(ids, nids, id);
 }
 
+/* How many times id is in the allowed ids of the symbol */
+static unsigned int
+allowed_count(struct rspamd_config *cfg, const char *symbol, uint32_t id)
+{
+	unsigned int nids = 0, count = 0;
+	const auto *ids = rspamd_symcache_get_allowed_settings_ids(cfg->cache, symbol, &nids);
+
+	for (unsigned int i = 0; i < nids; i++) {
+		if (ids[i] == id) {
+			count++;
+		}
+	}
+
+	return count;
+}
+
 static bool
 forbidden_for(struct rspamd_config *cfg, const char *symbol, uint32_t id)
 {
@@ -189,6 +205,50 @@ TEST_SUITE("settings_id")
 		/* The pending operations of the replacing element still apply */
 		CHECK(allowed_for(cfg, "SID_LATE_NEW", id));
 		CHECK(forbidden_for(cfg, "SID_LATE_NEW_DENIED", id));
+
+		rspamd_config_free(cfg);
+	}
+
+	TEST_CASE("re-registering a settings id takes the old ids back")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		REQUIRE(cfg->cache != nullptr);
+
+		for (const auto *sym: {"SID_KEEP", "SID_GONE", "SID_GONE_DENIED",
+							   "SID_EXPLICIT"}) {
+			REQUIRE(rspamd_symcache_add_symbol(cfg->cache, sym, 0, dummy_callback,
+											   nullptr, SYMBOL_TYPE_NORMAL, -1) >= 0);
+		}
+
+		auto parent = rspamd_symcache_add_symbol(cfg->cache, "SID_GONE_PARENT", 0,
+												 dummy_callback, nullptr,
+												 SYMBOL_TYPE_NORMAL, -1);
+		REQUIRE(parent >= 0);
+		REQUIRE(rspamd_symcache_add_symbol(cfg->cache, "SID_GONE_VIRT", 0, nullptr,
+										   nullptr, SYMBOL_TYPE_VIRTUAL, parent) >= 0);
+
+		auto id = rspamd_config_name_to_id("sid_undo", strlen("sid_undo"));
+
+		/* An id that a symbol is registered with is not the element's */
+		REQUIRE(rspamd_symcache_set_allowed_settings_ids(cfg->cache, "SID_EXPLICIT",
+														 &id, 1));
+
+		register_id(cfg, "sid_undo",
+					{"SID_KEEP", "SID_GONE", "SID_GONE_VIRT", "SID_EXPLICIT"},
+					{"SID_GONE_DENIED"});
+		REQUIRE(allowed_for(cfg, "SID_GONE", id));
+		REQUIRE(allowed_for(cfg, "SID_GONE_VIRT", id));
+		REQUIRE(forbidden_for(cfg, "SID_GONE_DENIED", id));
+		REQUIRE(allowed_count(cfg, "SID_EXPLICIT", id) == 2);
+
+		register_id(cfg, "sid_undo", {"SID_KEEP"}, {});
+
+		/* Only what the replacing element lists is left */
+		CHECK(allowed_count(cfg, "SID_KEEP", id) == 1);
+		CHECK_FALSE(allowed_for(cfg, "SID_GONE", id));
+		CHECK_FALSE(allowed_for(cfg, "SID_GONE_VIRT", id));
+		CHECK_FALSE(forbidden_for(cfg, "SID_GONE_DENIED", id));
+		CHECK(allowed_count(cfg, "SID_EXPLICIT", id) == 1);
 
 		rspamd_config_free(cfg);
 	}

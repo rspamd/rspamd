@@ -1692,6 +1692,9 @@ auto symcache::process_settings_elt(struct rspamd_config_settings_elt *elt) -> v
 
 auto symcache::forget_settings_elt(const struct rspamd_config_settings_elt *elt) -> void
 {
+	auto id = elt->id;
+
+	/* Operations still waiting for symbols that are not registered yet */
 	for (auto &[sym, ops]: pending_settings_ops) {
 		std::erase_if(ops, [elt](const pending_settings_op &op) {
 			return op.elt == elt;
@@ -1701,6 +1704,54 @@ auto symcache::forget_settings_elt(const struct rspamd_config_settings_elt *elt)
 	std::erase_if(pending_settings_ops, [](const auto &kv) {
 		return kv.second.empty();
 	});
+
+	/*
+	 * Every registered symbol that the element lists got the id once, either
+	 * from process_settings_elt() or later from apply_pending_settings(), and
+	 * both make the same decisions: take one occurrence back for each
+	 */
+	if (elt->symbols_disabled) {
+		ucl_object_iter_t iter = nullptr;
+		const ucl_object_t *cur;
+
+		while ((cur = ucl_object_iterate(elt->symbols_disabled, &iter, true)) != nullptr) {
+			auto *item = get_item_by_name_mut(ucl_object_key(cur), false);
+
+			if (item != nullptr) {
+				item->forbidden_ids.remove_id(id);
+			}
+		}
+	}
+
+	if (elt->symbols_enabled) {
+		ucl_object_iter_t iter = nullptr;
+		const ucl_object_t *cur;
+
+		while ((cur = ucl_object_iterate(elt->symbols_enabled, &iter, true)) != nullptr) {
+			const auto *sym = ucl_object_key(cur);
+			auto *item = get_item_by_name_mut(sym, false);
+
+			if (item == nullptr) {
+				continue;
+			}
+
+			if (item->is_virtual()) {
+				auto *parent = get_item_by_name_mut(sym, true);
+
+				if (parent) {
+					if (elt->symbols_disabled &&
+						ucl_object_lookup(elt->symbols_disabled, parent->symbol.data())) {
+						/* The conflict: nothing has been added for this one */
+						continue;
+					}
+
+					parent->exec_only_ids.remove_id(id);
+				}
+			}
+
+			item->allowed_ids.remove_id(id);
+		}
+	}
 }
 
 auto symcache::apply_pending_settings(cache_item *item) -> void

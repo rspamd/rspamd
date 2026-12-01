@@ -733,8 +733,9 @@ public:
 	auto process_settings_elt(struct rspamd_config_settings_elt *elt) -> void;
 
 	/**
-	 * Drop the pending operations that a settings element queued for symbols
-	 * that are not registered yet; called before the element is released
+	 * Undo process_settings_elt for an element that is about to be released:
+	 * drop the operations that it left pending for symbols not registered yet
+	 * and take its id back from the registered ones
 	 * @param elt
 	 */
 	auto forget_settings_elt(const struct rspamd_config_settings_elt *elt) -> void;
