@@ -562,7 +562,6 @@ end
 
 local function process_redis_opts(options, redis_params)
   local default_timeout = 1.0
-  local default_expand_keys = false
 
   if not redis_params['timeout'] or redis_params['timeout'] == default_timeout then
     if options['timeout'] then
@@ -580,10 +579,11 @@ local function process_redis_opts(options, redis_params)
     redis_params['redis_version'] = tonumber(options['redis_version'])
   end
 
-  if type(options['expand_keys']) == 'boolean' then
+  -- As for every other option, the first section that sets it wins: the
+  -- callers go from the options of a module to the global ones. The default
+  -- is applied when all of them have been seen (maybe_return_cached)
+  if redis_params['expand_keys'] == nil and type(options['expand_keys']) == 'boolean' then
     redis_params['expand_keys'] = options['expand_keys']
-  else
-    redis_params['expand_keys'] = default_expand_keys
   end
 
   if not redis_params['db'] then
@@ -681,6 +681,10 @@ local function enrich_defaults(rspamd_config, module, redis_params)
 end
 
 local function maybe_return_cached(redis_params)
+  if redis_params.expand_keys == nil then
+    redis_params.expand_keys = false
+  end
+
   local h = calculate_redis_hash(redis_params)
 
   if cached_results[h] then
