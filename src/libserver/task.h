@@ -174,6 +174,7 @@ struct rspamd_email_address;
 struct rspamd_lang_detector;
 enum rspamd_newlines_type;
 struct rspamd_message;
+struct rspamd_settings_merge_ctx;
 
 struct rspamd_task_data_storage {
 	const char *begin;
@@ -247,9 +248,10 @@ struct rspamd_task {
 	struct ev_timer timeout_ev;           /**< Global task timeout							*/
 	struct ev_io guard_ev;                /**< Event for input sanity guard 					*/
 
-	gpointer symcache_runtime;                       /**< Opaque checkpoint data							*/
-	ucl_object_t *settings;                          /**< Settings applied to task						*/
-	struct rspamd_config_settings_elt *settings_elt; /**< preprocessed settings id elt				*/
+	gpointer symcache_runtime;                         /**< Opaque checkpoint data							*/
+	ucl_object_t *settings;                            /**< Settings applied to task						*/
+	struct rspamd_config_settings_elt *settings_elt;   /**< preprocessed settings id elt				*/
+	struct rspamd_settings_merge_ctx *settings_layers; /**< collected settings layers (or NULL)		*/
 
 	const char *classifier;                /**< Classifier to learn (if needed)				*/
 	struct rspamd_lang_detector *lang_det; /**< Languages detector								*/

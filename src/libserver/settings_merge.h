@@ -126,6 +126,27 @@ ucl_object_t *rspamd_settings_merge_finalize(
 uint32_t rspamd_settings_merge_get_settings_id(
 	const struct rspamd_settings_merge_ctx *ctx);
 
+/**
+ * Number of layers added to the context
+ * @param ctx merge context (can be NULL)
+ * @return number of layers
+ */
+gsize rspamd_settings_merge_layers_count(
+	const struct rspamd_settings_merge_ctx *ctx);
+
+/**
+ * The settings layers collected for a task. The context lives in the task
+ * (not in its Lua cache, which is dropped when the message is parsed) from the
+ * first collected layer until the task pool is destroyed; a task that collects
+ * nothing never has one.
+ * @param task task
+ * @param create create the context if the task has none yet
+ * @return merge context, or NULL if there is none and `create` is FALSE
+ */
+struct rspamd_settings_merge_ctx *rspamd_task_get_settings_layers(
+	struct rspamd_task *task,
+	gboolean create);
+
 #ifdef __cplusplus
 }
 #endif

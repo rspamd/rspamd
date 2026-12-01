@@ -1105,11 +1105,95 @@ LUA_FUNCTION_DEF(task, set_settings_id);
 /***
  * @method task:merge_and_apply_settings(layers)
  * Merge multiple settings layers and apply the result.
- * Each layer is a table: {level=N, name="str", settings_id=N, apply={...}}
- * Layers are merged according to the settings merge rules.
+ * Each layer is a table: {level=N, rank=N, name="str", settings_id=N, apply={...}}
+ * Layers are merged according to the settings merge rules, in the order of
+ * (level, rank) and then of their position in `layers`; `rank` is 0 when it is
+ * omitted and `level` can be a level name, see `task:add_settings_layer`.
+ * Unlike `task:apply_settings_layers`, this method works on the layers that it
+ * is given and not on the layers collected in the task, it does not validate
+ * them, and it leaves the settings id of the task alone.
  * @param {table} layers array of layer tables
+ * @return {boolean} true if there was at least one layer to apply
  */
 LUA_FUNCTION_DEF(task, merge_and_apply_settings);
+
+/***
+ * @method task:add_settings_layer(layer)
+ * Collects a settings layer for the task. Nothing is applied by this call:
+ * the collected layers are merged and applied together by
+ * `task:apply_settings_layers`. They are kept in the task itself and not in
+ * its Lua cache, so a layer collected before the message is parsed (for
+ * instance in a connection filter) is still there afterwards.
+ *
+ * `layer` is a table with the following fields (mandatory fields are marked
+ * with `*`); any other field is an error:
+ *
+ * - `level`*: the level of the layer, a number or a name: `config` (0),
+ *   `profile` (1), `rule` (2), `per_user` (3) or `http` (4)
+ * - `rank`: an integer that orders the layers of one level, 0 by default; it
+ *   can be negative
+ * - `name`: a name for logs and for the `_merge_info` of the merged settings,
+ *   `unknown` by default
+ * - `settings_id`: numeric id of a registered settings id that this layer
+ *   stands for (0 or nil for none)
+ * - `apply`*: the settings of the layer, a table in the format described
+ *   [here](https://rspamd.com/doc/configuration/settings.html); a `default`
+ *   wrapper is taken off as `task:set_settings` does
+ *
+ * Layers are merged in the order of the tuple (level, rank) and, when both are
+ * equal, in the order of collection. A higher layer overrides the keys of
+ * `actions`, `scores`, `variables`, `add_headers`, `messages` and `symbols`,
+ * `subject` and any custom key of a lower layer. For a symbol, an enable needs
+ * a strictly higher layer than a disable to win, and a disable wins among
+ * layers of equal level and rank; an entry for a symbol always wins over an
+ * entry for its group. `flags` and `remove_headers` are united and `whitelist`
+ * is set if any layer sets it. A layer of a higher rank relates to a layer of
+ * a lower rank of the same level exactly as a layer of a higher level relates
+ * to a layer of a lower level.
+ * @param {table} layer layer description
+ * @return {boolean,string} true if the layer has been collected; nil and an
+ * error message if `layer` is invalid (nothing is collected then)
+ * @example
+local ok, err = task:add_settings_layer({
+  level = 'per_user',
+  rank = 10,
+  name = 'domain defaults',
+  apply = { actions = { reject = 20 } },
+})
+if not ok then
+  rspamd_logger.errx(task, 'cannot collect settings: %s', err)
+end
+ */
+LUA_FUNCTION_DEF(task, add_settings_layer);
+
+/***
+ * @method task:has_settings_layers()
+ * Checks whether any settings layer has been collected for the task with
+ * `task:add_settings_layer`.
+ * @return {boolean} true if there is at least one collected layer
+ */
+LUA_FUNCTION_DEF(task, has_settings_layers);
+
+/***
+ * @method task:apply_settings_layers()
+ * Merges the settings layers collected with `task:add_settings_layer` and
+ * makes the result the settings of the task, replacing the settings that the
+ * task has, as `task:set_settings` does: actions and `variables` are applied
+ * and the symbols are enabled or disabled. A single collected layer is applied
+ * as it is. The settings id of the task becomes the id of the highest
+ * (level, rank) layer that has one, the layer collected later winning among
+ * equal ones; if no layer has an id, the settings id is not changed.
+ *
+ * The layers stay collected: if more layers are added later, the next call
+ * merges all of them again. Lua side effects of the result (headers, flags,
+ * symbols to insert, subject, messages) are left to the caller, which reads
+ * the result with `task:get_settings`; a merged result of several layers has
+ * the `_merge_info` array that lists `layer` (level), `rank`, `name` and
+ * `settings_id` of the layers in the merge order.
+ * @return {boolean,number} true and the number of merged layers; false if no
+ * layer has been collected (the task is not changed then)
+ */
+LUA_FUNCTION_DEF(task, apply_settings_layers);
 
 /***
  * @method task:get_settings()
@@ -1600,6 +1684,9 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_settings_id),
 	LUA_INTERFACE_DEF(task, set_settings_id),
 	LUA_INTERFACE_DEF(task, merge_and_apply_settings),
+	LUA_INTERFACE_DEF(task, add_settings_layer),
+	LUA_INTERFACE_DEF(task, has_settings_layers),
+	LUA_INTERFACE_DEF(task, apply_settings_layers),
 	LUA_INTERFACE_DEF(task, cache_get),
 	LUA_INTERFACE_DEF(task, cache_set),
 	LUA_INTERFACE_DEF(task, process_regexp),
@@ -7014,6 +7101,27 @@ lua_task_set_settings(lua_State *L)
 	return 0;
 }
 
+/*
+ * Makes a merged settings object (the reference is taken over) the settings of
+ * the task and applies it exactly as the single layer path does
+ */
+static void
+lua_task_settings_apply_merged(struct rspamd_task *task, ucl_object_t *merged)
+{
+	if (task->settings) {
+		ucl_object_unref(task->settings);
+	}
+	task->settings = merged;
+
+	lua_task_settings_apply_actions(task,
+									ucl_object_lookup(task->settings, "actions"));
+
+	lua_task_settings_apply_variables(task,
+									  ucl_object_lookup(task->settings, "variables"));
+
+	rspamd_symcache_process_settings(task, task->cfg->cache);
+}
+
 static int
 lua_task_merge_and_apply_settings(lua_State *L)
 {
@@ -7033,8 +7141,18 @@ lua_task_merge_and_apply_settings(lua_State *L)
 			continue;
 		}
 
+		/* A level name, or whatever number it is (this method never refused one) */
+		enum rspamd_settings_layer level;
+
 		lua_getfield(L, -1, "level");
-		int level = lua_tointeger(L, -1);
+		if (lua_type(L, -1) != LUA_TSTRING ||
+			!rspamd_settings_layer_from_string(lua_tostring(L, -1), &level)) {
+			level = (enum rspamd_settings_layer) lua_tointeger(L, -1);
+		}
+		lua_pop(L, 1);
+
+		lua_getfield(L, -1, "rank");
+		int rank = lua_tointeger(L, -1);
 		lua_pop(L, 1);
 
 		lua_getfield(L, -1, "name");
@@ -7049,11 +7167,12 @@ lua_task_merge_and_apply_settings(lua_State *L)
 		if (lua_istable(L, -1)) {
 			ucl_object_t *apply_obj = ucl_object_lua_import(L, lua_gettop(L));
 			if (apply_obj) {
-				rspamd_settings_merge_add_layer(ctx,
-												(enum rspamd_settings_layer) level,
-												name ? name : "unknown",
-												settings_id,
-												apply_obj);
+				rspamd_settings_merge_add_layer_ranked(ctx,
+													   level,
+													   rank,
+													   name ? name : "unknown",
+													   settings_id,
+													   apply_obj);
 				ucl_object_unref(apply_obj);
 			}
 		}
@@ -7063,20 +7182,7 @@ lua_task_merge_and_apply_settings(lua_State *L)
 	ucl_object_t *merged = rspamd_settings_merge_finalize(ctx);
 
 	if (merged) {
-		/* Apply via set_settings path */
-		if (task->settings) {
-			ucl_object_unref(task->settings);
-		}
-		task->settings = merged;
-
-		/* Apply actions overrides, exactly as the single layer path does */
-		lua_task_settings_apply_actions(task,
-										ucl_object_lookup(task->settings, "actions"));
-
-		lua_task_settings_apply_variables(task,
-										  ucl_object_lookup(task->settings, "variables"));
-
-		rspamd_symcache_process_settings(task, task->cfg->cache);
+		lua_task_settings_apply_merged(task, merged);
 		lua_pushboolean(L, 1);
 	}
 	else {
@@ -7084,6 +7190,295 @@ lua_task_merge_and_apply_settings(lua_State *L)
 	}
 
 	return 1;
+}
+
+/* Pushes `nil, "add_settings_layer: <message>"` */
+static int
+lua_task_settings_layer_error(lua_State *L, const char *fmt, ...)
+{
+	va_list ap;
+
+	lua_pushnil(L);
+	lua_pushliteral(L, "add_settings_layer: ");
+	va_start(ap, fmt);
+	lua_pushvfstring(L, fmt, ap);
+	va_end(ap);
+	lua_concat(L, 2);
+
+	return 2;
+}
+
+/*
+ * Reads an optional integer field of a layer: TRUE if it is absent (`*out` is
+ * untouched) or an integer in [min, max]
+ */
+static gboolean
+lua_task_settings_layer_integer(lua_State *L, int idx, const char *field,
+								double min, double max, double *out)
+{
+	gboolean ret = TRUE;
+
+	lua_getfield(L, idx, field);
+
+	if (!lua_isnil(L, -1)) {
+		/* A number or a string that looks like one (values that come from UCL) */
+		if (lua_isnumber(L, -1)) {
+			double n = lua_tonumber(L, -1);
+
+			/* Refuses NaN and the infinities as well */
+			if (n == floor(n) && n >= min && n <= max) {
+				*out = n;
+			}
+			else {
+				ret = FALSE;
+			}
+		}
+		else {
+			ret = FALSE;
+		}
+	}
+
+	lua_pop(L, 1);
+
+	return ret;
+}
+
+static int
+lua_task_add_settings_layer(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	static const char *const known_fields[] = {
+		"level", "rank", "name", "settings_id", "apply"};
+	struct rspamd_task *task = lua_check_task(L, 1);
+	enum rspamd_settings_layer level = RSPAMD_SETTINGS_LAYER_CONFIG;
+	double num;
+	int rank = 0;
+	uint32_t settings_id = 0;
+	const char *name = "unknown";
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (!lua_istable(L, 2)) {
+		return lua_task_settings_layer_error(L, "a table is expected, got %s",
+											 luaL_typename(L, 2));
+	}
+
+	if (task->cfg == NULL) {
+		return lua_task_settings_layer_error(L, "the task has no config");
+	}
+
+	/* A misspelled field must not silently become a different layer */
+	for (lua_pushnil(L); lua_next(L, 2); lua_pop(L, 1)) {
+		gboolean known = FALSE;
+
+		if (lua_type(L, -2) == LUA_TSTRING) {
+			const char *field = lua_tostring(L, -2);
+
+			for (unsigned int i = 0; i < G_N_ELEMENTS(known_fields); i++) {
+				if (strcmp(field, known_fields[i]) == 0) {
+					known = TRUE;
+					break;
+				}
+			}
+
+			if (!known) {
+				return lua_task_settings_layer_error(L, "unknown field '%s'", field);
+			}
+		}
+		else {
+			return lua_task_settings_layer_error(L, "unexpected %s key",
+												 luaL_typename(L, -2));
+		}
+	}
+
+	/* The values stay on the stack until the layer is added: `name` points there */
+	lua_getfield(L, 2, "level");
+
+	if (lua_isnil(L, -1)) {
+		return lua_task_settings_layer_error(L, "'level' is required");
+	}
+	else if (lua_type(L, -1) == LUA_TSTRING &&
+			 rspamd_settings_layer_from_string(lua_tostring(L, -1), &level)) {
+		/* A level name */
+	}
+	else if (lua_isnumber(L, -1)) {
+		num = lua_tonumber(L, -1);
+
+		if (num != floor(num) || num < RSPAMD_SETTINGS_LAYER_CONFIG ||
+			num > RSPAMD_SETTINGS_LAYER_HTTP) {
+			return lua_task_settings_layer_error(L,
+												 "'level' %f is not a level: use %d (%s) to %d (%s)",
+												 (lua_Number) num,
+												 (int) RSPAMD_SETTINGS_LAYER_CONFIG,
+												 rspamd_settings_layer_to_string(RSPAMD_SETTINGS_LAYER_CONFIG),
+												 (int) RSPAMD_SETTINGS_LAYER_HTTP,
+												 rspamd_settings_layer_to_string(RSPAMD_SETTINGS_LAYER_HTTP));
+		}
+
+		level = (enum rspamd_settings_layer)(int) num;
+	}
+	else if (lua_type(L, -1) == LUA_TSTRING) {
+		return lua_task_settings_layer_error(L,
+											 "unknown 'level' name '%s': use config, profile, "
+											 "rule, per_user or http",
+											 lua_tostring(L, -1));
+	}
+	else {
+		return lua_task_settings_layer_error(L,
+											 "'level' must be a number or a name, got %s",
+											 luaL_typename(L, -1));
+	}
+
+	num = 0;
+	if (!lua_task_settings_layer_integer(L, 2, "rank", INT_MIN, INT_MAX, &num)) {
+		return lua_task_settings_layer_error(L, "'rank' must be an integer");
+	}
+	rank = (int) num;
+
+	num = 0;
+	if (!lua_task_settings_layer_integer(L, 2, "settings_id", 0, UINT32_MAX, &num)) {
+		return lua_task_settings_layer_error(L,
+											 "'settings_id' must be a numeric settings id");
+	}
+	settings_id = (uint32_t) num;
+
+	if (settings_id != 0) {
+		/* The id is set on the task when the layers are applied: fail here instead */
+		struct rspamd_config_settings_elt *selt =
+			rspamd_config_find_settings_id_ref(task->cfg, settings_id);
+
+		if (selt == NULL) {
+			return lua_task_settings_layer_error(L,
+												 "'settings_id' %f is not registered",
+												 (lua_Number) settings_id);
+		}
+
+		REF_RELEASE(selt);
+	}
+
+	lua_getfield(L, 2, "name");
+
+	if (lua_type(L, -1) == LUA_TSTRING) {
+		name = lua_tostring(L, -1);
+	}
+	else if (!lua_isnil(L, -1)) {
+		return lua_task_settings_layer_error(L, "'name' must be a string, got %s",
+											 luaL_typename(L, -1));
+	}
+
+	lua_getfield(L, 2, "apply");
+
+	if (!lua_istable(L, -1)) {
+		return lua_task_settings_layer_error(L, "'apply' must be a table, got %s",
+											 luaL_typename(L, -1));
+	}
+
+	ucl_object_t *apply = ucl_object_lua_import(L, lua_gettop(L));
+
+	if (apply != NULL && ucl_object_type(apply) == UCL_ARRAY &&
+		ucl_array_size(apply) == 0) {
+		/* An empty Lua table is imported as an empty array */
+		ucl_object_unref(apply);
+		apply = ucl_object_typed_new(UCL_OBJECT);
+	}
+
+	if (apply == NULL || ucl_object_type(apply) != UCL_OBJECT) {
+		if (apply != NULL) {
+			ucl_object_unref(apply);
+		}
+
+		return lua_task_settings_layer_error(L,
+											 "'apply' must be a table of settings, not an array");
+	}
+
+	/* The legacy `default` wrapper is taken off, as task:set_settings does */
+	const ucl_object_t *settings = apply,
+					   *metric_elt = ucl_object_lookup(apply, DEFAULT_METRIC);
+
+	if (metric_elt != NULL && ucl_object_type(metric_elt) == UCL_OBJECT) {
+		settings = metric_elt;
+	}
+
+	rspamd_settings_merge_add_layer_ranked(rspamd_task_get_settings_layers(task, TRUE),
+										   level, rank, name, settings_id, settings);
+	msg_debug_task("collected settings layer %s: level=%s, rank=%d, id=%ud",
+				   name, rspamd_settings_layer_to_string(level), rank, settings_id);
+	/* The layer holds its own reference */
+	ucl_object_unref(apply);
+
+	lua_pushboolean(L, TRUE);
+
+	return 1;
+}
+
+static int
+lua_task_has_settings_layers(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_pushboolean(L,
+					rspamd_settings_merge_layers_count(
+						rspamd_task_get_settings_layers(task, FALSE)) > 0);
+
+	return 1;
+}
+
+static int
+lua_task_apply_settings_layers(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	struct rspamd_settings_merge_ctx *ctx = rspamd_task_get_settings_layers(task, FALSE);
+	ucl_object_t *merged = rspamd_settings_merge_finalize(ctx);
+
+	if (merged == NULL) {
+		/* Nothing has been collected: the task is left as it is */
+		lua_pushboolean(L, FALSE);
+
+		return 1;
+	}
+
+	lua_task_settings_apply_merged(task, merged);
+
+	/* The id of the highest layer that has one; with none the id is left alone */
+	uint32_t settings_id = rspamd_settings_merge_get_settings_id(ctx);
+
+	if (settings_id != 0 &&
+		(task->settings_elt == NULL || task->settings_elt->id != settings_id)) {
+		struct rspamd_config_settings_elt *selt =
+			rspamd_config_find_settings_id_ref(task->cfg, settings_id);
+
+		if (selt != NULL) {
+			if (task->settings_elt) {
+				REF_RELEASE(task->settings_elt);
+			}
+
+			task->settings_elt = selt;
+		}
+		else {
+			/* Ids are checked when a layer is collected, so that is a C caller */
+			msg_warn_task("settings: merged layers name the unknown settings id %ud, "
+						  "the settings id of the task is not changed",
+						  settings_id);
+		}
+	}
+
+	lua_pushboolean(L, TRUE);
+	lua_pushinteger(L, rspamd_settings_merge_layers_count(ctx));
+
+	return 2;
 }
 
 static int

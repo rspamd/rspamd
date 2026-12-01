@@ -17,6 +17,7 @@
 #include "lua/lua_common.h"
 #include "settings_merge.h"
 #include "cfg_file.h"
+#include "task.h"
 #include "contrib/ankerl/unordered_dense.h"
 
 #include <algorithm>
@@ -274,7 +275,7 @@ expand_group_symbols(struct rspamd_config *cfg, const char *group_name,
 					 ankerl::unordered_dense::map<std::string, symbol_resolution> &map,
 					 layer_order layer, bool is_enabled)
 {
-	if (!cfg->groups) {
+	if (!cfg || !cfg->groups) {
 		return;
 	}
 
@@ -625,6 +626,24 @@ rspamd_settings_merge_get_settings_id(const struct rspamd_settings_merge_ctx *ct
 	}
 
 	return best ? best->settings_id : 0;
+}
+
+extern "C" gsize
+rspamd_settings_merge_layers_count(const struct rspamd_settings_merge_ctx *ctx)
+{
+	return ctx ? ctx->layers.size() : 0;
+}
+
+extern "C" struct rspamd_settings_merge_ctx *
+rspamd_task_get_settings_layers(struct rspamd_task *task, gboolean create)
+{
+	if (task->settings_layers == nullptr && create) {
+		/* Freed by the destructor that the context registers in the task pool */
+		task->settings_layers = rspamd_settings_merge_ctx_create(task->task_pool,
+																 task->cfg);
+	}
+
+	return task->settings_layers;
 }
 
 extern "C" ucl_object_t *
