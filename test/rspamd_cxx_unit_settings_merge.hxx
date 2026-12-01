@@ -26,6 +26,7 @@
 #include <ucl.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,6 +57,97 @@ ucl_array_has_string(const ucl_object_t *arr, const char *str)
 	}
 	return false;
 }
+
+/*
+ * A config with the group `grp` = {SYM_G1, SYM_G2}, a merge context and the
+ * merged result
+ */
+struct settings_merge_fixture {
+	struct rspamd_config *cfg;
+	struct rspamd_settings_merge_ctx *ctx;
+	ucl_object_t *result = nullptr;
+
+	settings_merge_fixture()
+		: cfg(rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT)),
+		  ctx(rspamd_settings_merge_ctx_create(cfg->cfg_pool, cfg))
+	{
+		rspamd_config_add_symbol(cfg, "SYM_G1", 1.0, "test", "grp", 0, 0, -1);
+		rspamd_config_add_symbol(cfg, "SYM_G2", 1.0, "test", "grp", 0, 0, -1);
+	}
+
+	~settings_merge_fixture()
+	{
+		if (result) {
+			ucl_object_unref(result);
+		}
+		rspamd_config_free(cfg);
+	}
+
+	settings_merge_fixture(const settings_merge_fixture &) = delete;
+	settings_merge_fixture &operator=(const settings_merge_fixture &) = delete;
+
+	void add(enum rspamd_settings_layer level, int rank, const char *name,
+			 const char *json, uint32_t id = 0)
+	{
+		auto *layer = ucl_parse_string(json);
+		REQUIRE(layer != nullptr);
+		rspamd_settings_merge_add_layer_ranked(ctx, level, rank, name, id, layer);
+		ucl_object_unref(layer);
+	}
+
+	const ucl_object_t *merge()
+	{
+		if (result) {
+			ucl_object_unref(result);
+		}
+		result = rspamd_settings_merge_finalize(ctx);
+		return result;
+	}
+
+	bool enabled(const char *sym) const
+	{
+		const auto *arr = ucl_object_lookup(result, "symbols_enabled");
+		return arr != nullptr && ucl_array_has_string(arr, sym);
+	}
+
+	bool disabled(const char *sym) const
+	{
+		const auto *arr = ucl_object_lookup(result, "symbols_disabled");
+		return arr != nullptr && ucl_array_has_string(arr, sym);
+	}
+
+	/* NaN when there is no such key */
+	double number(const char *section, const char *key) const
+	{
+		const auto *elt = ucl_object_lookup(ucl_object_lookup(result, section), key);
+		return elt ? ucl_object_todouble(elt) : NAN;
+	}
+
+	std::string string(const char *section, const char *key = nullptr) const
+	{
+		const auto *elt = ucl_object_lookup(result, section);
+		if (elt && key) {
+			elt = ucl_object_lookup(elt, key);
+		}
+		return elt && ucl_object_type(elt) == UCL_STRING ? ucl_object_tostring(elt) : "(none)";
+	}
+
+	/* "level:rank:name" of every merged layer, in merge order */
+	std::vector<std::string> merge_info() const
+	{
+		std::vector<std::string> out;
+		ucl_object_iter_t it = nullptr;
+		const ucl_object_t *cur;
+
+		while ((cur = ucl_object_iterate(ucl_object_lookup(result, "_merge_info"), &it, true)) != nullptr) {
+			out.emplace_back(std::to_string(ucl_object_toint(ucl_object_lookup(cur, "layer"))) + ":" +
+							 std::to_string(ucl_object_toint(ucl_object_lookup(cur, "rank"))) + ":" +
+							 ucl_object_tostring(ucl_object_lookup(cur, "name")));
+		}
+
+		return out;
+	}
+};
 
 TEST_SUITE("settings_merge")
 {
@@ -652,6 +744,303 @@ TEST_SUITE("settings_merge")
 
 		ucl_object_unref(result);
 		rspamd_config_free(cfg);
+	}
+
+	/*
+	 * Rank inside a level: every decision is made on (level, rank), so a higher
+	 * rank behaves towards a lower rank of the same level as a higher level
+	 * behaves towards a lower level
+	 */
+	TEST_CASE("rank orders override fields inside a level")
+	{
+		settings_merge_fixture fx;
+
+		/* Collected highest rank first: only the rank can make it win */
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 20, "account",
+			   R"({"actions":{"reject":20},"scores":{"SYM_A":20},"subject":"s20",
+				"variables":{"v":"20"},"add_headers":{"X-H":"20"},
+				"messages":{"smtp_message":"m20"},"symbols":{"S":20},"tenant":"t20"})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+			   R"({"actions":{"reject":0,"greylist":0},"scores":{"SYM_A":0,"SYM_B":0},
+				"subject":"s0","variables":{"v":"0"},"add_headers":{"X-H":"0"},
+				"messages":{"smtp_message":"m0"},"symbols":{"S":0},"tenant":"t0"})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain",
+			   R"({"actions":{"reject":10,"greylist":10},"scores":{"SYM_A":10},
+				"subject":"s10","variables":{"v":"10"},"add_headers":{"X-H":"10"},
+				"messages":{"smtp_message":"m10"},"symbols":{"S":10},"tenant":"t10"})");
+		REQUIRE(fx.merge() != nullptr);
+
+		/* Per key: the highest rank that sets the key */
+		CHECK(fx.number("actions", "reject") == doctest::Approx(20.0));
+		CHECK(fx.number("actions", "greylist") == doctest::Approx(10.0));
+		CHECK(fx.number("scores", "SYM_A") == doctest::Approx(20.0));
+		CHECK(fx.number("scores", "SYM_B") == doctest::Approx(0.0));
+		CHECK(fx.number("symbols", "S") == doctest::Approx(20.0));
+		CHECK(fx.string("variables", "v") == "20");
+		CHECK(fx.string("add_headers", "X-H") == "20");
+		CHECK(fx.string("messages", "smtp_message") == "m20");
+		/* Scalar field and an operator defined key */
+		CHECK(fx.string("subject") == "s20");
+		CHECK(fx.string("tenant") == "t20");
+	}
+
+	TEST_CASE("a level outranks any rank of a lower level")
+	{
+		settings_merge_fixture fx;
+
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, -5, "user",
+			   R"({"actions":{"reject":3},"symbols_enabled":["SYM_A"],"groups_enabled":["grp"]})");
+		fx.add(RSPAMD_SETTINGS_LAYER_RULE, 1000, "rule",
+			   R"({"actions":{"reject":2},"symbols_disabled":["SYM_A"],"groups_disabled":["grp"]})");
+		REQUIRE(fx.merge() != nullptr);
+
+		CHECK(fx.number("actions", "reject") == doctest::Approx(3.0));
+		CHECK(fx.enabled("SYM_A"));
+		CHECK(fx.enabled("SYM_G1"));
+		CHECK(fx.enabled("SYM_G2"));
+	}
+
+	TEST_CASE("a negative rank is below the default rank")
+	{
+		settings_merge_fixture fx;
+
+		fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "default", R"({"subject":"default"})");
+		fx.add(RSPAMD_SETTINGS_LAYER_RULE, -1, "below", R"({"subject":"below"})");
+		REQUIRE(fx.merge() != nullptr);
+
+		CHECK(fx.string("subject") == "default");
+	}
+
+	TEST_CASE("equal level and rank merge in collection order")
+	{
+		settings_merge_fixture fx;
+
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "first",
+			   R"({"actions":{"reject":1},"subject":"first","tenant":"first"})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "second",
+			   R"({"actions":{"reject":2},"subject":"second","tenant":"second"})");
+		/* A lower rank that is collected last does not win */
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 9, "third",
+			   R"({"actions":{"reject":3},"subject":"third","tenant":"third"})");
+		REQUIRE(fx.merge() != nullptr);
+
+		CHECK(fx.number("actions", "reject") == doctest::Approx(2.0));
+		CHECK(fx.string("subject") == "second");
+		CHECK(fx.string("tenant") == "second");
+	}
+
+	TEST_CASE("merge info lists level, rank and name in merge order")
+	{
+		settings_merge_fixture fx;
+
+		fx.add(RSPAMD_SETTINGS_LAYER_HTTP, 0, "http", R"({"k":1})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 20, "account", R"({"k":2})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant-a", R"({"k":3})");
+		fx.add(RSPAMD_SETTINGS_LAYER_RULE, 7, "rule", R"({"k":4})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain", R"({"k":5})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant-b", R"({"k":6})");
+		fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, -3, "profile", R"({"k":7})");
+		REQUIRE(fx.merge() != nullptr);
+
+		const std::vector<std::string> expected{
+			"1:-3:profile",
+			"2:7:rule",
+			"3:0:tenant-a",
+			"3:0:tenant-b",
+			"3:10:domain",
+			"3:20:account",
+			"4:0:http",
+		};
+		CHECK(fx.merge_info() == expected);
+		CHECK(ucl_object_toint(ucl_object_lookup(fx.result, "k")) == 1);
+	}
+
+	TEST_CASE("symbol enable needs a strictly higher level and rank")
+	{
+		settings_merge_fixture fx;
+
+		SUBCASE("an enable of a higher rank wins over a disable")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain",
+				   R"({"symbols_enabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"symbols_disabled":["SYM_A","SYM_B"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.enabled("SYM_A"));
+			CHECK_FALSE(fx.disabled("SYM_A"));
+			/* Nothing enables it */
+			CHECK(fx.disabled("SYM_B"));
+		}
+
+		SUBCASE("an enable of a lower rank loses to a disable")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain",
+				   R"({"symbols_disabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"symbols_enabled":["SYM_A"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_A"));
+			CHECK_FALSE(fx.enabled("SYM_A"));
+		}
+
+		SUBCASE("at an equal level and rank a disable wins, enable collected last")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "first",
+				   R"({"symbols_disabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "second",
+				   R"({"symbols_enabled":["SYM_A"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_A"));
+			CHECK_FALSE(fx.enabled("SYM_A"));
+		}
+
+		SUBCASE("at an equal level and rank a disable wins, disable collected last")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "first",
+				   R"({"symbols_enabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "second",
+				   R"({"symbols_disabled":["SYM_A"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_A"));
+			CHECK_FALSE(fx.enabled("SYM_A"));
+		}
+
+		SUBCASE("a disable moves the symbol up to its rank")
+		{
+			/*
+			 * The second disable owns the symbol at rank 10, so an enable of
+			 * rank 10 is not strictly higher any more
+			 */
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"symbols_disabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain-a",
+				   R"({"symbols_disabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain-b",
+				   R"({"symbols_enabled":["SYM_A"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_A"));
+			CHECK_FALSE(fx.enabled("SYM_A"));
+		}
+
+		SUBCASE("an enable moves the symbol up to its rank")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"symbols_disabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain",
+				   R"({"symbols_enabled":["SYM_A"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 5, "between",
+				   R"({"symbols_disabled":["SYM_A"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.enabled("SYM_A"));
+			CHECK_FALSE(fx.disabled("SYM_A"));
+		}
+	}
+
+	TEST_CASE("group expansion compares level and rank")
+	{
+		settings_merge_fixture fx;
+
+		SUBCASE("a group enable of a higher rank wins over a group disable")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain",
+				   R"({"groups_enabled":["grp"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"groups_disabled":["grp"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.enabled("SYM_G1"));
+			CHECK(fx.enabled("SYM_G2"));
+			CHECK_FALSE(fx.disabled("SYM_G1"));
+			CHECK_FALSE(fx.disabled("SYM_G2"));
+		}
+
+		SUBCASE("a group disable of a higher rank wins over a group enable")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain",
+				   R"({"groups_disabled":["grp"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"groups_enabled":["grp"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_G1"));
+			CHECK(fx.disabled("SYM_G2"));
+			CHECK_FALSE(fx.enabled("SYM_G1"));
+			CHECK_FALSE(fx.enabled("SYM_G2"));
+		}
+
+		SUBCASE("at an equal level and rank a group disable wins, enable collected last")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "first",
+				   R"({"groups_disabled":["grp"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "second",
+				   R"({"groups_enabled":["grp"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_G1"));
+			CHECK(fx.disabled("SYM_G2"));
+		}
+
+		SUBCASE("at an equal level and rank a group disable wins, disable collected last")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "first",
+				   R"({"groups_enabled":["grp"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "second",
+				   R"({"groups_disabled":["grp"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_G1"));
+			CHECK(fx.disabled("SYM_G2"));
+		}
+
+		SUBCASE("a group disable moves its symbols up to its rank")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"groups_disabled":["grp"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain-a",
+				   R"({"groups_disabled":["grp"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain-b",
+				   R"({"groups_enabled":["grp"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_G1"));
+			CHECK(fx.disabled("SYM_G2"));
+		}
+
+		SUBCASE("a per symbol entry beats a group entry of any rank")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"symbols_enabled":["SYM_G1"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain",
+				   R"({"groups_disabled":["grp"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.enabled("SYM_G1"));
+			CHECK(fx.disabled("SYM_G2"));
+		}
+
+		SUBCASE("a per symbol entry takes a group symbol over at its own rank")
+		{
+			/*
+			 * The per symbol disable owns SYM_G1 at rank 10, so an enable of
+			 * rank 10 is not strictly higher
+			 */
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "tenant",
+				   R"({"groups_enabled":["grp"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain-a",
+				   R"({"symbols_disabled":["SYM_G1"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 10, "domain-b",
+				   R"({"symbols_enabled":["SYM_G1"]})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.disabled("SYM_G1"));
+			CHECK(fx.enabled("SYM_G2"));
+		}
 	}
 }
 

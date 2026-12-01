@@ -26,9 +26,12 @@ extern "C" {
 #endif
 
 struct rspamd_config;
+struct rspamd_task;
 
 /**
- * Settings layer hierarchy (lower value = lower priority)
+ * Settings layer hierarchy (lower value = lower priority). A layer also has a
+ * rank inside its level (0 by default): layers are ordered by the tuple
+ * (level, rank), and those that are equal in both by the collection order.
  */
 enum rspamd_settings_layer {
 	RSPAMD_SETTINGS_LAYER_CONFIG = 0,   /* Global config defaults */
@@ -54,7 +57,7 @@ struct rspamd_settings_merge_ctx *rspamd_settings_merge_ctx_create(
 	struct rspamd_config *cfg);
 
 /**
- * Add a settings layer to the merge context
+ * Add a settings layer of rank 0 to the merge context
  * @param ctx merge context
  * @param level layer priority level
  * @param name human-readable name of this layer source
@@ -69,7 +72,27 @@ void rspamd_settings_merge_add_layer(
 	const ucl_object_t *settings);
 
 /**
- * Perform the merge of all added layers and return the result
+ * Add a settings layer with an explicit rank inside its level. A layer of a
+ * higher rank relates to a layer of a lower rank of the same level exactly as
+ * a layer of a higher level relates to a layer of a lower level.
+ * @param ctx merge context
+ * @param level layer priority level
+ * @param rank rank inside the level (higher wins)
+ * @param name human-readable name of this layer source
+ * @param settings_id numeric settings ID (0 if not ID-based)
+ * @param settings UCL settings object (ref will be taken)
+ */
+void rspamd_settings_merge_add_layer_ranked(
+	struct rspamd_settings_merge_ctx *ctx,
+	enum rspamd_settings_layer level,
+	int rank,
+	const char *name,
+	uint32_t settings_id,
+	const ucl_object_t *settings);
+
+/**
+ * Perform the merge of all added layers and return the result. The context
+ * keeps its layers: more layers can be added and merged again.
  * @param ctx merge context
  * @return merged UCL settings object (caller owns the ref), or NULL if no layers
  */

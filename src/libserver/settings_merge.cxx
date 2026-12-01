@@ -33,6 +33,29 @@
 INIT_LOG_MODULE(settings_merge)
 
 /**
+ * What a layer is compared by: the level, then the rank inside the level.
+ * Every "higher layer" and "same layer" decision in this file is made on this
+ * pair, never on the level alone.
+ */
+struct layer_order {
+	enum rspamd_settings_layer level;
+	int rank;
+
+	constexpr bool operator==(const layer_order &other) const
+	{
+		return level == other.level && rank == other.rank;
+	}
+	constexpr bool operator<(const layer_order &other) const
+	{
+		return level != other.level ? level < other.level : rank < other.rank;
+	}
+	constexpr bool operator>(const layer_order &other) const
+	{
+		return other < *this;
+	}
+};
+
+/**
  * Tracks per-symbol enable/disable provenance for conflict resolution
  */
 struct symbol_resolution {
@@ -42,23 +65,30 @@ struct symbol_resolution {
 	};
 
 	source_type source;
-	enum rspamd_settings_layer layer;
+	layer_order layer;
 	bool is_enabled;
 };
 
 struct layer_entry {
 	enum rspamd_settings_layer level;
-	/* Collection order: breaks ties between layers of the same level */
+	/* Order inside the level */
+	int rank;
+	/* Collection order: breaks ties between layers of the same level and rank */
 	std::size_t sequence;
 	std::string name;
 	uint32_t settings_id;
 	const ucl_object_t *settings;
 
-	layer_entry(enum rspamd_settings_layer _level, std::size_t _sequence,
+	layer_entry(enum rspamd_settings_layer _level, int _rank, std::size_t _sequence,
 				std::string _name, uint32_t _id, const ucl_object_t *_settings)
-		: level(_level), sequence(_sequence), name(std::move(_name)),
+		: level(_level), rank(_rank), sequence(_sequence), name(std::move(_name)),
 		  settings_id(_id), settings(ucl_object_ref(_settings))
 	{
+	}
+
+	layer_order order() const
+	{
+		return layer_order{level, rank};
 	}
 	~layer_entry()
 	{
@@ -69,7 +99,8 @@ struct layer_entry {
 	layer_entry(const layer_entry &) = delete;
 	layer_entry &operator=(const layer_entry &) = delete;
 	layer_entry(layer_entry &&other) noexcept
-		: level(other.level), sequence(other.sequence), name(std::move(other.name)),
+		: level(other.level), rank(other.rank), sequence(other.sequence),
+		  name(std::move(other.name)),
 		  settings_id(other.settings_id), settings(other.settings)
 	{
 		other.settings = nullptr;
@@ -81,6 +112,7 @@ struct layer_entry {
 				ucl_object_unref(const_cast<ucl_object_t *>(settings));
 			}
 			level = other.level;
+			rank = other.rank;
 			sequence = other.sequence;
 			name = std::move(other.name);
 			settings_id = other.settings_id;
@@ -95,6 +127,8 @@ struct rspamd_settings_merge_ctx {
 	rspamd_mempool_t *pool;
 	struct rspamd_config *cfg;
 	std::vector<layer_entry> layers;
+	/* Layers are sorted in place by a merge, so their count is not a sequence */
+	std::size_t next_sequence = 0;
 };
 
 
@@ -114,29 +148,46 @@ rspamd_settings_merge_ctx_create(rspamd_mempool_t *pool, struct rspamd_config *c
 }
 
 extern "C" void
+rspamd_settings_merge_add_layer_ranked(struct rspamd_settings_merge_ctx *ctx,
+									   enum rspamd_settings_layer level,
+									   int rank,
+									   const char *name,
+									   uint32_t settings_id,
+									   const ucl_object_t *settings)
+{
+	if (!ctx || !settings) {
+		return;
+	}
+
+	const auto &added = ctx->layers.emplace_back(level,
+												 rank,
+												 ctx->next_sequence++,
+												 name ? std::string(name) : std::string("unknown"),
+												 settings_id,
+												 settings);
+
+	msg_debug_settings("added layer %s: level=%d, rank=%d, id=%ud",
+					   added.name.c_str(), (int) level, rank, settings_id);
+}
+
+extern "C" void
 rspamd_settings_merge_add_layer(struct rspamd_settings_merge_ctx *ctx,
 								enum rspamd_settings_layer level,
 								const char *name,
 								uint32_t settings_id,
 								const ucl_object_t *settings)
 {
-	if (!ctx || !settings) {
-		return;
-	}
-
-	ctx->layers.emplace_back(level,
-							 ctx->layers.size(),
-							 name ? std::string(name) : std::string("unknown"),
-							 settings_id,
-							 settings);
-
-	msg_debug_settings("added layer %d (%s) id=%ud", (int) level, name, settings_id);
+	rspamd_settings_merge_add_layer_ranked(ctx, level, 0, name, settings_id, settings);
 }
 
 
 /**
  * Merge "override" fields: per-key, higher layer wins
  * Used for: actions, scores, variables
+ *
+ * No layer is compared here: the layers come sorted by (level, rank, sequence),
+ * lowest first, and each one overrides what the earlier ones have set. The
+ * same holds for merge_scalar_field and merge_unknown_keys.
  */
 static void
 merge_override_object(ucl_object_t *result, const char *key,
@@ -177,7 +228,7 @@ merge_override_object(ucl_object_t *result, const char *key,
 static void
 expand_group_symbols(struct rspamd_config *cfg, const char *group_name,
 					 ankerl::unordered_dense::map<std::string, symbol_resolution> &map,
-					 enum rspamd_settings_layer layer, bool is_enabled)
+					 layer_order layer, bool is_enabled)
 {
 	if (!cfg->groups) {
 		return;
@@ -202,7 +253,10 @@ expand_group_symbols(struct rspamd_config *cfg, const char *group_name,
 					is_enabled};
 			}
 			else {
-				/* Conflict resolution: symbol > group, then higher layer, then disable wins */
+				/*
+				 * Conflict resolution: symbol > group, then higher (level, rank),
+				 * then disable wins
+				 */
 				auto &cur = existing->second;
 				if (cur.source == symbol_resolution::SOURCE_SYMBOL) {
 					/* Existing is per-symbol, keep it */
@@ -213,7 +267,7 @@ expand_group_symbols(struct rspamd_config *cfg, const char *group_name,
 					cur.is_enabled = is_enabled;
 				}
 				else if (layer == cur.layer && !is_enabled) {
-					/* Same layer, disable wins */
+					/* Same level and rank, disable wins */
 					cur.is_enabled = false;
 				}
 			}
@@ -232,6 +286,8 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 	ankerl::unordered_dense::map<std::string, symbol_resolution> resolutions;
 
 	for (const auto &layer: layers) {
+		const auto order = layer.order();
+
 		/* symbols_enabled: explicit per-symbol enable */
 		const auto *se = ucl_object_lookup(layer.settings, "symbols_enabled");
 		if (se) {
@@ -243,16 +299,20 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 				if (existing == resolutions.end()) {
 					resolutions[name] = symbol_resolution{
 						symbol_resolution::SOURCE_SYMBOL,
-						layer.level,
+						order,
 						true};
 				}
 				else {
 					auto &r = existing->second;
-					/* Per-symbol source always wins over group source */
+					/*
+					 * Per-symbol source always wins over group source; over a
+					 * per-symbol one an enable needs a strictly higher
+					 * (level, rank)
+					 */
 					if (r.source == symbol_resolution::SOURCE_GROUP ||
-						layer.level > r.layer) {
+						order > r.layer) {
 						r.source = symbol_resolution::SOURCE_SYMBOL;
-						r.layer = layer.level;
+						r.layer = order;
 						r.is_enabled = true;
 					}
 				}
@@ -270,7 +330,7 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 				if (existing == resolutions.end()) {
 					resolutions[name] = symbol_resolution{
 						symbol_resolution::SOURCE_SYMBOL,
-						layer.level,
+						order,
 						false};
 				}
 				else {
@@ -278,16 +338,16 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 					if (r.source == symbol_resolution::SOURCE_GROUP) {
 						/* Per-symbol wins over group */
 						r.source = symbol_resolution::SOURCE_SYMBOL;
-						r.layer = layer.level;
+						r.layer = order;
 						r.is_enabled = false;
 					}
-					else if (layer.level > r.layer) {
-						r.layer = layer.level;
+					else if (order > r.layer) {
+						r.layer = order;
 						r.is_enabled = false;
 					}
-					else if (layer.level == r.layer &&
+					else if (order == r.layer &&
 							 r.source == symbol_resolution::SOURCE_SYMBOL) {
-						/* Same layer, same specificity: disable wins */
+						/* Same level and rank, same specificity: disable wins */
 						r.is_enabled = false;
 					}
 				}
@@ -301,7 +361,7 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 			const ucl_object_t *cur;
 			while ((cur = ucl_object_iterate(ge, &it, true)) != nullptr) {
 				expand_group_symbols(cfg, ucl_object_tostring(cur),
-									 resolutions, layer.level, true);
+									 resolutions, order, true);
 			}
 		}
 
@@ -312,7 +372,7 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 			const ucl_object_t *cur;
 			while ((cur = ucl_object_iterate(gd, &it, true)) != nullptr) {
 				expand_group_symbols(cfg, ucl_object_tostring(cur),
-									 resolutions, layer.level, false);
+									 resolutions, order, false);
 			}
 		}
 	}
@@ -496,13 +556,15 @@ rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 	}
 
 	/*
-	 * Sort layers by priority (lowest first, so higher layers override); among
-	 * layers of the same level the one collected later overrides
+	 * Sort layers by (level, rank), lowest first, so higher layers override;
+	 * among layers of the same level and rank the one collected later overrides
 	 */
 	std::stable_sort(ctx->layers.begin(), ctx->layers.end(),
 					 [](const layer_entry &a, const layer_entry &b) {
-						 if (a.level != b.level) {
-							 return a.level < b.level;
+						 const auto ao = a.order(), bo = b.order();
+
+						 if (!(ao == bo)) {
+							 return ao < bo;
 						 }
 
 						 return a.sequence < b.sequence;
@@ -552,6 +614,9 @@ rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 		ucl_object_insert_key(entry,
 							  ucl_object_fromint(layer.level),
 							  "layer", 0, false);
+		ucl_object_insert_key(entry,
+							  ucl_object_fromint(layer.rank),
+							  "rank", 0, false);
 		ucl_object_insert_key(entry,
 							  ucl_object_fromstring(layer.name.c_str()),
 							  "name", 0, false);
