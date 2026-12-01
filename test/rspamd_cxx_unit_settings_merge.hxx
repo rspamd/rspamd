@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -130,6 +131,22 @@ struct settings_merge_fixture {
 			elt = ucl_object_lookup(elt, key);
 		}
 		return elt && ucl_object_type(elt) == UCL_STRING ? ucl_object_tostring(elt) : "(none)";
+	}
+
+	/* Compact JSON of a top level key of the result, "(none)" when it is absent */
+	std::string json(const char *section) const
+	{
+		const auto *elt = ucl_object_lookup(result, section);
+
+		if (elt == nullptr) {
+			return "(none)";
+		}
+
+		auto *emitted = ucl_object_emit(elt, UCL_EMIT_JSON_COMPACT);
+		std::string out{reinterpret_cast<const char *>(emitted)};
+		free(emitted);
+
+		return out;
 	}
 
 	/* "level:rank:name" of every merged layer, in merge order */
@@ -1198,6 +1215,85 @@ TEST_SUITE("settings_merge")
 			/* And it merges last as well */
 			CHECK(ucl_object_toint(ucl_object_lookup(fx.result, "k")) == 4);
 			CHECK(fx.merge_info().back() == "2:10:late");
+		}
+	}
+
+	/*
+	 * `remove_headers` is an object of `name -> position` or
+	 * `name -> [positions]`: that is what the milter and the protocol read, so
+	 * a merge has to give the same form back
+	 */
+	TEST_CASE("remove_headers stay an object of header names")
+	{
+		settings_merge_fixture fx;
+
+		SUBCASE("the names of all layers are united")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "profile", R"({"remove_headers":{"X-Low":0}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"remove_headers":{"X-High":1}})");
+			REQUIRE(fx.merge() != nullptr);
+
+			const auto *rh = ucl_object_lookup(fx.result, "remove_headers");
+			REQUIRE(rh != nullptr);
+			CHECK(ucl_object_type(rh) == UCL_OBJECT);
+			CHECK(fx.json("remove_headers") == R"({"X-Low":0,"X-High":1})");
+		}
+
+		SUBCASE("one layer has them, the other has not")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "profile", R"({"actions":{"reject":20}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"remove_headers":{"X-Spam":0}})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("remove_headers") == R"({"X-Spam":0})");
+		}
+
+		SUBCASE("the positions of one name are united")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"remove_headers":{"X-H":1,"X-Same":2}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "user",
+				   R"({"remove_headers":{"X-H":[2,1,-1],"X-Same":2}})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("remove_headers") == R"({"X-H":[1,2,-1],"X-Same":2})");
+		}
+
+		SUBCASE("the position 0 is every header of that name")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"remove_headers":{"X-H":[1,2]}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "user", R"({"remove_headers":{"X-H":0}})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("remove_headers") == R"({"X-H":0})");
+		}
+
+		SUBCASE("the order of collection does not change the names")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PER_USER, 0, "user", R"({"remove_headers":{"X-High":1}})");
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "profile", R"({"remove_headers":{"X-Low":0}})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("remove_headers") == R"({"X-Low":0,"X-High":1})");
+		}
+
+		SUBCASE("what the readers do not understand is left out")
+		{
+			/* A list of names has never removed anything; neither has a string */
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "list", R"({"remove_headers":["X-List"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule",
+				   R"({"remove_headers":{"X-Str":"all","X-Mixed":[1,"two",3],"X-Ok":1}})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("remove_headers") == R"({"X-Mixed":[1,3],"X-Ok":1})");
+		}
+
+		SUBCASE("nothing valid gives no key at all")
+		{
+			fx.add(RSPAMD_SETTINGS_LAYER_PROFILE, 0, "list", R"({"remove_headers":["X-List"]})");
+			fx.add(RSPAMD_SETTINGS_LAYER_RULE, 0, "rule", R"({"remove_headers":{"X-Str":"all"}})");
+			REQUIRE(fx.merge() != nullptr);
+
+			CHECK(fx.json("remove_headers") == "(none)");
 		}
 	}
 }

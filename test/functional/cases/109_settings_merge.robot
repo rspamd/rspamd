@@ -209,6 +209,31 @@ MULTI LAYER - SIDE EFFECTS HAPPEN ONCE
   Expect Symbol With Score  MERGE_INJECTED  5
   Expect Added Header  X-Merge-Injected  yes  1
 
+# `remove_headers` is an object of header names and positions: this is what
+# the milter reads and what the reply has
+ONE LAYER - HEADERS ARE REMOVED
+  Scan File  ${MESSAGE}  IP=8.8.8.18
+  Expect Removed Header  X-Merge-Rule  0
+  Expect Removed Header  X-Merge-Both  1
+
+# A merge keeps that form: the names of both layers are there, and so are the
+# positions that the layers give for one name
+MULTI LAYER - HEADERS ARE REMOVED
+  Redis SET  merge_user_settings  {"mode":"outbound","remove_headers":{"X-Merge-User":2,"X-Merge-Both":[1,3]}}
+  Scan File  ${MESSAGE}  IP=8.8.8.19
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Removed Header  X-Merge-Rule  0
+  Expect Removed Header  X-Merge-User  2
+  Should Be Equal  ${SCAN_RESULT}[milter][remove_headers][X-Merge-Both]  ${{[1, 3]}}
+
+# Only one of the layers removes headers
+MULTI LAYER - HEADERS OF ONE LAYER ARE REMOVED
+  Redis SET  merge_user_settings  {"mode":"outbound","shared":"from_redis"}
+  Scan File  ${MESSAGE}  IP=8.8.8.19
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=outbound
+  Expect Removed Header  X-Merge-Rule  0
+  Expect Removed Header  X-Merge-Both  1
+
 # Rank orders the layers of a level: the higher rank overrides a field
 # whatever the order of collection is
 RANK - HIGHER RANK OVERRIDES WHEN COLLECTED LAST

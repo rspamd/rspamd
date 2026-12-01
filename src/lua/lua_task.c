@@ -1146,10 +1146,11 @@ LUA_FUNCTION_DEF(task, merge_and_apply_settings);
  * `subject` and any custom key of a lower layer. For a symbol, an enable needs
  * a strictly higher layer than a disable to win, and a disable wins among
  * layers of equal level and rank; an entry for a symbol always wins over an
- * entry for its group. `flags` and `remove_headers` are united and `whitelist`
- * is set if any layer sets it. A layer of a higher rank relates to a layer of
- * a lower rank of the same level exactly as a layer of a higher level relates
- * to a layer of a lower level.
+ * entry for its group. `flags` are united, and so are the header names of
+ * `remove_headers` and the positions that the layers give for one name;
+ * `whitelist` is set if any layer sets it. A layer of a higher rank relates to
+ * a layer of a lower rank of the same level exactly as a layer of a higher
+ * level relates to a layer of a lower level.
  * @param {table} layer layer description
  * @return {boolean,string} true if the layer has been collected; nil and an
  * error message if `layer` is invalid (nothing is collected then)

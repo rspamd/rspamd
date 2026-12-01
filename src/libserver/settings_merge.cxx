@@ -523,6 +523,100 @@ merge_array_union(ucl_object_t *result, const char *key,
 }
 
 /**
+ * Merge `remove_headers`: an object of `name -> position` or
+ * `name -> [positions]`, where the position 0 stands for every header of that
+ * name. This is the form that the milter and the protocol output read, so the
+ * result keeps it: the header names of all layers are united, and so are the
+ * positions that the layers give for one name.
+ */
+static void
+merge_remove_headers(ucl_object_t *result, const std::vector<layer_entry> &layers)
+{
+	static constexpr const char *key = "remove_headers";
+	/* Iterated in the order of insertion: the result does not depend on hashing */
+	ankerl::unordered_dense::map<std::string, std::vector<int64_t>> headers;
+
+	for (const auto &layer: layers) {
+		const auto *obj = ucl_object_lookup(layer.settings, key);
+
+		if (obj == nullptr || ucl_object_type(obj) != UCL_OBJECT) {
+			if (obj != nullptr) {
+				msg_debug_settings("layer %s: %s is not an object of header names, ignored",
+								   layer.name.c_str(), key);
+			}
+
+			continue;
+		}
+
+		ucl_object_iter_t it = nullptr;
+		const ucl_object_t *cur;
+
+		while ((cur = ucl_object_iterate(obj, &it, true)) != nullptr) {
+			const char *hname = ucl_object_key(cur);
+
+			if (hname == nullptr) {
+				continue;
+			}
+
+			auto add_position = [&](const ucl_object_t *pos) {
+				/* Anything else is ignored by the readers as well */
+				if (ucl_object_type(pos) != UCL_INT) {
+					return;
+				}
+
+				auto &positions = headers[hname];
+				const auto val = ucl_object_toint(pos);
+
+				if (std::find(positions.begin(), positions.end(), val) == positions.end()) {
+					positions.push_back(val);
+				}
+			};
+
+			if (ucl_object_type(cur) == UCL_ARRAY) {
+				ucl_object_iter_t pit = nullptr;
+				const ucl_object_t *pos;
+
+				while ((pos = ucl_object_iterate(cur, &pit, true)) != nullptr) {
+					add_position(pos);
+				}
+			}
+			else {
+				add_position(cur);
+			}
+		}
+	}
+
+	if (headers.empty()) {
+		return;
+	}
+
+	auto *merged = ucl_object_typed_new(UCL_OBJECT);
+
+	for (const auto &[hname, positions]: headers) {
+		ucl_object_t *val;
+
+		if (std::find(positions.begin(), positions.end(), 0) != positions.end()) {
+			/* Every header of that name: the other positions add nothing */
+			val = ucl_object_fromint(0);
+		}
+		else if (positions.size() == 1) {
+			val = ucl_object_fromint(positions.front());
+		}
+		else {
+			val = ucl_object_typed_new(UCL_ARRAY);
+
+			for (const auto pos: positions) {
+				ucl_array_append(val, ucl_object_fromint(pos));
+			}
+		}
+
+		ucl_object_insert_key(merged, val, hname.c_str(), hname.size(), true);
+	}
+
+	ucl_object_insert_key(result, merged, key, strlen(key), false);
+}
+
+/**
  * Top level keys that this file merges explicitly. Everything else in a layer
  * is an opaque operator defined extension (settings `apply` blocks are a
  * documented extension point: consumers read them back via task:get_settings()),
@@ -683,9 +777,11 @@ rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 	/* Boolean any: whitelist */
 	merge_boolean_any(result, "whitelist", ctx->layers);
 
-	/* Array union: flags, remove_headers */
+	/* Array union: flags */
 	merge_array_union(result, "flags", ctx->layers);
-	merge_array_union(result, "remove_headers", ctx->layers);
+
+	/* Headers to remove: union of the names and of the positions per name */
+	merge_remove_headers(result, ctx->layers);
 
 	/* Messages: per-category override (treat as override object) */
 	merge_override_object(result, "messages", ctx->layers);
