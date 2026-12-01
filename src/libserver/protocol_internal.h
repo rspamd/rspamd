@@ -77,7 +77,9 @@ extern "C" {
 /*
  * Sent as "yes" by the proxy next to a Settings-ID that its upstream
  * configuration sets: on /checkv3 such a Settings-ID replaces the metadata
- * settings_id, as on v2 it replaces the client's Settings-ID header
+ * settings_id, as on v2 it replaces the client's Settings-ID header. A proxy
+ * that does not set the Settings-ID passes the mark on with it, so a
+ * proxy earlier in a chain keeps its precedence
  */
 #define SETTINGS_ID_OVERRIDE_HEADER "Settings-ID-Override"
 #define SETTINGS_HEADER "Settings"

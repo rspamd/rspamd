@@ -5,7 +5,7 @@ Documentation   An upstream of the proxy may change the request: `settings_id` a
 ...             /checkv3 must honour the Settings-ID and IP headers that the
 ...             proxy sets, next to its own metadata.
 Suite Setup     Upstream Headers Setup
-Suite Teardown  Rspamd Teardown
+Suite Teardown  Upstream Headers Teardown
 Library         ${RSPAMD_TESTDIR}/lib/rspamd.py
 Resource        ${RSPAMD_TESTDIR}/lib/rspamd.robot
 Variables       ${RSPAMD_TESTDIR}/lib/vars.py
@@ -97,14 +97,37 @@ FORWARDED CHECKV3 WITHOUT AN IP GETS THE PROXY ONE
   Scan File V3  ${MESSAGE}
   Expect Symbol With Exact Options  EFFECTIVE_FROM_IP  ${RSPAMD_LOCAL_ADDR}
 
-CLIENT CANNOT MARK ITS SETTINGS-ID THROUGH THE PROXY
-  [Documentation]  Only the proxy may say that a Settings-ID header wins over
-  ...  the metadata, so it drops that mark when the client sends it
+CLIENT CANNOT UNMARK THE PROXY SETTINGS-ID
+  [Documentation]  A Settings-ID that the proxy sets replaces the client's one
+  ...  together with any mark that came with it
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  &{meta} =  Create Dictionary  settings_id=meta_profile
+  Scan File V3  ${MESSAGE}  metadata=${meta}
+  ...  Settings-ID=client_profile  Settings-ID-Override=no
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+
+PROXY PASSES ON THE MARK OF A SETTINGS-ID IT DOES NOT SET
+  [Documentation]  The header and the metadata both come from the client,
+  ...  which has chosen between them; a proxy that sets no settings id keeps
+  ...  that choice
   Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
   &{meta} =  Create Dictionary  settings_id=meta_profile
   Scan File V3  ${MESSAGE}  metadata=${meta}  Host=plain
   ...  Settings-ID=client_profile  Settings-ID-Override=yes
-  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  meta_profile
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  client_profile
+
+CHAINED CHECKV3 KEEPS THE FIRST PROXY SETTINGS ID
+  [Documentation]  The second proxy sets no settings id, so the mark of the
+  ...  first one reaches the worker and beats the metadata, as on v2
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  &{meta} =  Create Dictionary  settings_id=meta_profile
+  Scan File V3  ${MESSAGE}  metadata=${meta}  Host=chain
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
+
+CHAINED CHECKV2 KEEPS THE FIRST PROXY SETTINGS ID
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File  ${MESSAGE}  Host=chain  IP=192.0.2.10  Settings-ID=client_profile
+  Expect Symbol With Exact Options  EFFECTIVE_SETTINGS_ID  proxy_profile
 
 *** Keywords ***
 Upstream Headers Setup
@@ -112,3 +135,12 @@ Upstream Headers Setup
   # The startup check only waits for the normal worker
   Wait Until Keyword Succeeds  30x  1s
   ...  TCP Connect  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}
+  Wait Until Keyword Succeeds  30x  1s
+  ...  TCP Connect  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+
+Upstream Headers Teardown
+  Rspamd Teardown
+  # The second proxy listens on a port that Wait For Rspamd Ports Released
+  # does not know about, and the next suite on this pabot worker rebinds it
+  Run Keyword And Warn On Failure  Wait Until Keyword Succeeds  30x  1s
+  ...  Port Is Free  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}

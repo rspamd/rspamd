@@ -2970,15 +2970,17 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 /*
  * /checkv3 takes the scan facts from its metadata and only records the HTTP
  * headers. Settings-ID and IP are applied from the headers as well, as these
- * two are what the proxy sets for every request it passes on, but a header
- * never replaces a value that the metadata gives, with one exception:
+ * two are what the proxy sets for every request it passes on. A header does
+ * not replace a value that the metadata gives, unless it is a Settings-ID
+ * marked with Settings-ID-Override:
  *
  * - IP: the metadata `ip`, else the IP header. The proxy keeps an IP header
  *   that its client sent and otherwise puts the address of the connection,
  *   which is the MTA, not the SMTP client that the metadata names;
- * - Settings-ID: a header marked by the proxy with Settings-ID-Override (its
- *   upstream configures the settings id, and on v2 it replaces the client's
- *   header in the same way), else the metadata `settings_id`, else the header.
+ * - Settings-ID: a header marked with Settings-ID-Override, else the metadata
+ *   `settings_id`, else the header. A proxy marks the Settings-ID that its
+ *   upstream configures (on v2 that one replaces the client's header in the
+ *   same way) and passes on the mark of a Settings-ID that it does not set.
  *
  * Of a repeated header the first value counts, as for get_request_header():
  * the proxy puts its own value before anything a query string appends.

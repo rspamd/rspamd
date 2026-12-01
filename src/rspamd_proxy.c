@@ -316,6 +316,35 @@ proxy_add_client_ip_header(struct rspamd_http_message *msg,
 	}
 }
 
+/* Whether the configuration of an upstream or a mirror sets the Settings-ID */
+static gboolean
+proxy_upstream_sets_settings_id(const char *settings_id,
+								const ucl_object_t *extra_headers)
+{
+	ucl_object_iter_t it = NULL;
+	const ucl_object_t *cur;
+	const char *key;
+
+	if (settings_id != NULL) {
+		return TRUE;
+	}
+
+	if (extra_headers == NULL) {
+		return FALSE;
+	}
+
+	while ((cur = ucl_object_iterate(extra_headers, &it, true)) != NULL) {
+		key = ucl_object_key(cur);
+
+		if (key != NULL && ucl_object_tostring(cur) != NULL &&
+			g_ascii_strcasecmp(key, SETTINGS_ID_HEADER) == 0) {
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
 /*
  * Applies the request changes configured for an upstream or a mirror: its
  * settings id and its extra headers replace whatever the client sent under
@@ -327,15 +356,24 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 						   const char *settings_id,
 						   const ucl_object_t *extra_headers)
 {
-	gboolean sets_settings_id = FALSE;
+	gboolean sets_settings_id = proxy_upstream_sets_settings_id(settings_id,
+																extra_headers);
 
-	/* Only the proxy itself may mark a Settings-ID as its own */
-	rspamd_http_message_remove_header(msg, SETTINGS_ID_OVERRIDE_HEADER);
+	/*
+	 * Settings-ID-Override marks the Settings-ID it comes with as one that
+	 * wins over the /checkv3 metadata. When this proxy replaces the
+	 * Settings-ID, a mark that came with the old one goes as well. When it
+	 * passes the Settings-ID on, the mark stays with it: both the header and
+	 * the metadata come from the client, or from a proxy before this one in
+	 * a chain, which has already chosen between them
+	 */
+	if (sets_settings_id) {
+		rspamd_http_message_remove_header(msg, SETTINGS_ID_OVERRIDE_HEADER);
+	}
 
 	if (settings_id != NULL) {
 		rspamd_http_message_remove_header(msg, SETTINGS_ID_HEADER);
 		rspamd_http_message_add_header(msg, SETTINGS_ID_HEADER, settings_id);
-		sets_settings_id = TRUE;
 	}
 
 	if (extra_headers != NULL) {
@@ -350,10 +388,6 @@ proxy_add_upstream_headers(struct rspamd_http_message *msg,
 			if (key != NULL && value != NULL) {
 				rspamd_http_message_remove_header(msg, key);
 				rspamd_http_message_add_header(msg, key, value);
-
-				if (g_ascii_strcasecmp(key, SETTINGS_ID_HEADER) == 0) {
-					sets_settings_id = TRUE;
-				}
 			}
 		}
 	}
