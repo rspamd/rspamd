@@ -387,3 +387,19 @@ SETTINGS ID - LOW PRIORITY RULE IS STILL NOT CHECKED
   Do Not Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=acme
   Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_redis
   Expect Required Score  321
+
+# A layer collected in a connection filter, before the message is parsed, is
+# still there for SETTINGS_APPLY, unlike what the filter left in the task cache
+CONNECTION FILTER - A LAYER SURVIVES THE MESSAGE PARSING
+  Scan File  ${MESSAGE}  Merge-Conn-Layer=early
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=early
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_connfilter
+  Expect Symbol With Option  MERGE_PROBES  conn_cache=lost
+
+# It is the lowest layer: a rule and the redis settings are merged over it
+CONNECTION FILTER - THE LAYER IS MERGED WITH THE LATER ONES
+  Redis SET  merge_user_settings  {"shared":"from_redis"}
+  Scan File  ${MESSAGE}  Merge-Conn-Layer=early  IP=8.8.8.8
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  mode=early
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  tenant=acme
+  Expect Symbol With Option  MERGE_CUSTOM_KEYS  shared=from_redis

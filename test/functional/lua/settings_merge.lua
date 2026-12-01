@@ -172,6 +172,33 @@ rspamd_config:register_symbol({
   end
 })
 
+-- Collects a layer before the message is parsed (`Merge-Conn-Layer: <mode>`),
+-- when a task has no message yet and so nothing kept in the task cache
+-- survives until the prefilters
+rspamd_config:register_symbol({
+  name = 'MERGE_CONN_LAYER',
+  type = 'connfilter',
+  flags = 'empty,nostat,explicit_disable',
+  callback = function(task)
+    local hdr = task:get_request_header('Merge-Conn-Layer')
+
+    if hdr then
+      local ok, err = lua_settings.collect_layer(task, {
+        level = 'config',
+        name = 'connfilter',
+        apply = { mode = tostring(hdr), shared = 'from_connfilter' },
+      })
+
+      if not ok then
+        rspamd_logger.errx(task, 'cannot collect the connfilter layer: %s', err)
+      end
+
+      -- What the old way of collecting would have relied on
+      task:cache_set('merge_conn_cache', 'kept')
+    end
+  end
+})
+
 -- Gets in the way of the settings symbols before they run: sets a passthrough
 -- result (`Merge-Passthrough: yes`) or disables a symbol by its name
 -- (`Merge-Disable: <symbol>`)
@@ -232,6 +259,11 @@ rspamd_config:register_symbol({
 
     opts[#opts + 1] = string.format('var=%s',
         pool:get_variable('merge_plain_var') or 'unset')
+
+    if task:get_request_header('Merge-Conn-Layer') then
+      opts[#opts + 1] = string.format('conn_cache=%s',
+          task:cache_get('merge_conn_cache') or 'lost')
+    end
 
     task:insert_result('MERGE_PROBES', 1.0, opts)
   end
