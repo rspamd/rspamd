@@ -58,6 +58,21 @@ limitations under the License.
 --
 -- Networks are not cached and never cost a request: `lookup_ip` asks the
 -- radix maps that are in memory.
+--
+-- ## Resolver
+--
+-- `resolve` is the resolver of scan identities over the directory, and
+-- `decide` is its rules as a function of plain tables (see
+-- `lua_identity.precedence`). When the configuration has a directory, the
+-- core makes `resolve` the resolver once the plugins and the `lua` files of
+-- the configuration are loaded, unless one of them has called
+-- `rspamd_config:set_identity_resolver` already: that resolver is kept.
+-- Whoever sets a resolver after that (a post-init callback, a worker)
+-- replaces it. Without a directory nothing is set, and the core resolves
+-- the implicit identity itself, with no call into Lua.
+--
+-- `add_hook` is how something of the deciding entries (their settings first
+-- of all) is passed on to the rest of the scan.
 --]]
 
 local logger = require "rspamd_logger"
@@ -66,6 +81,10 @@ local rspamd_ip = require "rspamd_ip"
 local keys = require "lua_identity.keys"
 local values = require "lua_identity.values"
 local cache_lib = require "lua_identity.cache"
+local precedence = require "lua_identity.precedence"
+local lua_util = require "lua_util"
+
+local N = 'identity'
 
 local exports = {}
 
@@ -117,6 +136,8 @@ local builtin_types = {
 local state
 -- The clock that `set_clock` has put in place of the monotonic one
 local clock_override
+-- What `add_hook` has collected
+local hooks = {}
 
 --[[[
 -- @function lua_identity.register_backend(name, def)
@@ -412,10 +433,12 @@ end
 
 --[[[
 -- @function lua_identity.reset()
--- Drops the directory: `is_configured` is false again
+-- Drops the directory and the hooks of the resolver: `is_configured` is
+-- false again
 --]]
 exports.reset = function()
   state = nil
+  hooks = {}
 end
 
 --[[[
@@ -877,6 +900,216 @@ exports.lookup_ip = function(task, ip)
   end
 
   return entry
+end
+
+--[[[
+-- @function lua_identity.prepare(facts[, task])
+-- See `lua_identity.precedence.prepare`
+--]]
+exports.prepare = precedence.prepare
+
+--[[[
+-- @function lua_identity.plan(case[, known, unknown])
+-- See `lua_identity.precedence.plan`
+--]]
+exports.plan = precedence.plan
+
+--[[[
+-- @function lua_identity.decide(facts, entries)
+-- The rules that say who a scan is for, applied to plain tables: the facts
+-- of a request and the answers of the directory. See
+-- `lua_identity.precedence` for the facts and for the rules.
+-- @param {table} facts
+-- @param {table} entries entries by key, as `lookup` gives them
+-- @return {table} the identity as the core takes it from a resolver
+-- @return {table} evidence: what has decided and what came with it
+--]]
+exports.decide = precedence.decide
+
+--[[[
+-- @function lua_identity.add_hook(func)
+-- Adds a function that `resolve` calls for every identity that the core has
+-- accepted from it: `func(task, result, evidence)` with the two tables that
+-- `decide` returns (for a directory that has failed: the status `error` and
+-- `evidence.error`). It runs in the connect stage, right after the identity
+-- is sealed, so `task:get_identity()` shows the same.
+--
+-- This is the way to carry something of the deciding directory entries to
+-- the later stages of a scan, the settings in `evidence.layers` first of
+-- all. The connect stage comes before the message is read, and what is put
+-- into the Lua cache of the task there is dropped when the message appears:
+-- pass things on with `lua_settings.collect_layer` (`task:add_settings_layer`)
+-- or read them from the sealed identity, never from the task cache. The
+-- tables are shared with the cache of the directory: never change them.
+-- @param {function} func
+--]]
+exports.add_hook = function(func)
+  assert(type(func) == 'function', 'a hook is a function')
+  hooks[#hooks + 1] = func
+end
+
+local function run_hooks(task, result, evidence)
+  for _, hook in ipairs(hooks) do
+    local ok, err = pcall(hook, task, result, evidence)
+
+    if not ok then
+      logger.errx(task, 'identity: a hook of the resolver has failed: %s', err)
+    end
+  end
+end
+
+-- What a request has told, as `lua_identity.precedence` wants it. The core
+-- passes only what the source is trusted for, so what is there is believed.
+local function gather_facts(task, ctx)
+  local facts = {
+    lane = ctx.lane,
+    directory = state ~= nil,
+    trust = {
+      identity = ctx.asserted ~= nil,
+      user = ctx.login ~= nil or ctx.cert_subject ~= nil,
+      deliver_to = ctx.deliver_to ~= nil,
+      ip = ctx.ip ~= nil,
+    },
+    connector = ctx.connector,
+    asserted = ctx.asserted,
+    login = ctx.login,
+    cert_subject = ctx.cert_subject,
+    deliver_to = ctx.deliver_to,
+    verify_tenant = ctx.verify_tenant,
+    max_rcpts = ctx.max_rcpts,
+  }
+
+  -- The envelope as it was received: what a rewrite has put in place of an
+  -- address is not asked about, and the headers of the message never are
+  facts.rcpts = task:get_recipients({ 'smtp', 'orig' }) or {}
+
+  local from = task:get_from({ 'smtp', 'orig' })
+
+  facts.sender = from and from[1] or nil
+
+  return facts
+end
+
+-- True if a key of the kind may have to be waited for
+local function kind_waits(st, kind)
+  for _, b in ipairs(st.backends) do
+    if b.lookup and b.kinds[kind] and not b.sync then
+      return true
+    end
+  end
+
+  return false
+end
+
+local function describe(result, evidence)
+  return string.format('status=%s, source=%s, rule=%s, key=%s', result.status, result.source,
+      evidence.rule or '-', evidence.key or '-')
+end
+
+--[[[
+-- @function lua_identity.resolve(task, ctx, done)
+-- The resolver of scan identities over the directory: the function that
+-- `rspamd_config:set_identity_resolver` takes. The core sets it by itself
+-- when the configuration has a directory and nobody else has set a resolver
+-- while the plugins and the Lua files of the configuration were loaded;
+-- whoever sets one later replaces it, and may call this function from its
+-- own resolver.
+--
+-- It gathers the facts of the request (`ctx`, the envelope sender and the
+-- envelope recipients as they were received), asks the directory once for
+-- all the keys that the rules can need, and answers with what
+-- `lua_identity.decide` says. One lookup is always enough: the keys of
+-- parent domains ride in it. A directory that fails gives the status
+-- `error`, and so does a backend that would have to be waited for when the
+-- task cannot wait (`ctx.sync`).
+--
+-- The answer is always given through `done`, before the function returns
+-- when the cache and the backends that never wait have all the keys.
+-- Without a directory the answer is the implicit identity, the same as the
+-- core gives when it has no resolver.
+-- @param {rspamd_task} task
+-- @param {table} ctx what the core knows, see `rspamd_config:set_identity_resolver`
+-- @param {function} done takes the result
+--]]
+exports.resolve = function(task, ctx, done)
+  local st = state
+  local facts = gather_facts(task, ctx)
+
+  local function answer(result, evidence)
+    if result.status == 'cross' then
+      -- The only place where the tenants of such a scan are named
+      logger.infox(task, 'identity: the recipients belong to %s tenants (%s) and %s have no owner',
+          result.n_tenants, table.concat(evidence.tenants or {}, ', '), result.n_unowned)
+    elseif result.status == 'ambiguous' or result.status == 'error' then
+      logger.infox(task, 'identity: %s: %s', result.status,
+          evidence.why or evidence.error or 'no reason')
+    else
+      lua_util.debugm(N, task, 'identity: %s%s%s', describe(result, evidence),
+          evidence.why and ': ' or '', evidence.why or '')
+    end
+
+    if evidence.sender_tenant then
+      logger.infox(task, 'identity: the scan is of the tenant %s and the domain of its envelope ' ..
+          'sender is of the tenant %s', result.tenant, evidence.sender_tenant)
+    end
+
+    local ok, why = done(result)
+
+    if ok then
+      run_hooks(task, result, evidence)
+    else
+      lua_util.debugm(N, task, 'identity: the answer was not taken: %s', why)
+    end
+  end
+
+  local function fail(err)
+    answer({ status = 'error', lane = ctx.lane, source = 'none' }, { rule = 'error', layers = {}, error = err })
+  end
+
+  if st and ctx.ip then
+    local entry, err = exports.lookup_ip(task, ctx.ip)
+
+    if err then
+      fail(err)
+
+      return
+    end
+
+    facts.ip = entry
+  end
+
+  local case = precedence.prepare(facts, task)
+
+  if not st then
+    answer(precedence.decide(case, {}))
+
+    return
+  end
+
+  -- Where mailboxes have to be waited for, what is known about their domains
+  -- at once tells which of them have no entries of their own (`no_addrs`),
+  -- and these are not asked about
+  local klist, domain_keys, has_mailboxes = precedence.plan(case)
+
+  if has_mailboxes and kind_waits(st, 'a') then
+    local known, unknown = exports.known(task, domain_keys)
+
+    klist = precedence.plan(case, known, unknown)
+  end
+
+  if #klist == 0 then
+    answer(precedence.decide(case, {}))
+
+    return
+  end
+
+  exports.lookup(task, klist, function(err, entries)
+    if err then
+      fail(err)
+    else
+      answer(precedence.decide(case, entries))
+    end
+  end, { sync = ctx.sync })
 end
 
 return exports
