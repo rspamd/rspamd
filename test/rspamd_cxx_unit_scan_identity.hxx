@@ -680,7 +680,7 @@ identity { connectors { one { clients = ["192.0.2.2"]; } } }
 			identity_config c{R"(
 identity {
   connectors { mx { clients = ["192.0.2.1"]; } }
-  directory { backend = "map"; domains = "/nonexistent"; }
+  directory { backends = [ { type = "map"; domains = "/nonexistent"; } ]; cache_ttl = 1min; }
 }
 )"};
 
@@ -689,9 +689,15 @@ identity {
 
 			const auto *dir = rspamd_identity_get_directory(c.cfg);
 			REQUIRE(dir != nullptr);
-			const auto *backend = ucl_object_lookup(dir, "backend");
-			REQUIRE(backend != nullptr);
-			CHECK(ucl_object_tostring(backend) == "map"sv);
+			const auto *backends = ucl_object_lookup(dir, "backends");
+			REQUIRE(backends != nullptr);
+			REQUIRE(ucl_object_type(backends) == UCL_ARRAY);
+			const auto *type = ucl_object_lookup(ucl_array_head(backends), "type");
+			REQUIRE(type != nullptr);
+			CHECK(ucl_object_tostring(type) == "map"sv);
+			/* What only its backend knows is not looked at here */
+			CHECK(ucl_object_lookup(ucl_array_head(backends), "domains") != nullptr);
+			CHECK(ucl_object_todouble(ucl_object_lookup(dir, "cache_ttl")) == doctest::Approx(60.0));
 		}
 	}
 
@@ -925,15 +931,15 @@ identity {
 	{
 		SUBCASE("refused without any")
 		{
-			identity_config c{R"(identity { directory { backend = "redis"; } })"};
+			identity_config c{R"(identity { directory { backends = [ { type = "redis"; } ]; } })"};
 
 			CHECK_FALSE(c.ok());
 			CHECK_MESSAGE(c.error_has("a directory is configured but no connector is"), c.error);
 		}
 
-		SUBCASE("refused for a bare source too")
+		SUBCASE("refused whatever the backend is")
 		{
-			identity_config c{R"(identity { directory = "/etc/rspamd/tenants.map"; })"};
+			identity_config c{R"(identity { directory { backends { type = "from_a_plugin"; } } })"};
 
 			CHECK_FALSE(c.ok());
 			CHECK_MESSAGE(c.error_has("a directory is configured but no connector is"), c.error);
@@ -942,7 +948,7 @@ identity {
 		SUBCASE("accepted with one")
 		{
 			identity_config c{R"(identity {
-				directory { backend = "redis"; }
+				directory { backends = [ { type = "redis"; } ]; }
 				connectors { mx { clients = ["192.0.2.1"]; } } })"};
 
 			REQUIRE_MESSAGE(c.ok(), c.error);
@@ -953,7 +959,7 @@ identity {
 		SUBCASE("the connector may come in another section")
 		{
 			identity_config c{R"(
-identity { directory { backend = "redis"; } }
+identity { directory { backends = [ { type = "redis"; } ]; } }
 identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 )"};
 
@@ -966,6 +972,243 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 
 			REQUIRE_MESSAGE(c.ok(), c.error);
 			CHECK_FALSE(rspamd_identity_has_directory(c.cfg));
+		}
+	}
+
+	TEST_CASE("config: the shape of a directory")
+	{
+		const auto with_directory = [](const char *directory) {
+			return std::string{"identity { connectors { mx { clients = [\"192.0.2.1\"]; } }\n"} +
+				   directory + "\n}";
+		};
+
+		SUBCASE("everything that can be written")
+		{
+			identity_config c{with_directory(R"(directory {
+				backends = [
+					{ type = "map"; domains = "/nonexistent"; },
+					{ type = "redis"; name = "main"; servers = "127.0.0.1"; timeout = 100ms; },
+					{ type = "redis"; name = "second"; prefix = "other:"; kinds = ["a"]; },
+					{ type = "from_a_plugin"; anything = { goes = true; } },
+				];
+				prefix = "dir:";
+				cache_size = 1000;
+				cache_ttl = 1min;
+				negative_ttl = 0;
+			})")
+								  .c_str()};
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			CHECK(rspamd_identity_has_directory(c.cfg));
+		}
+
+		SUBCASE("one backend needs no list")
+		{
+			identity_config c{with_directory(R"(directory { backends { type = "map"; } })").c_str()};
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			CHECK(rspamd_identity_has_directory(c.cfg));
+		}
+
+		SUBCASE("backends written one by one")
+		{
+			identity_config c{with_directory(R"(directory {
+				backends { type = "map"; }
+				backends { type = "redis"; }
+			})")
+								  .c_str()};
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+		}
+
+		struct bad_case {
+			const char *directory;
+			const char *error;
+		};
+
+		const bad_case bad[] = {
+			{R"(directory = "/etc/rspamd/tenants.map";)", "`directory' must be an object"},
+			{R"(directory = true;)", "`directory' must be an object"},
+			{R"(directory = ["map"];)", "`directory' must be an object"},
+			{R"(directory { prefix = "rsid:"; })", "`directory' has no backend"},
+			{R"(directory { backends = []; })", "`directory' has no backend"},
+			{R"(directory { backends = ["map"]; })", "backend #1 must be an object"},
+			{R"(directory { backends = [ { type = "map"; }, "redis" ]; })", "backend #2 must be an object"},
+			{R"(directory { backends = [ { domains = "/nonexistent"; } ]; })", "backend #1 has no `type'"},
+			{R"(directory { backends = [ { type = ""; } ]; })", "backend #1 has no `type'"},
+			{R"(directory { backends = [ { type = 5; } ]; })", "backend #1 has no `type'"},
+			{R"(directory { backends = [ { type = "map"; name = ""; } ]; })", "backend #1: `name' must be a string"},
+			{R"(directory { backends = [ { type = "redis"; }, { type = "redis"; } ]; })",
+			 "two backends are named `redis'"},
+			{R"(directory { backends = [ { type = "redis"; name = "a"; }, { type = "map"; name = "a"; } ]; })",
+			 "two backends are named `a'"},
+			{R"(directory { backends = [ { type = "map"; } ]; prefix = 5; })", "`prefix' must be a string"},
+			{R"(directory { backends = [ { type = "map"; } ]; cache_size = 0; })",
+			 "`cache_size' must be a whole number from 1 to 16777216"},
+			{R"(directory { backends = [ { type = "map"; } ]; cache_size = 1.5; })",
+			 "`cache_size' must be a whole number"},
+			{R"(directory { backends = [ { type = "map"; } ]; cache_size = "big"; })",
+			 "`cache_size' must be a whole number"},
+			{R"(directory { backends = [ { type = "map"; } ]; cache_size = 100000000; })",
+			 "`cache_size' must be a whole number"},
+			{R"(directory { backends = [ { type = "map"; } ]; cache_ttl = -1; })",
+			 "`cache_ttl' must be a time from 0 to 86400 seconds"},
+			{R"(directory { backends = [ { type = "map"; } ]; cache_ttl = "long"; })",
+			 "`cache_ttl' must be a time"},
+			{R"(directory { backends = [ { type = "map"; } ]; negative_ttl = 2d; })",
+			 "`negative_ttl' must be a time from 0 to 86400 seconds"},
+			{R"(directory { backends = [ { type = "map"; } ]; backend = "map"; })", "unknown option `backend'"},
+			{R"(directory { backends = [ { type = "map"; } ]; domains = "/nonexistent"; })",
+			 "unknown option `domains'"},
+			{R"(directory { backends = [ { type = "map"; } ]; } directory { backends = [ { type = "redis"; } ]; })",
+			 "`directory' is written more than once"},
+		};
+
+		for (const auto &b: bad) {
+			CAPTURE(b.directory);
+			identity_config c{with_directory(b.directory).c_str()};
+
+			CHECK_FALSE(c.ok());
+			CHECK_MESSAGE(c.error_has(b.error), c.error);
+		}
+	}
+
+	TEST_CASE("config: the directory is built after the plugins")
+	{
+		/*
+		 * The Lua side: lua_identity.setup gets the object of the section and
+		 * checks what each backend takes. lualib comes from the installed
+		 * tree, LUALIBDIR overrides it.
+		 */
+		const auto post_load = [](identity_config &c, std::string &error) {
+			auto *L = RSPAMD_LUA_CFG_STATE(c.cfg);
+
+			REQUIRE(L != nullptr);
+			rspamd_lua_set_path(L, nullptr, nullptr);
+			rspamd_lua_set_globals(c.cfg, L);
+
+			GError *err = nullptr;
+			const auto ok = rspamd_identity_config_post_load(c.cfg, &err);
+
+			if (err != nullptr) {
+				error = err->message;
+				g_error_free(err);
+			}
+
+			return ok;
+		};
+		const auto lua_string = [](identity_config &c, const char *expr) {
+			auto *L = RSPAMD_LUA_CFG_STATE(c.cfg);
+			const auto chunk = "return tostring("s + expr + ")";
+
+			REQUIRE_MESSAGE(luaL_dostring(L, chunk.c_str()) == 0, lua_tostring(L, -1));
+
+			std::string res{lua_tostring(L, -1)};
+			lua_settop(L, 0);
+
+			return res;
+		};
+		const auto with_directory = [](const char *directory) {
+			return std::string{"identity { timeout = 300ms; connectors { mx { clients = [\"192.0.2.1\"]; } }\n"} +
+				   directory + "\n}";
+		};
+
+		SUBCASE("no directory, nothing to build")
+		{
+			identity_config c{"identity { connectors { mx { clients = [\"192.0.2.1\"]; } } }"};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			CHECK(post_load(c, error));
+			CHECK(error.empty());
+			CHECK(lua_string(c, "package.loaded['lua_identity']") == "nil");
+		}
+
+		SUBCASE("a directory is built and gets the options of the section")
+		{
+			identity_config c{with_directory(R"(directory {
+				backends = [ { type = "map"; domains = ["example.com acme"]; } ];
+				cache_size = 500;
+				cache_ttl = 1min;
+			})")
+								  .c_str()};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			REQUIRE_MESSAGE(post_load(c, error), error);
+			CHECK(lua_string(c, "require('lua_identity').is_configured()") == "true");
+			CHECK(lua_string(c, "require('lua_identity').stats().backends.map ~= nil") == "true");
+		}
+
+		SUBCASE("one backend written without a list")
+		{
+			identity_config c{
+				with_directory(R"(directory { backends { type = "map"; domains = ["example.com acme"]; } })")
+					.c_str()};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			REQUIRE_MESSAGE(post_load(c, error), error);
+			CHECK(lua_string(c, "require('lua_identity').is_configured()") == "true");
+		}
+
+		SUBCASE("a backend of a plugin")
+		{
+			identity_config c{with_directory(R"(directory {
+				backends = [ { type = "from_a_plugin"; answer = "acme"; } ];
+			})")
+								  .c_str()};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+
+			auto *L = RSPAMD_LUA_CFG_STATE(c.cfg);
+
+			rspamd_lua_set_path(L, nullptr, nullptr);
+			rspamd_lua_set_globals(c.cfg, L);
+			REQUIRE_MESSAGE(luaL_dostring(L, R"(
+				seen_timeout = nil
+				assert(require('lua_identity').register_backend('from_a_plugin', {
+					configure = function(opts, ctx)
+						seen_timeout = ctx.timeout
+						return { sync = true, lookup = function(_, _, cb) cb(nil, {}) end, answer = opts.answer }
+					end
+				}))
+			)") == 0,
+							lua_tostring(L, -1));
+			REQUIRE_MESSAGE(post_load(c, error), error);
+			/* The backend is told how long it may take */
+			CHECK(lua_string(c, "seen_timeout") == "0.3");
+		}
+
+		struct bad_case {
+			const char *directory;
+			const char *error;
+		};
+
+		const bad_case bad[] = {
+			{R"(directory { backends = [ { type = "nosuch"; } ]; })",
+			 "identity: `directory': backend `nosuch`: unknown type `nosuch`"},
+			{R"(directory { backends = [ { type = "map"; } ]; })",
+			 "identity: `directory': backend `map`: no map is defined"},
+			{R"(directory { backends = [ { type = "map"; name = "local"; domain = "/nonexistent"; } ]; })",
+			 "identity: `directory': backend `local`: unknown option `domain`"},
+			{R"(directory { backends = [ { type = "map"; domains = ["example.com acme"]; kinds = ["u"]; } ]; })",
+			 "identity: `directory': backend `map`: it has no keys of the kind `u`"},
+			{R"(directory { backends = [ { type = "redis"; servers = "127.0.0.1"; timeout = 1s; } ]; })",
+			 "identity: `directory': backend `redis`: `timeout` (1) is above identity.timeout (0.3)"},
+			{R"(directory { backends = [ { type = "redis"; } ]; })",
+			 "identity: `directory': backend `redis`: no Redis servers are defined"},
+		};
+
+		for (const auto &b: bad) {
+			CAPTURE(b.directory);
+			identity_config c{with_directory(b.directory).c_str()};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			CHECK_FALSE(post_load(c, error));
+			CHECK_MESSAGE(error.find(b.error) != std::string::npos, error);
 		}
 	}
 

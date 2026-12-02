@@ -1123,6 +1123,20 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 		}
 	}
 
+	/*
+	 * The identity directory is built when the plugins are in: they may have
+	 * registered backends for it. Whoever initialises the symbols cache has
+	 * loaded the plugins before.
+	 */
+	if (opts & RSPAMD_CONFIG_INIT_SYMCACHE) {
+		GError *identity_err = nullptr;
+
+		if (!rspamd_identity_config_post_load(cfg, &identity_err)) {
+			ret = tl::make_unexpected(std::string{identity_err->message});
+			g_error_free(identity_err);
+		}
+	}
+
 	if (opts & RSPAMD_CONFIG_INIT_POST_LOAD_LUA) {
 		rspamd_lua_run_config_post_init(RSPAMD_LUA_CFG_STATE(cfg), cfg);
 	}

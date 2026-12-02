@@ -306,6 +306,16 @@ gboolean rspamd_identity_config_finalize(struct rspamd_config *cfg,
 										 GError **err);
 
 /**
+ * Builds what needs the Lua plugins of the configuration to be loaded: the
+ * directory (`identity.directory`), whose backends may come from plugins.
+ * The Lua function `lua_identity.setup` gets the directory object and checks
+ * the options of every backend.
+ * @return FALSE with `err` set if the configuration must not be used
+ */
+gboolean rspamd_identity_config_post_load(struct rspamd_config *cfg,
+										  GError **err);
+
+/**
  * Frees everything the identity code keeps in the configuration
  */
 void rspamd_identity_config_free(struct rspamd_config *cfg);
@@ -343,7 +353,7 @@ gboolean rspamd_identity_has_resolver(const struct rspamd_config *cfg);
 gboolean rspamd_identity_has_connectors(const struct rspamd_config *cfg);
 
 /**
- * TRUE if `identity.directory` names any source
+ * TRUE if `identity.directory` is there and is not empty
  */
 gboolean rspamd_identity_has_directory(const struct rspamd_config *cfg);
 

@@ -24,6 +24,7 @@
 #include "mempool_vars_internal.h"
 #include "libmime/email_addr.h"
 #include "lua/lua_common.h"
+#include "lua/lua_classnames.h"
 #include "contrib/libev/ev.h"
 #include "radix.h"
 #include "maps/map.h"
@@ -903,38 +904,140 @@ auto parse_equivalent(struct rspamd_config *cfg, config &conf,
 	return TRUE;
 }
 
-/* A directory key that names at least one source */
+/* A directory that is written and is not empty */
 auto directory_is_set(const ucl_object_t *obj) noexcept -> bool
 {
-	for (; obj != nullptr; obj = obj->next) {
-		switch (ucl_object_type(obj)) {
-		case UCL_NULL:
-			break;
-		case UCL_BOOLEAN:
-			if (ucl_object_toboolean(obj)) {
-				return true;
-			}
-			break;
-		case UCL_OBJECT:
-		case UCL_ARRAY: {
-			ucl_object_iter_t it = nullptr;
+	if (obj == nullptr || ucl_object_type(obj) != UCL_OBJECT) {
+		return false;
+	}
 
-			if (ucl_object_iterate(obj, &it, true) != nullptr) {
-				return true;
+	ucl_object_iter_t it = nullptr;
+
+	return ucl_object_iterate(obj, &it, true) != nullptr;
+}
+
+constexpr auto directory_max_cache_size = 16777216;
+constexpr auto directory_max_ttl = 86400.0;
+
+/* One element of `directory.backends` */
+auto check_directory_backend(const ucl_object_t *backend, unsigned int idx,
+							 string_set &names, GError **err) -> bool
+{
+	if (ucl_object_type(backend) != UCL_OBJECT) {
+		return set_error(err, "identity: `directory': backend #%u must be an object", idx);
+	}
+
+	const auto *type = ucl_object_lookup(backend, "type");
+
+	if (type == nullptr || ucl_object_type(type) != UCL_STRING || type->len == 0) {
+		return set_error(err, "identity: `directory': backend #%u has no `type' "
+							  "(`map', `redis' or what a plugin has registered)",
+						 idx);
+	}
+
+	const auto *name = ucl_object_lookup(backend, "name");
+
+	if (name != nullptr && (ucl_object_type(name) != UCL_STRING || name->len == 0)) {
+		return set_error(err, "identity: `directory': backend #%u: `name' must be a string", idx);
+	}
+
+	/* A backend goes by its type unless it has a name */
+	std::string id{ucl_object_tostring(name != nullptr ? name : type)};
+
+	if (!names.insert(id).second) {
+		return set_error(err, "identity: `directory': two backends are named `%s': give them "
+							  "different `name's",
+						 id.c_str());
+	}
+
+	return true;
+}
+
+/*
+ * The shape of `identity.directory`: what every backend has in common. The
+ * options of a backend are its own business and are checked by the Lua code
+ * that builds it, see rspamd_identity_config_post_load().
+ */
+auto check_directory(const ucl_object_t *head, GError **err) -> bool
+{
+	if (head->next != nullptr) {
+		return set_error(err, "identity: `directory' is written more than once in one section");
+	}
+
+	if (ucl_object_type(head) != UCL_OBJECT) {
+		return set_error(err, "identity: `directory' must be an object: "
+							  "directory { backends = [ { type = \"map\"; ... } ]; }");
+	}
+
+	if (!directory_is_set(head)) {
+		/* `directory { }` is no directory */
+		return true;
+	}
+
+	ucl_object_iter_t it = nullptr;
+	const ucl_object_t *elt;
+	string_set names;
+	auto nbackends = 0u;
+
+	while ((elt = ucl_object_iterate(head, &it, true)) != nullptr) {
+		const std::string_view key{ucl_object_key(elt)};
+		const auto *cur = last_value(elt);
+
+		if (key == "backends"sv) {
+			/* A list, one object, or the key repeated: all the same */
+			for (const auto *part = elt; part != nullptr; part = part->next) {
+				if (ucl_object_type(part) == UCL_ARRAY) {
+					ucl_object_iter_t bit = nullptr;
+					const ucl_object_t *backend;
+
+					while ((backend = ucl_object_iterate(part, &bit, true)) != nullptr) {
+						if (!check_directory_backend(backend, ++nbackends, names, err)) {
+							return false;
+						}
+					}
+				}
+				else if (!check_directory_backend(part, ++nbackends, names, err)) {
+					return false;
+				}
 			}
-			break;
 		}
-		case UCL_STRING:
-			if (obj->len > 0) {
-				return true;
+		else if (key == "prefix"sv) {
+			if (ucl_object_type(cur) != UCL_STRING) {
+				return set_error(err, "identity: `directory': `prefix' must be a string");
 			}
-			break;
-		default:
-			return true;
+		}
+		else if (key == "cache_size"sv) {
+			int64_t val = 0;
+
+			if (ucl_object_type(cur) != UCL_INT || !ucl_object_toint_safe(cur, &val) ||
+				val < 1 || val > directory_max_cache_size) {
+				return set_error(err, "identity: `directory': `cache_size' must be a whole "
+									  "number from 1 to %d",
+								 directory_max_cache_size);
+			}
+		}
+		else if (key == "cache_ttl"sv || key == "negative_ttl"sv) {
+			auto val = 0.0;
+
+			if (!ucl_object_todouble_safe(cur, &val) || !std::isfinite(val) ||
+				val < 0 || val > directory_max_ttl) {
+				return set_error(err, "identity: `directory': `%s' must be a time from 0 "
+									  "to %d seconds",
+								 ucl_object_key(elt), static_cast<int>(directory_max_ttl));
+			}
+		}
+		else {
+			return set_error(err, "identity: `directory': unknown option `%s'",
+							 ucl_object_key(elt));
 		}
 	}
 
-	return false;
+	if (nbackends == 0) {
+		return set_error(err, "identity: `directory' has no backend: "
+							  "directory { backends = [ { type = \"map\"; ... } ]; }");
+	}
+
+	return true;
 }
 
 /*
@@ -1269,7 +1372,11 @@ rspamd_identity_config_parse(struct rspamd_config *cfg, const ucl_object_t *obj,
 			}
 		}
 		else if (key == "directory"sv) {
-			/* Kept as it is written: the directory backends read it */
+			if (!check_directory(head, err)) {
+				return FALSE;
+			}
+
+			/* Kept as it is written: the Lua code that builds it reads it */
 			if (conf->directory != nullptr) {
 				ucl_object_unref(conf->directory);
 			}
@@ -1369,6 +1476,52 @@ rspamd_identity_config_finalize(struct rspamd_config *cfg, GError **err)
 	}
 
 	return TRUE;
+}
+
+gboolean
+rspamd_identity_config_post_load(struct rspamd_config *cfg, GError **err)
+{
+	const auto *conf = get_config(cfg);
+
+	if (conf == nullptr || !directory_is_set(conf->directory) || cfg->lua_state == nullptr) {
+		return TRUE;
+	}
+
+	auto *L = RSPAMD_LUA_CFG_STATE(cfg);
+	const auto top = lua_gettop(L);
+
+	lua_pushcfunction(L, rspamd_lua_traceback);
+	const auto err_idx = lua_gettop(L);
+
+	if (!rspamd_lua_require_function(L, "lua_identity", "setup")) {
+		lua_settop(L, top);
+
+		return set_error(err, "identity: a directory is configured but the code that "
+							  "serves it (lua_identity) cannot be loaded");
+	}
+
+	auto **pcfg = static_cast<struct rspamd_config **>(lua_newuserdata(L, sizeof(struct rspamd_config *)));
+	rspamd_lua_setclass(L, rspamd_config_classname, -1);
+	*pcfg = cfg;
+	ucl_object_push_lua(L, conf->directory, true);
+	lua_createtable(L, 0, 1);
+	lua_pushnumber(L, conf->timeout);
+	lua_setfield(L, -2, "timeout");
+
+	auto ok = true;
+
+	if (lua_pcall(L, 3, 2, err_idx) != 0) {
+		ok = set_error(err, "identity: `directory': %s", lua_tostring(L, -1));
+	}
+	else if (!lua_toboolean(L, -2)) {
+		const auto *why = lua_tostring(L, -1);
+
+		ok = set_error(err, "identity: `directory': %s", why != nullptr ? why : "cannot be set up");
+	}
+
+	lua_settop(L, top);
+
+	return ok;
 }
 
 void rspamd_identity_config_free(struct rspamd_config *cfg)
