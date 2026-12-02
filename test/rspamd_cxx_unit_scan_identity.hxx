@@ -2586,10 +2586,13 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			mx     { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip", "deliver_to"]; }
 			msa    { clients = ["192.0.2.10"]; mta_tags = ["msa"]; lane = "outbound"; trust = ["ip", "user"]; }
 			api    { clients = ["10.1.0.0/28"]; trust = ["identity", "settings", "ip", "user", "deliver_to"]; }
-			proxy  { clients = ["192.0.2.50"]; trust = ["identity"]; }
+			proxy  { clients = ["192.0.2.50"]; trust = ["identity", "settings", "ip", "user", "deliver_to"]; }
 			# One host runs a proxy and a mail server that talks to us itself
-			proxy2 { clients = ["192.0.2.60"]; trust = ["identity"]; }
+			proxy2 { clients = ["192.0.2.60"]; trust = ["identity", "settings", "ip", "user", "deliver_to"]; }
 			direct { clients = ["192.0.2.60"]; mta_tags = ["direct"]; lane = "outbound"; trust = ["user", "ip"]; }
+			# A proxy that is trusted for less than some of its clients are
+			relay  { clients = ["192.0.2.70"]; trust = ["identity", "ip"]; }
+			plain  { clients = ["198.51.100.7"]; lane = "outbound"; }
 			# A host with a connector of its own inside a wider, tagged network
 			edge   { clients = ["10.9.1.1"]; trust = ["ip"]; }
 			admin  { clients = ["10.9.0.0/16"]; mta_tags = ["admin"]; trust = ["identity", "settings", "ip", "user", "deliver_to"]; }
@@ -2705,15 +2708,14 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 				CHECK(peer.connector == nullptr);
 				CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP_UNKNOWN) != 0);
 				CHECK(rspamd_identity_peer_trust(&peer) == 0);
-
-				for (auto bit: {RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_TRUST_USER,
-								RSPAMD_IDENTITY_TRUST_IP, RSPAMD_IDENTITY_TRUST_DELIVER_TO,
-								RSPAMD_IDENTITY_TRUST_SETTINGS}) {
-					CHECK_FALSE(honours(peer, bit, RSPAMD_IDENTITY_CARRIER_METADATA));
-				}
-
-				/* The hop has gated the headers under its own configuration */
-				CHECK(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_HEADER));
+				CHECK(peer.vouched == 0);
+				/*
+				 * The hop has gated the headers under a configuration that is
+				 * not ours: what its gate has let through is not known here,
+				 * so the headers are believed as little as the metadata is
+				 */
+				CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_METADATA) == 0);
+				CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_HEADER) == 0);
 			}
 		}
 
@@ -2727,9 +2729,76 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 				CHECK(peer.connector == nullptr);
 				CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP_UNKNOWN) == 0);
 				CHECK(rspamd_identity_peer_trust(&peer) == 0);
-				CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
-				CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+				CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_METADATA) == 0);
+				/* What the hop adds itself (its extra_headers, the IP) counts */
+				CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_HEADER) == RSPAMD_IDENTITY_TRUST_ALL);
 			}
+		}
+
+		SUBCASE("a hop passes on no more than it is trusted for itself")
+		{
+			constexpr auto relay_bits = RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_IP;
+
+			/* The identity bit makes `relay` a hop, and is not every bit:
+			 * naming the most trusted connector gives what `relay` has */
+			{
+				auto [res, peer] = hop("192.0.2.70", "api");
+
+				CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+				CHECK(peer.hop_trust == relay_bits);
+				CHECK(peer.vouched == relay_bits);
+				CHECK(rspamd_identity_peer_trust(&peer) == relay_bits);
+				CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_HEADER) == relay_bits);
+				CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_METADATA) == relay_bits);
+			}
+
+			/* A connector with other bits: the metadata gets what both have */
+			auto [res, peer] = hop("192.0.2.70", "mx");
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			CHECK(name_of(peer) == "mx");
+			CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_METADATA) == RSPAMD_IDENTITY_TRUST_IP);
+			CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_HEADER) == relay_bits);
+
+			/* No connector: the headers of the hop, as far as it is trusted */
+			auto [res2, peer2] = hop("192.0.2.70", RSPAMD_IDENTITY_HOP_NONE);
+
+			CHECK(res2 == RSPAMD_IDENTITY_HOP_NO_CONNECTOR);
+			CHECK(honoured(peer2, RSPAMD_IDENTITY_CARRIER_HEADER) == relay_bits);
+			CHECK(honoured(peer2, RSPAMD_IDENTITY_CARRIER_METADATA) == 0);
+
+			auto [res3, peer3] = hop("192.0.2.70", RSPAMD_IDENTITY_HOP_LEGACY);
+
+			CHECK(res3 == RSPAMD_IDENTITY_HOP_NO_CONNECTOR);
+			CHECK(honoured(peer3, RSPAMD_IDENTITY_CARRIER_HEADER) == RSPAMD_IDENTITY_TRUST_IDENTITY);
+
+			auto [res4, peer4] = hop("192.0.2.70", "nosuch");
+
+			CHECK(res4 == RSPAMD_IDENTITY_HOP_UNKNOWN);
+			CHECK(honoured(peer4, RSPAMD_IDENTITY_CARRIER_HEADER) == 0);
+
+			/*
+			 * A proxy that such a hop talks to gates the headers with the cut
+			 * bits, but it cannot gate the metadata. It does not pass on the
+			 * name of a connector that has more bits than the hop.
+			 */
+			for (const auto *name: {"api", "mx"}) {
+				CAPTURE(name);
+				auto [r, p] = hop("192.0.2.70", name);
+
+				rspamd_identity_peer_set_gated(c.cfg, &p);
+				CHECK(rspamd_identity_peer_hop_name(&p) == RSPAMD_IDENTITY_HOP_NONE ""sv);
+			}
+
+			auto [res5, peer5] = hop("192.0.2.70", "plain");
+
+			rspamd_identity_peer_set_gated(c.cfg, &peer5);
+			CHECK(rspamd_identity_peer_hop_name(&peer5) == "plain"sv);
+			/* A self-scan of that proxy still judges the metadata with the cut */
+			auto [res6, peer6] = hop("192.0.2.70", "api");
+
+			rspamd_identity_peer_set_gated(c.cfg, &peer6);
+			CHECK(honoured(peer6, RSPAMD_IDENTITY_CARRIER_METADATA) == relay_bits);
 		}
 
 		SUBCASE("a connector that the peer can never get makes it no hop")
@@ -2851,6 +2920,7 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 
 			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
 			CHECK(name_of(peer) == "mx");
+			CHECK(peer.hop_trust == RSPAMD_IDENTITY_TRUST_ALL);
 			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
 		}
 
@@ -3332,27 +3402,46 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 	{
 		identity_config c{R"(identity { connectors {
 			mx    { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip"]; }
-			proxy { clients = ["192.0.2.50"]; trust = ["identity"]; }
+			proxy { clients = ["192.0.2.50"]; trust = ["identity", "deliver_to"]; }
+			relay { clients = ["192.0.2.70"]; trust = ["identity"]; }
 		} })"};
 
 		REQUIRE_MESSAGE(c.ok(), c.error);
 
-		auto peer = c.accept("192.0.2.50");
+		const auto through = [&](const char *hop_addr) {
+			auto peer = c.accept(hop_addr);
 
-		rspamd_identity_peer_bind(&peer, nullptr, 0, nullptr, 0);
-		REQUIRE(rspamd_identity_peer_apply_hop(c.cfg, &peer, "mx", 2) == RSPAMD_IDENTITY_HOP_KNOWN);
+			rspamd_identity_peer_bind(&peer, nullptr, 0, nullptr, 0);
+			REQUIRE(rspamd_identity_peer_apply_hop(c.cfg, &peer, "mx", 2) == RSPAMD_IDENTITY_HOP_KNOWN);
 
-		identity_task t{c};
+			return peer;
+		};
 
-		t.task->identity_peer = peer;
-		/*
-		 * `mx` is not trusted for Deliver-To here, but the header has passed
-		 * the gate of the hop, which is the one that decides for headers
-		 */
-		t.rcpt("<rcpt@example.com>").deliver_to("mailbox@example.org");
-		CHECK(t.connector() == "mx");
-		CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
-		CHECK(t.account() == "mailbox@example.org");
+		SUBCASE("a hop that is trusted for the input")
+		{
+			identity_task t{c};
+
+			t.task->identity_peer = through("192.0.2.50");
+			/*
+			 * `mx` is not trusted for Deliver-To here, but the header has
+			 * passed the gate of the hop, which is the one that decides for
+			 * headers
+			 */
+			t.rcpt("<rcpt@example.com>").deliver_to("mailbox@example.org");
+			CHECK(t.connector() == "mx");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(t.account() == "mailbox@example.org");
+		}
+
+		SUBCASE("a hop that is not: it vouches for nothing of that kind")
+		{
+			identity_task t{c};
+
+			t.task->identity_peer = through("192.0.2.70");
+			t.rcpt("<rcpt@example.com>").deliver_to("mailbox@example.org");
+			CHECK(t.connector() == "mx");
+			CHECK(t.account() == "rcpt@example.com");
+		}
 	}
 
 	TEST_CASE("assertions: the resolver is told and decides")

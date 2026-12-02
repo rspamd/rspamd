@@ -203,6 +203,10 @@ struct rspamd_identity_peer {
 	 * guarded by these bits have passed the gate of a trusted hop in front
 	 * (or of the proxy of this process) and are honoured as they come */
 	unsigned int vouched;
+	/* enum rspamd_identity_trust, valid with RSPAMD_IDENTITY_PEER_HOP: what
+	 * the hop in front is trusted for itself. Nothing of a request that came
+	 * through it is honoured beyond these bits */
+	unsigned int hop_trust;
 	/* enum rspamd_identity_peer_flags */
 	unsigned int flags;
 };
@@ -276,7 +280,8 @@ enum rspamd_identity_hop_result {
 	RSPAMD_IDENTITY_HOP_KNOWN,
 	/* The hop has said that its client has no (configured) connector */
 	RSPAMD_IDENTITY_HOP_NO_CONNECTOR,
-	/* The name is not configured here: the client gets no connector */
+	/* The name is not configured here: the client gets no connector, and
+	 * nothing of the request is believed, its headers included */
 	RSPAMD_IDENTITY_HOP_UNKNOWN,
 	/* Several different names: nothing of the request is believed */
 	RSPAMD_IDENTITY_HOP_CONFLICT,
@@ -434,7 +439,8 @@ const struct rspamd_identity_connector *rspamd_identity_peer_bind(
  * Trust bits of a bound peer: the connector's and the transport's own. A
  * peer with no RSPAMD_IDENTITY_PEER_SET (a local task) has every bit. For a
  * request that came through a trusted hop these are the bits of the client
- * of the hop, not of the hop.
+ * of the hop, as far as the hop has them itself: a hop passes on no more
+ * than it is trusted for.
  */
 unsigned int rspamd_identity_peer_trust(const struct rspamd_identity_peer *peer);
 
@@ -461,12 +467,14 @@ gboolean rspamd_identity_peer_trusts(const struct rspamd_config *cfg,
  * - a header or a query argument that a trusted hop in front has gated
  *   already (the bit is in `vouched`): always. The hop has dropped what its
  *   client may not send, the rest is what it lets through and what its own
- *   configuration adds;
+ *   configuration adds. A hop vouches only for the bits that it is trusted
+ *   for itself;
  * - RSPAMD_IDENTITY_TRUST_IDENTITY: only with the bit, in every mode;
  * - no connectors configured (legacy mode): the other bits are open to
  *   everyone, as they were before connectors existed;
  * - otherwise only with the bit of the connector (the one that a trusted
- *   hop has named, if it did).
+ *   hop has named, if it did, and then only as far as the hop has the bit
+ *   too).
  * The peer must be bound.
  */
 gboolean rspamd_identity_peer_honours(const struct rspamd_config *cfg,
@@ -489,10 +497,15 @@ gboolean rspamd_identity_peer_honours(const struct rspamd_config *cfg,
  * connector: its lane, its options and, for what the hop has not gated, its
  * trust bits. A hop with connectors gates every guarded header and query
  * argument, so only the /checkv3 metadata is left; a hop with no connectors
- * (RSPAMD_IDENTITY_HOP_LEGACY) gates the identity assertions only. What the
- * transport of this hop is trusted for does not pass to the client behind
- * it. A name that is not configured here gives no connector and no bits
- * (fail closed).
+ * (RSPAMD_IDENTITY_HOP_LEGACY) gates the identity assertions only.
+ *
+ * A hop passes on no more than it is trusted for itself: both what it
+ * vouches for and the bits of the connector that it names are cut to the
+ * bits of the connector that makes it a hop. A proxy that is to pass on
+ * logins, addresses or settings needs these bits here, next to `identity`.
+ * What the transport of the hop is trusted for does not pass to the client
+ * behind it. A name that is not configured here gives no connector and no
+ * bits, and nothing of the request is believed (fail closed).
  * @param name value of the header, NULL if the request has several
  * different ones
  * The peer must be bound.
@@ -515,7 +528,9 @@ void rspamd_identity_peer_set_gated(const struct rspamd_config *cfg,
  * What a proxy writes into the hop header for the rspamd behind it, after
  * rspamd_identity_peer_set_gated(): the name of the connector of the peer,
  * RSPAMD_IDENTITY_HOP_UNIX, RSPAMD_IDENTITY_HOP_NONE or, when not every
- * guarded input was gated, RSPAMD_IDENTITY_HOP_LEGACY
+ * guarded input was gated, RSPAMD_IDENTITY_HOP_LEGACY. A connector that a
+ * hop in front has named while it has fewer bits itself is not passed on:
+ * RSPAMD_IDENTITY_HOP_NONE is written for it.
  */
 const char *rspamd_identity_peer_hop_name(const struct rspamd_identity_peer *peer);
 

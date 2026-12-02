@@ -1613,6 +1613,11 @@ rspamd_identity_peer_trust(const struct rspamd_identity_peer *peer)
 		trust |= peer->connector->trust;
 	}
 
+	if (peer->flags & RSPAMD_IDENTITY_PEER_HOP) {
+		/* A hop passes on no more than it is trusted for itself */
+		trust &= peer->hop_trust;
+	}
+
 	return trust & RSPAMD_IDENTITY_TRUST_ALL;
 }
 
@@ -1676,8 +1681,13 @@ rspamd_identity_peer_apply_hop(const struct rspamd_config *cfg,
 		return RSPAMD_IDENTITY_HOP_IGNORED;
 	}
 
-	/* From here on the request is the one of the client of the hop */
+	/*
+	 * From here on the request is the one of the client of the hop. Whatever
+	 * the hop says, it passes on no more than it is trusted for itself:
+	 * otherwise the `identity` bit alone would stand for every other bit.
+	 */
 	peer->flags |= RSPAMD_IDENTITY_PEER_HOP;
+	peer->hop_trust = via->trust & RSPAMD_IDENTITY_TRUST_ALL;
 	peer->connector = nullptr;
 	peer->trust = 0;
 	peer->vouched = 0;
@@ -1700,21 +1710,22 @@ rspamd_identity_peer_apply_hop(const struct rspamd_config *cfg,
 
 	if (sv == RSPAMD_IDENTITY_HOP_LEGACY) {
 		/* A hop with no connectors: only the assertions have met a gate */
-		peer->vouched = RSPAMD_IDENTITY_TRUST_IDENTITY;
+		peer->vouched = RSPAMD_IDENTITY_TRUST_IDENTITY & peer->hop_trust;
 
 		return RSPAMD_IDENTITY_HOP_NO_CONNECTOR;
 	}
 
-	/* What a hop with connectors has let through has passed its gate */
-	peer->vouched = RSPAMD_IDENTITY_TRUST_ALL;
-
 	if (sv.empty() || sv == RSPAMD_IDENTITY_HOP_NONE || sv == RSPAMD_IDENTITY_HOP_UNIX) {
+		/* What a hop with connectors has let through has passed its gate */
+		peer->vouched = peer->hop_trust;
+
 		return RSPAMD_IDENTITY_HOP_NO_CONNECTOR;
 	}
 
 	if (const auto *conf = get_config(cfg); conf != nullptr) {
 		for (const auto &conn: conf->connectors) {
 			if (conn->name == sv) {
+				peer->vouched = peer->hop_trust;
 				peer->connector = conn.get();
 
 				return RSPAMD_IDENTITY_HOP_KNOWN;
@@ -1722,6 +1733,10 @@ rspamd_identity_peer_apply_hop(const struct rspamd_config *cfg,
 		}
 	}
 
+	/*
+	 * The two configurations differ, so nobody knows what the gate of the
+	 * hop has let through: nothing is vouched for, the headers included
+	 */
 	peer->flags |= RSPAMD_IDENTITY_PEER_HOP_UNKNOWN;
 
 	return RSPAMD_IDENTITY_HOP_UNKNOWN;
@@ -1757,6 +1772,16 @@ rspamd_identity_peer_hop_name(const struct rspamd_identity_peer *peer)
 	}
 
 	if (!(peer->flags & RSPAMD_IDENTITY_PEER_BOUND) || peer->connector == nullptr) {
+		return RSPAMD_IDENTITY_HOP_NONE;
+	}
+
+	if ((peer->flags & RSPAMD_IDENTITY_PEER_HOP) &&
+		(peer->connector->trust & ~peer->hop_trust & RSPAMD_IDENTITY_TRUST_ALL) != 0) {
+		/*
+		 * The hop in front has named a connector with more bits than it has
+		 * itself. Here they are cut, but the name alone would give them back
+		 * behind us, for what we cannot gate (the /checkv3 metadata)
+		 */
 		return RSPAMD_IDENTITY_HOP_NONE;
 	}
 
@@ -3289,6 +3314,7 @@ void rspamd_task_set_identity_peer(struct rspamd_task *task,
 	/* Every request chooses its connector on its own */
 	task->identity_peer.connector = nullptr;
 	task->identity_peer.vouched = 0;
+	task->identity_peer.hop_trust = 0;
 	task->identity_peer.flags &= ~(RSPAMD_IDENTITY_PEER_BOUND |
 								   RSPAMD_IDENTITY_PEER_HOP |
 								   RSPAMD_IDENTITY_PEER_HOP_UNKNOWN |

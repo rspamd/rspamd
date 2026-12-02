@@ -861,23 +861,30 @@ rspamd_protocol_log_dropped(struct rspamd_task *task, unsigned int bit,
 	const char *what = (carrier == RSPAMD_IDENTITY_CARRIER_METADATA) ? "metadata key" : "request header";
 	const char *bit_name = rspamd_identity_trust_to_string((enum rspamd_identity_trust) bit);
 	const char *conn = rspamd_identity_connector_name(task->identity_peer.connector);
+	const char *who = "the source";
 	unsigned int held = 0;
 
 	if (bit_name == NULL) {
 		bit_name = "?";
 	}
 
-	msg_debug_protocol("drop %s %*s: the source is not trusted for %s",
-					   what, (int) name_len, name, bit_name);
+	if ((task->identity_peer.flags & RSPAMD_IDENTITY_PEER_HOP) &&
+		!(task->identity_peer.hop_trust & bit)) {
+		/* Not the client: the connector of the proxy lacks the bit here */
+		who = "the proxy in front";
+	}
+
+	msg_debug_protocol("drop %s %*s: %s is not trusted for %s",
+					   what, (int) name_len, name, who, bit_name);
 
 	/* Any client can make us drop things, so this line is rare */
 	if (rspamd_identity_drop_log_allowed(bit, task->task_timestamp, &held)) {
-		msg_info_protocol("dropped %s %*s from %s (connector %s): the source is "
+		msg_info_protocol("dropped %s %*s from %s (connector %s): %s is "
 						  "not trusted for `%s'; %ud more inputs of this kind "
 						  "were dropped since the last such message",
 						  what, (int) name_len, name,
 						  task->client_addr ? rspamd_inet_address_to_string_pretty(task->client_addr) : "unknown",
-						  conn ? conn : "none", bit_name, held);
+						  conn ? conn : "none", who, bit_name, held);
 	}
 }
 

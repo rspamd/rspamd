@@ -524,18 +524,24 @@ proxy_gate_log_dropped(struct rspamd_proxy_session *session,
 {
 	const char *bit_name = rspamd_identity_trust_to_string((enum rspamd_identity_trust) bit);
 	const char *conn = rspamd_identity_connector_name(peer->connector);
+	const char *who = "the source";
 	unsigned int held = 0;
 
-	msg_debug_session("drop %s %*s: the source is not trusted for %s",
-					  what, (int) name_len, name, bit_name ? bit_name : "?");
+	if ((peer->flags & RSPAMD_IDENTITY_PEER_HOP) && !(peer->hop_trust & bit)) {
+		/* Not the client: the connector of the proxy lacks the bit here */
+		who = "the proxy in front";
+	}
+
+	msg_debug_session("drop %s %*s: %s is not trusted for %s",
+					  what, (int) name_len, name, who, bit_name ? bit_name : "?");
 
 	if (rspamd_identity_drop_log_allowed(bit, rspamd_get_calendar_ticks(), &held)) {
-		msg_info_session("dropped %s %*s from %s (connector %s): the source is "
+		msg_info_session("dropped %s %*s from %s (connector %s): %s is "
 						 "not trusted for `%s'; %ud more inputs of this kind "
 						 "were dropped since the last such message",
 						 what, (int) name_len, name,
 						 rspamd_inet_address_to_string_pretty(session->client_addr),
-						 conn ? conn : "none", bit_name ? bit_name : "?", held);
+						 conn ? conn : "none", who, bit_name ? bit_name : "?", held);
 	}
 }
 
@@ -623,6 +629,7 @@ proxy_gate_request(struct rspamd_proxy_session *session,
 	*peer = session->identity_peer;
 	peer->connector = NULL;
 	peer->vouched = 0;
+	peer->hop_trust = 0;
 	peer->flags &= ~(RSPAMD_IDENTITY_PEER_BOUND | RSPAMD_IDENTITY_PEER_HOP |
 					 RSPAMD_IDENTITY_PEER_HOP_UNKNOWN | RSPAMD_IDENTITY_PEER_GATED);
 

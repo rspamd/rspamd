@@ -322,6 +322,19 @@ UNIX - HOP HEADER WITH AN UNKNOWN NAME FAILS CLOSED
   Expect Task  user=-  ip=${RECEIVED_IP}
   Expect Meta  user=-  ip=-  identity=-
 
+UNIX - HOP HEADER WITH AN UNKNOWN NAME: THE HEADERS FAIL CLOSED TOO
+  [Documentation]  The proxy has gated them by a configuration that is not
+  ...  the one of this rspamd: nobody knows what its gate lets through
+  Scan Unix  Rcpt=rcpt@example.com  Identity-Connector=nosuch
+  ...  User=evil@example.net  Identity-Tenant=evil  Identity-Lane=outbound
+  ...  Settings-ID=client_profile  Settings=${EVIL_JSON}  Maxscore=42
+  ...  TLS-Cert-Subject=CN\=evil  IP=192.0.2.77  Deliver-To=victim@example.org
+  ...  query=User=evil2@example.net&Settings-ID=client_profile
+  Expect Nothing Of The Attacker
+  Expect Task  ip=${RECEIVED_IP}  principal=rcpt@example.com
+  Expect Headers  IP=-  Deliver-To=-
+  Expect Identity  status=implicit  lane=inbound  tenant=-  account=rcpt@example.com  connector=-
+
 UNIX - HOP HEADER FOR A CLIENT OF NO CONNECTOR
   Scan Unix  Identity-Connector=(none)
   ...  metadata={"rcpt": ["rcpt@example.com"], "user": "evil@example.net", "identity": {"tenant": "evil"}}
@@ -339,6 +352,39 @@ UNIX - HOP HEADER OF A PROXY THAT HAS NO CONNECTORS
   ...  account=rcpt@example.com  lane=inbound  connector=-
   Expect Task  user=-  ip=${RECEIVED_IP}  principal=rcpt@example.com  sid=-
   Expect Headers  Identity-Tenant=acme  User=-  Settings-ID=-  IP=-  Deliver-To=-
+
+UNIX - A HOP PASSES ON NO MORE THAN IT IS TRUSTED FOR
+  [Documentation]  `relay` has the identity bit, so it may be a proxy, and the
+  ...  IP bit. The most trusted connector that it can name gives its request
+  ...  these two and nothing else: the identity bit is not every bit.
+  Scan Unix  Rcpt=rcpt@example.com  MTA-Tag=relay  Identity-Connector=api
+  ...  Identity-Tenant=acme  IP=192.0.2.77  User=evil@example.net
+  ...  Settings-ID=client_profile  Maxscore=42  Deliver-To=victim@example.org
+  ...  query=Settings-ID=client_profile
+  Expect Identity  status=resolved  source=asserted  tenant=acme  lane=inbound
+  ...  account=rcpt@example.com  connector=api
+  Expect Task  user=-  ip=192.0.2.77  principal=rcpt@example.com  sid=-
+  Expect Required Score  100500
+  Expect Headers  Identity-Tenant=acme  IP=192.0.2.77  User=-  Settings-ID=-
+  ...  Maxscore=-  Deliver-To=-
+  Wait Until Keyword Succeeds  30x  1s
+  ...  Rspamd Log Should Contain  the proxy in front is not trusted for settings
+
+UNIX - A HOP PASSES ON NO MORE THAN IT IS TRUSTED FOR IN THE METADATA
+  Scan Unix  Identity-Connector=api
+  ...  metadata={"rcpt": ["rcpt@example.com"], "mta": {"tag": "relay"}, "user": "evil@example.net", "ip": "192.0.2.77", "settings_id": "client_profile", "settings": ${EVIL_JSON}, "deliver_to": "victim@example.org", "identity": {"tenant": "acme"}}
+  Expect Identity  status=resolved  tenant=acme  connector=api
+  Expect Task  user=-  ip=192.0.2.77  principal=rcpt@example.com  sid=-
+  Expect Required Score  100500
+  Expect Meta  identity=+  ip=+  user=-  settings_id=-  settings=-  deliver_to=-
+
+UNIX - A HOP THAT NAMES NO CONNECTOR VOUCHES FOR ITS OWN BITS ONLY
+  Scan Unix  Rcpt=rcpt@example.com  MTA-Tag=relay  Identity-Connector=(none)
+  ...  Identity-Tenant=acme  IP=192.0.2.77  User=evil@example.net
+  ...  Settings-ID=client_profile
+  Expect Identity  status=resolved  tenant=acme  connector=-
+  Expect Task  user=-  ip=192.0.2.77  sid=-
+  Expect Headers  User=-  Settings-ID=-
 
 UNIX - TWO DIFFERENT HOP HEADERS
   [Documentation]  Nothing of such a request is believed, its headers included
@@ -651,6 +697,18 @@ CHAIN - METADATA IS STILL THE WORD OF THE FIRST CLIENT
 CHAIN - AN ASSERTION OF A TRUSTED CLIENT GOES ALL THE WAY
   Scan Proxy Unix  chain  Rcpt=rcpt@example.com  Identity-Tenant=acme
   Expect Identity  status=resolved  source=asserted  tenant=acme
+
+CHAIN - A PROXY DOES NOT NAME A CONNECTOR BEYOND THE HOP IN FRONT
+  [Documentation]  `relay` names `api` to the proxy. The proxy cuts the
+  ...  headers to what `relay` is trusted for, but it cannot cut the metadata:
+  ...  passing the name on would give it every bit at the worker.
+  Scan Proxy Unix  fwd  MTA-Tag=relay  Identity-Connector=api
+  ...  Identity-Tenant=acme  User=evil@example.net  Settings-ID=client_profile
+  ...  metadata={"rcpt": ["rcpt@example.com"], "user": "evil@example.net", "settings_id": "meta_profile", "identity": {"lane": "outbound"}}
+  Expect Identity  status=resolved  tenant=acme  lane=inbound  connector=-
+  Expect Task  user=-  sid=-
+  Expect Meta  user=-  settings_id=-  identity=-
+  Expect Headers  User=-  Settings-ID=-
 
 CHAIN - THE SECOND PROXY DOES NOT TRUST THE FIRST
   [Documentation]  Over TCP the first proxy is one more loopback client of the
