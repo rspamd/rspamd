@@ -2276,6 +2276,8 @@ struct facts {
 	std::string_view deliver_to;
 	/* Subject of a client certificate */
 	std::string_view cert_subject;
+	/* Address of the SMTP client, as the request has told it */
+	rspamd_inet_addr_t *client_ip = nullptr;
 	/* `Identity-Lane` of a source that may assert it */
 	enum rspamd_identity_lane asserted_lane = RSPAMD_IDENTITY_LANE_UNKNOWN;
 	/* `Identity-Tenant` and `Identity-Account` of such a source, or nullptr */
@@ -2317,6 +2319,15 @@ auto collect_facts(struct rspamd_task *task) -> facts
 	if (task->deliver_to != nullptr && task->deliver_to[0] != '\0' &&
 		believed(RSPAMD_IDENTITY_TRUST_DELIVER_TO)) {
 		f.deliver_to = task->deliver_to;
+	}
+
+	/*
+	 * Only an address that the request has carried counts: one that is read
+	 * from a Received header of the message later on is what anybody writes
+	 */
+	if (task->from_addr != nullptr && !(task->flags & RSPAMD_TASK_FLAG_NO_IP) &&
+		believed(RSPAMD_IDENTITY_TRUST_IP)) {
+		f.client_ip = task->from_addr;
 	}
 
 	if (const auto *claims = task->identity_claims; claims != nullptr) {
@@ -2993,7 +3004,7 @@ auto push_trust_table(lua_State *L, unsigned int bits) -> void
 auto push_resolve_context(lua_State *L, struct rspamd_task *task, const task_state *st,
 						  const facts &f, bool may_wait) -> void
 {
-	lua_createtable(L, 0, 10);
+	lua_createtable(L, 0, 13);
 
 	lua_pushstring(L, rspamd_identity_lane_to_string(st->id.lane));
 	lua_setfield(L, -2, "lane");
@@ -3016,6 +3027,11 @@ auto push_resolve_context(lua_State *L, struct rspamd_task *task, const task_sta
 	if (!f.cert_subject.empty()) {
 		lua_pushlstring(L, f.cert_subject.data(), f.cert_subject.size());
 		lua_setfield(L, -2, "cert_subject");
+	}
+
+	if (f.client_ip != nullptr) {
+		rspamd_lua_ip_push(L, f.client_ip);
+		lua_setfield(L, -2, "ip");
 	}
 
 	/* What a source that is trusted for `identity` has asserted */
@@ -3090,6 +3106,10 @@ auto push_resolve_context(lua_State *L, struct rspamd_task *task, const task_sta
 	lua_setfield(L, -2, "sync");
 	lua_pushnumber(L, rspamd_identity_get_timeout(task->cfg));
 	lua_setfield(L, -2, "timeout");
+	lua_pushinteger(L, rspamd_identity_get_max_rcpts(task->cfg));
+	lua_setfield(L, -2, "max_rcpts");
+	lua_pushboolean(L, rspamd_identity_get_verify_tenant(task->cfg));
+	lua_setfield(L, -2, "verify_tenant");
 }
 
 /*

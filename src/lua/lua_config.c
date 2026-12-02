@@ -1023,13 +1023,16 @@ LUA_FUNCTION_DEF(config, set_peak_cb);
  * - `ctx.asserted` - `nil` or a table of the `tenant`, `account` and `lane` that the request asserts (`Identity-Tenant`, `Identity-Account`, `Identity-Lane`), present only when the source is trusted for `identity`
  * - `ctx.trust` - table of booleans (`identity`, `user`, `ip`, `deliver_to`, `settings`): what the source of the request is trusted for
  * - `ctx.connector` - `nil` or a table: `name`, `lane`, `tenant`, `profile`, `trust`, `auth_domain`, `per_recipient`, `auth_canon`, `implicit`
+ * - `ctx.ip` - the address of the SMTP client (`rspamd{ip}`), present only when the request has carried it and its source is trusted for `ip`; an address that is read from a Received header later on never gets here
  * - `ctx.timeout` - seconds the function may take
- * - `ctx.sync` - `true` when the caller cannot wait: only a returned table counts
+ * - `ctx.max_rcpts`, `ctx.verify_tenant` - these options of the `identity` section
+ * - `ctx.sync` - `true` when the caller cannot wait: only an answer that is given before the function returns counts
  *
  * The function returns a table with `status` (required) and optionally `tenant`, `account`,
  * `lane`, `source`, `flags`, `n_tenants`, `n_unowned`, or returns nothing and calls
- * `done(result)` later. The result is validated and sealed by the core: a bad result,
- * a Lua error and a timeout all give the status `error`.
+ * `done(result)`, at once or later. The result is validated and sealed by the core: a bad result,
+ * a Lua error and a timeout all give the status `error`. `done` returns `true` when its
+ * result became the identity, otherwise `false` and a reason.
  * @param {function} func resolver or nil to remove the current one
  * @example
 rspamd_config:set_identity_resolver(function(task, ctx, done)

@@ -203,6 +203,75 @@ TEST_SUITE("scan_identity")
 		CHECK(f.eval("calls") == "1");
 		CHECK(f.str(rspamd_task_get_identity(f.task)->tenant) == "from-resolver");
 	}
+
+	TEST_CASE("resolver: the address of the client, the options")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			seen = ctx
+			return { status = 'unresolved' }
+		end)",
+						   R"(identity {
+			max_rcpts = 7;
+			verify_tenant = true;
+			connectors {
+				msa  { clients = ["192.0.2.10"]; lane = "outbound"; trust = ["ip"]; }
+				deaf { clients = ["192.0.2.20"]; lane = "outbound"; trust = ["user"]; }
+			}
+		})"};
+
+		SUBCASE("an address that a trusted source has told")
+		{
+			f.new_task("192.0.2.10");
+			set_ip(f.task, "203.0.113.5");
+			f.process();
+			CHECK(f.eval("seen.ip") == "203.0.113.5");
+			CHECK(f.eval("seen.max_rcpts") == "7");
+			CHECK(f.eval("seen.verify_tenant") == "true");
+		}
+
+		SUBCASE("a source that is not trusted for it")
+		{
+			f.new_task("192.0.2.20");
+			set_ip(f.task, "203.0.113.5");
+			f.process();
+			CHECK(f.eval("seen.ip") == "nil");
+		}
+
+		SUBCASE("an address that the request has not carried")
+		{
+			/* What the parser of the message leaves when it takes the address
+			 * from a Received header */
+			f.new_task("192.0.2.10");
+			set_ip(f.task, "203.0.113.5");
+			f.task->flags |= RSPAMD_TASK_FLAG_NO_IP;
+			f.process();
+			CHECK(f.eval("seen.ip") == "nil");
+		}
+
+		SUBCASE("no address")
+		{
+			f.new_task("192.0.2.10");
+			f.process();
+			CHECK(f.eval("seen.ip") == "nil");
+		}
+	}
+
+	TEST_CASE("resolver: done() before it returns counts for a task that cannot wait")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			done_result = { done({ status = 'resolved', tenant = 'acme', account = ctx.account }) }
+		end)"};
+
+		f.new_plain_task();
+		f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "Rcpt@Example.com");
+
+		const auto *id = rspamd_task_get_identity(f.task);
+
+		CHECK(f.eval("seen == nil and done_result[1]") == "true");
+		CHECK(id->status == RSPAMD_IDENTITY_STATUS_RESOLVED);
+		CHECK(f.str(id->tenant) == "acme");
+		CHECK(f.str(id->account) == "rcpt@example.com");
+	}
 }
 
 #endif /* RSPAMD_CXX_UNIT_IDENTITY_RESOLVE_HXX */

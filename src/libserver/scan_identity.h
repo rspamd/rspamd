@@ -327,14 +327,16 @@ void rspamd_identity_config_free(struct rspamd_config *cfg);
  * The core calls `func(task, ctx, done)` in the CONNECT stage of every scan
  * and learn request. `ctx` is a table of what the core knows: `lane` and
  * `account` (what it would decide alone), `login`, `deliver_to` and
- * `cert_subject` (only if the source is trusted for them), `asserted` (a
- * table of the `tenant`, `account` and `lane` that a source trusted for
- * `identity` has asserted, or nil), `trust` (what the source is trusted
- * for), `connector` (a table or nil), `timeout` and `sync`. The function
- * answers with a table of `status`, `tenant`, `account`, `lane`, `source`,
- * `flags`, `n_tenants`, `n_unowned`: it either returns it, or returns nothing
- * and calls `done(result)` later. With `ctx.sync` set only a returned table
- * counts.
+ * `cert_subject` (only if the source is trusted for them), `ip` (the address
+ * of the SMTP client, only if the request has carried it and the source is
+ * trusted for it), `asserted` (a table of the `tenant`, `account` and `lane`
+ * that a source trusted for `identity` has asserted, or nil), `trust` (what
+ * the source is trusted for), `connector` (a table or nil), `timeout`,
+ * `max_rcpts`, `verify_tenant` and `sync`. The function answers with a table
+ * of `status`, `tenant`, `account`, `lane`, `source`, `flags`, `n_tenants`,
+ * `n_unowned`: it either returns it, or returns nothing and calls
+ * `done(result)`, before it returns or later. With `ctx.sync` set only an
+ * answer that is there when the function returns counts.
  *
  * Two things are decided before a resolver is asked, and without it: the
  * assertions of a request that contradict each other, and an asserted tenant
