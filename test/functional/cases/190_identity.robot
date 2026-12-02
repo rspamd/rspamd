@@ -53,13 +53,19 @@ UNIX SOCKET - A LOGIN THAT IS NOT A MAILBOX
   Expect Identity  lane=outbound  account=bobsmith
 
 IDENTITY IS SEALED BEFORE THE FIRST SYMBOL
-  [Documentation]  A connection filter already sees the final identity
+  [Documentation]  A connection filter already sees the final identity, and
+  ...  it was sealed by the connect stage: the first look of a symbol at a
+  ...  task with no identity would seal the same one, so the options alone
+  ...  prove nothing. The log line of the seal must come before the line that
+  ...  the connection filter writes ahead of its first look.
   Scan File Over Unix Socket  ${SCAN_SOCKET}  ${MESSAGE}
   ...  Rcpt=early@example.com  User=early-user@example.com
   Expect Symbol With Option  IDENTITY_EARLY  sealed=true
   Expect Symbol With Option  IDENTITY_EARLY  lane=outbound
   Expect Symbol With Option  IDENTITY_EARLY  account=early-user@example.com
   Expect Symbol With Option  IDENTITY_EARLY  connector=unix
+  Wait Until Keyword Succeeds  30x  1s
+  ...  Identity Was Sealed Before The First Look  early-user@example.com
 
 CONNECTOR BY CLIENT ADDRESS
   [Documentation]  A TCP client is matched by the address of its socket
@@ -319,6 +325,18 @@ Expect Identity
   FOR  ${field}  IN  @{fields}
     Expect Symbol With Option  IDENTITY_DUMP  ${field}
   END
+
+Identity Was Sealed Before The First Look
+  [Documentation]  In the log of one task (the lines of a task have its tag)
+  ...  the debug line of the seal comes before the line that IDENTITY_EARLY
+  ...  writes ahead of its first task:get_identity(). The account tells which
+  ...  task it is, so it must be one that no other test case uses.
+  [Arguments]  ${account}
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  ${acc} =  Regexp Escape  ${account}
+  Should Match Regexp  ${log}
+  ...  (?s)<(\\w+)>; [^\\n]*identity: status=implicit[^\\n]*account=${acc},.*?<\\1>; [^\\n]*identity_early: first look
+  ...  msg=the identity of ${account} was not sealed before the first symbol looked at it  values=false
 
 Expect Selectors
   [Documentation]  Every `name=value` must be an option of IDENTITY_SELECTORS;
