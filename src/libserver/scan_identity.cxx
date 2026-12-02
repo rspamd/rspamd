@@ -1521,7 +1521,35 @@ rspamd_identity_config_post_load(struct rspamd_config *cfg, GError **err)
 
 	lua_settop(L, top);
 
-	return ok;
+	if (!ok) {
+		return FALSE;
+	}
+
+	/*
+	 * A directory is of no use without somebody who asks it. The plugins and
+	 * the Lua files of the configuration are loaded by now: a resolver that
+	 * one of them has set is kept, otherwise the rules of lua_identity become
+	 * the resolver. Whoever sets a resolver later replaces it.
+	 */
+	if (conf->resolver_cbref != -1) {
+		msg_info_config("identity: a directory is configured and the "
+						"configuration has set a resolver of its own, it is kept");
+
+		return TRUE;
+	}
+
+	if (!rspamd_lua_require_function(L, "lua_identity", "resolve")) {
+		lua_settop(L, top);
+
+		return set_error(err, "identity: a directory is configured but "
+							  "lua_identity has no resolver for it");
+	}
+
+	rspamd_identity_set_resolver(cfg, luaL_ref(L, LUA_REGISTRYINDEX));
+	lua_settop(L, top);
+	msg_info_config("identity: identities are resolved through the directory");
+
+	return TRUE;
 }
 
 void rspamd_identity_config_free(struct rspamd_config *cfg)

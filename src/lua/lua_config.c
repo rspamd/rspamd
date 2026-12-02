@@ -1033,6 +1033,10 @@ LUA_FUNCTION_DEF(config, set_peak_cb);
  * `done(result)`, at once or later. The result is validated and sealed by the core: a bad result,
  * a Lua error and a timeout all give the status `error`. `done` returns `true` when its
  * result became the identity, otherwise `false` and a reason.
+ *
+ * When the configuration has an identity directory and no resolver was set while the
+ * plugins and the `lua` files were loaded, the core sets `lua_identity.resolve`. A
+ * resolver that is set later replaces it.
  * @param {function} func resolver or nil to remove the current one
  * @example
 rspamd_config:set_identity_resolver(function(task, ctx, done)

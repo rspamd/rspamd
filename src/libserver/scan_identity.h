@@ -309,7 +309,9 @@ gboolean rspamd_identity_config_finalize(struct rspamd_config *cfg,
  * Builds what needs the Lua plugins of the configuration to be loaded: the
  * directory (`identity.directory`), whose backends may come from plugins.
  * The Lua function `lua_identity.setup` gets the directory object and checks
- * the options of every backend.
+ * the options of every backend. With a directory, `lua_identity.resolve`
+ * becomes the resolver unless the configuration has set one by then; without
+ * a directory no resolver is set and no scan calls into Lua for its identity.
  * @return FALSE with `err` set if the configuration must not be used
  */
 gboolean rspamd_identity_config_post_load(struct rspamd_config *cfg,

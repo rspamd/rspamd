@@ -305,6 +305,330 @@ TEST_SUITE("scan_identity")
 			CHECK(t.account() == login);
 		}
 	}
+
+	TEST_CASE("directory: its resolver is set when the configuration is loaded")
+	{
+		constexpr auto with_directory = R"(identity {
+			connectors { mx { clients = ["192.0.2.1"]; lane = "inbound"; } }
+			directory { backends = [ { type = "map"; domains = ["example.com acme", "other.example other"]; } ]; }
+		})";
+
+		SUBCASE("no directory: no resolver, and nothing of Lua is loaded")
+		{
+			identity_config c{R"(identity { connectors { mx { clients = ["192.0.2.1"]; } } })"};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			REQUIRE_MESSAGE(lua_post_load(c, error), error);
+			CHECK_FALSE(rspamd_identity_has_resolver(c.cfg));
+
+			auto *L = RSPAMD_LUA_CFG_STATE(c.cfg);
+
+			REQUIRE(luaL_dostring(L, "return package.loaded['lua_identity'] == nil") == 0);
+			CHECK(lua_toboolean(L, -1));
+			lua_settop(L, 0);
+		}
+
+		SUBCASE("a directory: lua_identity.resolve, and it resolves")
+		{
+			identity_config c{with_directory};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			CHECK_FALSE(rspamd_identity_has_resolver(c.cfg));
+			REQUIRE_MESSAGE(lua_post_load(c, error), error);
+			CHECK(rspamd_identity_has_resolver(c.cfg));
+
+			/* A task that cannot wait: the map answers at once */
+			{
+				identity_task t{c, "192.0.2.1"};
+
+				t.rcpt("<Some.Body+tag@Example.com>");
+
+				const auto *id = t.identity();
+
+				CHECK(describe(id) == "status=resolved lane=inbound source=rcpt_domain tenant=acme "
+									  "account=some.body@example.com connector=mx flags=16 "
+									  "n_tenants=1 n_unowned=0");
+			}
+
+			{
+				identity_task t{c, "192.0.2.1"};
+
+				t.rcpt("<a@example.com>").rcpt("<b@other.example>").rcpt("<c@nowhere.example>");
+				CHECK(describe(t.identity()) == "status=cross lane=inbound source=none tenant=(null) "
+												"account=(null) connector=mx flags=16 "
+												"n_tenants=2 n_unowned=1");
+			}
+
+			{
+				identity_task t{c, "192.0.2.1"};
+
+				t.rcpt("<c@nowhere.example>");
+				CHECK(describe(t.identity()) == "status=unresolved lane=inbound source=none tenant=(null) "
+												"account=(null) connector=mx flags=16 "
+												"n_tenants=0 n_unowned=1");
+			}
+		}
+
+		SUBCASE("a resolver of the configuration is kept")
+		{
+			identity_config c{with_directory};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			lua_library(c);
+
+			auto *L = RSPAMD_LUA_CFG_STATE(c.cfg);
+
+			REQUIRE(luaL_dostring(L, "return function(task, ctx, done) "
+									 "return { status = 'resolved', tenant = 'mine' } end") == 0);
+			rspamd_identity_set_resolver(c.cfg, luaL_ref(L, LUA_REGISTRYINDEX));
+			REQUIRE_MESSAGE(lua_post_load(c, error), error);
+
+			identity_task t{c, "192.0.2.1"};
+
+			t.rcpt("<user@example.com>");
+			CHECK(tenant_of(t.identity()) == "mine");
+		}
+
+		SUBCASE("a resolver that is set later replaces it")
+		{
+			identity_config c{with_directory};
+			std::string error;
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			REQUIRE_MESSAGE(lua_post_load(c, error), error);
+
+			auto *L = RSPAMD_LUA_CFG_STATE(c.cfg);
+
+			/* One that leaves a part of the work to the rules of the directory */
+			REQUIRE(luaL_dostring(L, R"(return function(task, ctx, done)
+				return require('lua_identity').resolve(task, ctx, function(result)
+					if result.status == 'unresolved' then
+						result = { status = 'resolved', tenant = 'fallback', source = 'connector' }
+					end
+					return done(result)
+				end)
+			end)") == 0);
+			rspamd_identity_set_resolver(c.cfg, luaL_ref(L, LUA_REGISTRYINDEX));
+
+			{
+				identity_task t{c, "192.0.2.1"};
+
+				t.rcpt("<user@example.com>");
+				CHECK(tenant_of(t.identity()) == "acme");
+			}
+
+			{
+				identity_task t{c, "192.0.2.1"};
+
+				t.rcpt("<user@nowhere.example>");
+				CHECK(tenant_of(t.identity()) == "fallback");
+			}
+		}
+	}
+
+	/*
+	 * The same requests through the core alone and through lua_identity with
+	 * no directory: every field of the identity must be the same.
+	 */
+	TEST_CASE("differential: lua_identity with no directory against the core")
+	{
+		struct request {
+			const char *name;
+			/* The address of the socket peer or nullptr for a local task */
+			const char *peer;
+			std::function<void(identity_task &)> fill;
+		};
+
+		constexpr auto conf_text = R"(identity {
+			tag_delimiters = "+=";
+			equivalent_domains { "alias.example" = "canonical.example"; }
+			connectors {
+				mx    { clients = ["192.0.2.10"]; lane = "inbound";  trust = ["ip", "deliver_to"]; }
+				msa   { clients = ["192.0.2.10"]; mta_tags = ["msa"]; lane = "outbound"; trust = ["ip", "user"]; }
+				exact { clients = ["192.0.2.20"]; trust = ["user"]; auth_canon = "exact"; }
+				blind { clients = ["192.0.2.30"]; }
+				api   { clients = ["10.1.0.0/28"]; trust = ["identity", "user", "deliver_to"]; }
+				acme  { clients = ["198.51.100.7"]; lane = "outbound"; tenant = "acme"; trust = ["user"]; }
+				named { clients = ["198.51.100.8"]; tenant = "acme"; trust = ["identity", "deliver_to"]; }
+			}
+		})";
+
+		const auto tenant = RSPAMD_IDENTITY_INPUT_TENANT;
+		const auto account = RSPAMD_IDENTITY_INPUT_ACCOUNT;
+		const auto lane = RSPAMD_IDENTITY_INPUT_LANE;
+
+		const std::vector<request> requests = {
+			{"nothing is known", nullptr, [](identity_task &) {}},
+			{"nothing is known, a connector", "192.0.2.10", [](identity_task &) {}},
+			{"one recipient", "192.0.2.10", [](identity_task &t) { t.rcpt("<Rcpt@Example.com>"); }},
+			{"the first of several, gmail rules", "192.0.2.10",
+			 [](identity_task &t) { t.rcpt("<First.Last+tag@GMail.com>").rcpt("<second@example.com>"); }},
+			{"a second tag delimiter", "192.0.2.10", [](identity_task &t) { t.rcpt("<user=tag@example.com>"); }},
+			{"an equivalent domain", "192.0.2.10", [](identity_task &t) { t.rcpt("<User@Alias.Example>"); }},
+			{"a quoted local part", "192.0.2.10", [](identity_task &t) { t.rcpt("<\"A B+c\"@example.com>"); }},
+			{"a recipient in UTF-8", "192.0.2.10",
+			 [](identity_task &t) { t.rcpt("<\xd0\xb1\xd0\xbe\xd0\xb1@b\xc3\xbc"
+										   "cher.example>"); }},
+			{"Deliver-To goes first", "192.0.2.10",
+			 [](identity_task &t) { t.rcpt("<a@example.com>").rcpt("<b@example.com>").deliver_to("Box+folder@Example.COM"); }},
+			{"Deliver-To with no domain", "192.0.2.10", [](identity_task &t) { t.deliver_to("PostMaster+x"); }},
+			{"Deliver-To with no local part", "192.0.2.10",
+			 [](identity_task &t) { t.rcpt("<rcpt@example.com>").deliver_to("@example.com"); }},
+			{"Deliver-To that ends with @", "192.0.2.10", [](identity_task &t) { t.deliver_to("box@"); }},
+			{"Deliver-To with two @", "192.0.2.10", [](identity_task &t) { t.deliver_to("a@b@Example.com"); }},
+			{"Deliver-To with a control character", "192.0.2.10",
+			 [](identity_task &t) { t.rcpt("<rcpt@example.com>").deliver_to("bad\tbox@example.com"); }},
+			{"Deliver-To from a source that is not trusted for it", "192.0.2.30",
+			 [](identity_task &t) { t.rcpt("<rcpt@example.com>").deliver_to("victim@example.org"); }},
+			{"a login makes it outbound", "192.0.2.20",
+			 [](identity_task &t) { t.rcpt("<stranger@example.net>").user("Bob.Smith+imap@Example.COM"); }},
+			{"a login on the inbound connector is no credential", "192.0.2.10",
+			 [](identity_task &t) { t.rcpt("<rcpt@example.com>").user("bob@example.com"); }},
+			{"a login by the tag", "192.0.2.10",
+			 [](identity_task &t) { t.mta_tag("msa").rcpt("<rcpt@example.com>").user("Bob+x@Alias.Example"); }},
+			{"outbound and no login", "192.0.2.10", [](identity_task &t) { t.mta_tag("msa").rcpt("<rcpt@example.com>"); }},
+			{"a login that is no mailbox", "192.0.2.10", [](identity_task &t) { t.mta_tag("msa").user("Bob+Smith"); }},
+			{"a login that is no mailbox, compared exactly", "192.0.2.20", [](identity_task &t) { t.user("Bob+Smith"); }},
+			{"a mailbox login, compared exactly", "192.0.2.20", [](identity_task &t) { t.user("Bob+x@Example.com"); }},
+			{"a login that ends with @", "192.0.2.20", [](identity_task &t) { t.user("Bob@"); }},
+			{"a login that starts with @", "192.0.2.10", [](identity_task &t) { t.mta_tag("msa").user("@Example.com"); }},
+			{"a login that is too long", "192.0.2.20",
+			 [](identity_task &t) { t.user((std::string(600, 'a') + "@example.com").c_str()); }},
+			{"an empty login", "192.0.2.20", [](identity_task &t) { t.rcpt("<rcpt@example.com>").user(""); }},
+			{"a login from a source that is not trusted for it", "192.0.2.30",
+			 [](identity_task &t) { t.rcpt("<rcpt@example.com>").user("bob@example.com"); }},
+			{"a recipient that a rewrite has replaced", "192.0.2.10",
+			 [](identity_task &t) {
+				 t.rcpt("<alias@example.com>").rcpt("<Target+x@example.net>");
+				 static_cast<struct rspamd_email_address *>(g_ptr_array_index(t.task->rcpt_envelope, 0))->flags |=
+					 RSPAMD_EMAIL_ADDR_ALIASED;
+				 static_cast<struct rspamd_email_address *>(g_ptr_array_index(t.task->rcpt_envelope, 1))->flags |=
+					 RSPAMD_EMAIL_ADDR_ORIGINAL;
+			 }},
+			{"an asserted tenant", "10.1.0.5",
+			 [=](identity_task &t) {
+				 t.rcpt("<Rcpt+tag@example.com>");
+				 assert_identity(t.task, tenant, "acme");
+			 }},
+			{"an asserted tenant and account", "10.1.0.5",
+			 [=](identity_task &t) {
+				 t.rcpt("<rcpt@example.com>");
+				 assert_identity(t.task, tenant, "acme");
+				 assert_identity(t.task, account, "First.Last+tag@GMail.com");
+			 }},
+			{"an asserted account alone", "10.1.0.5",
+			 [=](identity_task &t) {
+				 t.rcpt("<rcpt@example.com>");
+				 assert_identity(t.task, account, "BobSmith+x");
+			 }},
+			{"an asserted lane", "10.1.0.5",
+			 [=](identity_task &t) {
+				 t.rcpt("<rcpt@example.com>").user("Bob@Example.com");
+				 assert_identity(t.task, lane, "inbound");
+			 }},
+			{"an asserted tenant on an asserted outbound lane", "10.1.0.5",
+			 [=](identity_task &t) {
+				 t.rcpt("<rcpt@example.com>").user("Bob@Example.com");
+				 assert_identity(t.task, tenant, "acme");
+				 assert_identity(t.task, lane, "outbound");
+			 }},
+			{"two different asserted tenants", "10.1.0.5",
+			 [=](identity_task &t) {
+				 t.rcpt("<rcpt@example.com>");
+				 assert_identity(t.task, tenant, "acme");
+				 assert_identity(t.task, tenant, "umbrella");
+			 }},
+			{"an assertion from a source that may not assert", "192.0.2.10",
+			 [=](identity_task &t) {
+				 t.rcpt("<rcpt@example.com>");
+				 /* The request parser would have dropped it; here it is the
+				  * task itself that has it */
+				 assert_identity(t.task, tenant, "acme");
+			 }},
+			{"the tenant of a connector", "198.51.100.7",
+			 [](identity_task &t) { t.rcpt("<rcpt@example.net>").user("Bob+x@Example.com"); }},
+			{"the tenant of a connector, nothing else", "198.51.100.7", [](identity_task &) {}},
+			{"the tenant of a connector and the same assertion", "198.51.100.8",
+			 [=](identity_task &t) {
+				 t.deliver_to("Rcpt@Example.com");
+				 assert_identity(t.task, tenant, "acme");
+			 }},
+			{"the tenant of a connector and another assertion", "198.51.100.8",
+			 [=](identity_task &t) {
+				 t.deliver_to("Rcpt@Example.com");
+				 assert_identity(t.task, tenant, "umbrella");
+			 }},
+			{"the tenant of a connector and an asserted account", "198.51.100.8",
+			 [=](identity_task &t) {
+				 t.deliver_to("Rcpt@Example.com");
+				 assert_identity(t.task, account, "Told@Example.com");
+			 }},
+			{"a local task with a login and recipients", nullptr,
+			 [](identity_task &t) { t.rcpt("<rcpt@example.com>").user("Bob@Example.com").deliver_to("box@example.com"); }},
+		};
+
+		identity_config core{conf_text};
+		identity_config lua{conf_text};
+
+		REQUIRE_MESSAGE(core.ok(), core.error);
+		REQUIRE_MESSAGE(lua.ok(), lua.error);
+		lua_library(lua);
+
+		auto *L = RSPAMD_LUA_CFG_STATE(lua.cfg);
+
+		/* Every call is counted: a comparison of the core with itself proves nothing */
+		REQUIRE_MESSAGE(luaL_dostring(L, R"(
+			local lua_identity = require 'lua_identity'
+			assert(not lua_identity.is_configured())
+			resolver_calls = 0
+			return function(task, ctx, done)
+				resolver_calls = resolver_calls + 1
+				return lua_identity.resolve(task, ctx, done)
+			end
+		)") == 0,
+						lua_tostring(L, -1));
+		rspamd_identity_set_resolver(lua.cfg, luaL_ref(L, LUA_REGISTRYINDEX));
+		REQUIRE_FALSE(rspamd_identity_has_resolver(core.cfg));
+
+		auto asked = 0;
+
+		for (const auto &req: requests) {
+			const std::string name{req.name};
+
+			CAPTURE(name);
+
+			identity_task by_core{core, req.peer};
+			identity_task by_lua{lua, req.peer};
+
+			req.fill(by_core);
+			req.fill(by_lua);
+
+			const auto expected = describe(by_core.identity());
+			const auto actual = describe(by_lua.identity());
+
+			CHECK(actual == expected);
+			CHECK((by_lua.identity()->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+			/* Not an error that both sides share by accident */
+			CHECK(by_core.identity()->status != RSPAMD_IDENTITY_STATUS_ERROR);
+
+			lua_getglobal(L, "resolver_calls");
+			const auto calls = static_cast<int>(lua_tointeger(L, -1));
+			lua_pop(L, 1);
+
+			/* The core does not ask a resolver about assertions that it has
+			 * found contradictory itself */
+			if (by_core.identity()->status != RSPAMD_IDENTITY_STATUS_AMBIGUOUS) {
+				CHECK(calls == asked + 1);
+			}
+
+			asked = calls;
+		}
+
+		CHECK(asked > 30);
+	}
 }
 
 #endif /* RSPAMD_CXX_UNIT_IDENTITY_RESOLVE_HXX */
