@@ -1142,6 +1142,40 @@ rspamd_task_select_processing_stage(struct rspamd_task *task, unsigned int stage
 	return RSPAMD_TASK_STAGE_DONE;
 }
 
+#define RSPAMD_TASK_LEARN_REQUEST_FLAGS (RSPAMD_TASK_FLAG_LEARN_SPAM | \
+										 RSPAMD_TASK_FLAG_LEARN_HAM |  \
+										 RSPAMD_TASK_FLAG_LEARN_CLASS)
+
+/*
+ * What is learned is kept under the identity of a message (its account, its
+ * tenant). With an identity that could not be resolved (the directory has
+ * failed or has not answered in time) there is neither, so the message would
+ * be learned under the key of nobody: it is not learned at all, unless
+ * `identity.learn_on_error` allows that.
+ * @param id identity of the task, NULL or not sealed if it is not known yet
+ * @return TRUE if the task may learn
+ */
+static gboolean
+rspamd_task_identity_allows_learn(struct rspamd_task *task,
+								  const struct rspamd_scan_identity *id)
+{
+	if (id == NULL || !(id->flags & RSPAMD_IDENTITY_FLAG_SEALED)) {
+		return TRUE;
+	}
+
+	return id->status != RSPAMD_IDENTITY_STATUS_ERROR ||
+		   rspamd_identity_get_learn_on_error(task->cfg);
+}
+
+static void
+rspamd_task_refuse_learn(struct rspamd_task *task, GError **err)
+{
+	/* A failure that passes: the client is to come again */
+	g_set_error(err, g_quark_from_static_string("identity"), 503,
+				"the identity of the request could not be resolved, "
+				"nothing is learned");
+}
+
 gboolean
 rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 {
@@ -1179,6 +1213,19 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 		 */
 		if (!RSPAMD_TASK_IS_SKIPPED(task)) {
 			rspamd_task_resolve_identity(task);
+
+			/*
+			 * A learn request is refused as soon as its identity is known to
+			 * be an error: there is no point in reading the message
+			 */
+			if ((task->flags & RSPAMD_TASK_LEARN_REQUEST_FLAGS) &&
+				!(task->flags & RSPAMD_TASK_FLAG_LEARN_AUTO) &&
+				task->err == NULL &&
+				!rspamd_task_identity_allows_learn(task, task->identity)) {
+				rspamd_task_refuse_learn(task, &task->err);
+				msg_err_task("learn error: %e", task->err);
+				task->processed_stages |= RSPAMD_TASK_STAGE_DONE;
+			}
 		}
 		break;
 
@@ -1243,7 +1290,23 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 	case RSPAMD_TASK_STAGE_LEARN_PRE:
 	case RSPAMD_TASK_STAGE_LEARN_POST:
 		if (task->flags & (RSPAMD_TASK_FLAG_LEARN_SPAM | RSPAMD_TASK_FLAG_LEARN_HAM | RSPAMD_TASK_FLAG_LEARN_CLASS)) {
-			if (task->err == NULL) {
+			if (task->err == NULL &&
+				!rspamd_task_identity_allows_learn(task, rspamd_task_get_identity(task))) {
+				if (task->flags & RSPAMD_TASK_FLAG_LEARN_AUTO) {
+					/* The scan itself goes on, as for any failed autolearn */
+					msg_notice_task("skip learning: the identity of the scan "
+									"could not be resolved");
+					task->processed_stages |= RSPAMD_TASK_STAGE_LEARN |
+											  RSPAMD_TASK_STAGE_LEARN_PRE |
+											  RSPAMD_TASK_STAGE_LEARN_POST;
+				}
+				else {
+					rspamd_task_refuse_learn(task, &task->err);
+					msg_err_task("learn error: %e", task->err);
+					task->processed_stages |= RSPAMD_TASK_STAGE_DONE;
+				}
+			}
+			else if (task->err == NULL) {
 				gboolean learn_result = FALSE;
 
 				if (task->flags & RSPAMD_TASK_FLAG_LEARN_CLASS) {

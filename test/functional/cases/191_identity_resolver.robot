@@ -151,13 +151,19 @@ LEARN - SYNCHRONOUS ANSWER
   ...  Rspamd Log Should Contain  tenant=sync-tenant, account=sync-learner@example.com, connector=mx
 
 LEARN - RESOLVER THAT NEVER ANSWERS
-  [Documentation]  The learn request is not stuck: the timeout lets it go on
+  [Documentation]  The learn request is not stuck: the timeout lets it go on.
+  ...  Its identity is an error then, so nothing is learned
+  ...  (identity.learn_on_error is off) and the client is told why
   ${result} =  Run Rspamc  -h  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_CONTROLLER}
   ...  -P  ${ENABLE_PASSWORD}  -d  silent-learner@example.com  --header  Resolver-Mode\=never
   ...  learn_spam  ${RSPAMD_TESTDIR}/messages/spam.eml
-  Check Rspamc  ${result}
+  Should Not Contain  ${result.stdout}  success = true
+  Should Contain  ${result.stdout}${result.stderr}
+  ...  the identity of the request could not be resolved, nothing is learned
   Wait Until Keyword Succeeds  30x  1s
   ...  Rspamd Log Should Contain  TEST_RESOLVER called: mode=never, lane=inbound, account=silent-learner@example.com
+  Wait Until Keyword Succeeds  30x  1s
+  ...  Rspamd Log Should Contain  learn error: the identity of the request could not be resolved
 
 PING DOES NOT CALL THE RESOLVER
   ${before} =  Count In Rspamd Log  TEST_RESOLVER called

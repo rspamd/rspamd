@@ -629,6 +629,117 @@ TEST_SUITE("scan_identity")
 
 		CHECK(asked > 30);
 	}
+
+	TEST_CASE("learn: an identity that is an error")
+	{
+		constexpr auto learn_stages = RSPAMD_TASK_STAGE_CONNECT | RSPAMD_TASK_STAGE_LEARN_PRE |
+									  RSPAMD_TASK_STAGE_LEARN | RSPAMD_TASK_STAGE_LEARN_POST |
+									  RSPAMD_TASK_STAGE_DONE;
+		constexpr auto failing = "return function(task, ctx, done) calls = calls + 1; "
+								 "return { status = 'error' } end";
+		const auto as_learn_request = [](struct rspamd_task *task) {
+			/* What the controller does for /learnspam */
+			task->flags &= ~RSPAMD_TASK_FLAG_LEARN_AUTO;
+			rspamd_task_set_autolearn_class(task, "spam");
+		};
+
+		SUBCASE("a learn request is refused in the connect stage")
+		{
+			resolver_fixture f{failing};
+
+			f.new_task();
+			as_learn_request(f.task);
+			CHECK(rspamd_task_process(f.task, learn_stages));
+			CHECK(f.processed());
+			REQUIRE(f.task->err != nullptr);
+			CHECK(f.task->err->code == 503);
+			CHECK(std::string_view{f.task->err->message}.find("identity") != std::string_view::npos);
+			/* Nothing after the connect stage has run */
+			CHECK((f.task->processed_stages & RSPAMD_TASK_STAGE_LEARN_PRE) == 0);
+		}
+
+		SUBCASE("a resolver that does not answer in time")
+		{
+			resolver_fixture f{"return function(task, ctx, done) calls = calls + 1 end"};
+
+			f.new_task();
+			as_learn_request(f.task);
+			f.process();
+			CHECK_FALSE(f.processed());
+			CHECK(f.task->err == nullptr);
+			/* The timeout of the core, then the connect stage once more */
+			ev_run(f.loop, 0);
+			CHECK(f.processed());
+			REQUIRE(f.task->err != nullptr);
+			CHECK(f.task->err->code == 503);
+		}
+
+		SUBCASE("learn_on_error lets it through")
+		{
+			resolver_fixture f{failing, "identity { timeout = 30ms; learn_on_error = true; }"};
+
+			f.new_task();
+			as_learn_request(f.task);
+			/* Not the learn stages: there are no statistics to learn into here */
+			f.process();
+			CHECK(f.processed());
+			CHECK(f.task->err == nullptr);
+			CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		}
+
+		SUBCASE("an identity that is no error is no obstacle")
+		{
+			resolver_fixture f{"return function(task, ctx, done) return { status = 'unresolved' } end"};
+
+			f.new_task();
+			as_learn_request(f.task);
+			f.process();
+			CHECK(f.processed());
+			CHECK(f.task->err == nullptr);
+		}
+
+		SUBCASE("a scan is not a learn request")
+		{
+			resolver_fixture f{failing};
+
+			f.new_task();
+			f.process();
+			CHECK(f.processed());
+			CHECK(f.task->err == nullptr);
+		}
+
+		SUBCASE("autolearn is skipped and the scan goes on")
+		{
+			resolver_fixture f{failing};
+
+			f.new_task();
+			f.process();
+			REQUIRE(f.task->err == nullptr);
+			/* What the scan decides after its filters */
+			f.task->processed_stages = RSPAMD_TASK_STAGE_CONNECT;
+			rspamd_task_set_autolearn_class(f.task, "ham");
+			CHECK((f.task->flags & RSPAMD_TASK_FLAG_LEARN_AUTO) != 0);
+			CHECK(rspamd_task_process(f.task, learn_stages));
+			CHECK(f.processed());
+			CHECK(f.task->err == nullptr);
+			CHECK((f.task->processed_stages & RSPAMD_TASK_STAGE_LEARN) != 0);
+		}
+
+		SUBCASE("a learn that is asked for after the connect stage")
+		{
+			resolver_fixture f{failing};
+
+			f.new_task();
+			f.process();
+			REQUIRE(f.task->err == nullptr);
+			f.task->processed_stages = RSPAMD_TASK_STAGE_CONNECT;
+			as_learn_request(f.task);
+			CHECK(rspamd_task_process(f.task, learn_stages));
+			CHECK(f.processed());
+			REQUIRE(f.task->err != nullptr);
+			CHECK(f.task->err->code == 503);
+		}
+	}
 }
 
 #endif /* RSPAMD_CXX_UNIT_IDENTITY_RESOLVE_HXX */
