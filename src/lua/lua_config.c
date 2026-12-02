@@ -1045,6 +1045,22 @@ end)
  */
 LUA_FUNCTION_DEF(config, set_identity_resolver);
 /***
+ * @method rspamd_config:get_identity_options()
+ * Returns the options of the `identity` section that tell what to do with
+ * identities, as the core has read them (the defaults when there is no
+ * section):
+ *
+ * - `timeout` - seconds a resolver may take
+ * - `max_rcpts` - recipients above which only domains are looked at
+ * - `on_error` - table of `inbound`, `outbound` and `unknown`: `neutral` or `defer`, what to do with a scan whose identity is an error
+ * - `learn_on_error`, `verify_tenant` - booleans
+ * - `connectors` - number of connectors
+ * - `directory` - `true` if a directory is configured
+ * - `resolver` - `true` if a resolver is set
+ * @return {table} options
+ */
+LUA_FUNCTION_DEF(config, get_identity_options);
+/***
  *  @method rspamd_config:get_cpu_flags()
  * Returns architecture dependent flags supported by the CPU
  * Currently, only x86 flags are supported:
@@ -1241,6 +1257,7 @@ static const struct luaL_reg configlib_m[] = {
 	LUA_INTERFACE_DEF(config, add_example),
 	LUA_INTERFACE_DEF(config, set_peak_cb),
 	LUA_INTERFACE_DEF(config, set_identity_resolver),
+	LUA_INTERFACE_DEF(config, get_identity_options),
 	LUA_INTERFACE_DEF(config, get_cpu_flags),
 	LUA_INTERFACE_DEF(config, has_torch),
 	LUA_INTERFACE_DEF(config, is_mime_utf8),
@@ -3814,6 +3831,52 @@ lua_config_set_identity_resolver(lua_State *L)
 	}
 
 	return 0;
+}
+
+static int
+lua_config_get_identity_options(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+	static const enum rspamd_identity_lane lanes[] = {
+		RSPAMD_IDENTITY_LANE_UNKNOWN,
+		RSPAMD_IDENTITY_LANE_INBOUND,
+		RSPAMD_IDENTITY_LANE_OUTBOUND,
+	};
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_createtable(L, 0, 8);
+	lua_pushnumber(L, rspamd_identity_get_timeout(cfg));
+	lua_setfield(L, -2, "timeout");
+	lua_pushinteger(L, rspamd_identity_get_max_rcpts(cfg));
+	lua_setfield(L, -2, "max_rcpts");
+
+	lua_createtable(L, 0, G_N_ELEMENTS(lanes));
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(lanes); i++) {
+		lua_pushstring(L, rspamd_identity_get_on_error(cfg, lanes[i]) ==
+								  RSPAMD_IDENTITY_ON_ERROR_DEFER
+							  ? "defer"
+							  : "neutral");
+		lua_setfield(L, -2, rspamd_identity_lane_to_string(lanes[i]));
+	}
+
+	lua_setfield(L, -2, "on_error");
+	lua_pushboolean(L, rspamd_identity_get_learn_on_error(cfg));
+	lua_setfield(L, -2, "learn_on_error");
+	lua_pushboolean(L, rspamd_identity_get_verify_tenant(cfg));
+	lua_setfield(L, -2, "verify_tenant");
+	lua_pushinteger(L, rspamd_identity_connectors_count(cfg));
+	lua_setfield(L, -2, "connectors");
+	lua_pushboolean(L, rspamd_identity_has_directory(cfg));
+	lua_setfield(L, -2, "directory");
+	lua_pushboolean(L, rspamd_identity_has_resolver(cfg));
+	lua_setfield(L, -2, "resolver");
+
+	return 1;
 }
 
 static int
