@@ -550,9 +550,20 @@ PROXY - A UNIX SOCKET CLIENT MAY ASSERT THROUGH THE PROXY
   Scan Proxy Unix  fwd  Rcpt=rcpt@example.com  Identity-Tenant=acme
   ...  Identity-Account=bob@example.com  User=bob  Settings-ID=client_profile
   Expect Identity  status=resolved  source=asserted  tenant=acme  account=bob@example.com
-  ...  lane=outbound  connector=-
+  ...  lane=outbound  connector=unix
   Expect Task  user=bob  sid=client_profile
   Expect Headers  Identity-Tenant=acme  Identity-Connector=-
+
+PROXY - METADATA OF A UNIX SOCKET CLIENT GOES THROUGH THE PROXY
+  [Documentation]  Such a client has every bit at the proxy, and the proxy
+  ...  says what it is. The worker judges the metadata, which the proxy cannot
+  ...  gate, as it would for a client of its own unix socket.
+  Scan Proxy Unix  fwd
+  ...  metadata={"rcpt": ["rcpt@example.com"], "identity": {"tenant": "acme", "account": "Bob+x@Example.com"}, "user": "bob", "settings_id": "meta_profile", "ip": "192.0.2.77"}
+  Expect Identity  status=resolved  source=asserted  tenant=acme  account=bob@example.com
+  ...  lane=outbound  connector=unix
+  Expect Task  user=bob  sid=meta_profile  ip=192.0.2.77
+  Expect Meta  identity=+  user=+  settings_id=+  ip=+
 
 PROXY - A CONNECTOR WITH THE IDENTITY BIT IS NAMED TO THE WORKER
   [Documentation]  Its client may assert in the metadata as well
@@ -697,6 +708,10 @@ CHAIN - METADATA IS STILL THE WORD OF THE FIRST CLIENT
 CHAIN - AN ASSERTION OF A TRUSTED CLIENT GOES ALL THE WAY
   Scan Proxy Unix  chain  Rcpt=rcpt@example.com  Identity-Tenant=acme
   Expect Identity  status=resolved  source=asserted  tenant=acme
+  Scan Proxy Unix  chain
+  ...  metadata={"rcpt": ["rcpt@example.com"], "identity": {"tenant": "acme"}, "user": "bob"}
+  Expect Identity  status=resolved  source=asserted  tenant=acme  connector=unix
+  Expect Task  user=bob
 
 CHAIN - A PROXY DOES NOT NAME A CONNECTOR BEYOND THE HOP IN FRONT
   [Documentation]  `relay` names `api` to the proxy. The proxy cuts the

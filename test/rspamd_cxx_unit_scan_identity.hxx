@@ -2721,7 +2721,7 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 
 		SUBCASE("the hop says that its client has no connector")
 		{
-			for (const auto *name: {RSPAMD_IDENTITY_HOP_NONE, RSPAMD_IDENTITY_HOP_UNIX, "", "  "}) {
+			for (const auto *name: {RSPAMD_IDENTITY_HOP_NONE, "", "  "}) {
 				CAPTURE(name);
 				auto [res, peer] = hop("192.0.2.50", name);
 
@@ -2735,14 +2735,37 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			}
 		}
 
+		SUBCASE("a unix socket client of the hop is one here too")
+		{
+			/* It has every bit at the hop, the metadata included: the same
+			 * request must not lose its metadata on the way through a proxy */
+			auto [res, peer] = hop("192.0.2.50", RSPAMD_IDENTITY_HOP_UNIX);
+
+			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
+			REQUIRE(peer.connector != nullptr);
+			CHECK(rspamd_identity_connector_is_implicit(peer.connector));
+			CHECK(name_of(peer) == "unix");
+			CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP_UNKNOWN) == 0);
+			CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_METADATA) == RSPAMD_IDENTITY_TRUST_ALL);
+			CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_HEADER) == RSPAMD_IDENTITY_TRUST_ALL);
+
+			/* The next proxy of a chain says the same */
+			rspamd_identity_peer_set_gated(c.cfg, &peer);
+			CHECK(rspamd_identity_peer_hop_name(&peer) == RSPAMD_IDENTITY_HOP_UNIX ""sv);
+
+			/* The word `unix` alone is a connector name, and not one of ours */
+			CHECK(hop("192.0.2.50", "unix").first == RSPAMD_IDENTITY_HOP_UNKNOWN);
+		}
+
 		SUBCASE("a hop passes on no more than it is trusted for itself")
 		{
 			constexpr auto relay_bits = RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_IP;
 
 			/* The identity bit makes `relay` a hop, and is not every bit:
 			 * naming the most trusted connector gives what `relay` has */
-			{
-				auto [res, peer] = hop("192.0.2.70", "api");
+			for (const auto *name: {"api", RSPAMD_IDENTITY_HOP_UNIX}) {
+				CAPTURE(name);
+				auto [res, peer] = hop("192.0.2.70", name);
 
 				CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
 				CHECK(peer.hop_trust == relay_bits);
@@ -2782,7 +2805,7 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			 * bits, but it cannot gate the metadata. It does not pass on the
 			 * name of a connector that has more bits than the hop.
 			 */
-			for (const auto *name: {"api", "mx"}) {
+			for (const auto *name: {"api", "mx", RSPAMD_IDENTITY_HOP_UNIX}) {
 				CAPTURE(name);
 				auto [r, p] = hop("192.0.2.70", name);
 

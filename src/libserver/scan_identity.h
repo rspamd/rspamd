@@ -276,7 +276,8 @@ enum rspamd_identity_input {
 enum rspamd_identity_hop_result {
 	/* The peer is no trusted hop: the header means nothing */
 	RSPAMD_IDENTITY_HOP_IGNORED = 0,
-	/* The named connector is configured here */
+	/* The named connector is configured here, or it is the implicit one of
+	 * a unix socket client of the hop */
 	RSPAMD_IDENTITY_HOP_KNOWN,
 	/* The hop has said that its client has no (configured) connector */
 	RSPAMD_IDENTITY_HOP_NO_CONNECTOR,
@@ -495,8 +496,9 @@ gboolean rspamd_identity_peer_honours(const struct rspamd_config *cfg,
  *
  * When the header counts, the request is judged as one of the named
  * connector: its lane, its options and, for what the hop has not gated, its
- * trust bits. A hop with connectors gates every guarded header and query
- * argument, so only the /checkv3 metadata is left; a hop with no connectors
+ * trust bits. `(unix)` names the implicit connector of a unix socket. A hop
+ * with connectors gates every guarded header and query argument, so only
+ * the /checkv3 metadata is left; a hop with no connectors
  * (RSPAMD_IDENTITY_HOP_LEGACY) gates the identity assertions only.
  *
  * A hop passes on no more than it is trusted for itself: both what it

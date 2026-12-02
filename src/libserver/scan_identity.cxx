@@ -1715,11 +1715,22 @@ rspamd_identity_peer_apply_hop(const struct rspamd_config *cfg,
 		return RSPAMD_IDENTITY_HOP_NO_CONNECTOR;
 	}
 
-	if (sv.empty() || sv == RSPAMD_IDENTITY_HOP_NONE || sv == RSPAMD_IDENTITY_HOP_UNIX) {
+	if (sv.empty() || sv == RSPAMD_IDENTITY_HOP_NONE) {
 		/* What a hop with connectors has let through has passed its gate */
 		peer->vouched = peer->hop_trust;
 
 		return RSPAMD_IDENTITY_HOP_NO_CONNECTOR;
+	}
+
+	if (sv == RSPAMD_IDENTITY_HOP_UNIX) {
+		/*
+		 * A unix socket client of the hop that no connector has taken there:
+		 * it is here what it is there, as far as the hop is trusted
+		 */
+		peer->vouched = peer->hop_trust;
+		peer->connector = implicit_unix_connector();
+
+		return RSPAMD_IDENTITY_HOP_KNOWN;
 	}
 
 	if (const auto *conf = get_config(cfg); conf != nullptr) {
