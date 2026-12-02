@@ -86,6 +86,7 @@
 #include "rspamd_cxx_unit_fast_random_fork.hxx"
 #include "rspamd_cxx_unit_mailbox_canon.hxx"
 #include "rspamd_cxx_unit_scan_identity.hxx"
+#include "rspamd_cxx_unit_identity_resolve.hxx"
 
 static gboolean verbose = false;
 static const GOptionEntry entries[] =

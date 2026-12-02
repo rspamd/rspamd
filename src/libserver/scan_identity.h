@@ -336,6 +336,14 @@ void rspamd_identity_config_free(struct rspamd_config *cfg);
  * and calls `done(result)` later. With `ctx.sync` set only a returned table
  * counts.
  *
+ * Two things are decided before a resolver is asked, and without it: the
+ * assertions of a request that contradict each other, and an asserted tenant
+ * that is not the one of the connector (if it has a tenant), both make the
+ * identity ambiguous.
+ *
+ * With no resolver the core decides alone: the tenant of the connector, else
+ * an asserted one, else none (the implicit identity).
+ *
  * Every answer is checked (the tenant grammar, the names, a tenant if and
  * only if the status is `resolved`), then the identity is sealed. A Lua
  * error, an answer that fails a check and no answer in `identity.timeout`

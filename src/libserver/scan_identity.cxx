@@ -3177,7 +3177,8 @@ auto call_resolver(struct rspamd_task *task, task_state *st, const config &conf,
  * Resolves the identity of a task that has none yet.
  *
  * With no resolver the identity is implicit: no tenant, the lane of the
- * transport, the account of the recipient or of the login. A resolver gets
+ * transport, the account of the recipient or of the login; a tenant comes
+ * only from a connector that has one or from an assertion. A resolver gets
  * these as its starting point and may answer anything that passes the checks.
  * @param may_wait the caller is the CONNECT stage, which can be left open
  */
@@ -3222,10 +3223,36 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 		return st;
 	}
 
+	/* A connector with a tenant of its own asserts it for all its requests */
+	const auto *static_tenant = rspamd_identity_connector_tenant(f.connector);
+
+	if (static_tenant != nullptr && f.asserted_tenant != nullptr &&
+		std::strcmp(static_tenant, f.asserted_tenant) != 0) {
+		/*
+		 * The operator says one tenant for this source and the source says
+		 * another: nobody is asked to choose between them either
+		 */
+		msg_info_task("identity: the request asserts another tenant than its "
+					  "connector `%s' has, the identity is ambiguous",
+					  st->id.connector);
+		st->id.status = RSPAMD_IDENTITY_STATUS_AMBIGUOUS;
+		st->id.source = RSPAMD_IDENTITY_SOURCE_NONE;
+		seal(task, st);
+
+		return st;
+	}
+
 	const auto *conf = get_config(task->cfg);
 
 	if (conf == nullptr || conf->resolver_cbref == -1) {
-		if (f.asserted_tenant != nullptr) {
+		if (static_tenant != nullptr) {
+			/* The name belongs to the configuration, as that of the connector */
+			st->id.tenant = static_tenant;
+			st->id.status = RSPAMD_IDENTITY_STATUS_RESOLVED;
+			st->id.source = RSPAMD_IDENTITY_SOURCE_CONNECTOR;
+			st->id.flags |= RSPAMD_IDENTITY_FLAG_AUTHORITATIVE;
+		}
+		else if (f.asserted_tenant != nullptr) {
 			/* The tenant is what the source says it is; nothing is looked up */
 			st->id.tenant = f.asserted_tenant;
 			st->id.status = RSPAMD_IDENTITY_STATUS_RESOLVED;
