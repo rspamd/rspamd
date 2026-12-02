@@ -1016,6 +1016,46 @@ auto implicit_unix_connector() -> const rspamd_identity_connector *
 	return &conn;
 }
 
+/*
+ * The connector that makes a bound peer a hop: one with the `identity` bit
+ * that a request of this peer can get. That is the connector of the request,
+ * or any candidate up to the first one that takes every request (the tag of
+ * a proxied request is the word of the client of the proxy, so it must not
+ * lead away from the connector of the proxy). Candidates after that one are
+ * never reached by this peer, whatever it sends: they make it no hop.
+ * @return the connector, nullptr if the peer is no hop
+ */
+auto hop_connector(const struct rspamd_identity_peer *peer) -> const rspamd_identity_connector *
+{
+	const auto may_be_hop = [](const rspamd_identity_connector *conn) {
+		return (conn->trust & RSPAMD_IDENTITY_TRUST_IDENTITY) != 0;
+	};
+
+	if (peer->connector != nullptr && may_be_hop(peer->connector)) {
+		return peer->connector;
+	}
+
+	if (peer->candidates != nullptr) {
+		for (const auto *conn: peer->candidates->list) {
+			if (may_be_hop(conn)) {
+				return conn;
+			}
+
+			if (!conn->narrowed()) {
+				/* It takes every request: nothing after it is ever tried */
+				return nullptr;
+			}
+		}
+	}
+
+	if (peer->flags & RSPAMD_IDENTITY_PEER_UNIX) {
+		/* What a unix socket gets when every candidate refuses the request */
+		return implicit_unix_connector();
+	}
+
+	return nullptr;
+}
+
 }// namespace
 
 }// namespace rspamd::identity
@@ -1626,22 +1666,13 @@ rspamd_identity_peer_apply_hop(const struct rspamd_config *cfg,
 		rspamd_identity_peer_bind(peer, nullptr, 0, nullptr, 0);
 	}
 
-	auto is_hop = (rspamd_identity_peer_trust(peer) & RSPAMD_IDENTITY_TRUST_IDENTITY) != 0;
+	/*
+	 * Only a connector makes a hop. The bits of the transport (the password
+	 * of a controller request) are given to a client and do not count here.
+	 */
+	const auto *via = hop_connector(peer);
 
-	if (!is_hop && peer->candidates != nullptr) {
-		/*
-		 * The tag of a proxied request is the word of the client of the
-		 * proxy: it has chosen among the connectors of the proxy's address
-		 * and must not lead away from the one that makes the proxy a hop
-		 */
-		const auto &list = peer->candidates->list;
-
-		is_hop = std::any_of(list.begin(), list.end(), [](const auto *conn) {
-			return (conn->trust & RSPAMD_IDENTITY_TRUST_IDENTITY) != 0;
-		});
-	}
-
-	if (!is_hop) {
+	if (via == nullptr) {
 		return RSPAMD_IDENTITY_HOP_IGNORED;
 	}
 

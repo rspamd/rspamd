@@ -476,11 +476,14 @@ gboolean rspamd_identity_peer_honours(const struct rspamd_config *cfg,
 
 /**
  * Takes the hop header (`Identity-Connector`) of a request. It counts only
- * from a peer that is trusted for `identity`: its own connector has the bit,
- * or one of the connectors that list the peer has it. The second rule is
- * there because the tag that has chosen the connector of the peer comes, on
- * a proxied request, from the client of the proxy: it must not lead away
- * from the connector that makes the peer a hop.
+ * from a peer whose connector has the `identity` bit: the connector of the
+ * request, or another one that a request of this peer can get (the tag that
+ * has chosen the connector comes, on a proxied request, from the client of
+ * the proxy: it must not lead away from the connector that makes the peer a
+ * hop). A connector that the peer can never get does not count: one on a
+ * wider network that a connector of a more specific one hides. Neither do
+ * the bits of the transport (the password of a controller request): they
+ * are given to a client, not to a proxy.
  *
  * When the header counts, the request is judged as one of the named
  * connector: its lane, its options and, for what the hop has not gated, its

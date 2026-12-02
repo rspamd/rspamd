@@ -195,6 +195,21 @@ DIRECT - A FORGED HOP HEADER WITH METADATA
   Expect Headers  Identity-Connector=-
   Expect Identity  status=implicit  tenant=-  connector=mx
 
+DIRECT - A CONNECTOR THAT IS NEVER REACHED MAKES NO HOP
+  [Documentation]  `wide` lists the loopback network and has every bit, but
+  ...  `mx` takes every request of the loopback address before it. Neither
+  ...  its tag nor its name in a hop header gets a client there.
+  Scan Direct  Rcpt=rcpt@example.com  MTA-Tag=wide  Identity-Connector=wide
+  ...  User=evil@example.net  Identity-Tenant=evil  Identity-Lane=outbound
+  ...  Settings-ID=client_profile  Maxscore=42
+  Expect Nothing Of The Attacker
+  Expect Identity  status=implicit  lane=inbound  tenant=-  connector=mx
+  Scan Direct  Identity-Connector=wide
+  ...  metadata={"rcpt": ["rcpt@example.com"], "mta": {"tag": "wide"}, "user": "evil@example.net", "settings_id": "client_profile", "identity": {"tenant": "evil"}}
+  Expect Task  user=-  sid=-
+  Expect Meta  user=-  settings_id=-  identity=-
+  Expect Identity  status=implicit  lane=inbound  tenant=-  connector=mx
+
 DIRECT - A TAG NEVER GIVES A CONNECTOR OF ANOTHER SOCKET
   [Documentation]  `api` lists unix sockets only
   Scan Direct  Rcpt=rcpt@example.com  MTA-Tag=api  Identity-Tenant=evil  User=evil@example.net
@@ -366,6 +381,30 @@ CONTROLLER - ENABLE PASSWORD MAY ASSERT
   Expect Task  user=alice@example.org  sid=-
   Expect Required Score  100500
   Expect Headers  Identity-Tenant=acme  Settings-ID=-  Maxscore=-
+
+CONTROLLER - ENABLE PASSWORD DOES NOT MAKE A PROXY
+  [Documentation]  The password gives three bits to a client. It does not
+  ...  make the client a hop, whose headers would all be believed: a hop
+  ...  header changes nothing, whatever it names
+  FOR  ${name}  IN  (none)  (unix)  api  nosuch
+    Scan Controller  ${ENABLE_PASSWORD}  Rcpt=rcpt@example.com  MTA-Tag=blind
+    ...  Identity-Connector=${name}  User=alice@example.org  Identity-Tenant=acme
+    ...  Settings-ID=client_profile  Settings=${EVIL_JSON}  Maxscore=42  IP=192.0.2.77
+    ...  query=Identity-Connector=${name}
+    Expect Identity  status=resolved  source=asserted  tenant=acme
+    ...  account=alice@example.org  lane=outbound  connector=blind
+    Expect Task  user=alice@example.org  ip=${RECEIVED_IP}  sid=-
+    Expect Required Score  100500
+    Expect Headers  Identity-Tenant=acme  Identity-Connector=-  Settings-ID=-
+    ...  Settings=-  Maxscore=-  IP=-
+  END
+
+CONTROLLER - ENABLE PASSWORD WITH A HOP HEADER AND METADATA
+  Scan Controller  ${ENABLE_PASSWORD}  Identity-Connector=api
+  ...  metadata={"rcpt": ["rcpt@example.com"], "user": "alice@example.org", "settings_id": "meta_profile", "ip": "192.0.2.77", "identity": {"tenant": "acme"}}
+  Expect Identity  status=resolved  tenant=acme  connector=mx
+  Expect Task  user=alice@example.org  sid=-
+  Expect Meta  user=+  identity=+  settings_id=-
 
 CONTROLLER - ENABLE PASSWORD WITH CONFLICTING TENANTS
   Scan Controller  ${ENABLE_PASSWORD}  Rcpt=rcpt@example.com

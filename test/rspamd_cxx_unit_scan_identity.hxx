@@ -2590,6 +2590,9 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			# One host runs a proxy and a mail server that talks to us itself
 			proxy2 { clients = ["192.0.2.60"]; trust = ["identity"]; }
 			direct { clients = ["192.0.2.60"]; mta_tags = ["direct"]; lane = "outbound"; trust = ["user", "ip"]; }
+			# A host with a connector of its own inside a wider, tagged network
+			edge   { clients = ["10.9.1.1"]; trust = ["ip"]; }
+			admin  { clients = ["10.9.0.0/16"]; mta_tags = ["admin"]; trust = ["identity", "settings", "ip", "user", "deliver_to"]; }
 		} })"};
 
 		REQUIRE_MESSAGE(c.ok(), c.error);
@@ -2610,6 +2613,26 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		const auto honours = [&](const struct rspamd_identity_peer &peer, enum rspamd_identity_trust bit,
 								 enum rspamd_identity_carrier carrier) {
 			return rspamd_identity_peer_honours(c.cfg, &peer, bit, carrier) != FALSE;
+		};
+		constexpr std::array all_bits{
+			RSPAMD_IDENTITY_TRUST_IDENTITY,
+			RSPAMD_IDENTITY_TRUST_USER,
+			RSPAMD_IDENTITY_TRUST_IP,
+			RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+			RSPAMD_IDENTITY_TRUST_SETTINGS,
+		};
+		/* The honoured bits as a mask, for one carrier */
+		const auto honoured = [&](const struct rspamd_identity_peer &peer,
+								  enum rspamd_identity_carrier carrier) {
+			auto mask = 0u;
+
+			for (auto bit: all_bits) {
+				if (honours(peer, bit, carrier)) {
+					mask |= bit;
+				}
+			}
+
+			return mask;
 		};
 
 		SUBCASE("a trusted hop names the connector of its client")
@@ -2709,6 +2732,33 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			}
 		}
 
+		SUBCASE("a connector that the peer can never get makes it no hop")
+		{
+			/* `edge` takes every request of 10.9.1.1 and has no identity bit;
+			 * `admin` lists the network around it, but is never reached */
+			CHECK(c.match("10.9.1.1", "admin") == "edge");
+
+			for (const auto *tag: {static_cast<const char *>(nullptr), "admin"}) {
+				for (const auto *name: {"admin", "api", RSPAMD_IDENTITY_HOP_NONE, RSPAMD_IDENTITY_HOP_UNIX}) {
+					CAPTURE(name);
+					auto [res, peer] = hop("10.9.1.1", name, tag);
+
+					CHECK(res == RSPAMD_IDENTITY_HOP_IGNORED);
+					CHECK((peer.flags & RSPAMD_IDENTITY_PEER_HOP) == 0);
+					CHECK(name_of(peer) == "edge");
+					CHECK(peer.vouched == 0);
+					CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_HEADER) == RSPAMD_IDENTITY_TRUST_IP);
+					CHECK(honoured(peer, RSPAMD_IDENTITY_CARRIER_METADATA) == RSPAMD_IDENTITY_TRUST_IP);
+				}
+			}
+
+			/* Another host of the network can get `admin`, with the tag */
+			CHECK(hop("10.9.2.2", "mx", "admin").first == RSPAMD_IDENTITY_HOP_KNOWN);
+			/* And it is a hop when the tag of its client is another one */
+			CHECK(hop("10.9.2.2", "mx").first == RSPAMD_IDENTITY_HOP_KNOWN);
+			CHECK(hop("10.9.2.2", "mx", "other").first == RSPAMD_IDENTITY_HOP_KNOWN);
+		}
+
 		SUBCASE("a hop with no connectors vouches for the assertions only")
 		{
 			/* It has gated nothing else: its mode leaves the rest open */
@@ -2795,21 +2845,85 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(name_of(peer) == "api");
 		}
 
-		SUBCASE("a unix socket and a privileged controller request are hops")
+		SUBCASE("a unix socket is a hop")
 		{
 			auto [res, peer] = hop("/tmp/rspamd-test.sock", "mx");
 
 			CHECK(res == RSPAMD_IDENTITY_HOP_KNOWN);
 			CHECK(name_of(peer) == "mx");
 			CHECK_FALSE(honours(peer, RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_CARRIER_METADATA));
+		}
 
-			auto ctl = c.accept("198.51.100.1");
+		SUBCASE("the password of a controller request makes no hop")
+		{
+			constexpr auto password_bits = RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_USER |
+										   RSPAMD_IDENTITY_TRUST_DELIVER_TO;
 
-			ctl.trust |= RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_USER;
+			/* A stranger, a host of a connector with no identity bit */
+			for (const auto *addr: {"198.51.100.1", "192.0.2.10"}) {
+				for (const auto *name: {"api", "nosuch", RSPAMD_IDENTITY_HOP_NONE, RSPAMD_IDENTITY_HOP_UNIX}) {
+					CAPTURE(addr);
+					CAPTURE(name);
+					auto ctl = c.accept(addr);
+
+					/* What rspamd_controller_task_set_identity adds */
+					ctl.trust |= password_bits;
+					rspamd_identity_peer_bind(&ctl, nullptr, 0, nullptr, 0);
+
+					const auto before = rspamd_identity_peer_trust(&ctl);
+
+					CHECK(rspamd_identity_peer_apply_hop(c.cfg, &ctl, name, strlen(name)) ==
+						  RSPAMD_IDENTITY_HOP_IGNORED);
+					/* The request is judged as its own: the password gives
+					 * three bits, and a header does not turn them into five */
+					CHECK((ctl.flags & RSPAMD_IDENTITY_PEER_HOP) == 0);
+					CHECK(ctl.vouched == 0);
+					CHECK(rspamd_identity_peer_trust(&ctl) == before);
+					CHECK((before & RSPAMD_IDENTITY_TRUST_SETTINGS) == 0);
+					CHECK(honoured(ctl, RSPAMD_IDENTITY_CARRIER_HEADER) == before);
+					CHECK_FALSE(honours(ctl, RSPAMD_IDENTITY_TRUST_SETTINGS, RSPAMD_IDENTITY_CARRIER_HEADER));
+				}
+			}
+
+			/* A proxy that sends the password as well stays a hop, and the
+			 * bits of the password do not pass to the client behind it */
+			auto ctl = c.accept("192.0.2.50");
+
+			ctl.trust |= password_bits;
 			rspamd_identity_peer_bind(&ctl, nullptr, 0, nullptr, 0);
 			CHECK(rspamd_identity_peer_apply_hop(c.cfg, &ctl, "mx", 2) == RSPAMD_IDENTITY_HOP_KNOWN);
-			/* The bits of the password do not pass to the client behind */
-			CHECK_FALSE(honours(ctl, RSPAMD_IDENTITY_TRUST_USER, RSPAMD_IDENTITY_CARRIER_METADATA));
+			CHECK(honoured(ctl, RSPAMD_IDENTITY_CARRIER_METADATA) ==
+				  (RSPAMD_IDENTITY_TRUST_IP | RSPAMD_IDENTITY_TRUST_DELIVER_TO));
+		}
+
+		SUBCASE("unix sockets: the implicit connector counts when it can be reached")
+		{
+			/* Every unix connector needs a tag: a request with another tag,
+			 * or with none, gets the implicit one */
+			identity_config tagged{R"(identity { connectors {
+				jail { clients = ["unix"]; mta_tags = ["jail"]; }
+			} })"};
+
+			REQUIRE_MESSAGE(tagged.ok(), tagged.error);
+
+			auto peer = tagged.accept("/tmp/rspamd-test.sock");
+
+			rspamd_identity_peer_bind(&peer, "jail", 4, nullptr, 0);
+			CHECK(rspamd_identity_peer_trust(&peer) == 0);
+			/* The tag of the client of a proxy must not make the proxy a plain source */
+			CHECK(rspamd_identity_peer_apply_hop(tagged.cfg, &peer, "jail", 4) == RSPAMD_IDENTITY_HOP_KNOWN);
+
+			/* A connector that takes every unix socket leaves no implicit one */
+			identity_config closed{R"(identity { connectors {
+				local { clients = ["unix"]; trust = ["user"]; }
+			} })"};
+
+			REQUIRE_MESSAGE(closed.ok(), closed.error);
+
+			auto peer2 = closed.accept("/tmp/rspamd-test.sock");
+
+			rspamd_identity_peer_bind(&peer2, nullptr, 0, nullptr, 0);
+			CHECK(rspamd_identity_peer_apply_hop(closed.cfg, &peer2, "local", 5) == RSPAMD_IDENTITY_HOP_IGNORED);
 		}
 
 		SUBCASE("a task with no client has no hop")
