@@ -272,6 +272,39 @@ TEST_SUITE("scan_identity")
 		CHECK(f.str(id->tenant) == "acme");
 		CHECK(f.str(id->account) == "rcpt@example.com");
 	}
+
+	TEST_CASE("identity: an account that cannot be a key is no account")
+	{
+		identity_config c{"options { }"};
+
+		SUBCASE("control characters")
+		{
+			identity_task t{c};
+
+			t.deliver_to("bad\tbox@example.com");
+			CHECK(t.identity()->account == nullptr);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+		}
+
+		SUBCASE("too long")
+		{
+			identity_task t{c};
+			const auto login = std::string(600, 'a') + "@example.com";
+
+			t.user(login.c_str());
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.identity()->account == nullptr);
+		}
+
+		SUBCASE("as long as it may be")
+		{
+			identity_task t{c};
+			const auto login = std::string(500, 'a') + "@example.com";
+
+			t.user(login.c_str());
+			CHECK(t.account() == login);
+		}
+	}
 }
 
 #endif /* RSPAMD_CXX_UNIT_IDENTITY_RESOLVE_HXX */

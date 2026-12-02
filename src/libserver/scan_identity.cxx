@@ -2595,6 +2595,20 @@ constexpr auto done_classname = "rspamd{identity_done}";
 constexpr auto max_account_len = 512u;
 constexpr auto max_count = 65535.0;
 
+/*
+ * What an account may be, wherever it comes from: a key of statistics, of
+ * settings and of Redis is made of it
+ */
+auto account_is_usable(std::string_view account) noexcept -> bool
+{
+	return !account.empty() && account.size() <= max_account_len &&
+		   std::none_of(account.begin(), account.end(), [](char c) {
+			   const auto uc = static_cast<unsigned char>(c);
+
+			   return uc < 0x20 || uc == 0x7f;
+		   });
+}
+
 /* The task pool is destroyed: nothing may touch the task from now on */
 auto resolve_task_gone(gpointer ud) -> void
 {
@@ -2803,12 +2817,7 @@ auto apply_result(lua_State *L, int idx, struct rspamd_task *task, task_state *s
 			}
 		}
 		else if (key == "account"sv) {
-			ok = str != nullptr && len > 0 && len <= max_account_len &&
-				 std::none_of(str, str + len, [](char c) {
-					 const auto uc = static_cast<unsigned char>(c);
-
-					 return uc < 0x20 || uc == 0x7f;
-				 });
+			ok = str != nullptr && account_is_usable({str, len});
 
 			if (ok) {
 				account = {str, len};
@@ -3218,6 +3227,11 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 
 	if (cap > 0) {
 		st->implicit_account = write_account(task, src, reinterpret_cast<char *>(st + 1), cap);
+
+		/* The same bounds as for an account that a resolver gives */
+		if (st->implicit_account != nullptr && !account_is_usable(st->implicit_account)) {
+			st->implicit_account = nullptr;
+		}
 	}
 
 	if (f.asserted_account != nullptr) {
