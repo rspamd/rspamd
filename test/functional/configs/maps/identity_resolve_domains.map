@@ -1,0 +1,9 @@
+# Domains of the map backend of 194_identity_resolve
+acme.example acme
+acme-two.example acme
+other.example other
+wide.example {"tenant":"wide","flags":["subdomains"]}
+quiet.example {"tenant":"acme","flags":["no_addrs"]}
+closed.example {"tenant":"acme","flags":["disabled"]}
+contested.example {"tenant":"acme","flags":["ambiguous"]}
+broken-value.example Not A Tenant
