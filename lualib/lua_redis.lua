@@ -1293,6 +1293,40 @@ end
 
 exports.expand_key = expand_key
 
+--[[[
+-- @function lua_redis.key_variables(key)
+-- Lists the variables of a key template (see `lua_redis.expand_key`) without
+-- a task: what a configuration needs to check a template when it is loaded.
+-- @param {string} key key template
+-- @return {table} list of the (lowercased) names of the variables of the key, each once, in the order of the template
+-- @return {table} list of those of them that are not variables at all, so that no task ever has a value for them; nil if there is none
+--]]
+local function key_variables(key)
+  local names, unknown = {}, {}
+  local seen = {}
+
+  lutil.template(key, setmetatable({}, {
+    __index = function(_, k)
+      k = string.lower(k)
+
+      if not seen[k] then
+        seen[k] = true
+        names[#names + 1] = k
+
+        if not gen_meta[k] then
+          unknown[#unknown + 1] = k
+        end
+      end
+
+      return ''
+    end,
+  }))
+
+  return names, unknown[1] and unknown or nil
+end
+
+exports.key_variables = key_variables
+
 -- Performs async call to redis hiding all complexity inside function
 -- task - rspamd_task
 -- redis_params - valid params returned by rspamd_parse_redis_server

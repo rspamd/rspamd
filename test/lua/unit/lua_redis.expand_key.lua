@@ -124,4 +124,29 @@ context("Redis key templates and the scan identity", function()
     assert_rspamd_table_eq({ expect = { 'from', 'nosuchvar' }, actual = unset })
     task:destroy()
   end)
+
+  test("The variables of a template are known without a task", function()
+    local names, unknown = lua_redis.key_variables('rs:set:t:${tenant}:${Lane}:$tenant:${account_domain}')
+    assert_rspamd_table_eq({ expect = { 'tenant', 'lane', 'account_domain' }, actual = names })
+    assert_nil(unknown)
+
+    names, unknown = lua_redis.key_variables('rs:${tennant}:${ip}:$nosuchvar:${tennant}')
+    assert_rspamd_table_eq({ expect = { 'tennant', 'ip', 'nosuchvar' }, actual = names })
+    assert_rspamd_table_eq({ expect = { 'tennant', 'nosuchvar' }, actual = unknown })
+
+    names, unknown = lua_redis.key_variables('plain:key')
+    assert_rspamd_table_eq({ expect = {}, actual = names })
+    assert_nil(unknown)
+
+    -- Every variable that expand_key reports as known to have no value for a
+    -- task with nothing in it is a variable here
+    for _, name in ipairs({ 'principal_recipient', 'principal_recipient_domain', 'ip', 'from',
+                            'from_domain', 'from_domain_or_helo_domain', 'mime_from',
+                            'mime_from_domain', 'smtp_from', 'esld_from_domain', 'tenant',
+                            'account', 'account_domain', 'lane' }) do
+      names, unknown = lua_redis.key_variables('k:${' .. name .. '}')
+      assert_rspamd_table_eq({ expect = { name }, actual = names })
+      assert_nil(unknown, name)
+    end
+  end)
 end)
