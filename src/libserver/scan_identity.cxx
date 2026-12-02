@@ -2375,13 +2375,27 @@ auto resolve_task_gone(gpointer ud) -> void
 	rctx->release();
 }
 
-/* The session event is removed, by us or by a session that is torn down */
+/*
+ * The session event is removed: by us, when the identity is sealed already,
+ * or by a session that drops its events (the task has timed out, or it is
+ * torn down). In the second case nothing holds the scan back any more, so
+ * the record is sealed here: a resolver that answers later must not change
+ * what the symbols of the scan have seen already.
+ */
 auto resolve_event_fin(gpointer ud) -> void
 {
 	auto *rctx = static_cast<resolve_ctx *>(ud);
 
 	rctx->has_event = false;
 	rctx->stop_timer();
+
+	if (rctx->alive() && !rctx->st->sealed()) {
+		auto *task = rctx->task;
+
+		msg_info_task("identity: the task does not wait for the resolver any "
+					  "more, the identity is an error");
+		seal_error(task, rctx->st);
+	}
 }
 
 /*

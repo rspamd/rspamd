@@ -2085,6 +2085,35 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(f.fin_calls == 1);
 		}
 
+		SUBCASE("the session drops the event: sealed as an error, a late answer is ignored")
+		{
+			/* What the task timeout does when it forces the scan to go on */
+			rspamd_session_cleanup(f.task->s, true);
+			CHECK(f.pending() == 0);
+			/* Nothing holds the scan back now, so the record must be final */
+			CHECK(f.sealed());
+			CHECK(rspamd_task_get_identity(f.task) == id);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->tenant == nullptr);
+
+			f.process();
+			CHECK(f.connect_done());
+			CHECK(f.eval("calls") == "1");
+
+			/* The resolver answers in the middle of the scan */
+			f.run("done_result = { saved_done({ status = 'resolved', tenant = 'acme' }) }");
+			CHECK(f.eval("done_result[1]") == "false");
+			CHECK(f.eval("done_result[2]") == "the identity is sealed already");
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->tenant == nullptr);
+
+			/* And the timer of the core is not left behind */
+			const auto started = ev_time();
+			ev_run(f.loop, 0);
+			CHECK(ev_time() - started < 0.02);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		}
+
 		SUBCASE("the task is gone before the answer")
 		{
 			/* The client has hung up: the session is destroyed with the event in it */
