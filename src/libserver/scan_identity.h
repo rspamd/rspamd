@@ -318,6 +318,18 @@ gboolean rspamd_identity_config_post_load(struct rspamd_config *cfg,
 										  GError **err);
 
 /**
+ * Looks at every settings id that the section names (`profiles` and the
+ * `profile` of a connector) and logs an error for each one that is not
+ * registered. Settings ids are registered by the post-init scripts of the
+ * configuration, so this is called after them. A name that is not known is
+ * no reason to refuse the configuration: `rspamadm configtest` runs no
+ * post-init script and could never tell, and a scan with no profile is what
+ * a request with an unknown `Settings-ID` gets as well.
+ * @return the number of names that are not registered
+ */
+unsigned int rspamd_identity_config_check_profiles(struct rspamd_config *cfg);
+
+/**
  * Frees everything the identity code keeps in the configuration
  */
 void rspamd_identity_config_free(struct rspamd_config *cfg);
@@ -602,6 +614,17 @@ const struct rspamd_scan_identity *rspamd_task_get_identity(struct rspamd_task *
  * or `identity.timeout` passes, so the stage is not left before that. Does
  * nothing when the identity is sealed or being resolved, so the stage may be
  * entered again.
+ *
+ * When the identity is sealed here, the static settings id of the scan is
+ * bound as well, unless the request has chosen one itself (a `Settings-ID`
+ * that its source is trusted for): the `profile` of the connector, else the
+ * one that `identity.profiles` has for the lane. It is set as the settings
+ * id of the task, the same as a `Settings-ID` request header does, so it
+ * gates the symbols from the first one and the settings module collects its
+ * `apply` as a profile layer. The profile of a connector that a hop has
+ * named is used only when the hop is trusted for `settings`. A settings id
+ * is bound to lanes and connectors only: never to a tenant or an account.
+ * A task that is resolved outside of this stage gets no profile.
  */
 void rspamd_task_resolve_identity(struct rspamd_task *task);
 

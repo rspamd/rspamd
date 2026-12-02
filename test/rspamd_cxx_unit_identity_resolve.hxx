@@ -740,6 +740,210 @@ TEST_SUITE("scan_identity")
 			CHECK(f.task->err->code == 503);
 		}
 	}
+
+	TEST_CASE("profile: the settings id of a lane is bound when the identity is sealed")
+	{
+		constexpr auto conf_text = R"(identity {
+			timeout = 30ms;
+			profiles { inbound = "in_profile"; outbound = "out_profile"; }
+			connectors {
+				mx      { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["deliver_to"]; }
+				msa     { clients = ["192.0.2.11"]; lane = "outbound"; trust = ["user"]; }
+				special { clients = ["192.0.2.12"]; lane = "outbound"; profile = "special_profile"; }
+				typo    { clients = ["192.0.2.13"]; lane = "outbound"; profile = "no_such_id"; }
+				api     { clients = ["192.0.2.14"]; trust = ["identity", "settings", "user"]; }
+				proxy   { clients = ["192.0.2.50"]; trust = ["identity", "settings"]; }
+				relay   { clients = ["192.0.2.70"]; trust = ["identity"]; }
+			}
+		})";
+		const auto register_ids = [](struct rspamd_config *cfg) {
+			for (const auto *name: {"in_profile", "out_profile", "special_profile", "asked"}) {
+				rspamd_config_register_settings_id(cfg, name, nullptr, nullptr,
+												   RSPAMD_SETTINGS_POLICY_DEFAULT);
+			}
+		};
+		const auto profile_of = [](struct rspamd_task *task) -> std::string {
+			return task->settings_elt != nullptr ? task->settings_elt->name : "(none)";
+		};
+
+		SUBCASE("by the lane")
+		{
+			resolver_fixture f{nullptr, conf_text};
+
+			register_ids(f.conf.cfg);
+			f.new_task("192.0.2.10");
+			CHECK(profile_of(f.task) == "(none)");
+			f.process();
+			CHECK(f.sealed());
+			CHECK(profile_of(f.task) == "in_profile");
+
+			f.new_task("192.0.2.11");
+			f.process();
+			CHECK(profile_of(f.task) == "out_profile");
+
+			/* No connector: the lane is still inbound */
+			f.new_task("203.0.113.1");
+			f.process();
+			CHECK(profile_of(f.task) == "in_profile");
+
+			/* A credential makes the scan outbound, and its profile follows */
+			f.new_task("192.0.2.14");
+			f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "bob@example.com");
+			f.process();
+			CHECK(rspamd_task_get_identity(f.task)->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(profile_of(f.task) == "out_profile");
+		}
+
+		SUBCASE("the profile of a connector comes before the one of its lane")
+		{
+			resolver_fixture f{nullptr, conf_text};
+
+			register_ids(f.conf.cfg);
+			f.new_task("192.0.2.12");
+			f.process();
+			CHECK(profile_of(f.task) == "special_profile");
+		}
+
+		SUBCASE("a settings id of the request is kept")
+		{
+			resolver_fixture f{nullptr, conf_text};
+
+			register_ids(f.conf.cfg);
+			f.new_task("192.0.2.12");
+			/* What the request parser does for a Settings-ID that has passed the gate */
+			f.task->settings_elt = rspamd_config_find_settings_name_ref(f.conf.cfg, "asked", 5);
+			REQUIRE(f.task->settings_elt != nullptr);
+			f.process();
+			CHECK(profile_of(f.task) == "asked");
+		}
+
+		SUBCASE("a name that is not registered binds nothing of its own")
+		{
+			resolver_fixture f{nullptr, conf_text};
+
+			register_ids(f.conf.cfg);
+			/* Only the profile of `typo` */
+			CHECK(rspamd_identity_config_check_profiles(f.conf.cfg) == 1);
+			f.new_task("192.0.2.13");
+			f.process();
+			/* The lane of the connector has a profile that exists */
+			CHECK(profile_of(f.task) == "out_profile");
+		}
+
+		SUBCASE("no settings id is registered at all")
+		{
+			resolver_fixture f{nullptr, conf_text};
+
+			/* Both lanes, `special` and `typo` */
+			CHECK(rspamd_identity_config_check_profiles(f.conf.cfg) == 4);
+			f.new_task("192.0.2.12");
+			f.process();
+			CHECK(f.sealed());
+			CHECK(profile_of(f.task) == "(none)");
+		}
+
+		SUBCASE("a configuration with no profiles")
+		{
+			resolver_fixture f{nullptr, R"(identity { timeout = 30ms; connectors {
+				mx { clients = ["192.0.2.10"]; lane = "inbound"; }
+			} })"};
+
+			register_ids(f.conf.cfg);
+			CHECK(rspamd_identity_config_check_profiles(f.conf.cfg) == 0);
+			f.new_task("192.0.2.10");
+			f.process();
+			CHECK(profile_of(f.task) == "(none)");
+
+			identity_config plain{"identity { }"};
+
+			CHECK(rspamd_identity_config_check_profiles(plain.cfg) == 0);
+		}
+
+		SUBCASE("a resolver that answers later: bound when it has answered")
+		{
+			resolver_fixture f{"return function(task, ctx, done) saved_done = done end", conf_text};
+
+			register_ids(f.conf.cfg);
+			f.new_task("192.0.2.11");
+			f.process();
+			CHECK_FALSE(f.sealed());
+			CHECK(profile_of(f.task) == "(none)");
+			f.run("saved_done({ status = 'unresolved' })");
+			CHECK(f.sealed());
+			CHECK(profile_of(f.task) == "out_profile");
+		}
+
+		SUBCASE("an identity that is an error has a lane and so a profile")
+		{
+			resolver_fixture f{"return function(task, ctx, done) return { status = 'error' } end",
+							   conf_text};
+
+			register_ids(f.conf.cfg);
+			f.new_task("192.0.2.10");
+			f.process();
+			CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(profile_of(f.task) == "in_profile");
+		}
+
+		SUBCASE("a tenant and an account choose nothing")
+		{
+			resolver_fixture f{R"(return function(task, ctx, done)
+				return { status = 'resolved', tenant = 'special_profile', account = 'asked' }
+			end)",
+							   conf_text};
+
+			register_ids(f.conf.cfg);
+			f.new_task("192.0.2.10");
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->tenant) == "special_profile");
+			CHECK(profile_of(f.task) == "in_profile");
+		}
+
+		SUBCASE("a task that is resolved outside of the connect stage gets none")
+		{
+			identity_config c{conf_text};
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			register_ids(c.cfg);
+
+			identity_task t{c, "192.0.2.12"};
+
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(profile_of(t.task) == "(none)");
+		}
+
+		SUBCASE("the profile of a connector that a hop has named needs the settings bit of the hop")
+		{
+			resolver_fixture f{nullptr, conf_text};
+
+			register_ids(f.conf.cfg);
+
+			const auto through = [&](const char *hop_addr, const char *name) {
+				auto peer = f.conf.accept(hop_addr);
+
+				rspamd_identity_peer_bind(&peer, nullptr, 0, nullptr, 0);
+				REQUIRE(rspamd_identity_peer_apply_hop(f.conf.cfg, &peer, name, strlen(name)) ==
+						RSPAMD_IDENTITY_HOP_KNOWN);
+
+				return peer;
+			};
+
+			/* `proxy` is trusted for settings */
+			f.new_task();
+			f.task->identity_peer = through("192.0.2.50", "special");
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->connector) == "special");
+			CHECK(profile_of(f.task) == "special_profile");
+
+			/* `relay` is not: the lane of the connector is what is left */
+			f.new_task();
+			f.task->identity_peer = through("192.0.2.70", "special");
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->connector) == "special");
+			CHECK(rspamd_task_get_identity(f.task)->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(profile_of(f.task) == "out_profile");
+		}
+	}
 }
 
 #endif /* RSPAMD_CXX_UNIT_IDENTITY_RESOLVE_HXX */

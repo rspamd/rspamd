@@ -1139,6 +1139,11 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 
 	if (opts & RSPAMD_CONFIG_INIT_POST_LOAD_LUA) {
 		rspamd_lua_run_config_post_init(RSPAMD_LUA_CFG_STATE(cfg), cfg);
+		/*
+		 * The settings ids are registered by these scripts: only now can the
+		 * profiles of the identity section be told from typing errors
+		 */
+		rspamd_identity_config_check_profiles(cfg);
 	}
 
 	if (opts & RSPAMD_CONFIG_INIT_PRELOAD_MAPS) {

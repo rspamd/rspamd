@@ -266,6 +266,8 @@ struct config {
 	bool learn_on_error = false;
 	bool verify_tenant = false;
 	std::array<std::string, n_lanes> profiles;
+	/* A scan has told once that its profile is not a registered settings id */
+	bool profile_miss_logged = false;
 	ucl_object_t *directory = nullptr;
 
 	/* Canonicaliser settings */
@@ -1552,6 +1554,56 @@ rspamd_identity_config_post_load(struct rspamd_config *cfg, GError **err)
 	return TRUE;
 }
 
+unsigned int
+rspamd_identity_config_check_profiles(struct rspamd_config *cfg)
+{
+	const auto *conf = get_config(cfg);
+	auto missing = 0u;
+
+	if (conf == nullptr) {
+		return missing;
+	}
+
+	const auto known = [&](const std::string &name) {
+		auto *elt = rspamd_config_find_settings_name_ref(cfg, name.data(), name.size());
+
+		if (elt == nullptr) {
+			missing++;
+
+			return false;
+		}
+
+		REF_RELEASE(elt);
+
+		return true;
+	};
+
+	for (auto lane = 0u; lane < conf->profiles.size(); lane++) {
+		const auto &name = conf->profiles[lane];
+
+		if (!name.empty() && !known(name)) {
+			msg_err_config("identity: `profiles': the profile `%s' of the lane `%s' is "
+						   "not a registered settings id (a rule of the `settings' "
+						   "section, by its name or its `id'): the scans of this lane "
+						   "get no profile",
+						   name.c_str(),
+						   rspamd_identity_lane_to_string(static_cast<enum rspamd_identity_lane>(lane)));
+		}
+	}
+
+	for (const auto &conn: conf->connectors) {
+		if (!conn->profile.empty() && !known(conn->profile)) {
+			msg_err_config("identity: connector `%s': the profile `%s' is not a "
+						   "registered settings id (a rule of the `settings' section, "
+						   "by its name or its `id'): the scans of this connector get "
+						   "the profile of their lane, if there is one",
+						   conn->name.c_str(), conn->profile.c_str());
+		}
+	}
+
+	return missing;
+}
+
 void rspamd_identity_config_free(struct rspamd_config *cfg)
 {
 	if (cfg != nullptr && cfg->identity_ctx != nullptr) {
@@ -2285,6 +2337,8 @@ struct task_state {
 	const char *implicit_account;
 	/* The call of the Lua resolver, if there was one */
 	resolve_ctx *rctx;
+	/* Resolved by the CONNECT stage: no symbol has run yet */
+	bool in_connect;
 
 	[[nodiscard]] auto sealed() const noexcept -> bool
 	{
@@ -2535,9 +2589,79 @@ auto write_account(struct rspamd_task *task, const account_source &src,
 	}
 }
 
+/*
+ * The static settings id of a scan: the `profile` of its connector, else the
+ * one of its lane. It is bound when the CONNECT stage seals the identity, so
+ * it gates the symbols from the first one, like a `Settings-ID` of the
+ * request; such a header (one that has passed the gate and names a settings
+ * id) comes first. Nothing here looks at the tenant or at the account.
+ */
+auto bind_profile(struct rspamd_task *task, const task_state *st) -> void
+{
+	if (!st->in_connect || task->settings_elt != nullptr) {
+		return;
+	}
+
+	auto *conf = get_config(task->cfg);
+
+	if (conf == nullptr) {
+		return;
+	}
+
+	/* The task owns a reference to its settings element */
+	const auto bind = [&](const std::string &name) {
+		task->settings_elt = rspamd_config_find_settings_name_ref(task->cfg,
+																  name.data(), name.size());
+
+		if (task->settings_elt != nullptr) {
+			msg_debug_identity("identity: the settings id `%s' is bound to the scan (lane %s)",
+							   task->settings_elt->name,
+							   rspamd_identity_lane_to_string(st->id.lane));
+
+			return true;
+		}
+
+		if (!conf->profile_miss_logged) {
+			/* The start of the process has said the same about every such name */
+			conf->profile_miss_logged = true;
+			msg_warn_task("identity: the settings id `%s' is not registered and "
+						  "cannot be the profile of a scan (logged once)",
+						  name.c_str());
+		}
+
+		return false;
+	};
+
+	const auto *peer = &task->identity_peer;
+	const auto *conn = (peer->flags & RSPAMD_IDENTITY_PEER_BOUND) ? peer->connector : nullptr;
+
+	if (conn != nullptr && !conn->profile.empty()) {
+		if ((peer->flags & RSPAMD_IDENTITY_PEER_HOP) &&
+			!(peer->hop_trust & RSPAMD_IDENTITY_TRUST_SETTINGS)) {
+			/*
+			 * The connector is the word of a hop, and so is its settings id
+			 * then: a hop chooses settings only when it is trusted to
+			 */
+			msg_debug_identity("identity: the profile `%s' of the connector `%s' is not "
+							   "used: the hop that has named the connector is not "
+							   "trusted for settings",
+							   conn->profile.c_str(), conn->name.c_str());
+		}
+		else if (bind(conn->profile)) {
+			return;
+		}
+	}
+
+	/* The lane is a fact of the transport: its profile is what is left */
+	if (const auto &name = conf->profiles[st->id.lane]; !name.empty()) {
+		bind(name);
+	}
+}
+
 auto seal(struct rspamd_task *task, task_state *st) -> void
 {
 	st->id.flags |= RSPAMD_IDENTITY_FLAG_SEALED;
+	bind_profile(task, st);
 
 	msg_debug_identity("identity: status=%s, lane=%s, source=%s, tenant=%s, "
 					   "account=%s, connector=%s, flags=0x%xd",
@@ -3250,6 +3374,7 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 		rspamd_mempool_alloc0(task->task_pool, sizeof(task_state) + cap));
 
 	st->id.lane = lane;
+	st->in_connect = may_wait;
 	/* The name belongs to the configuration, which the task holds */
 	st->id.connector = rspamd_identity_connector_name(f.connector);
 
