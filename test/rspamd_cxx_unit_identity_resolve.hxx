@@ -943,6 +943,59 @@ TEST_SUITE("scan_identity")
 			CHECK(rspamd_task_get_identity(f.task)->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
 			CHECK(profile_of(f.task) == "out_profile");
 		}
+
+		SUBCASE("what was bound here is told apart from a settings id of the request")
+		{
+			resolver_fixture f{nullptr, conf_text};
+
+			register_ids(f.conf.cfg);
+
+			/* The lane */
+			f.new_task("192.0.2.11");
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity_profile(f.task)) == "out_profile");
+			/* A copy in the task pool: the element may be replaced */
+			CHECK(rspamd_task_get_identity_profile(f.task) != f.task->settings_elt->name);
+
+			/* The connector */
+			f.new_task("192.0.2.12");
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity_profile(f.task)) == "special_profile");
+
+			/* A settings id of the request: nothing was bound */
+			f.new_task("192.0.2.12");
+			f.task->settings_elt = rspamd_config_find_settings_name_ref(f.conf.cfg, "asked", 5);
+			REQUIRE(f.task->settings_elt != nullptr);
+			f.process();
+			CHECK(profile_of(f.task) == "asked");
+			CHECK(rspamd_task_get_identity_profile(f.task) == nullptr);
+
+			/* The same name as the lane has, and still the choice of the request */
+			f.new_task("192.0.2.11");
+			f.task->settings_elt = rspamd_config_find_settings_name_ref(f.conf.cfg, "out_profile", 11);
+			REQUIRE(f.task->settings_elt != nullptr);
+			f.process();
+			CHECK(profile_of(f.task) == "out_profile");
+			CHECK(rspamd_task_get_identity_profile(f.task) == nullptr);
+
+			/* A name that is no settings id binds nothing: the lane is told */
+			f.new_task("192.0.2.13");
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity_profile(f.task)) == "out_profile");
+		}
+
+		SUBCASE("a task that did not pass the stage has no bound settings id")
+		{
+			identity_config c{conf_text};
+
+			REQUIRE_MESSAGE(c.ok(), c.error);
+			register_ids(c.cfg);
+
+			identity_task t{c, "192.0.2.12"};
+
+			CHECK(rspamd_task_get_identity_profile(t.task) == nullptr);
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+		}
 	}
 }
 

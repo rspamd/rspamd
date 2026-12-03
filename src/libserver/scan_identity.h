@@ -629,6 +629,19 @@ const struct rspamd_scan_identity *rspamd_task_get_identity(struct rspamd_task *
 void rspamd_task_resolve_identity(struct rspamd_task *task);
 
 /**
+ * The settings id that the CONNECT stage has bound to a task: the `profile`
+ * of its connector or the one of its lane. Such a settings id is the choice
+ * of the configuration, a `Settings-ID` is the choice of the request, and
+ * this is how the two are told apart afterwards: the settings id of a task
+ * says nothing about where it came from, and it may be replaced later by
+ * the id of a settings rule.
+ * @return the name of the bound settings id (in the task pool), or NULL when
+ * the stage has bound none: no profile is configured, the request has named
+ * a settings id itself, or the task did not pass the stage
+ */
+const char *rspamd_task_get_identity_profile(struct rspamd_task *task);
+
+/**
  * Gives a task what its session has learned from the accepted socket. Every
  * network entry point calls this before the request is parsed; a task that
  * never gets it is treated as a local one.

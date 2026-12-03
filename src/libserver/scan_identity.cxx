@@ -37,11 +37,13 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstring>
 #include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #define msg_debug_identity(...) rspamd_conditional_debug_fast(NULL, task->from_addr,                                        \
@@ -2337,6 +2339,11 @@ struct task_state {
 	const char *implicit_account;
 	/* The call of the Lua resolver, if there was one */
 	resolve_ctx *rctx;
+	/*
+	 * The name of the settings id that was bound when the identity was
+	 * sealed (the profile of the connector or of the lane), in the task pool
+	 */
+	const char *profile;
 	/* Resolved by the CONNECT stage: no symbol has run yet */
 	bool in_connect;
 
@@ -2345,6 +2352,9 @@ struct task_state {
 		return (id.flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0;
 	}
 };
+
+/* task->identity is read as a pointer to either */
+static_assert(std::is_standard_layout_v<task_state> && offsetof(task_state, id) == 0);
 
 /*
  * What is known about a request before any lookup. Only what the source of
@@ -2595,8 +2605,12 @@ auto write_account(struct rspamd_task *task, const account_source &src,
  * it gates the symbols from the first one, like a `Settings-ID` of the
  * request; such a header (one that has passed the gate and names a settings
  * id) comes first. Nothing here looks at the tenant or at the account.
+ *
+ * Unlike a `Settings-ID`, it is no choice of the request, and the settings
+ * module treats the two differently: the name of what was bound here is
+ * kept for rspamd_task_get_identity_profile.
  */
-auto bind_profile(struct rspamd_task *task, const task_state *st) -> void
+auto bind_profile(struct rspamd_task *task, task_state *st) -> void
 {
 	if (!st->in_connect || task->settings_elt != nullptr) {
 		return;
@@ -2614,6 +2628,12 @@ auto bind_profile(struct rspamd_task *task, const task_state *st) -> void
 																  name.data(), name.size());
 
 		if (task->settings_elt != nullptr) {
+			/*
+			 * Whoever looks at the settings id of the task later can tell
+			 * that it is no choice of the request. The element may be
+			 * replaced while the task lives, its name here is not
+			 */
+			st->profile = rspamd_mempool_strdup(task->task_pool, task->settings_elt->name);
 			msg_debug_identity("identity: the settings id `%s' is bound to the scan (lane %s)",
 							   task->settings_elt->name,
 							   rspamd_identity_lane_to_string(st->id.lane));
@@ -3675,6 +3695,15 @@ rspamd_task_get_identity(struct rspamd_task *task)
 
 	/* The task never went through the CONNECT stage: it cannot wait */
 	return &resolve(task, false)->id;
+}
+
+const char *
+rspamd_task_get_identity_profile(struct rspamd_task *task)
+{
+	/* The record is the first member of what the task keeps */
+	const auto *st = reinterpret_cast<const task_state *>(rspamd_task_get_identity(task));
+
+	return st->profile;
 }
 
 void rspamd_task_resolve_identity(struct rspamd_task *task)

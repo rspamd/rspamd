@@ -597,6 +597,7 @@ LUA_FUNCTION_DEF(task, get_principal_recipient);
  * - `status` - `implicit`, `resolved`, `unresolved`, `cross`, `ambiguous` or `error`
  * - `source` - what decided the identity: `implicit`, `asserted`, `connector`, `cert`, `auth`, `auth_domain`, `ip_sender`, `deliver_to`, `rcpt_addr`, `rcpt_domain` or `none`
  * - `connector` - name of the matched connector or `nil`
+ * - `profile` - name of the settings id that was bound to the scan with its identity (the `profile` of the connector or of the lane, see the `identity` section), or `nil` when none was: there is no profile, or the request has named a settings id itself. It tells where the settings id came from, not what `task:get_settings_id()` is now
  * - `flags` - table of booleans: `authoritative`, `multi_account`, `disabled`, `sender_mismatch`, `sealed`
  * - `n_tenants`, `n_unowned` - how many tenants and unowned recipients a cross tenant scan has (numbers, 0 for any other scan)
  *
@@ -4937,6 +4938,7 @@ lua_task_get_identity(lua_State *L)
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
 	const struct rspamd_scan_identity *id;
+	const char *profile;
 	static const enum rspamd_identity_flags all_flags[] = {
 		RSPAMD_IDENTITY_FLAG_AUTHORITATIVE,
 		RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT,
@@ -4950,7 +4952,14 @@ lua_task_get_identity(lua_State *L)
 	}
 
 	id = rspamd_task_get_identity(task);
-	lua_createtable(L, 0, 9);
+	lua_createtable(L, 0, 10);
+
+	profile = rspamd_task_get_identity_profile(task);
+
+	if (profile != NULL) {
+		lua_pushstring(L, profile);
+		lua_setfield(L, -2, "profile");
+	}
 
 	if (id->tenant != NULL) {
 		lua_pushstring(L, id->tenant);
