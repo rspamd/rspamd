@@ -28,8 +28,8 @@ limitations under the License.
 -- - When asked to (`apply_to_smtp`, `apply_to_mime`; off by default),
 --   rewrites the addresses of a message in place: plus-addressing and
 --   Gmail-specific rules, then alias tables (Unix, virtual, inline).
---   Nothing needs that rewrite any more: settings, statistics and the scan
---   identity compare canonical forms of the addresses as they were received
+--   The settings module and the scan identity do not need that rewrite:
+--   they compare canonical forms of the addresses as they were received
 --]]
 
 local rspamd_logger = require "rspamd_logger"
@@ -41,7 +41,7 @@ local N = "aliases"
 
 if confighelp then
   rspamd_config:add_example(nil, N,
-    "Email aliases resolution and the lane symbols",
+    "Tags of addresses, the lane of a scan and the opt-in rewrite of addresses",
     [[
 aliases {
 	enabled = true;
