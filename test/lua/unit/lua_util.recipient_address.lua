@@ -148,8 +148,8 @@ context("Recipient address of a scan", function()
     task:process_message()
     assert_nil(task:get_deliver_to())
     assert_equal('box+folder@delivered.example', lua_util.get_recipient_address(task))
-    -- The last resort of the principal recipient is the To header alone
-    assert_equal('hdr.rcpt@example.org', task:get_principal_recipient())
+    -- The last resort of the principal recipient: this header, then To
+    assert_equal('box@delivered.example', task:get_principal_recipient())
     -- The identity is made of no header
     assert_nil(task:get_account())
     task:destroy()
@@ -171,6 +171,7 @@ context("Recipient address of a scan", function()
     assert_true(res)
     task:process_message()
     assert_equal('second+folder@delivered.example', lua_util.get_recipient_address(task))
+    assert_equal('second@delivered.example', task:get_principal_recipient())
     task:destroy()
 
     res, task = rspamd_task.load_from_string(msg:gsub('Delivered%-To:  Second[^\r]*\r\n', ''),

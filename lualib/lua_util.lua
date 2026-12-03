@@ -332,9 +332,8 @@ end
 -- the request, and nothing that a request has to be trusted for looks at it.
 -- This is not `task:get_principal_recipient()`, which is a canonical form
 -- (tags stripped, domains folded): a key to compare and to store by, and
--- never an address. Its sources are the `Deliver-To` of the request, the
--- first envelope recipient and the first recipient of the To, Cc and Bcc
--- headers, as they were received; a `Delivered-To` header is none of them.
+-- never an address. There the headers are the last resort: the envelope
+-- recipient goes before a `Delivered-To` header.
 -- @param {rspamd_task} task
 -- @return {string} the address, nil when the scan has no recipient
 --]]

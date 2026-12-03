@@ -2339,17 +2339,19 @@ struct task_state {
 	/* What a resolver is given to start with, never changed */
 	const char *implicit_account;
 	/*
-	 * The principal recipient: the canonical `Deliver-To`, else the canonical
-	 * first envelope recipient, as they were when the identity was resolved.
-	 * Never changed, whatever the resolver answers and whoever rewrites the
-	 * recipients later
+	 * The principal recipient: the canonical `Deliver-To` of the request,
+	 * else the canonical first envelope recipient, as they were when the
+	 * identity was resolved. Never changed, whatever the resolver answers
+	 * and whoever rewrites the recipients later
 	 */
 	const char *principal_rcpt;
 	/*
-	 * The request has named no recipient, and the headers of the message,
-	 * the last resort, were not looked at yet: there was no message when the
-	 * identity was resolved. The first question after the message is parsed
-	 * fixes the principal recipient and clears this.
+	 * The request has named no recipient, and the headers of the message
+	 * (`Delivered-To`, then To, Cc and Bcc), the last resort, were not
+	 * looked at yet. The first question after the message is parsed fixes
+	 * the principal recipient and clears this. A message that was parsed
+	 * before the identity is resolved changes nothing in that: the headers
+	 * are read in one place, header_recipient, and only for this.
 	 */
 	bool rcpt_pending;
 	/* The call of the Lua resolver, if there was one */
@@ -2539,9 +2541,9 @@ auto split_mailbox(std::string_view addr, account_source &src) noexcept -> void
 /*
  * The recipient a scan is for, whatever its lane is: a `Deliver-To` that the
  * source of the request is believed for, else the first envelope recipient
- * as it was received. Recipients of the message headers are never used
- * here: the identity is not made of them (see header_recipient for what the
- * principal recipient does with them).
+ * as it was received. Headers of the message (`Delivered-To`, To, Cc, Bcc)
+ * are never used here: the identity is not made of them (see
+ * header_recipient for what the principal recipient does with them).
  */
 auto recipient_source(struct rspamd_task *task, const facts &f) noexcept -> account_source
 {
@@ -2593,6 +2595,48 @@ auto first_wire_mime_rcpt(struct rspamd_task *task) noexcept -> const struct rsp
 	}
 
 	return first;
+}
+
+/*
+ * What the first `Delivered-To` header of the message names: the value of the
+ * first such header that has one, as it was received, without the spaces and
+ * the angle brackets around it. It is a mailbox as a delivery agent writes
+ * it, no address list, so it is taken whole, as the `Deliver-To` of a
+ * request is. Headers of the parts inside the message are not looked at.
+ */
+auto first_delivered_to(struct rspamd_task *task) noexcept -> std::string_view
+{
+	const auto trim = [](std::string_view what) noexcept -> std::string_view {
+		constexpr auto blanks = " \t\r\n"sv;
+		const auto start = what.find_first_not_of(blanks);
+
+		if (start == std::string_view::npos) {
+			return {};
+		}
+
+		return what.substr(start, what.find_last_not_of(blanks) - start + 1);
+	};
+
+	/* The headers as they came: what a symbol has added or removed is not here */
+	for (const auto *rh = rspamd_message_get_header_array(task, "Delivered-To", FALSE);
+		 rh != nullptr; rh = rh->next) {
+		if (rh->decoded == nullptr) {
+			continue;
+		}
+
+		auto value = trim(rh->decoded);
+
+		/* As the request parser reads a `Deliver-To`: `<`, the mailbox, `>` */
+		if (value.size() >= 2 && value.front() == '<' && value.back() == '>') {
+			value = trim(value.substr(1, value.size() - 2));
+		}
+
+		if (!value.empty()) {
+			return value;
+		}
+	}
+
+	return {};
 }
 
 /*
@@ -3468,30 +3512,41 @@ auto call_resolver(struct rspamd_task *task, task_state *st, const config &conf,
 
 /*
  * The last resort of the principal recipient, for a request that has named no
- * recipient: the canonical form of the first recipient of the message headers
- * as it was received. Only the principal recipient is made of it, never the
- * account or anything else of the identity: whoever writes a message writes
- * its headers.
+ * recipient: the canonical form of what the first `Delivered-To` header of
+ * the message names, else of the first recipient of the To, Cc and Bcc
+ * headers, as they were received. A message that is learned from a mailbox
+ * carries the `Delivered-To` of that mailbox, and its To header may name a
+ * list.
+ *
+ * Both are the last resort and nothing more: a header never goes before the
+ * envelope recipient (it did once, when the parser took a `Delivered-To`
+ * header for the `Deliver-To` of the request). Whoever writes or relays a
+ * message writes its headers, so they do not choose the key of a scan that
+ * names its recipient. And only the principal recipient is made of them,
+ * never the account or anything else of the identity.
+ *
+ * A header that names somebody decides: when a `Delivered-To` has a value
+ * and that value has no canonical form, the answer is nobody and To is not
+ * asked, as for the recipients that a request names.
  * @return a string in the task pool or nullptr
  */
 auto header_recipient(struct rspamd_task *task) -> const char *
 {
-	const auto *addr = first_wire_mime_rcpt(task);
-
-	if (addr == nullptr) {
-		return nullptr;
-	}
-
 	account_source src;
 
-	if (addr->user_len > 0 && addr->user != nullptr) {
-		/* The parts, not the string: the parser has unquoted them */
-		src.local = {addr->user, addr->user_len};
-		src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
+	if (const auto delivered_to = first_delivered_to(task); !delivered_to.empty()) {
+		split_mailbox(delivered_to, src);
 	}
-	else {
-		/* What the parser could not take apart, e.g. a name with no domain */
-		split_mailbox({addr->addr, addr->addr_len}, src);
+	else if (const auto *addr = first_wire_mime_rcpt(task); addr != nullptr) {
+		if (addr->user_len > 0 && addr->user != nullptr) {
+			/* The parts, not the string: the parser has unquoted them */
+			src.local = {addr->user, addr->user_len};
+			src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
+		}
+		else {
+			/* What the parser could not take apart, e.g. a name with no domain */
+			split_mailbox({addr->addr, addr->addr_len}, src);
+		}
 	}
 
 	const auto cap = src.capacity();
@@ -3503,7 +3558,7 @@ auto header_recipient(struct rspamd_task *task) -> const char *
 	auto *buf = static_cast<char *>(rspamd_mempool_alloc(task->task_pool, cap));
 	const auto *rcpt = write_account(task, src, buf, cap);
 
-	/* The same bounds as for the other two sources */
+	/* The same bounds as for the sources that a request names */
 	return rcpt != nullptr && account_is_usable(rcpt) ? rcpt : nullptr;
 }
 
@@ -3563,9 +3618,10 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 
 	/*
 	 * A request that names no recipient at all leaves the headers of the
-	 * message as the last resort, and they are not read yet: see
-	 * rspamd_task_get_principal_recipient. A recipient that was named and
-	 * has no canonical form stays what it is, none.
+	 * message as the last resort. They are not read here, not even when the
+	 * message is parsed already: see rspamd_task_get_principal_recipient. A
+	 * recipient that was named and has no canonical form stays what it is,
+	 * none.
 	 */
 	st->rcpt_pending = f.deliver_to.empty() && first_wire_rcpt(task) == nullptr;
 
@@ -3881,8 +3937,8 @@ rspamd_task_get_principal_recipient(struct rspamd_task *task)
 		/*
 		 * The request has named nobody and the message is parsed now: the
 		 * headers are looked at once, and what they give (somebody or
-		 * nobody) is final, as the other two sources are. Before that there
-		 * is no answer, and no answer is remembered.
+		 * nobody) is final, as the sources of the request are. Before that
+		 * there is no answer, and no answer is remembered.
 		 */
 		st->principal_rcpt = header_recipient(task);
 		st->rcpt_pending = false;

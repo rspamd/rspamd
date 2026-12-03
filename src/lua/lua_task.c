@@ -580,14 +580,18 @@ LUA_FUNCTION_DEF(task, get_recipients);
  *
  * - the deliver-to request header, when the source of the request is trusted for it
  * - else the first envelope recipient as it was received
- * - else, when the request names no recipient at all, the first recipient of
- *   the message headers (To, Cc, Bcc) as it was received
+ * - else, when the request names no recipient at all, what the first
+ *   `Delivered-To` header of the message names
+ * - else the first recipient of the message headers (To, Cc, Bcc) as it was
+ *   received
  *
  * The first two are fixed when the identity of the task is resolved, for a
  * scan and for a learn request alike. The headers are the last resort: they
  * count only once the message is parsed, so before that (in a connection
  * filter, in an identity resolver) such a task has no principal recipient.
- * A later rewrite of the recipients changes none of them. The scan identity
+ * A later rewrite of the recipients changes none of them. A `Delivered-To`
+ * header never goes before the envelope recipient: the headers are written
+ * by whoever has written or relayed the message. The scan identity
  * (`task:get_account()`) is never made of a header.
  * @return {string} principal recipient or `nil`
  */
