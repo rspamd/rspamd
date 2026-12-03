@@ -180,7 +180,10 @@ end
  *   + `callback`: map processed by lua callback
  * - `url`: url to load map from
  * - `description`: map's description
- * - `callback`: lua callback for the map
+ * - `callback`: lua callback for the map. It gets the content of the map
+ *   each time the map is read; for a map that has nothing in it, it is called
+ *   (with an empty string) only when an earlier read has given it some
+ *   content
  *
  * @return {map} `true` if map has been added
  * @example

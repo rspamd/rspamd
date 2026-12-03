@@ -120,7 +120,11 @@ LUA_FUNCTION_DEF(map, set_sign_key);
 
 /***
  * @method map:set_callback(cb)
- * Set callback for a specified callback map.
+ * Set callback for a specified callback map. The callback gets the content
+ * of the map each time the map is read. It is not called for a map that has
+ * nothing in it, unless an earlier read has given it some content: then it
+ * is called with an empty string (or an empty text), so that it can drop
+ * what it holds.
  * @param {function} cb map callback function
  */
 LUA_FUNCTION_DEF(map, set_callback);
@@ -215,6 +219,8 @@ struct lua_map_callback_data {
 	int ref;
 	gboolean opaque;
 	gboolean by_line;
+	/* The callback holds what a read that was not empty has given to it */
+	gboolean has_content;
 	rspamd_fstring_t *data;
 	struct rspamd_lua_map *lua_map;
 };
@@ -681,14 +687,30 @@ lua_map_fin(struct map_cb_data *data, void **target)
 			return;
 		}
 
+		const char *content = "";
+		gsize content_len = 0;
+
+		if (cbdata->data != NULL && cbdata->data->len != 0) {
+			content = cbdata->data->str;
+			content_len = cbdata->data->len;
+		}
+
 		if (cbdata->ref == -1) {
 			msg_err_map("map has no callback set");
 		}
-		else if (cbdata->data != NULL && cbdata->data->len != 0) {
+		else if (content_len != 0 || cbdata->has_content) {
+			/*
+			 * A map with nothing in it is not told to a callback that holds
+			 * nothing. One that holds what an earlier read has given must
+			 * hear that the map is empty now, or it would serve what was
+			 * removed from the map for good.
+			 */
 			struct lua_callback_state cbs;
 			gboolean pooled;
 			lua_State *L = lua_map_callback_state_get(cbdata->cfg, cbdata->L,
 													  &cbs, &pooled);
+
+			cbdata->has_content = content_len != 0;
 
 			lua_pushcfunction(L, &rspamd_lua_traceback);
 			int err_idx = lua_gettop(L);
@@ -696,10 +718,10 @@ lua_map_fin(struct map_cb_data *data, void **target)
 			lua_rawgeti(L, LUA_REGISTRYINDEX, cbdata->ref);
 
 			if (!cbdata->opaque) {
-				lua_pushlstring(L, cbdata->data->str, cbdata->data->len);
+				lua_pushlstring(L, content, content_len);
 			}
 			else {
-				lua_new_text(L, cbdata->data->str, cbdata->data->len, 0);
+				lua_new_text(L, content, content_len, 0);
 			}
 
 			pmap = lua_newuserdata(L, sizeof(void *));

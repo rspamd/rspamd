@@ -114,7 +114,7 @@ context("Maps - is_loaded", function()
         end,
       }))
       local called = false
-      -- The callback of a map with nothing in it is never called
+      -- The callback of a map that never had anything in it is not called
       local nothing = assert(rspamd_config:add_map({
         type = 'callback',
         url = dir .. '/nothing.map',
