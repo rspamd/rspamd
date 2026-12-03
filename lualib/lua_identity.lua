@@ -84,7 +84,14 @@ local cache_lib = require "lua_identity.cache"
 local precedence = require "lua_identity.precedence"
 local lua_util = require "lua_util"
 
+local settings_lib = require "plugins/settings"
+
 local N = 'identity'
+
+-- Where `resolve` leaves its reasons for `describe`, in the cache of a task
+local explain_cache_key = 'identity_explain'
+-- Recipients that `describe` prints
+local describe_max_rcpts = 64
 
 local exports = {}
 
@@ -1069,8 +1076,18 @@ end
 exports.resolve = function(task, ctx, done)
   local st = state
   local facts = gather_facts(task, ctx)
+  -- Somebody asks why (`/identity/resolve`, `rspamadm identity resolve`):
+  -- what was asked and what was found is kept for `describe`
+  local trace = ctx.explain and { ctx = ctx, facts = facts } or nil
 
   local function answer(result, evidence)
+    if trace then
+      trace.result = result
+      trace.evidence = evidence
+      -- Such a task never gets a message, so its cache is never dropped
+      task:cache_set(explain_cache_key, trace)
+    end
+
     if result.status == 'cross' then
       -- The only place where the tenants of such a scan are named
       logger.infox(task, 'identity: the recipients belong to %s tenants (%s) and %s have no owner',
@@ -1111,6 +1128,10 @@ exports.resolve = function(task, ctx, done)
     end
 
     facts.ip = entry
+
+    if trace then
+      trace.network = entry or false
+    end
   end
 
   local case = precedence.prepare(facts, task)
@@ -1132,6 +1153,10 @@ exports.resolve = function(task, ctx, done)
     klist = precedence.plan(case, known, unknown)
   end
 
+  if trace then
+    trace.keys = klist
+  end
+
   if #klist == 0 then
     answer(precedence.decide(case, {}))
 
@@ -1142,9 +1167,227 @@ exports.resolve = function(task, ctx, done)
     if err then
       fail(err)
     else
+      if trace then
+        trace.entries = entries
+      end
+
       answer(precedence.decide(case, entries))
     end
   end, { sync = ctx.sync })
+end
+
+local function sorted_names(set)
+  local names = {}
+
+  for name, on in pairs(set or {}) do
+    if on then
+      names[#names + 1] = name
+    end
+  end
+
+  table.sort(names)
+
+  return names
+end
+
+-- An entry of the directory as it is told to a human: never its settings,
+-- only that it has some
+local function describe_entry(key, entry)
+  local res = { key = key, found = entry ~= nil }
+
+  if entry then
+    res.tenant = entry.tenant
+    res.account = entry.account
+    res.invalid = entry.invalid
+
+    local flags = sorted_names(entry.flags)
+
+    if #flags > 0 then
+      res.flags = flags
+    end
+
+    if entry.apply ~= nil then
+      res.settings = true
+    end
+  end
+
+  return res
+end
+
+--[[[
+-- @function lua_identity.describe(task)
+-- Tells who a scan is for and why, for a human who debugs attribution: the
+-- answer of the `/identity/resolve` command of the controller and of
+-- `rspamadm identity resolve`. The identity of the task is resolved if it
+-- was not yet.
+--
+-- The result is a table:
+--
+-- * `identity`: `status`, `lane`, `source`, `tenant`, `account`, `connector`,
+--   `profile` (the settings id that the lane or the connector binds), `flags`
+--   (a list of names), `n_tenants`, `n_unowned`;
+-- * `principal_recipient`: the canonical recipient that statistics and
+--   limits are keyed by;
+-- * `trust`: what the client of the request is trusted for, by the name of
+--   the trust bit;
+-- * `inputs`: what of the request has passed the trust gate and was used:
+--   `user`, `deliver_to`, `ip`, `cert_subject`, `asserted`, `from`, `rcpts`.
+--   An input that the client is not trusted for is not there, and with no
+--   input at all there is no `inputs`;
+-- * `directory`: whether a directory is configured;
+-- * `evidence`: `rule` (which rules have decided: `inbound`, `outbound`,
+--   `asserted`, `implicit`), `key` (the entry that has decided), `why`,
+--   `error` (a directory that has failed), `tenants` (of a cross tenant
+--   scan), `sender_tenant`, `keys` (every key that was looked up, in the
+--   order of the lookup: `{ key, found, tenant, account, flags, settings }`),
+--   `network` (the entry of the network of the client), `layers` (the
+--   settings layers that such a scan collects from the directory:
+--   `{ name, level, rank }`) and `dropped_layers` (`{ name, reason }`).
+--
+-- The evidence is complete when the resolver of the directory
+-- (`lua_identity.resolve`) has resolved a task that was told to explain
+-- (`task:simulate_identity_peer`); otherwise only what the task itself
+-- shows is told. Settings of the entries are never printed.
+-- @param {rspamd_task} task
+-- @return {table} see above
+--]]
+exports.describe = function(task)
+  local id = task:get_identity()
+  local trace = task:cache_get(explain_cache_key)
+  local res = {
+    identity = {
+      status = id.status,
+      lane = id.lane,
+      source = id.source,
+      tenant = id.tenant,
+      account = id.account,
+      connector = id.connector,
+      profile = id.profile,
+      n_tenants = id.n_tenants,
+      n_unowned = id.n_unowned,
+    },
+    principal_recipient = task:get_principal_recipient(),
+    trust = task:get_identity_trust(),
+    directory = state ~= nil,
+    inputs = {},
+    evidence = {},
+  }
+
+  id.flags.sealed = nil
+  local flags = sorted_names(id.flags)
+
+  if #flags > 0 then
+    res.identity.flags = flags
+  end
+
+  local inputs = res.inputs
+  local from = task:get_from({ 'smtp', 'orig' })
+
+  if from and from[1] then
+    inputs.from = from[1].addr
+  end
+
+  local rcpts = {}
+
+  for i, rcpt in ipairs(task:get_recipients({ 'smtp', 'orig' }) or {}) do
+    if i > describe_max_rcpts then
+      inputs.rcpts_more = true
+      break
+    end
+
+    rcpts[#rcpts + 1] = rcpt.addr
+  end
+
+  if #rcpts > 0 then
+    inputs.rcpts = rcpts
+  end
+
+  if trace then
+    local ctx = trace.ctx
+
+    inputs.user = ctx.login
+    inputs.deliver_to = ctx.deliver_to
+    inputs.cert_subject = ctx.cert_subject
+    inputs.ip = ctx.ip and tostring(ctx.ip) or nil
+    inputs.asserted = ctx.asserted
+  else
+    -- What the task holds has passed the gate when it was read
+    local trust = res.trust
+    local user = task:get_user()
+
+    if user and trust.user then
+      inputs.user = user
+    end
+
+    local deliver_to = task:get_request_header('Deliver-To')
+
+    if deliver_to and trust.deliver_to then
+      inputs.deliver_to = tostring(deliver_to)
+    end
+
+    local ip = task:get_from_ip()
+
+    if ip and ip:is_valid() and trust.ip then
+      inputs.ip = tostring(ip)
+    end
+  end
+
+  local evidence = res.evidence
+
+  if trace and trace.evidence then
+    local ev = trace.evidence
+
+    evidence.rule = ev.rule
+    evidence.key = ev.key
+    evidence.why = ev.why
+    evidence.error = ev.error
+    evidence.sender_tenant = ev.sender_tenant
+
+    -- The one place besides the log where the tenants of such a scan are named
+    if id.status == 'cross' and ev.tenants and #ev.tenants > 0 then
+      evidence.tenants = ev.tenants
+    end
+
+    if trace.keys and #trace.keys > 0 then
+      local entries = trace.entries or {}
+      local list = {}
+
+      for i, key in ipairs(trace.keys) do
+        list[i] = describe_entry(key, entries[key])
+      end
+
+      evidence.keys = list
+    end
+
+    if trace.network then
+      evidence.network = describe_entry('ip', trace.network)
+    end
+
+    -- The same function as the settings module collects them with
+    local layers, dropped = settings_lib.directory_layers(id, ev.layers)
+
+    if #layers > 0 then
+      evidence.layers = {}
+
+      for i, layer in ipairs(layers) do
+        evidence.layers[i] = { name = layer.name, level = layer.level, rank = layer.rank }
+      end
+    end
+
+    if #dropped > 0 then
+      evidence.dropped_layers = dropped
+    end
+  else
+    evidence.rule = id.status == 'implicit' and 'implicit' or 'core'
+  end
+
+  if next(inputs) == nil then
+    -- Nothing has passed the gate: an empty table would not tell a list
+    -- from an object when it is written as JSON
+    res.inputs = nil
+  end
+
+  return res
 end
 
 return exports
