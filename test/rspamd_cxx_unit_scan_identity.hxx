@@ -2347,12 +2347,21 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 
 		SUBCASE("a header that names somebody who is no key: nobody, To does not stand in")
 		{
-			identity_task t{c};
+			identity_task t{c}, too_long{c};
 
 			t.message("Delivered-To: @example.com\r\n"
 					  "To: <List+x@lists.example.org>\r\n"
 					  "Subject: test\r\n\r\nhello\r\n");
 			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+
+			/* The bounds of a key, as conf/statistic.conf tells them */
+			const std::string rest{"@example.com\r\n"
+								   "To: <List+x@lists.example.org>\r\n"
+								   "Subject: test\r\n\r\nhello\r\n"};
+			const auto msg = "Delivered-To: " + std::string(600, 'a') + rest;
+
+			too_long.message(msg.c_str());
+			CHECK(rspamd_task_get_principal_recipient(too_long.task) == nullptr);
 		}
 
 		SUBCASE("what a list manager writes there is taken whole")
