@@ -739,12 +739,8 @@ local function generic_reputation_filter(task, rule)
   local cfg = rule.selector.config
   local selector_res = cfg.selector(task)
 
-  local function tokens_cb(err, token, values)
+  local function tokens_cb(_, _, values)
     if values then
-      if cfg.exclusion_map and cfg.exclusion_map:get_key(token) then
-        lua_util.debugm(N, task, 'Generic selector token %s is excluded from reputation scoring', token)
-        return
-      end
       local score = generic_reputation_calc(values, rule, 1.0, task)
 
       if math.abs(score) > 1e-3 then
@@ -754,18 +750,19 @@ local function generic_reputation_filter(task, rule)
     end
   end
 
-  if selector_res then
-    if type(selector_res) == 'table' then
-      fun.each(function(e)
-        lua_util.debugm(N, task, 'check generic reputation (%s) %s',
-            rule['symbol'], e)
-        rule.backend.get_token(task, rule, nil, e, tokens_cb, 'string')
-      end, selector_res)
-    else
-      lua_util.debugm(N, task, 'check generic reputation (%s) %s',
-          rule['symbol'], selector_res)
-      rule.backend.get_token(task, rule, nil, selector_res, tokens_cb, 'string')
+  local function check_token(token)
+    if cfg.exclusion_map and cfg.exclusion_map:get_key(token) then
+      lua_util.debugm(N, task, 'Generic selector token %s is excluded from reputation scoring', token)
+      return
     end
+    lua_util.debugm(N, task, 'check generic reputation (%s) %s', rule.symbol, token)
+    rule.backend.get_token(task, rule, nil, token, tokens_cb, 'string')
+  end
+
+  if type(selector_res) == 'table' then
+    fun.each(check_token, selector_res)
+  elseif selector_res then
+    check_token(selector_res)
   end
 end
 
