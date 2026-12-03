@@ -20,6 +20,7 @@
 #include "libserver/cfg_file_private.h"
 #include "libserver/cfg_dynamic.h"
 #include "libserver/scan_identity.h"
+#include "libserver/maps/map.h"
 #include "libmime/lang_detection.h"
 #include "libserver/re_cache.h"
 #include "lua/lua_map.h"
@@ -1062,6 +1063,16 @@ LUA_FUNCTION_DEF(config, set_identity_resolver);
  */
 LUA_FUNCTION_DEF(config, get_identity_options);
 /***
+ * @method rspamd_config:get_identity_directory()
+ * Returns the `directory` object of the `identity` section as it is written
+ * in the configuration: what `lua_identity.setup` takes. The server builds
+ * the directory by itself when it loads its configuration; this is for a
+ * tool that loads a configuration without the symbols (`rspamadm`) and has
+ * to build the directory on its own.
+ * @return {table} the object, or nil when no directory is configured
+ */
+LUA_FUNCTION_DEF(config, get_identity_directory);
+/***
  *  @method rspamd_config:get_cpu_flags()
  * Returns architecture dependent flags supported by the CPU
  * Currently, only x86 flags are supported:
@@ -1124,6 +1135,7 @@ LUA_FUNCTION_DEF(config, init_modules);
  * - `modules` - init modules
  * - `langdet` - language detector
  * - `dns` - DNS resolver
+ * - `maps` - read the maps that need no event loop (files and inline lists) right now
  * - TODO: add more
  */
 LUA_FUNCTION_DEF(config, init_subsystem);
@@ -1259,6 +1271,7 @@ static const struct luaL_reg configlib_m[] = {
 	LUA_INTERFACE_DEF(config, set_peak_cb),
 	LUA_INTERFACE_DEF(config, set_identity_resolver),
 	LUA_INTERFACE_DEF(config, get_identity_options),
+	LUA_INTERFACE_DEF(config, get_identity_directory),
 	LUA_INTERFACE_DEF(config, get_cpu_flags),
 	LUA_INTERFACE_DEF(config, has_torch),
 	LUA_INTERFACE_DEF(config, is_mime_utf8),
@@ -3835,6 +3848,27 @@ lua_config_set_identity_resolver(lua_State *L)
 }
 
 static int
+lua_config_get_identity_directory(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (rspamd_identity_has_directory(cfg)) {
+		/* The same form as the core gives to lua_identity.setup */
+		ucl_object_push_lua(L, rspamd_identity_get_directory(cfg), true);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	return 1;
+}
+
+static int
 lua_config_get_identity_options(lua_State *L)
 {
 	LUA_TRACE_POINT;
@@ -5754,6 +5788,10 @@ lua_config_init_subsystem(lua_State *L)
 			}
 			else if (strcmp(str, "symcache") == 0) {
 				rspamd_symcache_init(cfg->cache);
+			}
+			else if (strcmp(str, "maps") == 0) {
+				/* Reads what can be read with no event loop: files and lists */
+				rspamd_map_preload(cfg);
 			}
 			else if (strcmp(str, "tokenizers") == 0 || strcmp(str, "custom_tokenizers") == 0) {
 				GError *err = NULL;

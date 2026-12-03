@@ -164,8 +164,11 @@ local hooks = {}
 -- * `configure = function(opts, ctx)`: called at configuration load with the
 --   options of the entry of `backends`; returns a table with the fields
 --   above for that entry, or nil and an error text, which stops the load.
---   `ctx` has `name`, `timeout` (of `identity`, seconds), `prefix` and
---   `flush(reason)` to empty the cache.
+--   `ctx` has `name`, `timeout` (of `identity`, seconds), `prefix`,
+--   `flush(reason)` to empty the cache, and `redis_attrs` when the
+--   directory is built by a tool and not by a server (see `setup`): a
+--   backend that can answer without a scan to wait in should then do so
+--   and say `sync = true`.
 --
 -- A backend that waits must hold a session event of the task until it calls
 -- back (requests of `lua_redis`, `rspamd_http` and the like do), and must
@@ -267,9 +270,18 @@ end
 -- @function lua_identity.setup(cfg, directory[, opts])
 -- Builds the directory from `identity.directory`. The core calls it when the
 -- configuration is loaded; an error stops the load.
+--
+-- A tool that builds the directory outside of a server (`rspamadm`) passes
+-- `redis_attrs`: the attributes of a Redis request that is made with no task
+-- (`config`, `ev_base`, `session`). The `redis` backend then answers a
+-- `lookup` that is made from the coroutine of the tool before it returns,
+-- and fails one that is made from anywhere else: the resolver, which the
+-- core calls outside of any coroutine, is such a place. The cache keeps
+-- every answer of such a directory, so the tool looks the keys up itself
+-- and lets the core resolve after that.
 -- @param {rspamd_config} cfg
 -- @param {table} directory the `directory` object of the configuration
--- @param {table} opts `timeout`: `identity.timeout` in seconds; `clock`: a function that returns the time in seconds (tests)
+-- @param {table} opts `timeout`: `identity.timeout` in seconds; `clock`: a function that returns the time in seconds (tests); `redis_attrs`: for a tool, see below
 -- @return {boolean} true, or false and an error text
 --]]
 exports.setup = function(cfg, directory, opts)
@@ -294,6 +306,10 @@ exports.setup = function(cfg, directory, opts)
     invalid = 0,
     invalid_logged = 0,
     invalid_suppressed = 0,
+    -- A tool has built the directory, for the few questions of one run:
+    -- nobody can make it remember addresses without end, so every key that
+    -- is not found is remembered
+    tool = opts.redis_attrs ~= nil,
     lookups = 0,
     errors = 0,
     requests = 0,
@@ -370,6 +386,7 @@ exports.setup = function(cfg, directory, opts)
         name = name,
         timeout = st.timeout,
         prefix = prefix,
+        redis_attrs = opts.redis_attrs,
         flush = function(reason)
           flush_state(st, string.format('%s: %s', where, reason or 'flush'))
         end,
@@ -417,6 +434,7 @@ exports.setup = function(cfg, directory, opts)
       sync = instance.sync and true or false,
       lookup = instance.lookup,
       lookup_ip = instance.lookup_ip,
+      instance = instance,
       requests = 0,
       errors = 0,
     }
@@ -429,6 +447,23 @@ exports.setup = function(cfg, directory, opts)
       'ttl %s s, negative ttl %s s', #st.backends, cache_size, cache_ttl, negative_ttl)
 
   return true
+end
+
+--[[[
+-- @function lua_identity.find_backend(btype)
+-- The first backend of a type that the directory has, for a tool that has
+-- to write where the directory reads (`rspamadm identity import`)
+-- @param {string} btype type of the backend (`redis`)
+-- @return {table} what the backend has made of its options (for `redis`: `prefix`, and `store` when the directory was built with `redis_attrs`), and its name; nil if there is none
+--]]
+exports.find_backend = function(btype)
+  for _, b in ipairs(state and state.backends or {}) do
+    if b.type == btype then
+      return b.instance, b.name
+    end
+  end
+
+  return nil
 end
 
 --[[[
@@ -680,7 +715,7 @@ exports.lookup = function(task, klist, cb, opts)
       for _, key in ipairs(missing) do
         if found[key] then
           st.cache:set(key, found[key], tnow)
-        elseif lk.asked[key] and may_cache_negative(st, found, key, tnow) then
+        elseif lk.asked[key] and (st.tool or may_cache_negative(st, found, key, tnow)) then
           st.cache:set_negative(key, tnow)
         end
       end

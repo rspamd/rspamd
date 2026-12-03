@@ -30,6 +30,15 @@ limitations under the License.
 -- Options of the backend: the usual Redis ones (`servers`, `password`, `db`
 -- and so on; without them the `redis` section of the configuration is used),
 -- `prefix`, and `timeout`, which may not be above `identity.timeout`.
+--
+-- A tool that has no scan to wait in (`rspamadm identity`) builds the
+-- directory with `redis_attrs` (see `lua_identity.setup`): the backend then
+-- asks Redis with these attributes and has the answer when `lookup` returns.
+-- Such a request waits inside the coroutine that the tool runs in, so it can
+-- be made only from there: a lookup from the resolver, which the core calls
+-- outside of any coroutine, fails. The tool looks the keys up first and the
+-- resolver then finds them in the cache. `store` writes entries and is for
+-- such tools only.
 --]]
 
 local lua_redis = require "lua_redis"
@@ -43,6 +52,13 @@ exports.sync = false
 -- `identity.timeout`, so that the directory tells about a slow server itself
 -- before the core stops waiting
 local default_timeout_part = 0.8
+
+-- True where a request to Redis can be waited for without a callback
+local function in_coroutine()
+  local co, is_main = coroutine.running()
+
+  return co ~= nil and not is_main
+end
 
 local function parse_timeout(value)
   if type(value) == 'number' then
@@ -108,11 +124,68 @@ exports.configure = function(opts, ctx)
     return copy
   end
 
+  -- Attributes of a request that is made with no task, or nil in a server
+  local tool_attrs = ctx.redis_attrs
+
+  local function tool_request(req, is_write)
+    local attrs = {}
+
+    for k, v in pairs(tool_attrs) do
+      attrs[k] = v
+    end
+
+    attrs.is_write = is_write
+
+    return lua_redis.request(connection(), attrs, req)
+  end
+
   local instance = {
-    sync = false,
+    sync = tool_attrs ~= nil,
     timeout = timeout,
     prefix = prefix,
   }
+
+  if tool_attrs then
+    --[[
+    Writes entries: `kv` is a list of `{ key, value }` with the prefix in the
+    keys already. An entry that is there is kept unless `force`. The revision
+    of the directory is moved when anything was written, so that the workers
+    forget what they have cached.
+    @return the number of entries written and of those kept; nil and an
+    error text when a request has failed (what was written before stays)
+    ]]
+    instance.store = function(kv, force)
+      local written, kept = 0, 0
+
+      for _, pair in ipairs(kv) do
+        local req = { 'SET', pair[1], pair[2] }
+
+        if not force then
+          req[4] = 'NX'
+        end
+
+        local ok, data = tool_request(req, true)
+
+        if not ok then
+          return nil, string.format('cannot write %s: %s', pair[1], tostring(data))
+        elseif lua_redis.is_null(data) or data == nil then
+          kept = kept + 1
+        else
+          written = written + 1
+        end
+      end
+
+      if written > 0 then
+        local ok, data = tool_request({ 'INCR', prefix .. 'rev' }, true)
+
+        if not ok then
+          return nil, string.format('cannot move the revision %srev: %s', prefix, tostring(data))
+        end
+      end
+
+      return written, kept
+    end
+  end
 
   instance.lookup = function(task, klist, cb)
     local args = { prefix .. 'rev' }
@@ -122,6 +195,44 @@ exports.configure = function(opts, ctx)
     end
 
     local nargs = #args
+
+    if tool_attrs then
+      if not in_coroutine() then
+        cb('Redis can be asked only from the coroutine of the tool')
+
+        return
+      end
+
+      local req = { 'MGET' }
+
+      for i, arg in ipairs(args) do
+        req[i + 1] = arg
+      end
+
+      local ok, data = tool_request(req, false)
+
+      if not ok then
+        cb(tostring(data or 'cannot make a request'))
+      elseif type(data) ~= 'table' or #data ~= nargs then
+        cb('unexpected reply to MGET')
+      else
+        local found = {}
+
+        for i, key in ipairs(klist) do
+          local v = data[i + 1]
+
+          if not lua_redis.is_null(v) and v ~= nil then
+            found[key] = tostring(v)
+          end
+        end
+
+        local rev = data[1]
+
+        cb(nil, found, (not lua_redis.is_null(rev) and rev ~= nil) and tostring(rev) or '')
+      end
+
+      return
+    end
 
     local function redis_cb(err, data)
       if err then
