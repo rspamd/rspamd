@@ -1550,6 +1550,63 @@ def redis_stream_read_msgpack(host, port, stream_key):
     return convert_keys(decoded)
 
 
+def redis_stream_find_msgpack(host, port, stream_key, field, value):
+    """The newest entry of a Redis stream whose msgpack `data` has
+    `field` equal to `value`, decoded as Redis Stream Read Msgpack decodes
+    one. Fails if there is none (yet): wrap it in Wait Until Keyword Succeeds.
+
+    Example:
+    | ${data} = | Redis Stream Find Msgpack | ${RSPAMD_REDIS_ADDR} | ${RSPAMD_REDIS_PORT} | test:structured | qid | ${TEST_NAME} |
+    """
+    import redis
+    import msgpack
+
+    def convert(obj):
+        if isinstance(obj, dict):
+            return {convert(k): convert(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [convert(item) for item in obj]
+        elif isinstance(obj, bytes):
+            try:
+                return obj.decode('utf-8')
+            except UnicodeDecodeError:
+                return obj
+        return obj
+
+    r = redis.Redis(host=host, port=int(port), decode_responses=False)
+
+    # Tests write a handful of entries: the bound is far above that
+    for _, fields in r.xrevrange(stream_key, count=1000):
+        if b'data' in fields:
+            decoded = convert(msgpack.unpackb(fields[b'data'], raw=True))
+            if isinstance(decoded, dict) and decoded.get(field) == value:
+                return decoded
+
+    raise Exception("no entry with %s=%s in stream %s" % (field, value, stream_key))
+
+
+def redis_list_find_json(host, port, list_key, field, value):
+    """The newest element of a Redis list that is a JSON object with `field`
+    equal to `value`. Fails if there is none (yet).
+
+    Example:
+    | ${data} = | Redis List Find JSON | ${RSPAMD_REDIS_ADDR} | ${RSPAMD_REDIS_PORT} | exports | qid | ${TEST_NAME} |
+    """
+    import redis
+
+    r = redis.Redis(host=host, port=int(port), decode_responses=False)
+
+    for raw in reversed(r.lrange(list_key, -1000, -1)):
+        try:
+            decoded = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(decoded, dict) and decoded.get(field) == value:
+            return decoded
+
+    raise Exception("no element with %s=%s in list %s" % (field, value, list_key))
+
+
 def validate_structured_metadata(data, expected_fields=None):
     """Validate structured metadata export format.
 
