@@ -3854,6 +3854,57 @@ rspamd_task_simulate_identity_peer(struct rspamd_task *task,
 	return TRUE;
 }
 
+ucl_object_t *
+rspamd_task_identity_reply(struct rspamd_task *task)
+{
+	const auto *peer = &task->identity_peer;
+	const auto *id = task->identity;
+
+	/* A task that has resolved nothing (ping, a request that failed) */
+	if (id == nullptr || !(id->flags & RSPAMD_IDENTITY_FLAG_SEALED)) {
+		return nullptr;
+	}
+
+	if ((peer->flags & (RSPAMD_IDENTITY_PEER_SET | RSPAMD_IDENTITY_PEER_BOUND)) !=
+			(RSPAMD_IDENTITY_PEER_SET | RSPAMD_IDENTITY_PEER_BOUND) ||
+		(peer->flags & RSPAMD_IDENTITY_PEER_SIMULATED)) {
+		return nullptr;
+	}
+
+	/* The connector alone decides, not what the transport has added */
+	const auto *conn = peer->connector;
+
+	if (conn == nullptr || conn->implicit ||
+		!(conn->trust & RSPAMD_IDENTITY_TRUST_IDENTITY)) {
+		return nullptr;
+	}
+
+	if ((peer->flags & RSPAMD_IDENTITY_PEER_HOP) &&
+		!(peer->hop_trust & RSPAMD_IDENTITY_TRUST_IDENTITY)) {
+		/* The connector is the word of a hop that may not tell it */
+		return nullptr;
+	}
+
+	auto *obj = ucl_object_typed_new(UCL_OBJECT);
+
+	if (id->tenant != nullptr) {
+		ucl_object_insert_key(obj, ucl_object_fromstring(id->tenant), "tenant", 0, false);
+	}
+
+	if (id->account != nullptr) {
+		ucl_object_insert_key(obj, ucl_object_fromstring(id->account), "account", 0, false);
+	}
+
+	ucl_object_insert_key(obj, ucl_object_fromstring(rspamd_identity_lane_to_string(id->lane)),
+						  "lane", 0, false);
+	ucl_object_insert_key(obj, ucl_object_fromstring(rspamd_identity_status_to_string(id->status)),
+						  "status", 0, false);
+	ucl_object_insert_key(obj, ucl_object_fromstring(rspamd_identity_source_to_string(id->source)),
+						  "source", 0, false);
+
+	return obj;
+}
+
 const struct rspamd_identity_connector *
 rspamd_task_get_connector(struct rspamd_task *task)
 {

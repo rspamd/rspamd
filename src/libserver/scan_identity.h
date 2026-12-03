@@ -689,6 +689,26 @@ gboolean rspamd_task_simulate_identity_peer(struct rspamd_task *task,
 											const char *connector, gsize len);
 
 /**
+ * The `identity` block of a scan reply: an object of `lane`, `status`,
+ * `source` and, when they are set, `tenant` and `account`.
+ *
+ * It is given only to a client whose connector is configured with the
+ * `identity` trust bit: whoever may tell rspamd who a scan is for may hear
+ * what rspamd has made of it. The connector is the one that was matched from
+ * the accepted socket (for a request that came through a trusted proxy: the
+ * one that the proxy has matched for its client and named, as far as the
+ * proxy has the bit itself). Nothing that a request carries takes part.
+ * Every other client gets nothing: no connector, a connector without the
+ * bit, the implicit connector of a unix socket (list `unix` in the `clients`
+ * of a connector for that), the password of a controller request, a task
+ * with no network client, a made-up client. So the reply of an installation
+ * with no connectors never changes.
+ * @return a new object that the caller owns, or NULL when the client is not
+ * told or the identity of the task was never resolved
+ */
+ucl_object_t *rspamd_task_identity_reply(struct rspamd_task *task);
+
+/**
  * rspamd_identity_peer_honours() for a task. Binds the connector.
  */
 gboolean rspamd_task_identity_honours(struct rspamd_task *task,

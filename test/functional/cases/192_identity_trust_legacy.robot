@@ -7,6 +7,7 @@ Documentation   The trust gate with no connectors configured (legacy mode).
 ...             passed the enable password may assert.
 Suite Setup     Legacy Setup
 Suite Teardown  Rspamd Teardown
+Library         Collections
 Library         ${RSPAMD_TESTDIR}/lib/rspamd.py
 Resource        ${RSPAMD_TESTDIR}/lib/rspamd.robot
 Variables       ${RSPAMD_TESTDIR}/lib/vars.py
@@ -236,6 +237,31 @@ EXTRA HEADERS - THE OPERATOR'S ASSERTION OVER TCP NEEDS A CONNECTOR
   Expect No Assertion
   Expect Task  sid=ops_profile
   Expect Headers  X-Upstream-Tag=opstcp
+
+# ---------------------------------------------------------------------------
+# The reply
+# ---------------------------------------------------------------------------
+NO REPLY TELLS THE IDENTITY WITHOUT CONNECTORS
+  [Documentation]  The `identity` block of a reply is for a configured
+  ...  connector with the `identity` bit. Here is none, so no reply has it:
+  ...  not even for the clients that may assert in this mode
+  Scan Direct  Rcpt=rcpt@example.com
+  Dictionary Should Not Contain Key  ${SCAN_RESULT}  identity
+  Scan Unix  Rcpt=rcpt@example.com  Identity-Tenant=acme
+  Expect Identity  status=resolved  tenant=acme  connector=unix
+  Dictionary Should Not Contain Key  ${SCAN_RESULT}  identity
+  Scan Unix  metadata={"rcpt": ["rcpt@example.com"], "identity": {"tenant": "acme"}}
+  Expect Identity  status=resolved  tenant=acme
+  Dictionary Should Not Contain Key  ${SCAN_RESULT}  identity
+  Scan Controller  ${ENABLE_PASSWORD}  Rcpt=rcpt@example.com  Identity-Tenant=acme
+  Expect Identity  status=resolved  tenant=acme
+  Dictionary Should Not Contain Key  ${SCAN_RESULT}  identity
+  Scan Proxy Unix  fwd  Rcpt=rcpt@example.com  Identity-Tenant=acme
+  Expect Identity  status=resolved  tenant=acme
+  Dictionary Should Not Contain Key  ${SCAN_RESULT}  identity
+  Scan Proxy Unix  self  Rcpt=rcpt@example.com  Identity-Tenant=acme
+  Expect Identity  status=resolved  tenant=acme
+  Dictionary Should Not Contain Key  ${SCAN_RESULT}  identity
 
 DROPPED ASSERTIONS ARE LOGGED
   Rspamd Log Should Contain  (connector none): the source is not trusted for `identity'

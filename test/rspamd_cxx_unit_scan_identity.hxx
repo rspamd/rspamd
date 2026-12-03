@@ -4103,6 +4103,158 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		}
 	}
 
+	TEST_CASE("reply: who is told the identity of a scan")
+	{
+		resolver_fixture f{nullptr, R"(identity { connectors {
+			api { clients = ["10.1.0.0/28"]; trust = ["identity", "user"]; }
+			mx { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip", "deliver_to", "user"]; }
+			proxy { clients = ["192.0.2.20"]; trust = ["identity", "user"]; }
+			deaf { clients = ["192.0.2.30"]; trust = ["user"]; }
+			told { clients = ["unix"]; mta_tags = ["told"]; trust = ["identity"]; }
+		} })"};
+
+		/* The block as compact JSON, "" when there is none */
+		const auto block = [&]() -> std::string {
+			auto *obj = rspamd_task_identity_reply(f.task);
+
+			if (obj == nullptr) {
+				return "";
+			}
+
+			auto *emitted = ucl_object_emit(obj, UCL_EMIT_JSON_COMPACT);
+			std::string res{reinterpret_cast<const char *>(emitted)};
+
+			free(emitted);
+			ucl_object_unref(obj);
+
+			return res;
+		};
+
+		SUBCASE("a connector with the bit")
+		{
+			f.new_task("10.1.0.5");
+			/* Nothing is resolved yet: there is nothing to tell */
+			CHECK(block() == "");
+			f.process();
+			CHECK(block() == R"({"lane":"inbound","status":"implicit","source":"implicit"})");
+		}
+
+		SUBCASE("the tenant and the account when they are set")
+		{
+			f.new_task("10.1.0.5");
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_TENANT, "acme", 4) == nullptr);
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_ACCOUNT, "Bob+x@Example.com", 17) == nullptr);
+			CHECK(rspamd_task_assert_identity(f.task, RSPAMD_IDENTITY_INPUT_LANE, "outbound", 8) == nullptr);
+			f.process();
+			CHECK(block() == R"({"tenant":"acme","account":"bob@example.com","lane":"outbound",)"
+							 R"("status":"resolved","source":"asserted"})");
+		}
+
+		SUBCASE("everybody else is told nothing")
+		{
+			/* A connector without the bit */
+			f.new_task("192.0.2.10");
+			f.process();
+			CHECK(block() == "");
+
+			/* No connector */
+			f.new_task("203.0.113.1");
+			f.process();
+			CHECK(block() == "");
+
+			/* No network client */
+			f.new_task();
+			f.process();
+			CHECK(f.sealed());
+			CHECK(block() == "");
+		}
+
+		SUBCASE("what a password gives does not count")
+		{
+			auto peer = f.conf.accept("192.0.2.10");
+
+			f.new_task();
+			peer.trust |= RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_USER;
+			rspamd_task_set_identity_peer(f.task, &peer);
+			f.process();
+			CHECK(rspamd_task_identity_trusts(f.task, RSPAMD_IDENTITY_TRUST_IDENTITY));
+			CHECK(block() == "");
+		}
+
+		SUBCASE("unix sockets")
+		{
+			auto peer = f.conf.accept("/tmp/rspamd-test.sock");
+
+			/* The implicit connector has every bit and is told nothing */
+			f.new_task();
+			rspamd_task_set_identity_peer(f.task, &peer);
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->connector) == "unix");
+			CHECK(rspamd_task_identity_trusts(f.task, RSPAMD_IDENTITY_TRUST_IDENTITY));
+			CHECK(block() == "");
+
+			/* A configured connector for unix sockets is */
+			f.new_task();
+			rspamd_task_set_identity_peer(f.task, &peer);
+			rspamd_identity_peer_bind(&f.task->identity_peer, "told", 4, nullptr, 0);
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->connector) == "told");
+			CHECK(block() != "");
+		}
+
+		SUBCASE("through a hop the connector of its client decides")
+		{
+			const auto via = [&](const char *hop_addr, const char *name) {
+				f.new_task(hop_addr);
+				rspamd_identity_peer_bind(&f.task->identity_peer, nullptr, 0, nullptr, 0);
+				rspamd_identity_peer_apply_hop(f.conf.cfg, &f.task->identity_peer,
+											   name, strlen(name));
+				f.process();
+
+				return block();
+			};
+
+			CHECK(via("192.0.2.20", "api") != "");
+			CHECK(via("192.0.2.20", "mx") == "");
+			CHECK(via("192.0.2.20", "deaf") == "");
+			CHECK(via("192.0.2.20", RSPAMD_IDENTITY_HOP_NONE) == "");
+			CHECK(via("192.0.2.20", RSPAMD_IDENTITY_HOP_LEGACY) == "");
+			CHECK(via("192.0.2.20", RSPAMD_IDENTITY_HOP_UNIX) == "");
+			CHECK(via("192.0.2.20", "nobody") == "");
+			/* A peer that is no hop is judged as itself */
+			CHECK(via("192.0.2.30", "api") == "");
+			CHECK(via("203.0.113.1", "api") == "");
+		}
+
+		SUBCASE("a made-up client")
+		{
+			f.new_task("192.0.2.10");
+			REQUIRE(rspamd_task_simulate_identity_peer(f.task, "api", 3));
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->connector) == "api");
+			CHECK(block() == "");
+		}
+	}
+
+	TEST_CASE("reply: an installation with no connectors")
+	{
+		resolver_fixture f{nullptr, "options { }"};
+
+		for (const auto *addr: {"127.0.0.1", "203.0.113.1", "/tmp/rspamd-test.sock"}) {
+			CAPTURE(addr);
+
+			auto peer = f.conf.accept(addr);
+
+			f.new_task();
+			/* Even with what the enable password gives */
+			peer.trust |= RSPAMD_IDENTITY_TRUST_IDENTITY;
+			rspamd_task_set_identity_peer(f.task, &peer);
+			f.process();
+			CHECK(f.sealed());
+			CHECK(rspamd_task_identity_reply(f.task) == nullptr);
+		}
+	}
+
 	TEST_CASE("simulated peers")
 	{
 		resolver_fixture f{R"(return function(task, ctx, done)

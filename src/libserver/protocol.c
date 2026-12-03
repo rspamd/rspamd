@@ -2511,6 +2511,23 @@ rspamd_protocol_get_rewritten_body(struct rspamd_task *task,
 	}
 }
 
+/*
+ * Who the scan was for, told to the clients that may hear it: see
+ * rspamd_task_identity_reply. The block goes into the reply of a request
+ * only, in whatever form it is written (JSON, msgpack, the result part of a
+ * /checkv3 reply), and never into rspamd_protocol_write_ucl: what the
+ * plugins read from there is the same for every client.
+ */
+static void
+rspamd_protocol_reply_add_identity(struct rspamd_task *task, ucl_object_t *top)
+{
+	ucl_object_t *identity = rspamd_task_identity_reply(task);
+
+	if (identity != NULL) {
+		ucl_object_insert_key(top, identity, "identity", 0, false);
+	}
+}
+
 void rspamd_protocol_http_reply(struct rspamd_http_message *msg,
 								struct rspamd_task *task, ucl_object_t **pobj, int how)
 {
@@ -2535,6 +2552,7 @@ void rspamd_protocol_http_reply(struct rspamd_http_message *msg,
 	flags |= RSPAMD_PROTOCOL_URLS;
 
 	top = rspamd_protocol_write_ucl(task, flags);
+	rspamd_protocol_reply_add_identity(task, top);
 
 	if (pobj) {
 		*pobj = top;
@@ -4084,6 +4102,7 @@ rspamd_protocol_http_reply_v3(struct rspamd_http_message *msg,
 	/* Multipart representations: form-data (default) or mixed (message/rfc822) */
 	int flags = RSPAMD_PROTOCOL_DEFAULT | RSPAMD_PROTOCOL_URLS;
 	ucl_object_t *top = rspamd_protocol_write_ucl(task, flags);
+	rspamd_protocol_reply_add_identity(task, top);
 
 	rspamd_protocol_update_history_and_log(task);
 
