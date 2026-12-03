@@ -2078,6 +2078,9 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 				"{ status = 'implicit', account = string.rep('a', 513) }",
 				"{ status = 'implicit', account = 42 }",
 				"{ status = 'cross', account = 'u@example.com' }",
+				/* A scan that is nobody's for sure has no account */
+				"{ status = 'ambiguous', account = 'u@example.com' }",
+				"{ status = 'error', account = 'u@example.com' }",
 				/* Anything unknown */
 				"{ status = 'implicit', tennant = 'acme' }",
 				"{ status = 'implicit', connector = 'api' }",

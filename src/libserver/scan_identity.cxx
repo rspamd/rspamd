@@ -3053,6 +3053,18 @@ auto apply_result(lua_State *L, int idx, struct rspamd_task *task, task_state *s
 		return false;
 	}
 
+	/*
+	 * These two say that the answer cannot be relied on: such a scan is
+	 * nobody's, and what keys on the account must not get one
+	 */
+	if ((res.status == RSPAMD_IDENTITY_STATUS_AMBIGUOUS ||
+		 res.status == RSPAMD_IDENTITY_STATUS_ERROR) &&
+		!account.empty()) {
+		why = "an account with a status that is ambiguous or an error";
+
+		return false;
+	}
+
 	if (!has_source) {
 		res.source = res.status == RSPAMD_IDENTITY_STATUS_IMPLICIT ? RSPAMD_IDENTITY_SOURCE_IMPLICIT : RSPAMD_IDENTITY_SOURCE_NONE;
 	}

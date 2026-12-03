@@ -1032,7 +1032,8 @@ LUA_FUNCTION_DEF(config, set_peak_cb);
  * `lane`, `source`, `flags`, `n_tenants`, `n_unowned`, or returns nothing and calls
  * `done(result)`, at once or later. The result is validated and sealed by the core: a bad result,
  * a Lua error and a timeout all give the status `error`. `done` returns `true` when its
- * result became the identity, otherwise `false` and a reason.
+ * result became the identity, otherwise `false` and a reason. A `tenant` goes with the status
+ * `resolved` and with no other one; an `account` cannot go with `cross`, `ambiguous` or `error`.
  *
  * When the configuration has an identity directory and no resolver was set while the
  * plugins and the `lua` files were loaded, the core sets `lua_identity.resolve`. A

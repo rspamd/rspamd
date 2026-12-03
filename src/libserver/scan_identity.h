@@ -361,7 +361,8 @@ void rspamd_identity_config_free(struct rspamd_config *cfg);
  * an asserted one, else none (the implicit identity).
  *
  * Every answer is checked (the tenant grammar, the names, a tenant if and
- * only if the status is `resolved`), then the identity is sealed. A Lua
+ * only if the status is `resolved`, no account with the statuses `cross`,
+ * `ambiguous` and `error`), then the identity is sealed. A Lua
  * error, an answer that fails a check and no answer in `identity.timeout`
  * all give the status `error`. A second answer and an answer for a task that
  * is gone are ignored.
