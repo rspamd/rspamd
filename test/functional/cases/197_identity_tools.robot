@@ -19,6 +19,7 @@ Variables       ${RSPAMD_TESTDIR}/lib/vars.py
 *** Variables ***
 ${CONFIG}                  ${RSPAMD_TESTDIR}/configs/identity_tools.conf
 ${MAP_CONFIG}              ${RSPAMD_TESTDIR}/configs/identity_tools_map.conf
+${PLUGIN_CONFIG}           ${RSPAMD_TESTDIR}/configs/identity_tools_plugin.conf
 ${CONTROLLER_ERRORS}       False
 ${ENABLE_PASSWORD}         identity-enable
 ${READ_PASSWORD}           identity-read
@@ -367,6 +368,29 @@ IMPORT - A DIRECTORY OF THE WRITTEN MAPS RESOLVES
   Should Be Equal  ${res}[identity][tenant]  mapped
   Should Be Equal  ${res}[identity][account]  admin@acme.example
   Should Be Equal  ${res}[evidence][key]  d:mapped.example
+
+IMPORT - A MAP NEEDS NO DIRECTORY THAT THE TOOL CAN BUILD
+  [Documentation]  The directory of this configuration has a backend of a
+  ...  plugin, which no tool knows. A dry run and a map file are made of the
+  ...  alias table alone; only --redis writes where the directory reads
+  ${addresses} =  Set Variable  ${RSPAMD_TMPDIR}/plugin_addresses.map
+  @{common} =  Create List  import  --type  aliases  -D  mapped.example
+  ${result} =  Identity Tool  ${PLUGIN_CONFIG}  @{common}  ${RSPAMD_TMPDIR}/aliases
+  Should Be Equal As Integers  ${result.rc}  0
+  Should Contain  ${result.stdout}  root@mapped.example {"account":"admin@acme.example"}
+  Should Contain  ${result.stderr}  mode=dry-run
+  ${result} =  Identity Tool  ${PLUGIN_CONFIG}  @{common}  --map  ${addresses}  --write
+  ...  ${RSPAMD_TMPDIR}/aliases
+  Should Be Equal As Integers  ${result.rc}  0
+  Should Contain  ${result.stderr}  mode=write
+  ${text} =  Get File  ${addresses}
+  Should Contain  ${text}  root@mapped.example {"account":"admin@acme.example"}
+  ${result} =  Identity Tool  ${PLUGIN_CONFIG}  @{common}  --redis  ${RSPAMD_TMPDIR}/aliases
+  Should Be Equal As Integers  ${result.rc}  1
+  Should Contain  ${result.stderr}  cannot set the identity directory up
+  ${result} =  Identity Tool  ${PLUGIN_CONFIG}  resolve  -C  mx  -r  x@acme.example
+  Should Be Equal As Integers  ${result.rc}  1
+  Should Contain  ${result.stderr}  cannot set the identity directory up
 
 IMPORT - A FILE ABOVE THE LIMIT IS NOT READ
   ${result} =  Identity Tool  ${CONFIG}  import  --max-size  16  ${RSPAMD_TMPDIR}/virtual

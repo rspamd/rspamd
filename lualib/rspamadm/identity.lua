@@ -479,7 +479,10 @@ local function import_handler(opts)
     die('--tenant needs the domains that are of that tenant: tell them with --domain')
   end
 
-  local has_directory = setup_directory()
+  -- The directory is built only to write where it reads. A map file and a
+  -- dry run are made of the table alone, also when the directory has a
+  -- backend that this tool cannot build (one of a plugin)
+  local has_directory = opts.redis and setup_directory()
 
   local parse_opts = {
     domains = opts.domain,
