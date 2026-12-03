@@ -267,27 +267,40 @@ end
 -- (an entry of the identity directory, a templated Redis key): settings that
 -- say whose they are (`tenant = "id"`) are taken only for a scan of that
 -- tenant. Settings that say nothing are taken as they are.
+--
+-- Settings may come inside the old `default` wrapper, which is taken off
+-- when a layer is collected (see `task:add_settings_layer`): what is inside
+-- is what gets applied, so that is looked at as well, and neither place may
+-- name another tenant.
 -- @param {table} apply the settings of the layer
 -- @param {string} tenant the tenant of the scan, nil if it has none
 -- @return {boolean} true if the layer is admitted; false and the reason otherwise
 --]]
 exports.check_layer_tenant = function(apply, tenant)
-  local claimed = apply.tenant
+  local function check(claimed)
+    if claimed == nil then
+      return true
+    end
 
-  if claimed == nil then
+    if type(claimed) ~= 'string' then
+      return false, string.format('its `tenant` is a %s, not a tenant id', type(claimed))
+    end
+
+    if claimed ~= tenant then
+      return false, string.format('it is of the tenant `%s` and the scan is of %s', claimed,
+          tenant and string.format('the tenant `%s`', tenant) or 'no tenant')
+    end
+
     return true
   end
 
-  if type(claimed) ~= 'string' then
-    return false, string.format('its `tenant` is a %s, not a tenant id', type(claimed))
+  local ok, why = check(apply.tenant)
+
+  if ok and type(apply.default) == 'table' then
+    ok, why = check(apply.default.tenant)
   end
 
-  if claimed ~= tenant then
-    return false, string.format('it is of the tenant `%s` and the scan is of %s', claimed,
-        tenant and string.format('the tenant `%s`', tenant) or 'no tenant')
-  end
-
-  return true
+  return ok, why
 end
 
 -- Where the settings of a directory entry go inside the `per_user` level, by

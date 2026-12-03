@@ -237,8 +237,20 @@ context("Settings plugin helpers: layers that come with an identity", function()
     assert_true(lib.check_layer_tenant({ actions = {} }, 'acme'))
     assert_true(lib.check_layer_tenant({ actions = {} }, nil))
     assert_true(lib.check_layer_tenant({ tenant = 'acme' }, 'acme'))
+    -- The old `default` wrapper: what is inside is what gets applied
+    assert_true(lib.check_layer_tenant({ default = { tenant = 'acme', actions = {} } }, 'acme'))
+    assert_true(lib.check_layer_tenant({ default = { actions = {} } }, nil))
+    assert_true(lib.check_layer_tenant({ tenant = 'acme', default = { tenant = 'acme' } }, 'acme'))
+    -- A setting that happens to be called `default` is no wrapper
+    assert_true(lib.check_layer_tenant({ default = 'text' }, 'acme'))
 
     local cases = {
+      { { default = { tenant = 'other', actions = {} } }, 'acme',
+        'it is of the tenant `other` and the scan is of the tenant `acme`' },
+      { { default = { tenant = 'acme' } }, nil, 'it is of the tenant `acme` and the scan is of no tenant' },
+      { { tenant = 'acme', default = { tenant = 'other' } }, 'acme', 'it is of the tenant `other`' },
+      { { tenant = 'other', default = { tenant = 'acme' } }, 'acme', 'it is of the tenant `other`' },
+      { { default = { tenant = 1 } }, 'acme', 'its `tenant` is a number' },
       { { tenant = 'other' }, 'acme', 'it is of the tenant `other` and the scan is of the tenant `acme`' },
       { { tenant = 'acme' }, nil, 'it is of the tenant `acme` and the scan is of no tenant' },
       { { tenant = 'Acme' }, 'acme', 'it is of the tenant `Acme`' },
@@ -327,11 +339,15 @@ context("Settings plugin helpers: layers that come with an identity", function()
       { kind = 'a', key = 'a:y@acme.example', tenant = 'acme', apply = { tenant = 'acme', subject = 'own' } },
       { kind = 'q', key = 'q:what', tenant = 'acme', apply = { subject = 'kind' } },
       { kind = 'd', key = 'd:bad.example', tenant = 'acme', apply = 'text' },
+      { kind = 'a', key = 'a:z@acme.example', tenant = 'acme',
+        apply = { default = { tenant = 'other', subject = 'wrapped' } } },
     })
 
     assert_equal(1, #layers)
     assert_equal('identity:a:y@acme.example', layers[1].name)
-    assert_equal(4, #dropped)
+    assert_equal(5, #dropped)
+    assert_equal('identity:a:z@acme.example', dropped[5].name)
+    assert_not_nil(dropped[5].reason:find('it is of the tenant `other`', 1, true))
     assert_equal('identity:d:acme.example', dropped[1].name)
     assert_not_nil(dropped[1].reason:find('it is of the tenant `other` and the scan is of the tenant `acme`', 1, true))
     assert_not_nil(dropped[2].reason:find('the entry is of the tenant `other`', 1, true))
