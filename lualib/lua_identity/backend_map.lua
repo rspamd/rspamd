@@ -257,6 +257,10 @@ exports.configure = function(opts, ctx)
 
     if type(src) ~= 'string' and type(src) ~= 'table' then
       return nil, string.format('`%s` must be a map: a path, an url or a list', option)
+    elseif type(src) == 'table' and src.external then
+      -- Such a source is asked for every key, with a task to wait in: it is
+      -- never read as maps are, so nothing can be told about it at once
+      return nil, string.format('`%s` cannot be an external map', option)
     end
 
     return src

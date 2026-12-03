@@ -429,6 +429,11 @@ context("Identity directory backends", function()
       { { type = 'map', domain = '/nonexistent' }, 'backend `map`: unknown option `domain`' },
       { { type = 'map', domains = 42 }, 'backend `map`: `domains` must be a map: a path, an url or a list' },
       { { type = 'map', networks = true }, 'backend `map`: `networks` must be a map: a path, an url or a list' },
+      -- Asked for every key by another code than that of maps: never read, never there
+      { { type = 'map', domains = { external = true, backend = 'http://127.0.0.1:1/x', method = 'query' } },
+        'backend `map`: `domains` cannot be an external map' },
+      { { type = 'map', networks = { external = true, cdb = '/nonexistent.cdb' } },
+        'backend `map`: `networks` cannot be an external map' },
       { { type = 'map', domains = { 'example.com acme' }, kinds = { 'a' } },
         'backend `map`: it has no keys of the kind `a`' },
     }
