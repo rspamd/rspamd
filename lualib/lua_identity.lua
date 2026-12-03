@@ -1231,7 +1231,9 @@ end
 --   `profile` (the settings id that the lane or the connector binds), `flags`
 --   (a list of names), `n_tenants`, `n_unowned`;
 -- * `principal_recipient`: the canonical recipient that statistics and
---   limits are keyed by;
+--   limits are keyed by, as the request names it: the tools read no
+--   message, so the last resort of a scan, a recipient of the message
+--   headers, is never shown here;
 -- * `trust`: what the client of the request is trusted for, by the name of
 --   the trust bit;
 -- * `inputs`: what of the request has passed the trust gate and was used:

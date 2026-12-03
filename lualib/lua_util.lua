@@ -325,8 +325,8 @@ end
 -- taken as the task shows them now, so after an alias rewrite it is the
 -- rewritten one.
 -- This is not `task:get_principal_recipient()`, which is a canonical form
--- (tags stripped, domains folded): a key to compare and to store by, and
--- never an address.
+-- (tags stripped, domains folded) of the same three sources as they were
+-- received: a key to compare and to store by, and never an address.
 -- @param {rspamd_task} task
 -- @return {string} the address, nil when the scan has no recipient
 --]]

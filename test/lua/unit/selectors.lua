@@ -404,7 +404,7 @@ context("Selectors test", function()
   end
 
   -- The principal recipient: the envelope recipient in its canonical form,
-  -- never a recipient of the message headers
+  -- and a recipient of the message headers only when the request names none
   test("plain case to: the envelope recipient", function()
     local res, t = rspamd_task.load_from_string(msg, cfg)
     assert_true(res, "failed to load message")
@@ -424,11 +424,11 @@ context("Selectors test", function()
     t:destroy()
   end)
 
-  test("plain case to: the To header is not used", function()
+  test("plain case to: the To header is the last resort", function()
     -- The message of this suite has `To: <nobody@example.com>` and the task
-    -- has no envelope recipient
-    assert_nil(task:get_principal_recipient())
-    assert_nil(check_selector_plain('to'))
+    -- has no envelope recipient and no Deliver-To
+    assert_equal('nobody@example.com', task:get_principal_recipient())
+    assert_rspamd_table_eq({ actual = check_selector_plain('to'), expect = { 'nobody@example.com' } })
   end)
 
   local cases_kv = {

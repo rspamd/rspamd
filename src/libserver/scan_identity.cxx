@@ -23,6 +23,7 @@
 #include "mailbox_canon.h"
 #include "mempool_vars_internal.h"
 #include "libmime/email_addr.h"
+#include "libmime/message.h"
 #include "lua/lua_common.h"
 #include "lua/lua_classnames.h"
 #include "contrib/libev/ev.h"
@@ -2344,6 +2345,13 @@ struct task_state {
 	 * recipients later
 	 */
 	const char *principal_rcpt;
+	/*
+	 * The request has named no recipient, and the headers of the message,
+	 * the last resort, were not looked at yet: there was no message when the
+	 * identity was resolved. The first question after the message is parsed
+	 * fixes the principal recipient and clears this.
+	 */
+	bool rcpt_pending;
 	/* The call of the Lua resolver, if there was one */
 	resolve_ctx *rctx;
 	/*
@@ -2526,7 +2534,9 @@ auto split_mailbox(std::string_view addr, account_source &src) noexcept -> void
 /*
  * The recipient a scan is for, whatever its lane is: a `Deliver-To` that the
  * source of the request is believed for, else the first envelope recipient
- * as it was received. Recipients of the message headers are never used.
+ * as it was received. Recipients of the message headers are never used
+ * here: the identity is not made of them (see header_recipient for what the
+ * principal recipient does with them).
  */
 auto recipient_source(struct rspamd_task *task, const facts &f) noexcept -> account_source
 {
@@ -2542,6 +2552,42 @@ auto recipient_source(struct rspamd_task *task, const facts &f) noexcept -> acco
 	}
 
 	return src;
+}
+
+/*
+ * The first recipient of the message headers (To, Cc, Bcc, as the message has
+ * them) as it was received: when a rewrite has kept the original addresses,
+ * the first of those, else the first one. An address is taken as it comes:
+ * if it has no canonical form, no later one is tried.
+ */
+auto first_wire_mime_rcpt(struct rspamd_task *task) noexcept -> const struct rspamd_email_address *
+{
+	const auto *rcpts = MESSAGE_FIELD_CHECK(task, rcpt_mime);
+
+	if (rcpts == nullptr) {
+		return nullptr;
+	}
+
+	const struct rspamd_email_address *first = nullptr;
+
+	for (auto i = 0u; i < rcpts->len; i++) {
+		const auto *addr = static_cast<const struct rspamd_email_address *>(
+			g_ptr_array_index(rcpts, i));
+
+		if (addr->addr == nullptr) {
+			continue;
+		}
+
+		if (addr->flags & RSPAMD_EMAIL_ADDR_ORIGINAL) {
+			return addr;
+		}
+
+		if (first == nullptr) {
+			first = addr;
+		}
+	}
+
+	return first;
 }
 
 /*
@@ -3416,6 +3462,47 @@ auto call_resolver(struct rspamd_task *task, task_state *st, const config &conf,
 }
 
 /*
+ * The last resort of the principal recipient, for a request that has named no
+ * recipient: the canonical form of the first recipient of the message headers
+ * as it was received. Only the principal recipient is made of it, never the
+ * account or anything else of the identity: whoever writes a message writes
+ * its headers.
+ * @return a string in the task pool or nullptr
+ */
+auto header_recipient(struct rspamd_task *task) -> const char *
+{
+	const auto *addr = first_wire_mime_rcpt(task);
+
+	if (addr == nullptr) {
+		return nullptr;
+	}
+
+	account_source src;
+
+	if (addr->user_len > 0 && addr->user != nullptr) {
+		/* The parts, not the string: the parser has unquoted them */
+		src.local = {addr->user, addr->user_len};
+		src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
+	}
+	else {
+		/* What the parser could not take apart, e.g. a name with no domain */
+		split_mailbox({addr->addr, addr->addr_len}, src);
+	}
+
+	const auto cap = src.capacity();
+
+	if (cap == 0) {
+		return nullptr;
+	}
+
+	auto *buf = static_cast<char *>(rspamd_mempool_alloc(task->task_pool, cap));
+	const auto *rcpt = write_account(task, src, buf, cap);
+
+	/* The same bounds as for the other two sources */
+	return rcpt != nullptr && account_is_usable(rcpt) ? rcpt : nullptr;
+}
+
+/*
  * Resolves the identity of a task that has none yet.
  *
  * With no resolver the identity is implicit: no tenant, the lane of the
@@ -3468,6 +3555,14 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 			st->principal_rcpt = nullptr;
 		}
 	}
+
+	/*
+	 * A request that names no recipient at all leaves the headers of the
+	 * message as the last resort, and they are not read yet: see
+	 * rspamd_task_get_principal_recipient. A recipient that was named and
+	 * has no canonical form stays what it is, none.
+	 */
+	st->rcpt_pending = f.deliver_to.empty() && first_wire_rcpt(task) == nullptr;
 
 	if (f.asserted_account != nullptr) {
 		/* A trusted source has told who the scan is for */
@@ -3772,7 +3867,21 @@ const char *
 rspamd_task_get_principal_recipient(struct rspamd_task *task)
 {
 	/* Fixed when the resolution has started: a resolver at work changes nothing */
-	const auto *st = reinterpret_cast<const task_state *>(rspamd_task_get_identity(task));
+	rspamd_task_get_identity(task);
+
+	/* The record is the first member of what the task keeps */
+	auto *st = reinterpret_cast<task_state *>(task->identity);
+
+	if (st->rcpt_pending && task->message != nullptr) {
+		/*
+		 * The request has named nobody and the message is parsed now: the
+		 * headers are looked at once, and what they give (somebody or
+		 * nobody) is final, as the other two sources are. Before that there
+		 * is no answer, and no answer is remembered.
+		 */
+		st->principal_rcpt = header_recipient(task);
+		st->rcpt_pending = false;
+	}
 
 	return st->principal_rcpt;
 }

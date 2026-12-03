@@ -402,11 +402,18 @@ struct rspamd_email_address *rspamd_task_get_original_sender(struct rspamd_task 
  * and limits are kept for. It is the canonical form (the canonicaliser of
  * mailbox_canon.h with the options of the `identity` section) of
  * - the `Deliver-To` of the request, when its source is trusted for it,
- * - else the first envelope recipient as it was received.
- * Recipients of the message headers are never used. The identity step owns
- * the value (see scan_identity.h): it is fixed when the identity of the task
- * is resolved, in the CONNECT stage of a scan and of a learn request alike,
- * and a later rewrite of the recipients does not change it.
+ * - else the first envelope recipient as it was received,
+ * - else, for a request that names no recipient at all, the first recipient
+ *   of the message headers (To, Cc, Bcc) as it was received.
+ * The identity step owns the value (see scan_identity.h). The first two are
+ * fixed when the identity of the task is resolved, in the CONNECT stage of a
+ * scan and of a learn request alike. The headers are the last resort and can
+ * be read only when the message is parsed: until then such a task has no
+ * principal recipient (and that answer is not kept), then the value is fixed
+ * as well, right after the parsing for a task that goes through the stages
+ * and at the first call for any other. A later rewrite of the recipients
+ * changes none of the three. The scan identity (tenant, account, lane) is
+ * never made of a header.
  * @param task
  * @return a string in the task pool or NULL if the task has no such recipient
  */

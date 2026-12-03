@@ -28,6 +28,7 @@
 #include "libserver/task.h"
 #include "libserver/async_session.h"
 #include "libmime/email_addr.h"
+#include "libmime/message.h"
 #include "libutil/addr.h"
 #include "libserver/maps/map.h"
 #include "lua/lua_common.h"
@@ -235,6 +236,36 @@ public:
 									rspamd_mempool_strdup(task->task_pool, tag), nullptr);
 
 		return *this;
+	}
+
+	/* Parses a message into the task, as the READ_MESSAGE stage does */
+	identity_task &message(const char *text)
+	{
+		read_message(task, text);
+
+		return *this;
+	}
+
+	static void read_message(struct rspamd_task *task, const char *text)
+	{
+		/*
+		 * The parser needs lua_magic: lualib comes from the installed tree,
+		 * LUALIBDIR overrides it
+		 */
+		rspamd_lua_set_path(RSPAMD_LUA_CFG_STATE(task->cfg), nullptr, nullptr);
+		task->msg.begin = rspamd_mempool_strdup(task->task_pool, text);
+		task->msg.len = strlen(text);
+		REQUIRE(rspamd_message_parse(task));
+		REQUIRE(task->message != nullptr);
+	}
+
+	/* The recipients of the message headers, as the task shows them */
+	GPtrArray *mime_rcpts()
+	{
+		REQUIRE(task->message != nullptr);
+		REQUIRE(MESSAGE_FIELD(task, rcpt_mime) != nullptr);
+
+		return MESSAGE_FIELD(task, rcpt_mime);
 	}
 
 	const struct rspamd_scan_identity *identity()
@@ -1738,6 +1769,253 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			rspamd_task_resolve_identity(learn.task);
 			CHECK(principal(scan) == "username@gmail.com");
 			CHECK(principal(learn) == principal(scan));
+		}
+	}
+
+	TEST_CASE("principal recipient: the headers of the message are the last resort")
+	{
+		identity_config c{"options { }"};
+		const auto principal = [](identity_task &t) -> std::string {
+			const auto *r = rspamd_task_get_principal_recipient(t.task);
+			return r != nullptr ? r : "(null)";
+		};
+		constexpr auto msg = "From: <sender@example.net>\r\n"
+							 "To: Somebody <Hdr.Rcpt+tag@GMail.com>, <second@example.org>\r\n"
+							 "Cc: <copy@example.org>\r\n"
+							 "Subject: test\r\n"
+							 "\r\n"
+							 "hello\r\n";
+
+		SUBCASE("the order: Deliver-To, the envelope, the headers")
+		{
+			identity_task all{c}, envelope{c}, headers{c};
+
+			all.rcpt("<Rcpt+x@example.com>").deliver_to("Box+folder@Example.COM").message(msg);
+			envelope.rcpt("<Rcpt+x@example.com>").message(msg);
+			headers.message(msg);
+			CHECK(principal(all) == "box@example.com");
+			CHECK(principal(envelope) == "rcpt@example.com");
+			/* The first address of To, in the same canonical form */
+			CHECK(principal(headers) == "hdrrcpt@gmail.com");
+		}
+
+		SUBCASE("nothing before the message is parsed, and that is not kept")
+		{
+			identity_task t{c};
+
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+			/* The identity is resolved by then, and the answer still comes */
+			REQUIRE(t.task->identity != nullptr);
+			CHECK((t.task->identity->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+			t.message(msg);
+			CHECK(principal(t) == "hdrrcpt@gmail.com");
+		}
+
+		SUBCASE("the identity is not made of a header")
+		{
+			identity_task t{c};
+
+			t.message(msg);
+			CHECK(principal(t) == "hdrrcpt@gmail.com");
+			CHECK(t.identity()->account == nullptr);
+			CHECK(t.identity()->tenant == nullptr);
+			CHECK(t.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+		}
+
+		SUBCASE("outbound: the account is the login")
+		{
+			identity_task t{c};
+
+			t.user("bob@example.com").message(msg);
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.account() == "bob@example.com");
+			CHECK(principal(t) == "hdrrcpt@gmail.com");
+		}
+
+		SUBCASE("fixed once: a rewrite of the headers after the answer changes nothing")
+		{
+			identity_task t{c};
+
+			t.message(msg);
+
+			const auto *before = rspamd_task_get_principal_recipient(t.task);
+			REQUIRE(before != nullptr);
+			CHECK(std::string{before} == "hdrrcpt@gmail.com");
+
+			/* Nothing of what was received is left, and a recipient shows up */
+			auto *rcpts = t.mime_rcpts();
+
+			while (rcpts->len > 0) {
+				rspamd_email_address_free(static_cast<struct rspamd_email_address *>(
+					g_ptr_array_index(rcpts, 0)));
+				g_ptr_array_remove_index(rcpts, 0);
+			}
+
+			g_ptr_array_add(rcpts, rspamd_email_address_from_smtp("<target@example.net>",
+																  sizeof("<target@example.net>") - 1));
+			t.rcpt("<late@example.org>").deliver_to("later@example.org");
+			CHECK(rspamd_task_get_principal_recipient(t.task) == before);
+			CHECK(std::string{before} == "hdrrcpt@gmail.com");
+		}
+
+		SUBCASE("the wire address counts when a rewrite came before the question")
+		{
+			identity_task t{c};
+
+			t.message(msg);
+
+			/* What an alias rewrite leaves: what was received is kept as the
+			 * original and the new address is added */
+			auto *rcpts = t.mime_rcpts();
+
+			for (auto i = 0u; i < rcpts->len; i++) {
+				static_cast<struct rspamd_email_address *>(g_ptr_array_index(rcpts, i))->flags |=
+					RSPAMD_EMAIL_ADDR_ORIGINAL;
+			}
+
+			auto *rewritten = rspamd_email_address_from_smtp("<target@example.net>",
+															 sizeof("<target@example.net>") - 1);
+			REQUIRE(rewritten != nullptr);
+			rewritten->flags |= RSPAMD_EMAIL_ADDR_ALIASED;
+			/* Before the others, so that the order alone does not decide */
+			g_ptr_array_insert(rcpts, 0, rewritten);
+			CHECK(principal(t) == "hdrrcpt@gmail.com");
+		}
+
+		SUBCASE("a message with no recipient: nobody, and that is final")
+		{
+			identity_task t{c};
+
+			t.message("From: <sender@example.net>\r\nSubject: test\r\n\r\nhello\r\n");
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+
+			/* A recipient that somebody adds to the headers later */
+			if (MESSAGE_FIELD(t.task, rcpt_mime) == nullptr) {
+				MESSAGE_FIELD(t.task, rcpt_mime) = g_ptr_array_sized_new(1);
+			}
+
+			g_ptr_array_add(MESSAGE_FIELD(t.task, rcpt_mime),
+							rspamd_email_address_from_smtp("<late@example.org>",
+														   sizeof("<late@example.org>") - 1));
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+		}
+
+		SUBCASE("Cc when there is no To")
+		{
+			identity_task t{c};
+
+			t.message("From: <sender@example.net>\r\nCc: <Copy+x@Example.org>\r\n"
+					  "Subject: test\r\n\r\nhello\r\n");
+			CHECK(principal(t) == "copy@example.org");
+		}
+
+		SUBCASE("a recipient that the request names and that has no canonical form")
+		{
+			identity_task t{c};
+
+			/* It was named: the headers do not stand in for it */
+			t.deliver_to("@example.com").message(msg);
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+		}
+
+		SUBCASE("the first two are fixed with the identity: what comes later is no source")
+		{
+			identity_task t{c};
+
+			rspamd_task_resolve_identity(t.task);
+			/* Nobody was named when the identity was resolved */
+			t.rcpt("<late@example.org>").deliver_to("later@example.org").message(msg);
+			CHECK(principal(t) == "hdrrcpt@gmail.com");
+		}
+
+		SUBCASE("a Deliver-To of a source that is not trusted for it is no recipient")
+		{
+			identity_config gated{R"(identity { connectors {
+				blind { clients = ["192.0.2.30"]; trust = ["ip", "user"]; }
+			} })"};
+
+			REQUIRE_MESSAGE(gated.ok(), gated.error);
+
+			identity_task t{gated, "192.0.2.30"};
+
+			t.deliver_to("victim@example.com");
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+			t.message(msg);
+			CHECK(principal(t) == "hdrrcpt@gmail.com");
+		}
+
+		SUBCASE("the options of the identity section apply")
+		{
+			identity_config opts{R"(identity {
+				tag_delimiters = "+-";
+				dotless_domains = ["dots.example"];
+			})"};
+
+			REQUIRE_MESSAGE(opts.ok(), opts.error);
+
+			identity_task t{opts}, gmail{opts};
+
+			t.message("To: <A.B-tag@Dots.Example>\r\nSubject: test\r\n\r\nhello\r\n");
+			gmail.message(msg);
+			CHECK(principal(t) == "ab@dots.example");
+			/* gmail.com is not in the list of this configuration */
+			CHECK(principal(gmail) == "hdr.rcpt@gmail.com");
+		}
+	}
+
+	TEST_CASE("principal recipient: the stage that reads the message fixes the last resort")
+	{
+		constexpr auto stages = RSPAMD_TASK_STAGE_CONNECT | RSPAMD_TASK_STAGE_READ_MESSAGE |
+								RSPAMD_TASK_STAGE_DONE;
+		constexpr auto msg = "From: <sender@example.net>\r\n"
+							 "To: <Hdr.Rcpt+tag@example.org>\r\n"
+							 "Subject: test\r\n"
+							 "\r\n"
+							 "hello\r\n";
+
+		SUBCASE("nobody has asked, and a rewrite that keeps nothing comes too late")
+		{
+			resolver_fixture f{nullptr};
+
+			f.new_task();
+			rspamd_lua_set_path(f.L, nullptr, nullptr);
+			f.task->msg.begin = msg;
+			f.task->msg.len = strlen(msg);
+			rspamd_task_process(f.task, stages);
+			REQUIRE(f.task->message != nullptr);
+			REQUIRE(MESSAGE_FIELD(f.task, rcpt_mime) != nullptr);
+
+			auto *rcpts = MESSAGE_FIELD(f.task, rcpt_mime);
+
+			while (rcpts->len > 0) {
+				rspamd_email_address_free(static_cast<struct rspamd_email_address *>(
+					g_ptr_array_index(rcpts, 0)));
+				g_ptr_array_remove_index(rcpts, 0);
+			}
+
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "hdr.rcpt@example.org");
+		}
+
+		SUBCASE("a resolver at work sees nobody, the scan has the header later")
+		{
+			resolver_fixture f{R"(return function(task, ctx, done)
+				seen = tostring(task:get_principal_recipient())
+				return { status = 'unresolved' }
+			end)"};
+
+			f.new_task();
+			rspamd_lua_set_path(f.L, nullptr, nullptr);
+			f.task->msg.begin = msg;
+			f.task->msg.len = strlen(msg);
+			rspamd_task_process(f.task, stages);
+			CHECK(f.eval("seen") == "nil");
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "hdr.rcpt@example.org");
+
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_UNRESOLVED);
+			CHECK(id->account == nullptr);
 		}
 	}
 

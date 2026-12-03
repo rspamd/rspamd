@@ -1237,6 +1237,14 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 		if (!rspamd_message_parse(task)) {
 			ret = FALSE;
 		}
+		else {
+			/*
+			 * The headers are there. A request that has named no recipient
+			 * has its principal recipient fixed from them now, before any
+			 * symbol can rewrite them.
+			 */
+			(void) rspamd_task_get_principal_recipient(task);
+		}
 		break;
 
 	case RSPAMD_TASK_STAGE_PROCESS_MESSAGE:

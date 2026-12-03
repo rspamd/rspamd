@@ -62,10 +62,58 @@ context("Recipient address of a scan", function()
     local res, task = rspamd_task.load_from_string(msg, rspamd_config)
 
     assert_true(res)
+    -- Nothing to read before the message is parsed, and that is not kept
+    assert_nil(lua_util.get_recipient_address(task))
+    assert_nil(task:get_principal_recipient())
     task:process_message()
     assert_equal('hdr.rcpt+x@example.org', lua_util.get_recipient_address(task))
-    -- The principal recipient is never made of a header
-    assert_nil(task:get_principal_recipient())
+    -- The last resort of the principal recipient as well, as a key
+    assert_equal('hdr.rcpt@example.org', task:get_principal_recipient())
+    -- The identity is not made of a header
+    assert_nil(task:get_account())
+    task:destroy()
+  end)
+
+  test("The envelope goes before the To header", function()
+    local msg = table.concat({
+      'From: <sender@example.net>',
+      'To: Somebody <Hdr.Rcpt+x@Example.org>',
+      'Subject: test',
+      '',
+      'hello',
+      '',
+    }, '\r\n')
+    local res, task = rspamd_task.load_from_string(msg, rspamd_config)
+
+    assert_true(res)
+    task:set_recipients('smtp', { { user = 'Env.Rcpt+y', domain = 'Example.com' } })
+    task:process_message()
+    assert_equal('env.rcpt+y@example.com', lua_util.get_recipient_address(task))
+    assert_equal('env.rcpt@example.com', task:get_principal_recipient())
+    task:destroy()
+  end)
+
+  test("A rewrite of the headers does not move the principal recipient", function()
+    local msg = table.concat({
+      'From: <sender@example.net>',
+      'To: <Hdr.Rcpt+x@Example.org>',
+      'Subject: test',
+      '',
+      'hello',
+      '',
+    }, '\r\n')
+    local res, task = rspamd_task.load_from_string(msg, rspamd_config)
+
+    assert_true(res)
+    task:process_message()
+    -- What an alias rewrite does, before anybody has asked
+    task:set_recipients('mime', { { user = 'target', domain = 'example.net' } }, 'alias')
+    assert_equal('hdr.rcpt@example.org', task:get_principal_recipient())
+    -- And one that keeps nothing of what was received, after the answer
+    task:set_recipients('mime', { { user = 'other', domain = 'example.net' } }, 'rewrite')
+    assert_equal('hdr.rcpt@example.org', task:get_principal_recipient())
+    -- The address is what the task shows now
+    assert_equal('other@example.net', lua_util.get_recipient_address(task))
     task:destroy()
   end)
 end)
