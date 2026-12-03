@@ -54,6 +54,18 @@
 #define RSPAMD_MEMPOOL_STAT_USER "stat_user"
 /* Every variable whose name starts with this belongs to the scan identity */
 #define RSPAMD_MEMPOOL_IDENTITY_PREFIX "identity_"
+/*
+ * The tenant and the account that a key of statistics was made of (`%t` and
+ * `%a` of a key pattern), as `tenant\naccount`: the cache of learned messages
+ * is kept apart for each such key, as it is for each user
+ */
+#define RSPAMD_MEMPOOL_STAT_IDENTITY "identity_stat_key"
+/*
+ * Set by a statistics backend that has no key for a task, to the name of
+ * what the key pattern needs and the scan identity does not have ("tenant"
+ * or "account"). Such a task is not classified and cannot be learned.
+ */
+#define RSPAMD_MEMPOOL_STAT_UNSET "identity_stat_unset"
 #define RSPAMD_MEMPOOL_MILTER_REPLY "milter_reply"
 #define RSPAMD_MEMPOOL_DKIM_SIGNATURE "dkim-signature"
 #define RSPAMD_MEMPOOL_DMARC_CHECKS "dmarc_checks"

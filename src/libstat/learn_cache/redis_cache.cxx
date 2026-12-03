@@ -19,6 +19,7 @@
 #include "learn_cache.h"
 #include "rspamd.h"
 #include "stat_api.h"
+#include "libserver/mempool_vars_internal.h"
 #include "stat_internal.h"
 #include "cryptobox.h"
 #include "ucl.h"
@@ -56,10 +57,18 @@ rspamd_stat_cache_redis_generate_id(struct rspamd_task *task)
 	rspamd_cryptobox_hash_state_t st;
 	rspamd_cryptobox_hash_init(&st, nullptr, 0);
 
-	const auto *user = (const char *) rspamd_mempool_get_variable(task->task_pool, "stat_user");
+	const auto *user = (const char *) rspamd_mempool_get_variable(task->task_pool,
+																  RSPAMD_MEMPOOL_STAT_USER);
 	/* Use dedicated hash space for per users cache */
 	if (user != nullptr) {
 		rspamd_cryptobox_hash_update(&st, (const unsigned char *) user, strlen(user));
+	}
+
+	/* And for each tenant and account that a key of statistics is made of */
+	const auto *ident = (const char *) rspamd_mempool_get_variable(task->task_pool,
+																   RSPAMD_MEMPOOL_STAT_IDENTITY);
+	if (ident != nullptr) {
+		rspamd_cryptobox_hash_update(&st, (const unsigned char *) ident, strlen(ident));
 	}
 
 	for (auto i = 0; i < task->tokens->len; i++) {
