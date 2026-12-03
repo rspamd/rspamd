@@ -32,6 +32,26 @@ F-SECURE GETS NO SENDER FOR A NULL SENDER
   ...  mail-from=none  rcpt-to=icap-bounce@example.org
   [Teardown]  Terminate Process  ${process}
 
+F-SECURE GETS THE RECIPIENT AS AN ADDRESS
+  [Documentation]  X-Rcpt-To is the recipient as it came, in lowercase: the tag and
+  ...  the dots of a gmail mailbox stay. The canonical form that statistics are
+  ...  keyed by (firstlast@gmail.com) is no address to tell a server
+  ${process} =  Run Dummy Icap
+  Scan File  ${MESSAGE}  IP=192.0.2.32
+  ...  From=icap-sender@example.net  Rcpt=First.Last+Tag@gmail.com
+  Expect Symbol With Exact Options  ICAP_VIRUS
+  ...  mail-from=icap-sender@example.net  rcpt-to=first.last+tag@gmail.com
+  [Teardown]  Terminate Process  ${process}
+
+F-SECURE GETS THE DELIVER-TO BEFORE THE ENVELOPE
+  ${process} =  Run Dummy Icap
+  Scan File  ${MESSAGE}  IP=192.0.2.33
+  ...  From=icap-sender@example.net  Rcpt=icap-list@example.org
+  ...  Deliver-To=Icap.Box+folder@example.org
+  Expect Symbol With Exact Options  ICAP_VIRUS
+  ...  mail-from=icap-sender@example.net  rcpt-to=icap.box+folder@example.org
+  [Teardown]  Terminate Process  ${process}
+
 *** Keywords ***
 Run Dummy Icap
   ${pid} =  Set Variable  ${RSPAMD_TMP_PREFIX}/dummy_icap-${RSPAMD_PORT_ICAP}.pid

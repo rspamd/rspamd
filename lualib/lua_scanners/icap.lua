@@ -649,7 +649,9 @@ local function icap_check(task, content, digest, rule, maybe_part)
                   string.find(icap_headers['server']:lower(), 'f-secure icap server', 1, true) then
 
                 if rule.x_rcpt_header then
-                  local rcpt_to = task:get_principal_recipient()
+                  -- An address for the server: the principal recipient of
+                  -- the task is a key (no tag, folded domain), not one
+                  local rcpt_to = lua_util.get_recipient_address(task)
                   if rcpt_to then
                     add_respond_header('X-Rcpt-To', rcpt_to)
                   end
