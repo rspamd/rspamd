@@ -44,6 +44,11 @@
  * hfilter or its hostname checks are disabled, or when there is no PTR name.
  */
 #define RSPAMD_MEMPOOL_HOSTNAME_GENERIC "hostname_generic"
+/*
+ * Was the memo of the principal recipient, which the scan identity keeps now
+ * (rspamd_task_get_principal_recipient). The name stays reserved: nothing
+ * reads the variable, and settings must not make it look like they set it.
+ */
 #define RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT "principal_recipient"
 /* The user that per user statistics are keyed on */
 #define RSPAMD_MEMPOOL_STAT_USER "stat_user"

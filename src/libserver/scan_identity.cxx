@@ -2337,6 +2337,13 @@ struct task_state {
 	struct rspamd_scan_identity id;
 	/* What a resolver is given to start with, never changed */
 	const char *implicit_account;
+	/*
+	 * The principal recipient: the canonical `Deliver-To`, else the canonical
+	 * first envelope recipient, as they were when the identity was resolved.
+	 * Never changed, whatever the resolver answers and whoever rewrites the
+	 * recipients later
+	 */
+	const char *principal_rcpt;
 	/* The call of the Lua resolver, if there was one */
 	resolve_ctx *rctx;
 	/*
@@ -2505,28 +2512,50 @@ struct account_source {
 	}
 };
 
+auto split_mailbox(std::string_view addr, account_source &src) noexcept -> void
+{
+	const char *local, *domain;
+	gsize local_len, domain_len;
+
+	rspamd_mailbox_split(addr.data(), addr.size(), &local, &local_len,
+						 &domain, &domain_len);
+	src.local = {local, local_len};
+	src.domain = {domain, domain_len};
+}
+
+/*
+ * The recipient a scan is for, whatever its lane is: a `Deliver-To` that the
+ * source of the request is believed for, else the first envelope recipient
+ * as it was received. Recipients of the message headers are never used.
+ */
+auto recipient_source(struct rspamd_task *task, const facts &f) noexcept -> account_source
+{
+	account_source src;
+
+	if (!f.deliver_to.empty()) {
+		split_mailbox(f.deliver_to, src);
+	}
+	else if (const auto *addr = first_wire_rcpt(task); addr != nullptr) {
+		/* The parts, not the string: the parser has unquoted them */
+		src.local = {addr->user != nullptr ? addr->user : "", addr->user_len};
+		src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
+	}
+
+	return src;
+}
+
 /*
  * With no directory: the canonical Deliver-To, else the canonical first wire
  * envelope recipient on inbound; the canonical login on outbound.
  */
-auto implicit_account_source(struct rspamd_task *task, const facts &f,
-							 enum rspamd_identity_lane lane) noexcept -> account_source
+auto implicit_account_source(const facts &f, enum rspamd_identity_lane lane,
+							 const account_source &rcpt) noexcept -> account_source
 {
 	account_source src;
 
-	auto split = [&](std::string_view addr) {
-		const char *local, *domain;
-		gsize local_len, domain_len;
-
-		rspamd_mailbox_split(addr.data(), addr.size(), &local, &local_len,
-							 &domain, &domain_len);
-		src.local = {local, local_len};
-		src.domain = {domain, domain_len};
-	};
-
 	if (lane == RSPAMD_IDENTITY_LANE_OUTBOUND) {
 		if (!f.login.empty()) {
-			split(f.login);
+			split_mailbox(f.login, src);
 
 			if (src.local.empty() || src.domain.empty()) {
 				src.local = f.login;
@@ -2537,14 +2566,7 @@ auto implicit_account_source(struct rspamd_task *task, const facts &f,
 		}
 	}
 	else if (lane == RSPAMD_IDENTITY_LANE_INBOUND) {
-		if (!f.deliver_to.empty()) {
-			split(f.deliver_to);
-		}
-		else if (const auto *addr = first_wire_rcpt(task); addr != nullptr) {
-			/* The parts, not the string: the parser has unquoted them */
-			src.local = {addr->user != nullptr ? addr->user : "", addr->user_len};
-			src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
-		}
+		src = rcpt;
 	}
 
 	return src;
@@ -3399,11 +3421,16 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 {
 	const auto f = collect_facts(task);
 	const auto lane = decide_lane(f);
-	const auto src = implicit_account_source(task, f, lane);
+	const auto rcpt = recipient_source(task, f);
+	const auto src = implicit_account_source(f, lane, rcpt);
+	/* On inbound the account and the principal recipient are one string */
+	const auto same = lane == RSPAMD_IDENTITY_LANE_INBOUND;
 	const auto cap = src.capacity();
+	const auto rcpt_cap = same ? 0 : rcpt.capacity();
 
 	auto *st = static_cast<task_state *>(
-		rspamd_mempool_alloc0(task->task_pool, sizeof(task_state) + cap));
+		rspamd_mempool_alloc0(task->task_pool, sizeof(task_state) + cap + rcpt_cap));
+	auto *buf = reinterpret_cast<char *>(st + 1);
 
 	st->id.lane = lane;
 	st->in_connect = may_wait;
@@ -3411,11 +3438,27 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 	st->id.connector = rspamd_identity_connector_name(f.connector);
 
 	if (cap > 0) {
-		st->implicit_account = write_account(task, src, reinterpret_cast<char *>(st + 1), cap);
+		st->implicit_account = write_account(task, src, buf, cap);
 
 		/* The same bounds as for an account that a resolver gives */
 		if (st->implicit_account != nullptr && !account_is_usable(st->implicit_account)) {
 			st->implicit_account = nullptr;
+		}
+	}
+
+	/*
+	 * The principal recipient is a fact of the request, like the lane: it is
+	 * fixed here and no answer of a resolver and no assertion changes it
+	 */
+	if (same) {
+		st->principal_rcpt = st->implicit_account;
+	}
+	else if (rcpt_cap > 0) {
+		st->principal_rcpt = write_account(task, rcpt, buf + cap, rcpt_cap);
+
+		/* Keys of statistics and of limits are made of it */
+		if (st->principal_rcpt != nullptr && !account_is_usable(st->principal_rcpt)) {
+			st->principal_rcpt = nullptr;
 		}
 	}
 
@@ -3716,6 +3759,15 @@ rspamd_task_get_identity_profile(struct rspamd_task *task)
 	const auto *st = reinterpret_cast<const task_state *>(rspamd_task_get_identity(task));
 
 	return st->profile;
+}
+
+const char *
+rspamd_task_get_principal_recipient(struct rspamd_task *task)
+{
+	/* Fixed when the resolution has started: a resolver at work changes nothing */
+	const auto *st = reinterpret_cast<const task_state *>(rspamd_task_get_identity(task));
+
+	return st->principal_rcpt;
 }
 
 void rspamd_task_resolve_identity(struct rspamd_task *task)

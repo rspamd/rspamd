@@ -389,12 +389,17 @@ struct rspamd_email_address *rspamd_task_get_sender(struct rspamd_task *task);
 struct rspamd_email_address *rspamd_task_get_original_sender(struct rspamd_task *task);
 
 /**
- * Return addresses in the following precedence:
- * - deliver to
- * - the first smtp recipient
- * - the first mime recipient
+ * The principal recipient of a task: the recipient that per-user statistics
+ * and limits are kept for. It is the canonical form (the canonicaliser of
+ * mailbox_canon.h with the options of the `identity` section) of
+ * - the `Deliver-To` of the request, when its source is trusted for it,
+ * - else the first envelope recipient as it was received.
+ * Recipients of the message headers are never used. The identity step owns
+ * the value (see scan_identity.h): it is fixed when the identity of the task
+ * is resolved, in the CONNECT stage of a scan and of a learn request alike,
+ * and a later rewrite of the recipients does not change it.
  * @param task
- * @return
+ * @return a string in the task pool or NULL if the task has no such recipient
  */
 const char *rspamd_task_get_principal_recipient(struct rspamd_task *task);
 

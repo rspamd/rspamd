@@ -573,13 +573,18 @@ LUA_FUNCTION_DEF(task, get_recipients);
 
 /***
  * @method task:get_principal_recipient()
- * Returns a single string with so called `principal recipient` for a message. The order
- * of check is the following:
+ * Returns a single string with so called `principal recipient` for a message:
+ * the recipient that per-user statistics and limits are kept for. It is the
+ * canonical form (lowercased, tags stripped, the rules of the `identity`
+ * section applied, see `rspamd_util.mailbox_identity`) of
  *
- * - deliver-to request header
- * - the first recipient (envelope)
- * - the first recipient (mime)
- * @return {string} principal recipient
+ * - the deliver-to request header, when the source of the request is trusted for it
+ * - else the first envelope recipient as it was received
+ *
+ * Recipients of the message headers are not used. The value is fixed when the
+ * identity of the task is resolved, for a scan and for a learn request alike:
+ * a later rewrite of the recipients does not change it.
+ * @return {string} principal recipient or `nil`
  */
 LUA_FUNCTION_DEF(task, get_principal_recipient);
 /***

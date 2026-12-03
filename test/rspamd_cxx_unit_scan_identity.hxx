@@ -1575,6 +1575,329 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		}
 	}
 
+	TEST_CASE("principal recipient: a plain install")
+	{
+		identity_config c{"options { }"};
+		const auto principal = [](identity_task &t) -> std::string {
+			const auto *r = rspamd_task_get_principal_recipient(t.task);
+			return r != nullptr ? r : "(null)";
+		};
+
+		SUBCASE("no recipient at all")
+		{
+			identity_task t{c};
+
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+			/* Asking is what resolves a task that never ran the stage */
+			CHECK(t.task->identity != nullptr);
+		}
+
+		SUBCASE("the first envelope recipient in its canonical form")
+		{
+			identity_task t{c};
+
+			t.rcpt("<First.Last+tag@GMail.com>").rcpt("<second@example.com>");
+			CHECK(principal(t) == "firstlast@gmail.com");
+			/* One string serves both on inbound */
+			CHECK(rspamd_task_get_principal_recipient(t.task) == t.identity()->account);
+		}
+
+		SUBCASE("a tag and letter case fold into one recipient")
+		{
+			identity_task plain{c}, tagged{c}, upper{c};
+
+			plain.rcpt("<user@example.com>");
+			tagged.rcpt("<user+lists@example.com>");
+			upper.rcpt("<User@EXAMPLE.com>");
+			CHECK(principal(plain) == "user@example.com");
+			CHECK(principal(tagged) == principal(plain));
+			CHECK(principal(upper) == principal(plain));
+		}
+
+		SUBCASE("Deliver-To goes first when nothing gates it")
+		{
+			identity_task t{c};
+
+			t.rcpt("<rcpt@example.com>").deliver_to("Mailbox+folder@Example.COM");
+			CHECK(principal(t) == "mailbox@example.com");
+		}
+
+		SUBCASE("a Deliver-To with no domain is its local part")
+		{
+			identity_task t{c};
+
+			t.rcpt("<rcpt@example.com>").deliver_to("PostMaster+x");
+			CHECK(principal(t) == "postmaster");
+		}
+
+		SUBCASE("a Deliver-To with no local part gives nothing")
+		{
+			identity_task t{c};
+
+			t.rcpt("<rcpt@example.com>").deliver_to("@example.com");
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+		}
+
+		SUBCASE("an empty Deliver-To is none")
+		{
+			identity_task t{c};
+
+			t.rcpt("<Rcpt+x@example.com>").deliver_to("");
+			CHECK(principal(t) == "rcpt@example.com");
+		}
+
+		SUBCASE("a value that cannot be a part of a key gives nothing")
+		{
+			identity_task t{c};
+
+			t.deliver_to("user\x01name@example.com");
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+		}
+
+		SUBCASE("outbound: still the recipient, the account is the login")
+		{
+			identity_task t{c};
+
+			t.rcpt("<Stranger+x@Example.NET>").user("bob@example.com");
+			CHECK(t.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(t.account() == "bob@example.com");
+			CHECK(principal(t) == "stranger@example.net");
+		}
+
+		SUBCASE("outbound: Deliver-To goes first as well")
+		{
+			identity_task t{c};
+
+			t.rcpt("<stranger@example.net>").user("bob@example.com").deliver_to("Box+a@example.org");
+			CHECK(t.account() == "bob@example.com");
+			CHECK(principal(t) == "box@example.org");
+		}
+
+		SUBCASE("outbound with no recipient")
+		{
+			identity_task t{c};
+
+			t.user("bob@example.com");
+			CHECK(t.account() == "bob@example.com");
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+		}
+
+		SUBCASE("the wire recipient counts when a rewrite came first")
+		{
+			identity_task t{c};
+
+			t.rcpt("<target@example.net>").rcpt("<Alias+x@example.com>");
+			/* What an alias rewrite leaves: the new address first, the one
+			 * that was received kept as the original */
+			auto *rewritten = static_cast<struct rspamd_email_address *>(
+				g_ptr_array_index(t.task->rcpt_envelope, 0));
+			auto *original = static_cast<struct rspamd_email_address *>(
+				g_ptr_array_index(t.task->rcpt_envelope, 1));
+			rewritten->flags |= RSPAMD_EMAIL_ADDR_ALIASED;
+			original->flags |= RSPAMD_EMAIL_ADDR_ORIGINAL;
+			CHECK(principal(t) == "alias@example.com");
+		}
+
+		SUBCASE("fixed once: a rewrite after the identity changes nothing")
+		{
+			identity_task t{c};
+
+			t.rcpt("<Alias+x@example.com>");
+			rspamd_task_resolve_identity(t.task);
+
+			const auto *before = rspamd_task_get_principal_recipient(t.task);
+			REQUIRE(before != nullptr);
+			CHECK(std::string{before} == "alias@example.com");
+
+			/* The recipients are replaced and a Deliver-To shows up */
+			auto *first = static_cast<struct rspamd_email_address *>(
+				g_ptr_array_index(t.task->rcpt_envelope, 0));
+			first->flags |= RSPAMD_EMAIL_ADDR_ORIGINAL;
+			g_ptr_array_remove_index(t.task->rcpt_envelope, 0);
+			t.rcpt("<target@example.net>");
+			g_ptr_array_add(t.task->rcpt_envelope, first);
+			t.deliver_to("late@example.org");
+
+			CHECK(rspamd_task_get_principal_recipient(t.task) == before);
+			CHECK(std::string{before} == "alias@example.com");
+		}
+
+		SUBCASE("a learn request goes the same way")
+		{
+			/* The stage that fixes it is a part of both stage masks */
+			CHECK((RSPAMD_TASK_PROCESS_LEARN & RSPAMD_TASK_STAGE_CONNECT) != 0);
+			CHECK((RSPAMD_TASK_PROCESS_ALL & RSPAMD_TASK_STAGE_CONNECT) != 0);
+
+			identity_task scan{c}, learn{c};
+
+			scan.rcpt("<User.Name+tag@GMail.com>");
+			learn.rcpt("<username@gmail.com>");
+			learn.task->flags |= RSPAMD_TASK_FLAG_LEARN_SPAM;
+			/* What the stage calls */
+			rspamd_task_resolve_identity(scan.task);
+			rspamd_task_resolve_identity(learn.task);
+			CHECK(principal(scan) == "username@gmail.com");
+			CHECK(principal(learn) == principal(scan));
+		}
+	}
+
+	TEST_CASE("principal recipient: options of the identity section")
+	{
+		identity_config c{R"(identity {
+			tag_delimiters = "-";
+			dotless_domains = ["dots.example"];
+			equivalent_domains { "short.example" = "a-much-longer-domain-name.example"; }
+		})"};
+
+		REQUIRE_MESSAGE(c.ok(), c.error);
+
+		const auto principal = [&](const char *rcpt, const char *deliver_to = nullptr,
+								   const char *user = nullptr) -> std::string {
+			identity_task t{c};
+
+			if (rcpt != nullptr) {
+				t.rcpt(rcpt);
+			}
+
+			if (deliver_to != nullptr) {
+				t.deliver_to(deliver_to);
+			}
+
+			if (user != nullptr) {
+				t.user(user);
+			}
+
+			const auto *r = rspamd_task_get_principal_recipient(t.task);
+			return r != nullptr ? r : "(null)";
+		};
+
+		CHECK(principal("<user-tag+plus@example.com>") == "user@example.com");
+		CHECK(principal("<a.b@dots.example>") == "ab@dots.example");
+		/* The default list is replaced */
+		CHECK(principal("<a.b@gmail.com>") == "a.b@gmail.com");
+		CHECK(principal("<u@Short.example>") == "u@a-much-longer-domain-name.example");
+		CHECK(principal(nullptr, "U-x@short.example") == "u@a-much-longer-domain-name.example");
+		/* The fold is longer than the address: also for an outbound scan */
+		CHECK(principal("<u@Short.example>", nullptr, "who@example.com") ==
+			  "u@a-much-longer-domain-name.example");
+	}
+
+	TEST_CASE("principal recipient: Deliver-To needs the trust of its source")
+	{
+		identity_config c{R"(identity { connectors {
+			mx    { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip", "deliver_to"]; }
+			blind { clients = ["192.0.2.30"]; trust = ["ip", "user"]; }
+		} })"};
+
+		REQUIRE_MESSAGE(c.ok(), c.error);
+
+		const auto principal = [](identity_task &t) -> std::string {
+			const auto *r = rspamd_task_get_principal_recipient(t.task);
+			return r != nullptr ? r : "(null)";
+		};
+
+		SUBCASE("a connector with the bit")
+		{
+			identity_task t{c, "192.0.2.10"};
+
+			t.rcpt("<rcpt@example.com>").deliver_to("Box+x@example.com");
+			CHECK(principal(t) == "box@example.com");
+			CHECK(t.account() == "box@example.com");
+		}
+
+		SUBCASE("a connector without it: the envelope recipient")
+		{
+			identity_task t{c, "192.0.2.30"};
+
+			t.rcpt("<Rcpt+x@example.com>").deliver_to("victim@example.com");
+			CHECK(principal(t) == "rcpt@example.com");
+			CHECK(t.account() == "rcpt@example.com");
+		}
+
+		SUBCASE("a connector without it and no envelope recipient")
+		{
+			identity_task t{c, "192.0.2.30"};
+
+			t.deliver_to("victim@example.com");
+			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
+		}
+
+		SUBCASE("a client of no connector")
+		{
+			identity_task t{c, "203.0.113.5"};
+
+			t.rcpt("<rcpt@example.com>").deliver_to("victim@example.com");
+			CHECK(principal(t) == "rcpt@example.com");
+		}
+
+		SUBCASE("a task with no network peer is local")
+		{
+			identity_task t{c};
+
+			t.rcpt("<rcpt@example.com>").deliver_to("box@example.com");
+			CHECK(principal(t) == "box@example.com");
+		}
+	}
+
+	TEST_CASE("principal recipient: a resolver does not change it")
+	{
+		SUBCASE("an answer with another account")
+		{
+			resolver_fixture f{R"(return function(task, ctx, done)
+				return { status = 'resolved', tenant = 'acme', account = 'boss@example.com' }
+			end)"};
+
+			f.new_task();
+			auto *parsed = rspamd_email_address_from_smtp("<Sales+q4@Example.com>",
+														  sizeof("<Sales+q4@Example.com>") - 1);
+			REQUIRE(parsed != nullptr);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope, parsed);
+			f.process();
+			CHECK(f.processed());
+
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(f.str(id->account) == "boss@example.com");
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "sales@example.com");
+		}
+
+		SUBCASE("an identity that could not be resolved")
+		{
+			resolver_fixture f{"return function(task, ctx, done) error('no backend') end"};
+
+			f.new_task();
+			auto *parsed = rspamd_email_address_from_smtp("<Sales+q4@Example.com>",
+														  sizeof("<Sales+q4@Example.com>") - 1);
+			REQUIRE(parsed != nullptr);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope, parsed);
+			f.process();
+
+			const auto *id = rspamd_task_get_identity(f.task);
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(id->account == nullptr);
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "sales@example.com");
+		}
+
+		SUBCASE("known while the resolver is at work")
+		{
+			resolver_fixture f{R"(return function(task, ctx, done)
+				seen = tostring(task:get_principal_recipient())
+				return { status = 'unresolved' }
+			end)"};
+
+			f.new_task();
+			auto *parsed = rspamd_email_address_from_smtp("<Sales+q4@Example.com>",
+														  sizeof("<Sales+q4@Example.com>") - 1);
+			REQUIRE(parsed != nullptr);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope, parsed);
+			f.process();
+			CHECK(f.eval("seen") == "sales@example.com");
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "sales@example.com");
+		}
+	}
+
 	TEST_CASE("identity: sealed once")
 	{
 		identity_config c{"options { }"};

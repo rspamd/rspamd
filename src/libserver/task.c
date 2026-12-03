@@ -1445,69 +1445,6 @@ rspamd_task_get_original_sender(struct rspamd_task *task)
 	return task->from_envelope;
 }
 
-static const char *
-rspamd_task_cache_principal_recipient(struct rspamd_task *task,
-									  const char *rcpt, gsize len)
-{
-	char *rcpt_lc;
-
-	if (rcpt == NULL) {
-		return NULL;
-	}
-
-	rcpt_lc = rspamd_mempool_alloc(task->task_pool, len + 1);
-	rspamd_strlcpy(rcpt_lc, rcpt, len + 1);
-	rspamd_str_lc(rcpt_lc, len);
-
-	rspamd_mempool_set_variable(task->task_pool,
-								RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT, rcpt_lc, NULL);
-
-	return rcpt_lc;
-}
-
-const char *
-rspamd_task_get_principal_recipient(struct rspamd_task *task)
-{
-	const char *val;
-	struct rspamd_email_address *addr;
-	unsigned int i;
-
-	val = rspamd_mempool_get_variable(task->task_pool,
-									  RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT);
-
-	if (val) {
-		return val;
-	}
-
-	if (task->deliver_to) {
-		return rspamd_task_cache_principal_recipient(task, task->deliver_to,
-													 strlen(task->deliver_to));
-	}
-	if (task->rcpt_envelope != NULL) {
-
-		PTR_ARRAY_FOREACH(task->rcpt_envelope, i, addr)
-		{
-			if (addr->addr && !(addr->flags & RSPAMD_EMAIL_ADDR_ORIGINAL)) {
-				return rspamd_task_cache_principal_recipient(task, addr->addr,
-															 addr->addr_len);
-			}
-		}
-	}
-
-	GPtrArray *rcpt_mime = MESSAGE_FIELD_CHECK(task, rcpt_mime);
-	if (rcpt_mime != NULL && rcpt_mime->len > 0) {
-		PTR_ARRAY_FOREACH(rcpt_mime, i, addr)
-		{
-			if (addr->addr && !(addr->flags & RSPAMD_EMAIL_ADDR_ORIGINAL)) {
-				return rspamd_task_cache_principal_recipient(task, addr->addr,
-															 addr->addr_len);
-			}
-		}
-	}
-
-	return NULL;
-}
-
 gboolean
 rspamd_learn_task_spam(struct rspamd_task *task,
 					   gboolean is_spam,

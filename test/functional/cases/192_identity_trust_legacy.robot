@@ -28,7 +28,7 @@ ${SETTINGS_JSON}      {"actions":{"reject":77}}
 DIRECT - LEGACY HEADERS ARE HONOURED FROM ANYONE
   Scan Direct  Rcpt=rcpt@example.com  User=Alice@Example.org  IP=192.0.2.77
   ...  Deliver-To=Box+tag@example.org  Settings-ID=client_profile
-  Expect Task  user=Alice@Example.org  ip=192.0.2.77  principal=box+tag@example.org
+  Expect Task  user=Alice@Example.org  ip=192.0.2.77  principal=box@example.org
   ...  sid=client_profile
   Expect Headers  User=Alice@Example.org  IP=192.0.2.77  Deliver-To=Box+tag@example.org
   ...  Settings-ID=client_profile  sel:User=Alice@Example.org

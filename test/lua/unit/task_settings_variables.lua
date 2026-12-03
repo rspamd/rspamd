@@ -7,7 +7,7 @@ context("Task settings variables", function()
 
   local msg = table.concat({
     'From: Sender <sender@example.com>',
-    'To: First <first@example.com>',
+    'To: Header <header@example.org>',
     'Subject: test',
     'Content-Type: text/plain',
     '',
@@ -18,6 +18,8 @@ context("Task settings variables", function()
   local function load_task()
     local res, task = rspamd_task.load_from_string(msg, rspamd_config)
     assert(res, "failed to load message")
+    -- The principal recipient comes from the envelope, in its canonical form
+    task:set_recipients('smtp', { { user = 'First+tag', domain = 'Example.com' } })
     task:process_message()
     return task
   end
@@ -68,7 +70,7 @@ context("Task settings variables", function()
   test("set_settings refuses reserved variables", function()
     local task = load_task()
 
-    -- The principal recipient is memoised on the first call
+    -- The principal recipient is fixed with the identity of the task
     assert_equal(task:get_principal_recipient(), 'first@example.com')
     task:set_settings({
       variables = vars_with({ identityx = 'kept' }),

@@ -49,7 +49,7 @@ DIRECT - HEADERS THAT THE CONNECTOR IS NOT TRUSTED FOR
 
 DIRECT - HEADERS THAT THE CONNECTOR IS TRUSTED FOR
   Scan Direct  Rcpt=rcpt@example.com  IP=192.0.2.77  Deliver-To=Box+tag@example.org
-  Expect Task  user=-  ip=192.0.2.77  principal=box+tag@example.org  sid=-
+  Expect Task  user=-  ip=192.0.2.77  principal=box@example.org  sid=-
   Expect Headers  IP=192.0.2.77  Deliver-To=Box+tag@example.org
   Expect Identity  lane=inbound  account=box@example.org  connector=mx
 
@@ -750,29 +750,29 @@ MILTER SELF-SCAN - A LOGIN FROM AN MTA THAT IS NOT TRUSTED FOR IT
   [Documentation]  The MTA is matched to `mx`: its {auth_authen} is no
   ...  credential, the client address that it reports is believed
   Milter Trust  ${RSPAMD_PORT_FUZZY}  192.0.2.99  ${EMPTY}  evil@example.net
-  ...  user\=-;ip\=192.0.2.99;principal\=milter.rcpt+tag@example.org;sid\=-
+  ...  user\=-;ip\=192.0.2.99;principal\=milter.rcpt@example.org;sid\=-
   ...  status\=implicit;lane\=inbound;source\=implicit;tenant\=-;account\=milter.rcpt@example.org;connector\=mx;sealed\=true
 
 MILTER SELF-SCAN - A LOGIN FROM AN MTA THAT IS TRUSTED FOR IT
   Milter Trust  ${RSPAMD_PORT_FUZZY}  192.0.2.99  submission.example.com  alice@example.org
-  ...  user\=alice@example.org;ip\=192.0.2.99;principal\=milter.rcpt+tag@example.org;sid\=-
+  ...  user\=alice@example.org;ip\=192.0.2.99;principal\=milter.rcpt@example.org;sid\=-
   ...  status\=implicit;lane\=outbound;source\=implicit;tenant\=-;account\=alice@example.org;connector\=submission;sealed\=true
 
 MILTER FORWARDED - A LOGIN FROM AN MTA THAT IS NOT TRUSTED FOR IT
   Milter Trust  ${RSPAMD_PORT_FUZZY_SLAVE}  192.0.2.99  ${EMPTY}  evil@example.net
-  ...  user\=-;ip\=192.0.2.99;principal\=milter.rcpt+tag@example.org;sid\=-
+  ...  user\=-;ip\=192.0.2.99;principal\=milter.rcpt@example.org;sid\=-
   ...  status\=implicit;lane\=inbound;source\=implicit;tenant\=-;account\=milter.rcpt@example.org;connector\=mx;sealed\=true
 
 MILTER FORWARDED - A LOGIN FROM AN MTA THAT IS TRUSTED FOR IT
   Milter Trust  ${RSPAMD_PORT_FUZZY_SLAVE}  192.0.2.99  submission.example.com  alice@example.org
-  ...  user\=alice@example.org;ip\=192.0.2.99;principal\=milter.rcpt+tag@example.org;sid\=-
+  ...  user\=alice@example.org;ip\=192.0.2.99;principal\=milter.rcpt@example.org;sid\=-
   ...  status\=implicit;lane\=outbound;source\=implicit;tenant\=-;account\=alice@example.org;connector\=submission;sealed\=true
 
 MILTER FORWARDED - AN MTA THAT IS TRUSTED FOR NOTHING
   [Documentation]  Neither its login nor the client address that it reports
   ...  is passed on
   Milter Trust  ${RSPAMD_PORT_CONTROLLER_SLAVE}  192.0.2.99  submission.example.com  evil@example.net
-  ...  user\=-;ip\=-;principal\=milter.rcpt+tag@example.org;sid\=-
+  ...  user\=-;ip\=-;principal\=milter.rcpt@example.org;sid\=-
   ...  status\=implicit;lane\=inbound;source\=implicit;tenant\=-;account\=milter.rcpt@example.org;connector\=blind;sealed\=true
 
 # ---------------------------------------------------------------------------
