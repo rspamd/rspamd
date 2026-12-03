@@ -191,6 +191,9 @@ context("Maps - is_loaded", function()
       { 'example.com value', 'example.com value' },
       { 'signed.example value', 'signed.example value' },
       { 'key=short', 'key=short' },
+      -- A regexp that starts like a key
+      { 'key=[a-z]+/admin', 'key=[a-z]+/admin' },
+      { 'key=' .. string.rep('.', 64) .. '/admin', 'key=' .. string.rep('.', 64) .. '/admin' },
       { '', '' },
     }
 

@@ -60,14 +60,20 @@ local function strip_source_flags(line)
       line = line:sub(10)
     elseif head:sub(1, 4) == 'key=' then
       local plus = line:find('+', 5, true)
+      local key, rest
 
       if plus then
-        line = line:sub(plus + 1)
+        key, rest = line:sub(5, plus - 1), line:sub(plus + 1)
       elseif #line > 4 + 64 then
-        line = line:sub(4 + 64 + 1)
-      else
+        key, rest = line:sub(5, 4 + 64), line:sub(4 + 64 + 1)
+      end
+
+      -- A key is base32 or hex: anything else is a line that looks alike
+      if not key or not key:find('^%w+$') then
         return line
       end
+
+      line = rest
 
       local sep = line:sub(1, 1)
 
