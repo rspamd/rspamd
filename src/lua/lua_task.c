@@ -588,6 +588,14 @@ LUA_FUNCTION_DEF(task, get_recipients);
  */
 LUA_FUNCTION_DEF(task, get_principal_recipient);
 /***
+ * @method task:get_deliver_to()
+ * Returns the `Deliver-To` of the request (the header, or `deliver_to` of the
+ * metadata) as the client has sent it, without the angle brackets. There is
+ * none when the client has sent none or is not trusted for it.
+ * @return {string} the address or `nil`
+ */
+LUA_FUNCTION_DEF(task, get_deliver_to);
+/***
  * @method task:get_identity()
  * Returns the scan identity of a task: who the scan is for. The identity is
  * resolved once, before any rule runs, and never changes afterwards. A task
@@ -1728,6 +1736,7 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_recipients),
 	LUA_INTERFACE_DEF(task, set_recipients),
 	LUA_INTERFACE_DEF(task, get_principal_recipient),
+	LUA_INTERFACE_DEF(task, get_deliver_to),
 	LUA_INTERFACE_DEF(task, get_identity),
 	LUA_INTERFACE_DEF(task, get_tenant),
 	LUA_INTERFACE_DEF(task, get_account),
@@ -5254,6 +5263,27 @@ lua_task_get_principal_recipient(lua_State *L)
 		r = rspamd_task_get_principal_recipient(task);
 		if (r != NULL) {
 			lua_pushstring(L, r);
+		}
+		else {
+			lua_pushnil(L);
+		}
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
+lua_task_get_deliver_to(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task) {
+		if (task->deliver_to != NULL) {
+			lua_pushstring(L, task->deliver_to);
 		}
 		else {
 			lua_pushnil(L);

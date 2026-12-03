@@ -316,6 +316,38 @@ exports.mailbox_key = function(addr)
   return canon
 end
 
+--[[[
+-- @function lua_util.get_recipient_address(task)
+-- The recipient that a scan is for as an address, for whoever tells it to
+-- somebody else or looks it up in data that is written with addresses: the
+-- `Deliver-To` of the request, else the first envelope recipient, else the
+-- first recipient of the message headers, in lowercase. The addresses are
+-- taken as the task shows them now, so after an alias rewrite it is the
+-- rewritten one.
+-- This is not `task:get_principal_recipient()`, which is a canonical form
+-- (tags stripped, domains folded): a key to compare and to store by, and
+-- never an address.
+-- @param {rspamd_task} task
+-- @return {string} the address, nil when the scan has no recipient
+--]]
+exports.get_recipient_address = function(task)
+  local deliver_to = task:get_deliver_to()
+
+  if deliver_to and #deliver_to > 0 then
+    return deliver_to:lower()
+  end
+
+  for _, kind in ipairs({ 'smtp', 'mime' }) do
+    for _, rcpt in ipairs(task:get_recipients(kind) or {}) do
+      if rcpt.addr and #rcpt.addr > 0 then
+        return rcpt.addr:lower()
+      end
+    end
+  end
+
+  return nil
+end
+
 -- Options of the canonicaliser (rspamd_util.mailbox_identity) for
 -- remove_email_aliases: the case is kept, as the result is written back to
 -- the address, and googlemail.com is the only domain that is replaced
