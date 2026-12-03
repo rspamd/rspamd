@@ -136,6 +136,21 @@ TABLES - NOTHING IS REWRITTEN WITHOUT THE OPT-IN
 TABLES - THE OPERATOR IS TOLD
   Rspamd Log Should Contain  alias tables are configured, but addresses are not rewritten
 
+# The opt-in with the virtual aliases in a map
+
+MAP - VIRTUAL ALIASES FROM A MAP
+  [Documentation]  contact@ is a virtual alias of support@, which is a Unix
+  ...  alias (a file) with two targets: the first one is taken
+  [Setup]  Restart Rspamd With Aliases  map
+  Wait Until Keyword Succeeds  30x  1s  Virtual Alias Is Resolved
+
+MAP - AN ADDRESS THAT THE MAP DOES NOT HAVE
+  Scan File  ${MESSAGE}
+  ...  From=sender@external.example
+  ...  Rcpt=nobody-here@example.com
+  Expect Symbol With Option  ADDR_VIEW  smtp_rcpt=nobody-here@example.com
+  Do Not Expect Symbol  ALIAS_RESOLVED
+
 # The module switched off: the detectors do not need it
 
 DISABLED - THE ALIASES MODULE IS OFF
@@ -251,6 +266,14 @@ Nothing Is Rewritten
     Do Not Expect Symbol With Option  ADDR_VIEW  rewritten=${kind}
   END
 
+Virtual Alias Is Resolved
+  Scan File  ${MESSAGE}
+  ...  From=sender@external.example
+  ...  Rcpt=contact@example.com
+  Expect Symbol  ALIAS_RESOLVED
+  Expect Symbol With Option  ADDR_VIEW  smtp_rcpt=user1@example.com
+  Expect Symbol With Option  ADDR_VIEW  rewritten=smtp_rcpt
+
 Rspamd Log Should Contain
   [Arguments]  ${text}
   ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
@@ -258,8 +281,9 @@ Rspamd Log Should Contain
 
 Restart Rspamd With Aliases
   [Documentation]  The same configuration with the aliases module in another
-  ...  mode: `default` (as shipped), `disabled`, or anything else for the
-  ...  rewrite that the merged suites ask for
+  ...  mode: `default` (as shipped), `tables`, `map`, `disabled` (see
+  ...  merged-local.conf), or anything else for the rewrite that the merged
+  ...  suites ask for
   [Arguments]  ${mode}
   Rspamd Teardown
   Set Suite Variable  ${RSPAMD_ALIASES_MODE}  ${mode}

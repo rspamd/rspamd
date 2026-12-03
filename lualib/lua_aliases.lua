@@ -47,170 +47,84 @@ local function table_length(tbl)
   return count
 end
 
--- Module state
-local module_state = {
-  initialized = false,
-  config = nil,
-  unix_aliases = {},    -- Unix aliases map or backend
-  virtual_aliases = {}, -- Virtual aliases map or backend
-  rspamd_aliases = {},  -- Rspamd-specific aliases
-  cache = {},           -- Resolution cache
-  backends = {},        -- Storage backends instances
-}
-
---[[ Backend abstraction ]] --
-
---- Backend interface:
--- backend:get(key) -> value or nil
--- backend:type() -> string
-
--- File backend (already implemented via parse_* functions)
-local FileBackend = {}
-FileBackend.__index = FileBackend
-
-function FileBackend.new(file_path, parser_func)
-  local self = setmetatable({}, FileBackend)
-  self.file_path = file_path
-  self.parser_func = parser_func
-  self.data = nil
-  self.loaded = false
-  return self
-end
-
-function FileBackend:load()
-  if not self.loaded then
-    self.data = self.parser_func(self.file_path)
-    self.loaded = true
-  end
-  return self.data ~= nil
-end
-
-function FileBackend:get(key)
-  if not self.loaded then
-    self:load()
-  end
-  return self.data and self.data[key:lower()]
-end
-
-function FileBackend:type()
-  return "file"
-end
-
--- Map backend (using lua_maps)
-local MapBackend = {}
-MapBackend.__index = MapBackend
-
-function MapBackend.new(rspamd_config, map_config, map_type)
-  local self = setmetatable({}, MapBackend)
-  self.map_type = map_type or 'hash'
-
-  -- Create map using lua_maps
-  self.map = lua_maps.map_add_from_ucl(map_config, self.map_type,
-    'aliases map (' .. self.map_type .. ')')
-
-  if not self.map then
-    rspamd_logger.errx(rspamd_config, 'cannot create map from config: %s',
-      map_config)
-    return nil
-  end
-
-  return self
-end
-
-function MapBackend:get(key)
-  if not self.map then
-    return nil
-  end
-
-  local result = self.map:get_key(key:lower())
-  return result
-end
-
-function MapBackend:type()
-  return "map:" .. self.map_type
-end
-
--- CDB backend (using existing CDB support)
-local CDBBackend = {}
-CDBBackend.__index = CDBBackend
-
-function CDBBackend.new(rspamd_config, cdb_path)
-  local self = setmetatable({}, CDBBackend)
-
-  -- Use lua_maps CDB support
-  local map_config = {
-    cdb = cdb_path,
-    external = true,
+-- Module state: the alias tables of the opt-in rewrite. Process-wide,
+-- filled once by `init`
+local function new_state()
+  return {
+    initialized = false,
+    config = nil,
+    unix_aliases = {},    -- alias (local part) -> list of targets
+    virtual_aliases = {}, -- address -> target
+    virtual_map = nil,    -- or a map of the same, see `init`
+    rspamd_aliases = {},  -- address -> target or list of targets
   }
-
-  self.map = lua_maps.map_add_from_ucl(map_config, 'cdb', 'aliases cdb')
-  if not self.map then
-    rspamd_logger.errx(rspamd_config, 'cannot load CDB from %s', cdb_path)
-    return nil
-  end
-
-  return self
 end
 
-function CDBBackend:get(key)
-  if not self.map then
-    return nil
-  end
-
-  return self.map:get_key(key:lower())
-end
-
-function CDBBackend:type()
-  return "cdb"
-end
+local module_state = new_state()
 
 -- Forward declarations for parser functions
 local parse_unix_aliases
 local parse_virtual_aliases
 
---- Create backend from configuration
+--- Where an alias table comes from
 -- @param rspamd_config rspamd config object
--- @param config backend configuration (table or string)
--- @param default_parser default parser for file backend
--- @return backend instance or nil
-local function create_backend(rspamd_config, config, default_parser)
-  -- String path -> file backend
+-- @param what name of the option, for the log
+-- @param config value of the option: a path, `{type = "file", path = ...}`
+--   or, where `allow_map` says so, `{type = "map", url = ...}`
+-- @param allow_map true if a map can hold this table
+-- @return 'file' and the path, 'map' and its definition, or nil (logged)
+local function table_source(rspamd_config, what, config, allow_map)
   if type(config) == 'string' then
-    return FileBackend.new(config, default_parser)
+    return 'file', config
   end
 
-  -- Table configuration
   if type(config) ~= 'table' then
+    rspamd_logger.errx(rspamd_config, '%s: a path or a table is expected, got %s',
+        what, type(config))
     return nil
   end
 
   local backend_type = config.type or 'file'
 
   if backend_type == 'file' then
-    if config.path then
-      return FileBackend.new(config.path, default_parser)
+    if type(config.path) == 'string' then
+      return 'file', config.path
     end
+
+    rspamd_logger.errx(rspamd_config, '%s: a file needs a `path`', what)
   elseif backend_type == 'map' then
-    if config.url or config.urls then
-      return MapBackend.new(rspamd_config, config, config.map_type or 'hash')
+    if not allow_map then
+      -- A map splits a line at the first space, so the keys of a file in
+      -- the /etc/aliases format would be `alias:` and nothing would match
+      rspamd_logger.errx(rspamd_config, '%s: a map cannot hold a table in the ' ..
+          '/etc/aliases format, give the path of the file instead; ' ..
+          'the table is not loaded', what)
+    elseif config.url or config.urls then
+      return 'map', config
+    else
+      rspamd_logger.errx(rspamd_config, '%s: a map needs an `url`', what)
     end
-  elseif backend_type == 'redis' then
-    rspamd_logger.errx(rspamd_config,
-      'Redis backend is not supported for aliases (requires async with task context). Use CDB or Map instead.')
-    return nil
   elseif backend_type == 'cdb' then
-    if config.path then
-      return CDBBackend.new(rspamd_config, config.path)
-    end
+    -- It was accepted and never returned anything: a CDB is asked key by key
+    -- with a task, and aliases are resolved without one
+    rspamd_logger.errx(rspamd_config, '%s: the cdb backend has been removed ' ..
+        '(no lookup in it has ever succeeded), use a file; the table is not loaded',
+        what)
+  elseif backend_type == 'redis' then
+    rspamd_logger.errx(rspamd_config, '%s: Redis is not supported for aliases, ' ..
+        'use a file; the table is not loaded', what)
+  else
+    rspamd_logger.errx(rspamd_config, '%s: unknown backend type %s; ' ..
+        'the table is not loaded', what, backend_type)
   end
 
-  rspamd_logger.errx(rspamd_config, 'unknown backend type or invalid config: %s', backend_type)
   return nil
 end
 
 --- Initialize the module with configuration
 -- @param rspamd_config rspamd config object
--- @param opts configuration options
+-- @param opts configuration options: `system_aliases`, `virtual_aliases`,
+--   `rspamd_aliases`
 -- @return true on success
 local function init(rspamd_config, opts)
   if module_state.initialized then
@@ -221,46 +135,46 @@ local function init(rspamd_config, opts)
   module_state.config = rspamd_config
   opts = opts or {}
 
-  -- Load system aliases
+  -- Load system aliases: a file that is read once
   if opts.system_aliases then
-    local backend = create_backend(rspamd_config, opts.system_aliases, parse_unix_aliases)
-    if backend then
-      module_state.backends.system_aliases = backend
-      rspamd_logger.infox(rspamd_config, 'initialized system aliases backend: %s',
-        backend:type())
+    local kind, path = table_source(rspamd_config, 'system_aliases',
+        opts.system_aliases, false)
 
-      -- For file backend, load immediately
-      if backend.type and backend:type() == 'file' then
-        if backend:load() then
-          module_state.unix_aliases = backend.data
-          rspamd_logger.infox(rspamd_config, 'loaded %s system aliases',
-            table_length(module_state.unix_aliases))
-        end
-      else
-        -- For other backends, keep reference
-        module_state.unix_aliases = backend
+    if kind == 'file' then
+      local data = parse_unix_aliases(path)
+
+      if data then
+        module_state.unix_aliases = data
+        rspamd_logger.infox(rspamd_config, 'loaded %s system aliases from %s',
+            table_length(data), path)
       end
     end
   end
 
-  -- Load virtual aliases
+  -- Load virtual aliases: a file that is read once, or a map
   if opts.virtual_aliases then
-    local backend = create_backend(rspamd_config, opts.virtual_aliases, parse_virtual_aliases)
-    if backend then
-      module_state.backends.virtual_aliases = backend
-      rspamd_logger.infox(rspamd_config, 'initialized virtual aliases backend: %s',
-        backend:type())
+    local kind, src = table_source(rspamd_config, 'virtual_aliases',
+        opts.virtual_aliases, true)
 
-      -- For file backend, load immediately
-      if backend.type and backend:type() == 'file' then
-        if backend:load() then
-          module_state.virtual_aliases = backend.data
-          rspamd_logger.infox(rspamd_config, 'loaded %s virtual aliases',
-            table_length(module_state.virtual_aliases))
-        end
+    if kind == 'file' then
+      local data = parse_virtual_aliases(src)
+
+      if data then
+        module_state.virtual_aliases = data
+        rspamd_logger.infox(rspamd_config, 'loaded %s virtual aliases from %s',
+            table_length(data), src)
+      end
+    elseif kind == 'map' then
+      local map_type = src.map_type or 'hash'
+      local map = lua_maps.map_add_from_ucl(src, map_type,
+          'aliases map (' .. map_type .. ')')
+
+      if map then
+        module_state.virtual_map = map
+        rspamd_logger.infox(rspamd_config, 'virtual aliases come from a map (%s)',
+            map_type)
       else
-        -- For other backends, keep reference
-        module_state.virtual_aliases = backend
+        rspamd_logger.errx(rspamd_config, 'cannot create map from config: %s', src)
       end
     end
   end
@@ -299,6 +213,43 @@ function parse_unix_aliases(file_path)
     return nil
   end
 
+  -- One logical line: `alias: target1, target2, ...`
+  local function parse_entry(entry, line_num)
+    local alias, targets = entry:match('^%s*([^:]+):%s*(.*)$')
+
+    if not (alias and targets) then
+      if module_state.config then
+        rspamd_logger.debugm(N, module_state.config,
+          'cannot parse line %d in %s: %s', line_num, file_path, entry)
+      end
+      return
+    end
+
+    alias = alias:gsub('%s+$', ''):lower() -- Normalize alias
+
+    -- Split targets by comma
+    local target_list = {}
+    for raw_target in targets:gmatch('[^,]+') do
+      local target = raw_target:gsub('^%s+', ''):gsub('%s+$', '') -- Trim
+
+      -- Special targets are skipped (:include:, |program, /file)
+      if not target:match('^:include:') and
+          not target:match('^|') and
+          not target:match('^/') then
+        -- A target with no domain is a local user: it gets the domain of
+        -- the address that is being resolved
+        table.insert(target_list, target:lower())
+      elseif module_state.config then
+        rspamd_logger.debugm(N, module_state.config,
+          'skipping special target in %s:%d: %s', file_path, line_num, target)
+      end
+    end
+
+    if #target_list > 0 then
+      aliases[alias] = target_list
+    end
+  end
+
   local current_line = ""
   local line_num = 0
 
@@ -308,64 +259,19 @@ function parse_unix_aliases(file_path)
     -- Strip trailing whitespace
     local line = raw_line:gsub('%s+$', '')
 
-    -- Handle line continuation
     if line:match('\\$') then
+      -- A continuation: the entry goes on in the next line
       current_line = current_line .. line:gsub('\\$', '')
-      goto continue
     else
       current_line = current_line .. line
-    end
 
-    -- Skip empty lines and comments
-    if current_line:match('^%s*$') or current_line:match('^%s*#') then
+      -- Skip empty lines and comments
+      if not (current_line:match('^%s*$') or current_line:match('^%s*#')) then
+        parse_entry(current_line, line_num)
+      end
+
       current_line = ""
-      goto continue
     end
-
-    -- Parse alias line: "alias: target1, target2, ..."
-    local alias, targets = current_line:match('^%s*([^:]+):%s*(.*)$')
-
-    if alias and targets then
-      alias = alias:gsub('%s+$', ''):lower() -- Normalize alias
-
-      -- Split targets by comma
-      local target_list = {}
-      for raw_target in targets:gmatch('[^,]+') do
-        local target = raw_target:gsub('^%s+', ''):gsub('%s+$', '') -- Trim
-
-        -- Skip special targets for now (:include:, |program, /file)
-        if not target:match('^:include:') and
-            not target:match('^|') and
-            not target:match('^/') then
-          -- Normalize target
-          target = target:lower()
-          -- Add domain if missing and it's not email format
-          if not target:match('@') then
-            -- It's a local user, we'll handle it later
-            table.insert(target_list, target)
-          else
-            table.insert(target_list, target)
-          end
-        else
-          if module_state.config then
-            rspamd_logger.debugm(N, module_state.config,
-              'skipping special target in %s:%d: %s', file_path, line_num, target)
-          end
-        end
-      end
-
-      if #target_list > 0 then
-        aliases[alias] = target_list
-      end
-    else
-      if module_state.config then
-        rspamd_logger.debugm(N, module_state.config,
-          'cannot parse line %d in %s: %s', line_num, file_path, current_line)
-      end
-    end
-
-    current_line = ""
-    :: continue ::
   end
 
   f:close()
@@ -377,7 +283,8 @@ exports.parse_unix_aliases = parse_unix_aliases
 --- Parse virtual aliases file (Postfix virtual format)
 -- Format:
 --   user@domain.com target@domain.com
---   @catchall.com   catchall@domain.com
+-- A catch-all line (`@domain.com target`) is skipped: an alias is looked up
+-- by the whole address only
 --
 -- @param file_path path to virtual aliases file
 -- @return table of aliases {source -> target} or nil on error
@@ -398,25 +305,19 @@ function parse_virtual_aliases(file_path)
     line_num = line_num + 1
 
     -- Skip empty lines and comments
-    if line:match('^%s*$') or line:match('^%s*#') then
-      goto continue
-    end
+    if not (line:match('^%s*$') or line:match('^%s*#')) then
+      -- Parse: source target
+      local source, target = line:match('^%s*(%S+)%s+(%S+)')
 
-    -- Parse: source target
-    local source, target = line:match('^%s*(%S+)%s+(%S+)')
-
-    if source and target then
-      source = source:lower()
-      target = target:lower()
-      aliases[source] = target
-    else
-      if module_state.config then
+      if source and target and source:sub(1, 1) ~= '@' then
+        aliases[source:lower()] = target:lower()
+      elseif module_state.config then
         rspamd_logger.debugm(N, module_state.config,
-          'cannot parse line %d in %s: %s', line_num, file_path, line)
+          '%s line %d in %s: %s',
+          source and target and 'skipping catch-all' or 'cannot parse',
+          line_num, file_path, line)
       end
     end
-
-    :: continue ::
   end
 
   f:close()
@@ -424,24 +325,6 @@ function parse_virtual_aliases(file_path)
 end
 
 exports.parse_virtual_aliases = parse_virtual_aliases
-
---- Get value from backend or table
--- @param source backend object or table
--- @param key lookup key
--- @return value or nil
-local function get_from_source(source, key)
-  if not source then
-    return nil
-  end
-
-  -- If it's a backend object with :get() method
-  if type(source) == 'table' and source.get then
-    return source:get(key)
-  end
-
-  -- Otherwise treat as plain table
-  return source[key]
-end
 
 -- Options of the canonicaliser (rspamd_util.mailbox_identity) for the service
 -- rules: the case is kept, as the result may be written back as an address,
@@ -634,7 +517,10 @@ exports.mailbox_tags = mailbox_tags
 -- @return result (string, array of strings, or nil), rule_type
 local function resolve_one_step(email_str)
   -- Check virtual aliases first
-  local virtual_result = get_from_source(module_state.virtual_aliases, email_str)
+  local virtual_result = module_state.virtual_aliases[email_str]
+  if not virtual_result and module_state.virtual_map then
+    virtual_result = module_state.virtual_map:get_key(email_str)
+  end
   if virtual_result then
     return virtual_result, 'virtual'
   end
@@ -647,14 +533,9 @@ local function resolve_one_step(email_str)
   -- Check unix aliases (user part only)
   local user = email_str:match('^([^@]+)@')
   if user then
-    local unix_result = get_from_source(module_state.unix_aliases, user)
+    local unix_result = module_state.unix_aliases[user]
     if unix_result then
-      -- Normalize result to always be array
-      if type(unix_result) == 'string' then
-        unix_result = { unix_result }
-      end
-
-      if type(unix_result) == 'table' and #unix_result > 0 then
+      if #unix_result > 0 then
         -- Add domain to targets that don't have one
         local domain = email_str:match('@([^@]+)$')
         if domain then
@@ -826,24 +707,9 @@ end
 exports.resolve_address = resolve_address
 exports.resolve_address_recursive = resolve_address_recursive
 
---- Get module state (for debugging)
--- @return module state table
-local function get_state()
-  return module_state
-end
-exports.get_state = get_state
-
---- Reset module state (for testing)
+--- Forget the alias tables, so that `init` can be called again (for testing)
 local function reset()
-  module_state = {
-    initialized = false,
-    config = nil,
-    unix_aliases = {},
-    virtual_aliases = {},
-    rspamd_aliases = {},
-    cache = {},
-    backends = {},
-  }
+  module_state = new_state()
 end
 exports.reset = reset
 
