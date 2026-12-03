@@ -276,6 +276,46 @@ exports.jinja_template_file = function(filename, env, skip_global_env, is_orig, 
   return result
 end
 
+--[[[
+-- @function lua_util.mailbox_key(addr)
+-- The form of a mailbox to compare mailboxes by and to key stored data on:
+-- its canonical form as `rspamd_util.mailbox_identity` makes it with the
+-- options of the `identity` section (lowercased, tags stripped, the dots of
+-- `dotless_domains` dropped, `equivalent_domains` folded). `User+tag@Example.com`
+-- and `user@example.com` give one key. Use it on both sides: where a mailbox
+-- is stored and where it is looked up. It is not an address, never write it
+-- back to a task.
+-- A mailbox with no domain gives its local part; what has no canonical form
+-- (no local part) is lowercased.
+-- @param {string|table} addr address string or an address table of a task (`user`, `domain`)
+-- @return {string} the key, nil when there is no address
+--]]
+exports.mailbox_key = function(addr)
+  if not addr then
+    return nil
+  end
+
+  local canon, _, user, domain = rspamd_util.mailbox_identity(addr, rspamd_config)
+
+  if not canon then
+    if type(addr) == 'table' then
+      addr = addr.addr
+    end
+
+    if not addr then
+      return nil
+    end
+
+    return tostring(addr):lower()
+  end
+
+  if domain == '' then
+    return user
+  end
+
+  return canon
+end
+
 -- Options of the canonicaliser (rspamd_util.mailbox_identity) for
 -- remove_email_aliases: the case is kept, as the result is written back to
 -- the address, and googlemail.com is the only domain that is replaced
