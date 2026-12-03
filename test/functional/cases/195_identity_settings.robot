@@ -27,10 +27,11 @@ ${RSPAMD_URL_TLD}          ${RSPAMD_TESTDIR}/../lua/unit/test_tld.dat
 ${L_LANE}                  0.0:redis:rs:set:l:\${lane}
 ${L_TENANT}                3.0:redis:rs:set:t:\${tenant}:\${lane}
 ${L_ACCOUNT}               3.20:redis:rs:set:a:\${account}
+${L_SENDER}                3.5:redis:rs:set:s:\${from_domain}
 
 *** Test Cases ***
 STARTUP - WHAT THE CONFIGURATION SAYS
-  Rspamd Log Should Contain  settings_redis: 3 templated layers
+  Rspamd Log Should Contain  settings_redis: 4 templated layers
   # A settings id that nobody has registered is told about once, at start
   Rspamd Log Should Contain  identity: connector `typo': the profile `no_such_profile' is not a registered settings id
   # Conditions that can never hold drop their rules
@@ -66,7 +67,7 @@ DIRECTORY LAYERS - A LOGIN IS THE LAYER OF ITS TENANT, RANK 0
   Expect Symbol With Option  IDENTITY_DUMP  status=resolved
   Expect Symbol With Option  IDENTITY_DUMP  source=auth
   Expect Symbol With Option  IDENTITY_DUMP  lane=outbound
-  Expect Dump  order=${L_LANE} > 1.0:outbound_profile > 2.0:lane_outbound > 3.0:identity:u:boss@acme.example > ${L_TENANT} > ${L_ACCOUNT}
+  Expect Dump  order=${L_LANE} > 1.0:outbound_profile > 2.0:account_mailbox > 2.0:lane_outbound > 2.0:tenant_acme > 2.0:tenant_inverse > 3.0:identity:u:boss@acme.example > ${L_TENANT} > ${L_ACCOUNT}
   Expect Dump  l_tenant=login  r_tenant=acme-outbound  r_account=boss
   # Equal ranks: the one that was collected later
   Expect Dump  who=redis-tenant
@@ -78,6 +79,20 @@ DIRECTORY LAYERS - THE ENTRY OF AN ASSERTED TENANT, RANK 0
   Expect Symbol With Option  IDENTITY_DUMP  source=asserted
   Expect Dump  l_tenant=entry
   Expect Dump  order=${L_LANE} > 2.0:tenant_acme > 2.0:tenant_expression > 2.0:tenant_inverse > 3.0:identity:t:acme > ${L_TENANT}
+
+DIRECTORY LAYERS - AN ASSERTED ACCOUNT GETS NO LAYER OF ANOTHER MAILBOX
+  [Documentation]  A trusted source tells who the scan is for. The entry of
+  ...  the mailbox of the recipient has decided the tenant, and its
+  ...  settings are still the settings of that mailbox only.
+  Scan File  ${MESSAGE}  MTA-Tag=api  Identity-Account=shared@acme.example  Rcpt=boss@acme.example
+  Expect Symbol With Option  IDENTITY_DUMP  status=resolved
+  Expect Symbol With Option  IDENTITY_DUMP  tenant=acme
+  Expect Symbol With Option  IDENTITY_DUMP  account=shared@acme.example
+  # The domain and the tenant are the same ones
+  Expect Dump  who=domain  l_domain=acme.example  r_tenant=acme-inbound
+  Expect Dump  order=${L_LANE} > 2.0:tenant_acme > 2.0:tenant_expression > 2.0:tenant_inverse > ${L_TENANT} > 3.10:identity:d:acme.example
+  # Neither the entry of boss nor the templated key of boss
+  Do Not Expect Dump  l_account=boss  r_account=boss  who=account  m_account=boss
 
 DIRECTORY LAYERS - TWO TENANTS, NO LAYER OF EITHER
   [Documentation]  A scan across tenants gets what is for everybody and
@@ -115,6 +130,12 @@ CONSISTENCY - A TEMPLATED KEY WITH THE SETTINGS OF ANOTHER TENANT
   # The other layers of the scan are not touched by that
   Expect Dump  r_tenant=acme-inbound  l_domain=acme.example
   Rspamd Log Should Contain  settings layer redis:rs:set:a:\${account} is dropped: it is of the tenant `other` and the scan is of the tenant `acme`
+  # The same settings inside the old `default` wrapper, which is taken off
+  # when a layer is collected
+  Scan File  ${MESSAGE}  Rcpt=wrapped@acme.example
+  Expect Symbol With Option  IDENTITY_DUMP  account=wrapped@acme.example
+  Do Not Expect Dump  r_foreign=wrapped  tenant=other
+  Expect Dump  r_tenant=acme-inbound  l_domain=acme.example
   # A layer of a tenant for a scan that has none
   Scan File  ${MESSAGE}  MTA-Tag=msa  User=stranger@nowhere.example  Rcpt=someone@elsewhere.example
   Expect Symbol With Option  IDENTITY_DUMP  tenant=-
@@ -144,6 +165,18 @@ TEMPLATED LAYERS - A KEY WITH AN UNSET VARIABLE IS NEVER ASKED FOR
   Expect Dump  order=${L_LANE} > 2.0:tenant_acme > 2.0:tenant_expression > 2.0:tenant_inverse > ${L_TENANT} > 3.10:identity:d:acme.example
   No Planted Key Is Applied
 
+TEMPLATED LAYERS - A VARIABLE THAT IS EMPTY IS UNSET AS WELL
+  [Documentation]  The null sender has a domain that is an empty string.
+  ...  `rs:set:s:` exists in Redis and is never asked for.
+  Scan File  ${MESSAGE}  From=<>  Rcpt=clerk@acme.example
+  Expect Dump  r_tenant=acme-inbound
+  Do Not Expect Dump  planted=empty-sender  r_sender=from.example
+  # A sender that has a domain
+  Scan File  ${MESSAGE}  From=Sender+bounce@from.example  Rcpt=clerk@acme.example
+  Expect Dump  r_sender=from.example  r_tenant=acme-inbound
+  Expect Dump  order=${L_LANE} > 2.0:from_mailbox > 2.0:tenant_acme > 2.0:tenant_expression > 2.0:tenant_inverse > ${L_TENANT} > ${L_SENDER} > 3.10:identity:d:acme.example
+  No Planted Key Is Applied
+
 TEMPLATED LAYERS - EVERY KEY THAT IS FOUND IS A LAYER
   Scan File  ${MESSAGE}  Rcpt=boss@acme.example
   Expect Dump  r_lane=inbound  r_tenant=acme-inbound  r_account=boss
@@ -169,6 +202,12 @@ TEMPLATED LAYERS - A BAD OPTION IS A CONFIGURATION ERROR
   layers = [ { key = "rs:set:\${account}"; settings_id = "some"; } ];
   ...  layer 1: unknown option `settings_id`
 
+TEMPLATED LAYERS - NO REDIS SERVER TO ASK IS A CONFIGURATION ERROR
+  ${result} =  Layers Config Test  layers = [ { rank = 0; key = "rs:set:t:\${tenant}"; } ];
+  ...  servers=${EMPTY}
+  Should Contain  ${result.stdout}${result.stderr}  settings_redis: `layers` are set and no Redis server is
+  Should Contain  ${result.stdout}${result.stderr}  syntax BAD
+
 TEMPLATED LAYERS - A GOOD OPTION IS ACCEPTED
   ${result} =  Layers Config Test
   ...  layers = [ { level = "per_user"; rank = 0; key = "rs:set:t:\${tenant}:\${lane}"; }, { level = "per_user"; rank = 20; key = "rs:set:a:\${account}"; } ];
@@ -181,7 +220,11 @@ MATCHERS - TENANT
   Do Not Expect Dump  m_tenant_re=other  m_status=not-one
   Scan File  ${MESSAGE}  Rcpt=user@other.example
   Expect Dump  m_tenant_re=other
-  Do Not Expect Dump  m_tenant=acme  m_not_other=yes  m_expression=yes
+  Do Not Expect Dump  m_tenant=acme  m_not_other=yes  m_expression=yes  m_tenant_map=plain
+  # A named map of tenants, as `rcpt = "map:name"`
+  Scan File  ${MESSAGE}  Rcpt=x@plain.example
+  Expect Symbol With Option  IDENTITY_DUMP  tenant=plain
+  Expect Dump  m_tenant_map=plain
 
 MATCHERS - A RULE ABOUT TENANTS IS NOT FOR A SCAN WITH NO TENANT
   [Documentation]  Neither `inverse` nor a negation in an expression makes
@@ -259,7 +302,7 @@ LANE PROFILE - THE SETTINGS ID OF THE OUTBOUND LANE
   Scan File  ${MESSAGE}  MTA-Tag=msa  User=clerk@acme.example  Rcpt=someone@elsewhere.example
   Expect Symbol With Option  IDENTITY_DUMP  lane=outbound
   # Its `apply` is a layer of the profile level, under everything else
-  Expect Dump  profile=outbound  order=${L_LANE} > 1.0:outbound_profile > 2.0:lane_outbound > ${L_TENANT}
+  Expect Dump  profile=outbound  order=${L_LANE} > 1.0:outbound_profile > 2.0:lane_outbound > 2.0:tenant_acme > 2.0:tenant_inverse > ${L_TENANT}
   # It gates the symbols as a Settings-ID of the request does
   Expect Symbol  PROFILE_SYM
   Do Not Expect Symbol  GATED_SYM
@@ -281,15 +324,20 @@ LANE PROFILE - THE COLLECTORS OF SETTINGS ARE NOT GATED BY IT
   Scan File  ${MESSAGE}  MTA-Tag=msa  User=stranger@nowhere.example  Rcpt=someone@elsewhere.example
   Expect Symbol With Option  IDENTITY_DUMP  status=unresolved
   Expect Symbol  IDENTITY_UNRESOLVED
-  Expect Dump  profile=outbound  order=1.0:outbound_profile > 2.0:lane_outbound
+  Expect Dump  profile=outbound  order=1.0:outbound_profile > 2.0:lane_outbound > 2.0:status_not_one
   Do Not Expect Symbol  GATED_SYM
 
-LANE PROFILE - A RULE OF A HIGHER PRIORITY IS MERGED OVER IT
+LANE PROFILE - THE RULES OF EVERY PRIORITY ARE MERGED OVER IT
+  [Documentation]  The settings id of a lane is the lowest layer of every
+  ...  scan of that lane. It is the configuration that has chosen it, not
+  ...  the request, so the rules of the low priority are looked at as for
+  ...  any other scan.
   Scan File  ${MESSAGE}  MTA-Tag=msa  User=clerk@acme.example  Rcpt=someone@elsewhere.example
-  Expect Dump  profile=outbound  m_lane=outbound
-  # As with a Settings-ID of a request, the rules of the low priority are
-  # not looked at when the scan has a settings id
-  Do Not Expect Dump  m_tenant=acme
+  Expect Dump  profile=outbound  m_lane=outbound  m_tenant=acme  m_not_other=yes
+  Expect Dump  order=${L_LANE} > 1.0:outbound_profile > 2.0:lane_outbound > 2.0:tenant_acme > 2.0:tenant_inverse > ${L_TENANT}
+  # The list of symbols of the profile holds under the rules
+  Expect Symbol  PROFILE_SYM
+  Do Not Expect Symbol  GATED_SYM
 
 LANE PROFILE - A SETTINGS-ID FROM A TRUSTED SOURCE COMES FIRST
   Scan File  ${MESSAGE}  MTA-Tag=msa-settings  User=clerk@acme.example  Settings-Id=requested
@@ -297,10 +345,36 @@ LANE PROFILE - A SETTINGS-ID FROM A TRUSTED SOURCE COMES FIRST
   Expect Symbol With Option  IDENTITY_DUMP  connector=msa_settings
   Expect Dump  profile=requested
   Expect Symbol  GATED_SYM
+  # What a request has chosen hides the rules of the low priority, as ever
+  Do Not Expect Dump  m_lane=outbound  m_tenant=acme
+  # And so does the very settings id of the lane when the request asks for it
+  Scan File  ${MESSAGE}  MTA-Tag=msa-settings  User=clerk@acme.example  Settings-Id=outbound_profile
+  ...  Rcpt=someone@elsewhere.example
+  Expect Dump  profile=outbound
+  Do Not Expect Dump  m_lane=outbound  m_tenant=acme
   # The same connector with no Settings-ID: the lane
   Scan File  ${MESSAGE}  MTA-Tag=msa-settings  User=clerk@acme.example  Rcpt=someone@elsewhere.example
   Expect Dump  profile=outbound
   Do Not Expect Symbol  GATED_SYM
+
+LANE PROFILE - SETTINGS OF A REQUEST ARE MERGED OVER IT
+  [Documentation]  A `Settings` header from a source that is trusted for
+  ...  it. The settings id of the lane gates the symbols of the scan, so
+  ...  its `apply` is there as well, under what the request has sent.
+  Scan File  ${MESSAGE}  MTA-Tag=msa-settings  User=clerk@acme.example
+  ...  Settings={"s_header":"yes","who":"header"}  Rcpt=someone@elsewhere.example
+  Expect Symbol With Option  IDENTITY_DUMP  connector=msa_settings
+  Expect Dump  profile=outbound  s_header=yes  who=header  id=outbound_profile
+  Expect Dump  order=${L_LANE} > 1.0:outbound_profile > ${L_TENANT} > 4.0:HTTP query
+  Do Not Expect Symbol  GATED_SYM
+  # Settings of a request hide the rules of the low priority, as ever
+  Do Not Expect Dump  m_lane=outbound  m_tenant=acme
+  Rspamd Log Should Contain  apply settings id outbound_profile
+  # From a source that is not trusted for it the header is not there at all
+  Scan File  ${MESSAGE}  MTA-Tag=msa  User=clerk@acme.example
+  ...  Settings={"s_header":"yes","who":"header"}  Rcpt=someone@elsewhere.example
+  Expect Dump  profile=outbound  m_lane=outbound
+  Do Not Expect Dump  s_header=yes  who=header
 
 LANE PROFILE - A SETTINGS-ID FROM ANYBODY ELSE CHANGES NOTHING
   Scan File  ${MESSAGE}  MTA-Tag=msa  User=clerk@acme.example  Settings-Id=requested
@@ -312,7 +386,7 @@ LANE PROFILE - A SETTINGS-ID FROM ANYBODY ELSE CHANGES NOTHING
 LANE PROFILE - THE SETTINGS ID OF A CONNECTOR
   Scan File  ${MESSAGE}  MTA-Tag=partner  User=clerk@acme.example  Rcpt=someone@elsewhere.example
   Expect Symbol With Option  IDENTITY_DUMP  connector=partner
-  Expect Dump  profile=partner  order=${L_LANE} > 1.0:partner_profile > 2.0:lane_outbound > ${L_TENANT}
+  Expect Dump  profile=partner  order=${L_LANE} > 1.0:partner_profile > 2.0:lane_outbound > 2.0:tenant_acme > 2.0:tenant_inverse > ${L_TENANT}
   Expect Symbol  GATED_SYM
   # A name that is no settings id: the lane is what is left
   Scan File  ${MESSAGE}  MTA-Tag=typo  Rcpt=someone@elsewhere.example
@@ -359,6 +433,8 @@ Identity Settings Setup
   Redis SET  rs:set:t:acme:outbound  {"who":"redis-tenant","r_tenant":"acme-outbound"}
   Redis SET  rs:set:a:boss@acme.example  {"r_account":"boss"}
   Redis SET  rs:set:a:mallory@acme.example  {"tenant":"other","r_foreign":"yes"}
+  Redis SET  rs:set:a:wrapped@acme.example  {"default":{"tenant":"other","r_foreign":"wrapped"}}
+  Redis SET  rs:set:s:from.example  {"r_sender":"from.example"}
   # What an expansion with no care for unset variables would ask for
   Redis SET  rs:set:t::inbound  {"planted":"empty-tenant"}
   Redis SET  rs:set:t:tenant:inbound  {"planted":"word-tenant"}
@@ -366,6 +442,8 @@ Identity Settings Setup
   Redis SET  rs:set:t:tenant:outbound  {"planted":"word-tenant"}
   Redis SET  rs:set:a:  {"planted":"empty-account"}
   Redis SET  rs:set:a:account  {"planted":"word-account"}
+  Redis SET  rs:set:s:  {"planted":"empty-sender"}
+  Redis SET  rs:set:s:from_domain  {"planted":"word-sender"}
   # The keys of the Lua handler: the first one is missing
   Redis SET  legacy:2  {"h":"second"}
   Redis SET  legacy:3  {"h":"third","h2":"third"}
@@ -397,7 +475,7 @@ Do Not Expect Dump
 
 No Planted Key Is Applied
   Do Not Expect Dump  planted=empty-tenant  planted=word-tenant  planted=empty-account
-  ...  planted=word-account
+  ...  planted=word-account  planted=empty-sender  planted=word-sender
 
 Rspamd Log Should Contain
   [Arguments]  ${text}
@@ -407,11 +485,11 @@ Rspamd Log Should Contain
 Layers Config Test
   [Documentation]  `rspamadm configtest` of a configuration with the settings
   ...  module of the tree and this content of `settings_redis`
-  [Arguments]  ${content}
+  [Arguments]  ${content}  ${servers}=servers = "${RSPAMD_REDIS_ADDR}:${RSPAMD_REDIS_PORT}";
   ${conf} =  Catenate  SEPARATOR=\n
   ...  options { pidfile = "${RSPAMD_TMPDIR}/configtest.pid"; }
   ...  settings_redis {
-  ...    servers = "${RSPAMD_REDIS_ADDR}:${RSPAMD_REDIS_PORT}";
+  ...    ${servers}
   ...    ${content}
   ...  }
   ...  settings { some { rcpt = "user@example.com"; apply { subject = "some"; } } }

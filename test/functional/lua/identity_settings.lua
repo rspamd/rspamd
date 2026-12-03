@@ -7,12 +7,19 @@ local lua_settings = require "lua_settings"
 local keys = {
   'who', 'mid', 'tenant', 'profile',
   'l_tenant', 'l_domain', 'l_account', 'l_foreign',
-  'r_lane', 'r_tenant', 'r_account', 'r_foreign', 'planted',
-  'h', 'h2',
-  'm_tenant', 'm_tenant_re', 'm_not_other', 'm_expression', 'm_lane', 'm_account',
+  'r_lane', 'r_tenant', 'r_account', 'r_foreign', 'r_sender', 'planted',
+  'h', 'h2', 's_header',
+  'm_tenant', 'm_tenant_re', 'm_tenant_map', 'm_not_other', 'm_expression', 'm_lane', 'm_account',
   'm_status', 'm_bad',
   'm_rcpt', 'm_rcpt_wire', 'm_rcpt_all', 'm_from', 'm_rcpt_mime', 'm_from_mime',
 }
+
+-- The named map of the rule `tenant_map` (`tenant = "map:suite_tenants"`)
+require("lua_extras").register_map(rspamd_config, 'suite_tenants', {
+  type = 'set',
+  description = 'tenants of 195_identity_settings',
+  url = rspamd_env.TESTDIR .. '/configs/maps/identity_settings_tenants.map',
+})
 
 rspamd_config:register_symbol({
   name = 'SETTINGS_DUMP',
