@@ -29,6 +29,7 @@ local rspamd_ip = require "rspamd_ip"
 local rspamd_regexp = require "rspamd_regexp"
 local lua_selectors = require "lua_selectors"
 local lua_settings = require "lua_settings"
+local settings_lib = require "plugins/settings"
 local ucl = require "ucl"
 local fun = require "fun"
 local rspamd_mempool = require "rspamd_mempool"
@@ -387,6 +388,12 @@ local function check_settings(task)
       end
 
       return 0
+    end
+
+    if rule.needs_tenant and not task:get_tenant() then
+      -- Whatever its expression says (`inverse` and `!tenant` included), a
+      -- rule that looks at the tenant is not for a scan that has none
+      return nil
     end
 
     local res = rule.expression and rule.expression:process(process_atom) or rule.implicit
@@ -947,6 +954,73 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
           end,
         }
       end
+    end
+
+    -- The identity of the scan (see the `identity` section): its tenant, its
+    -- lane and its account, each one value for the whole scan. The grammar
+    -- is the one of `rcpt` and `user`. A condition that cannot be used
+    -- drops the rule: without it the rule would match more scans than it
+    -- was written for.
+    local identity_getters = {
+      tenant = function(task)
+        return task:get_tenant()
+      end,
+      lane = function(task)
+        return task:get_lane()
+      end,
+      account = function(task)
+        return task:get_account()
+      end,
+    }
+
+    for _, what in ipairs({ 'tenant', 'lane', 'account' }) do
+      if elt[what] ~= nil then
+        local ok, err = settings_lib.check_identity_condition(what, elt[what])
+        local condition = ok and process_email_condition(elt[what])
+
+        if not condition then
+          rspamd_logger.errx(rspamd_config, 'settings %s: bad `%s` condition: %s; the rule is ignored',
+              name, what, err or 'cannot be parsed')
+          return nil
+        end
+
+        local getter = identity_getters[what]
+
+        lua_util.debugm(N, rspamd_config, 'added %s condition to "%s": %s',
+            what, name, condition)
+        checks[what] = {
+          check = gen_check_closure(convert_to_table(elt[what], condition),
+              check_addr_setting),
+          extract = function(task)
+            return settings_lib.identity_value(getter(task))
+          end,
+        }
+      end
+    end
+
+    if elt.tenant ~= nil then
+      out.needs_tenant = true
+    end
+
+    if elt.identity_status ~= nil then
+      local statuses, err = settings_lib.parse_identity_statuses(elt.identity_status)
+
+      if not statuses then
+        rspamd_logger.errx(rspamd_config, 'settings %s: bad `identity_status` condition: %s; ' ..
+            'the rule is ignored', name, err)
+        return nil
+      end
+
+      lua_util.debugm(N, rspamd_config, 'added identity_status condition to "%s": %s',
+          name, statuses)
+      checks.identity_status = {
+        check = function(status)
+          return statuses[status] or false
+        end,
+        extract = function(task)
+          return task:get_identity().status
+        end,
+      }
     end
 
     if elt.hostname then
