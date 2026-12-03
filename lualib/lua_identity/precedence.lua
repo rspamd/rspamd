@@ -1032,6 +1032,18 @@ local function decide(facts, entries)
       -- A trusted source has told who the scan is for
       result.account = case.asserted_account
 
+      -- The settings of a mailbox are for the scans of that mailbox: what
+      -- the rules have found is another one, or none
+      local kept = {}
+
+      for _, layer in ipairs(evidence.layers) do
+        if layer.kind ~= 'a' then
+          kept[#kept + 1] = layer
+        end
+      end
+
+      evidence.layers = kept
+
       if result.flags then
         for i, flag in ipairs(result.flags) do
           if flag == 'multi_account' then

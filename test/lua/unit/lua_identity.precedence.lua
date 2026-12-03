@@ -710,6 +710,31 @@ context("Identity precedence rules", function()
     assert_equal('asserted', evidence.rule)
     assert_equal('t=t:acme', layers_of(evidence))
 
+    -- An asserted account in place of the one of the recipient: the settings
+    -- of the mailbox of the recipient are not the settings of that account
+    result, evidence = lua_identity.decide(
+        facts_of({ rcpts = { 'bob@acme.example' }, asserted = { account = 'shared@acme.example' } }),
+        entries)
+    assert_equal('resolved', result.status)
+    assert_equal('acme', result.tenant)
+    assert_equal('shared@acme.example', result.account)
+    assert_equal('d=d:acme.example', layers_of(evidence))
+
+    -- The same account as the rules have found: nothing is replaced
+    result, evidence = lua_identity.decide(
+        facts_of({ rcpts = { 'Bob+x@acme.example' }, asserted = { account = 'bob@acme.example' } }),
+        entries)
+    assert_equal('bob@acme.example', result.account)
+    assert_equal('d=d:acme.example a=a:bob@acme.example', layers_of(evidence))
+
+    -- Two recipients have no mailbox of their own to begin with
+    result, evidence = lua_identity.decide(
+        facts_of({ rcpts = { 'bob@acme.example', 'ann@acme.example' },
+                   asserted = { account = 'shared@acme.example' } }), entries)
+    assert_equal('shared@acme.example', result.account)
+    assert_equal('', flags_of(result))
+    assert_equal('d=d:acme.example', layers_of(evidence))
+
     result, evidence = lua_identity.decide(facts_of({ lane = 'outbound', login = 'svc' }), entries)
     assert_equal('outbound', evidence.rule)
     assert_equal('u:svc', evidence.key)
