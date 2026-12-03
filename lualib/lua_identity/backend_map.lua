@@ -192,8 +192,9 @@ local function exact_map(src, description, on_load)
     return holder.data[key]
   end
 
-  -- The callback below is not called for a map with nothing in it, so the
-  -- map itself is asked whether it was read
+  -- The callback below is not called for a map that has nothing in it from
+  -- the start, so the map itself is asked whether it was read. For a map
+  -- that had entries and has none any more it is called, with nothing.
   holder.is_loaded = function()
     return holder.map:is_loaded()
   end

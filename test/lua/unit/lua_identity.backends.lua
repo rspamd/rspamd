@@ -356,6 +356,61 @@ context("Identity directory backends", function()
     end)
   end)
 
+  test("A map that is emptied has no keys any more", function()
+    with_scratch({
+      ['domains.map'] = 'gone.example acme\n',
+      ['logins.map'] = 'Bob acme\n',
+      ['certs.map'] = '"CN=relay" acme\n',
+      ['networks.map'] = '192.0.2.0/24 acme\n',
+    }, function(dir, write)
+      local flushed = 0
+      local ctx = new_ctx()
+      ctx.flush = function()
+        flushed = flushed + 1
+      end
+
+      local instance = assert(backend_map.configure({
+        domains = dir .. '/domains.map',
+        logins = dir .. '/logins.map',
+        certs = dir .. '/certs.map',
+        networks = dir .. '/networks.map',
+      }, ctx))
+
+      read_maps()
+
+      local got, err = ask(instance, { 'd:gone.example', 'u:Bob', 'c:CN=relay' })
+      assert_nil(err)
+      assert_equal('acme', got['d:gone.example'])
+      assert_equal('acme', got['u:Bob'])
+      assert_equal('acme', got['c:CN=relay'])
+      assert_equal('acme', instance.lookup_ip(task, rspamd_ip.from_string('192.0.2.7')))
+
+      -- Every entry is removed: a login that is revoked must not go on
+      -- resolving, and that is no error, the maps were read
+      write('domains.map', '')
+      write('logins.map', '')
+      write('certs.map', '')
+      write('networks.map', '')
+      flushed = 0
+      read_maps()
+
+      got, err = ask(instance, { 'd:gone.example', 'u:Bob', 'c:CN=relay' })
+      assert_nil(err)
+      assert_nil(next(got))
+      assert_nil(instance.lookup_ip(task, rspamd_ip.from_string('192.0.2.7')))
+      -- And the directory was told to forget what it has cached of them
+      assert_true(flushed >= 4, 'flushed ' .. flushed .. ' times')
+
+      -- They get entries again
+      write('logins.map', 'Bob other\n')
+      read_maps()
+      got, err = ask(instance, { 'u:Bob', 'c:CN=relay' })
+      assert_nil(err)
+      assert_equal('other', got['u:Bob'])
+      assert_nil(got['c:CN=relay'])
+    end)
+  end)
+
   test("The directory: an unread map fails the lookup and nothing is kept of it", function()
     with_scratch({}, function(dir, write)
       assert(lua_identity.setup(rspamd_config, {
