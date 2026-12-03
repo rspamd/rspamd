@@ -19,6 +19,7 @@ ${CONTROLLER_ERRORS}       False
 ${ENABLE_PASSWORD}         identity-enable
 ${HAM}                     ${RSPAMD_TESTDIR}/messages/ham.eml
 ${HEADERS_MESSAGE}         ${RSPAMD_TESTDIR}/messages/identity_headers.eml
+${LATE_MAPS_CONFIG}        ${RSPAMD_TESTDIR}/configs/identity_map_late.conf
 ${MESSAGE}                 ${RSPAMD_TESTDIR}/messages/spam_message.eml
 ${REDIS_SCOPE}             Suite
 ${RSPAMD_LEARN_ON_ERROR}   false
@@ -420,6 +421,43 @@ REDIS IS GONE - THE CACHE ANSWERS FOR ITS TIME TO LIVE AND NO LONGER
   Scan File  ${MESSAGE}  MTA-Tag=msa  User=svc
   Expect Identity  status=resolved  tenant=acme  source=auth
 
+A MAP THAT WAS NEVER READ - AN ERROR UNTIL IT IS SERVED
+  [Documentation]  The domains and the logins of this directory are maps of
+  ...  urls that nobody serves when rspamd starts, and this host has no copy
+  ...  of them. A map that was never read tells nothing, which is not "nobody
+  ...  owns it": inbound scans go on with the base policy and an error
+  ...  identity, outbound ones are deferred. Once the maps are served the
+  ...  same scans resolve, and a rspamd that is started again when nobody
+  ...  serves them has their copies before its first scan.
+  [Setup]  Restart Rspamd With Late Maps
+  Late Maps Are An Error
+  Rspamd Log Should Contain
+  ...  identity: error: the backend `remote` has failed: the map `domains` was never read
+  Rspamd Log Should Contain
+  ...  identity: error: the backend `remote` has failed: the map `logins` was never read
+  # A fetch that has failed is no read either
+  Wait Until Keyword Succeeds  30x  1s  Both Late Maps Have Failed
+  Late Maps Are An Error
+  Run Dummy Http
+  Wait Until Keyword Succeeds  30x  1s  Late Maps Resolve
+  # What the maps do not have is not found, and that is no error now
+  Scan File  ${MESSAGE}  Rcpt=user@nobody.example
+  Expect Identity  status=unresolved  tenant=-
+  Do Not Expect Symbol  IDENTITY_ERROR
+  Scan File  ${MESSAGE}  MTA-Tag=msa  User=dave
+  Expect Identity  status=unresolved  tenant=-
+  Do Not Expect Symbol  IDENTITY_ERROR
+  Expect Action  no action
+  # Nobody serves the maps again, and another rspamd starts: it has read
+  # the copies of the maps before it takes its first scan
+  Dummy Http Teardown
+  Rspamd Teardown
+  Rspamd Setup
+  Late Maps Resolve
+  Rspamd Log Should Contain  read cached data for http://${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_DUMMY_HTTP}/identity-domains.map
+  Rspamd Log Should Contain  read cached data for http://${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_DUMMY_HTTP}/identity-logins.map
+  [Teardown]  Late Maps Teardown
+
 *** Keywords ***
 Identity Resolve Setup
   Run Redis
@@ -441,6 +479,55 @@ Restart Rspamd With
   Set Suite Variable  ${RSPAMD_LEARN_ON_ERROR}  ${learn_on_error}
   Rspamd Setup
   Wait Until Keyword Succeeds  30x  0.2s  TCP Connect  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}
+
+Restart Rspamd With Late Maps
+  [Documentation]  Another rspamd in place of the one of the suite: the maps
+  ...  of its directory are urls of the dummy http helper, which does not
+  ...  run yet, and their copies are kept in a directory of the case
+  Rspamd Teardown
+  ${dir} =  Make Temporary Directory
+  Set Directory Ownership  ${dir}  ${RSPAMD_USER}  ${RSPAMD_GROUP}
+  Set Suite Variable  ${RSPAMD_MAPS_CACHE_DIR}  ${dir}
+  Set Suite Variable  ${CONFIG}  ${LATE_MAPS_CONFIG}
+  Rspamd Setup
+
+Late Maps Teardown
+  Run Keyword And Ignore Error  Dummy Http Teardown
+  Cleanup Temporary Directory  ${RSPAMD_MAPS_CACHE_DIR}
+
+Late Maps Are An Error
+  Scan File  ${MESSAGE}  Rcpt=user@served.example
+  Expect Identity  status=error  tenant=-  account=-  source=none  lane=inbound  sealed=true
+  Expect Symbol  IDENTITY_ERROR
+  Do Not Expect Symbol  IDENTITY_UNRESOLVED
+  Expect Action  no action
+  # A deferred scan has no IDENTITY_DUMP: its first symbol tells the same
+  Scan File  ${MESSAGE}  MTA-Tag=msa  User=Carol
+  Expect Symbol With Option  IDENTITY_EARLY  status=error
+  Expect Symbol With Option  IDENTITY_EARLY  lane=outbound
+  Expect Symbol With Option  IDENTITY_EARLY  tenant=-
+  Expect Symbol  IDENTITY_ERROR
+  Do Not Expect Symbol  IDENTITY_UNRESOLVED
+  Expect Action  soft reject
+  Should Be Equal  ${SCAN_RESULT}[messages][smtp_message]  Try again later
+
+Late Maps Resolve
+  Scan File  ${MESSAGE}  Rcpt=User+tag@Served.Example
+  Expect Identity  status=resolved  tenant=remote-tenant  source=rcpt_domain
+  ...  account=user@served.example  lane=inbound
+  No Policy Symbols
+  Expect Action  no action
+  Scan File  ${MESSAGE}  MTA-Tag=msa  User=Carol
+  Expect Identity  status=resolved  tenant=remote-tenant  source=auth  lane=outbound
+  No Policy Symbols
+  Expect Action  no action
+
+Both Late Maps Have Failed
+  [Documentation]  The worker that fetches maps has tried both urls and has
+  ...  got nothing
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  Should Match Regexp  ${log}  identity-domains\\.map[^\\n]* failure \\#\\d+
+  Should Match Regexp  ${log}  identity-logins\\.map[^\\n]* failure \\#\\d+
 
 Expect Identity
   [Documentation]  Every `field=value` must be an option of IDENTITY_DUMP

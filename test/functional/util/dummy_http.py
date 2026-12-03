@@ -82,6 +82,13 @@ class MainHandler(tornado.web.RequestHandler):
             if not self.map_expiring_headers():
                 self.set_header("Content-Type", "text/plain")
                 self.write("expiring.example.com\n")
+        elif path == '/identity-domains.map':
+            # Maps of an identity directory, see 194_identity_resolve.robot
+            self.set_header("Content-Type", "text/plain")
+            self.write("served.example remote-tenant\n")
+        elif path == '/identity-logins.map':
+            self.set_header("Content-Type", "text/plain")
+            self.write("carol remote-tenant\n")
         elif path == '/map-query':
             # Parse the 'key' argument from the HTTP request
             key = self.get_query_argument("key", default=None)
@@ -151,6 +158,8 @@ class MainHandler(tornado.web.RequestHandler):
             # this has to be a plain 200 (the catch-all below is not).
             self.set_status(200)
         elif path == "/map-novalidators":
+            self.set_status(200)
+        elif path in ("/identity-domains.map", "/identity-logins.map"):
             self.set_status(200)
         elif path == "/map-expiring":
             self.map_expiring_headers()
