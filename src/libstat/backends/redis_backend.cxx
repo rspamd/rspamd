@@ -1523,7 +1523,8 @@ rspamd_redis_total_learns(struct rspamd_task *task, gpointer runtime,
 {
 	auto *rt = REDIS_RUNTIME(runtime);
 
-	return rt->learned;
+	/* A task that has no key has no runtime either */
+	return rt != nullptr ? rt->learned : 0;
 }
 
 gulong
@@ -1559,9 +1560,14 @@ ucl_object_t *
 rspamd_redis_get_stat(gpointer runtime,
 					  gpointer ctx)
 {
-	auto *rt = REDIS_RUNTIME(runtime);
+	/*
+	 * The statistics belong to the backend and not to a task: the runtime is
+	 * NULL when the key pattern has expanded to nothing for the task that
+	 * asks (`rspamc stat` has no recipient and no user)
+	 */
+	auto *backend = REDIS_CTX(ctx);
 
-	return ucl_object_ref(rt->ctx->cur_stat);
+	return backend != nullptr ? ucl_object_ref(backend->cur_stat) : nullptr;
 }
 
 gpointer
