@@ -3319,6 +3319,13 @@ auto push_resolve_context(lua_State *L, struct rspamd_task *task, const task_sta
 
 	lua_pushboolean(L, !may_wait);
 	lua_setfield(L, -2, "sync");
+
+	if (task->identity_peer.flags & RSPAMD_IDENTITY_PEER_SIMULATED) {
+		/* Somebody asks why: the answer is wanted with its reasons */
+		lua_pushboolean(L, true);
+		lua_setfield(L, -2, "explain");
+	}
+
 	lua_pushnumber(L, rspamd_identity_get_timeout(task->cfg));
 	lua_setfield(L, -2, "timeout");
 	lua_pushinteger(L, rspamd_identity_get_max_rcpts(task->cfg));
@@ -3800,6 +3807,51 @@ void rspamd_task_set_identity_gated_peer(struct rspamd_task *task,
 	if (!(task->identity_peer.flags & RSPAMD_IDENTITY_PEER_GATED)) {
 		rspamd_identity_peer_set_gated(task->cfg, &task->identity_peer);
 	}
+}
+
+gboolean
+rspamd_task_simulate_identity_peer(struct rspamd_task *task,
+								   const char *connector, gsize len)
+{
+	const std::string_view name{connector != nullptr ? connector : "",
+								connector != nullptr ? len : 0};
+	const rspamd_identity_connector *conn = nullptr;
+
+	if (task->identity != nullptr) {
+		return FALSE;
+	}
+
+	if (name == RSPAMD_IDENTITY_HOP_UNIX) {
+		conn = implicit_unix_connector();
+	}
+	else if (!name.empty()) {
+		if (const auto *conf = get_config(task->cfg); conf != nullptr) {
+			for (const auto &elt: conf->connectors) {
+				if (elt->name == name) {
+					conn = elt.get();
+					break;
+				}
+			}
+		}
+
+		if (conn == nullptr) {
+			return FALSE;
+		}
+	}
+
+	/* Nothing of the real transport is left: neither its connectors nor
+	 * what a password has given */
+	task->identity_peer = {};
+	task->identity_peer.flags = RSPAMD_IDENTITY_PEER_SET |
+								RSPAMD_IDENTITY_PEER_BOUND |
+								RSPAMD_IDENTITY_PEER_SIMULATED;
+	task->identity_peer.connector = conn;
+
+	if (conn != nullptr && conn->implicit) {
+		task->identity_peer.flags |= RSPAMD_IDENTITY_PEER_UNIX;
+	}
+
+	return TRUE;
 }
 
 const struct rspamd_identity_connector *

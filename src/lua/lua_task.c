@@ -635,6 +635,45 @@ LUA_FUNCTION_DEF(task, get_tenant);
  */
 LUA_FUNCTION_DEF(task, get_account);
 /***
+ * @method task:get_identity_trust()
+ * Returns what the source of the request is trusted for, as the trust gate
+ * of the scan identity sees it: a table of `identity`, `user`, `ip`,
+ * `deliver_to` and `settings`, each `true` or `false`. A bit is `true` when a
+ * request input that it guards is honoured from this client: the connector
+ * of the client has it, or (for all but `identity`) no connectors are
+ * configured at all, or the task has no network client behind it.
+ * @return {table} trust bits by name
+ */
+LUA_FUNCTION_DEF(task, get_identity_trust);
+/***
+ * @method task:simulate_identity_peer([connector])
+ * Makes the task a request of a made-up network client, to see who such a
+ * request would be for: with no argument a client that no connector lists,
+ * with a name a client of that connector of `identity.connectors`, with
+ * `(unix)` a unix socket client that no connector has taken. From then on
+ * the task is judged by the trust gate exactly as a request of that client.
+ *
+ * This is for tasks that Lua code has made itself (`rspamd_task.create`): a
+ * task of a real network client is refused, and so is a task whose identity
+ * is resolved already. Call it before `task:load_request_headers`.
+ * @param {string} connector name of a configured connector
+ * @return {boolean} true, or nil and an error text
+ */
+LUA_FUNCTION_DEF(task, simulate_identity_peer);
+/***
+ * @method task:load_request_headers(headers)
+ * Reads request headers into the task the way the scan protocol does:
+ * `From`, `Rcpt`, `IP`, `Helo`, `User`, `Deliver-To`, `MTA-Tag`, `MTA-Name`,
+ * `Settings-ID`, `Identity-Tenant` and the rest. Every header goes through
+ * the trust gate of the scan identity, so what the client of the task (see
+ * `task:simulate_identity_peer`) is not trusted for is dropped, as it is for
+ * a request from the network. Call it once, before the identity of the task
+ * is asked for.
+ * @param {table} headers `name = value`, or `name = { value, ... }` for a header that comes several times (`Rcpt`)
+ * @return {boolean} true, or nil and an error text
+ */
+LUA_FUNCTION_DEF(task, load_request_headers);
+/***
  * @method task:get_lane()
  * Returns the lane of the scan identity (see `task:get_identity()`). It is
  * decided from the transport or from a trusted credential, never from the
@@ -1693,6 +1732,9 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_tenant),
 	LUA_INTERFACE_DEF(task, get_account),
 	LUA_INTERFACE_DEF(task, get_lane),
+	LUA_INTERFACE_DEF(task, get_identity_trust),
+	LUA_INTERFACE_DEF(task, simulate_identity_peer),
+	LUA_INTERFACE_DEF(task, load_request_headers),
 	LUA_INTERFACE_DEF(task, get_reply_sender),
 	LUA_INTERFACE_DEF(task, has_from),
 	LUA_INTERFACE_DEF(task, get_from),
@@ -5000,6 +5042,142 @@ lua_task_get_identity(lua_State *L)
 	}
 
 	lua_setfield(L, -2, "flags");
+
+	return 1;
+}
+
+static int
+lua_task_get_identity_trust(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	static const enum rspamd_identity_trust all_bits[] = {
+		RSPAMD_IDENTITY_TRUST_IDENTITY,
+		RSPAMD_IDENTITY_TRUST_USER,
+		RSPAMD_IDENTITY_TRUST_IP,
+		RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+		RSPAMD_IDENTITY_TRUST_SETTINGS,
+	};
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_createtable(L, 0, G_N_ELEMENTS(all_bits));
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(all_bits); i++) {
+		lua_pushboolean(L, rspamd_task_identity_trusts(task, all_bits[i]));
+		lua_setfield(L, -2, rspamd_identity_trust_to_string(all_bits[i]));
+	}
+
+	return 1;
+}
+
+static int
+lua_task_simulate_identity_peer(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const char *name = NULL;
+	gsize len = 0;
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (lua_type(L, 2) == LUA_TSTRING) {
+		name = lua_tolstring(L, 2, &len);
+	}
+	else if (!lua_isnoneornil(L, 2)) {
+		return luaL_error(L, "invalid arguments: a connector name is a string");
+	}
+
+	lua_pushnil(L);
+
+	if ((task->identity_peer.flags & RSPAMD_IDENTITY_PEER_SET) &&
+		!(task->identity_peer.flags & RSPAMD_IDENTITY_PEER_SIMULATED)) {
+		/* Whoever has connected is who it is: no plugin changes that */
+		lua_pushstring(L, "the task has a network client");
+
+		return 2;
+	}
+
+	if (task->identity != NULL) {
+		lua_pushstring(L, "the identity of the task is resolved already");
+
+		return 2;
+	}
+
+	if (!rspamd_task_simulate_identity_peer(task, name, len)) {
+		lua_pushfstring(L, "no connector is named `%s`", name);
+
+		return 2;
+	}
+
+	lua_pop(L, 1);
+	lua_pushboolean(L, TRUE);
+
+	return 1;
+}
+
+static int
+lua_task_load_request_headers(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	struct rspamd_http_message *msg;
+	gboolean ok;
+
+	if (task == NULL || lua_type(L, 2) != LUA_TTABLE) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	msg = rspamd_http_new_message(HTTP_REQUEST);
+
+	for (lua_pushnil(L); lua_next(L, 2) != 0; lua_pop(L, 1)) {
+		const char *name, *value;
+		gsize vlen;
+
+		if (lua_type(L, -2) != LUA_TSTRING) {
+			continue;
+		}
+
+		name = lua_tostring(L, -2);
+
+		if (lua_type(L, -1) == LUA_TTABLE) {
+			/* A header that is sent several times */
+			int tidx = lua_gettop(L);
+			unsigned int n = rspamd_lua_table_size(L, tidx);
+
+			for (unsigned int i = 1; i <= n; i++) {
+				lua_rawgeti(L, tidx, i);
+
+				if (lua_type(L, -1) == LUA_TSTRING) {
+					value = lua_tolstring(L, -1, &vlen);
+					rspamd_http_message_add_header_len(msg, name, value, vlen);
+				}
+
+				lua_pop(L, 1);
+			}
+		}
+		else if (lua_type(L, -1) == LUA_TSTRING) {
+			value = lua_tolstring(L, -1, &vlen);
+			rspamd_http_message_add_header_len(msg, name, value, vlen);
+		}
+	}
+
+	/* Everything that the parser keeps is copied into the pool of the task */
+	ok = rspamd_protocol_handle_headers(task, msg);
+	rspamd_http_message_unref(msg);
+
+	if (!ok) {
+		lua_pushnil(L);
+		lua_pushstring(L, task->err != NULL ? task->err->message : "bad request headers");
+
+		return 2;
+	}
+
+	lua_pushboolean(L, TRUE);
 
 	return 1;
 }

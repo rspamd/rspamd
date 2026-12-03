@@ -181,6 +181,9 @@ enum rspamd_identity_peer_flags {
 	 * request, see rspamd_identity_peer_set_gated: the request parser takes
 	 * no hop header and does not choose again */
 	RSPAMD_IDENTITY_PEER_GATED = 1u << 5,
+	/* The peer is made up, see rspamd_task_simulate_identity_peer: nobody has
+	 * connected like that, somebody asks what such a client would get */
+	RSPAMD_IDENTITY_PEER_SIMULATED = 1u << 6,
 };
 
 /**
@@ -658,6 +661,32 @@ void rspamd_task_set_identity_peer(struct rspamd_task *task,
  */
 void rspamd_task_set_identity_gated_peer(struct rspamd_task *task,
 										 const struct rspamd_identity_peer *peer);
+
+/**
+ * Makes a task the request of a made-up network client, for whoever asks
+ * "who would this scan be for" (the `/identity/resolve` command of the
+ * controller, `rspamadm identity resolve`). The task is then judged by the
+ * trust gate and resolved exactly as a request of that client is: what the
+ * caller is trusted for itself (the enable password, being a local task)
+ * plays no part.
+ *
+ * - no name (NULL or empty): a client that no connector lists. It is
+ *   trusted for nothing when connectors are configured, and for the legacy
+ *   inputs when none is (they are open to everyone then); an identity
+ *   assertion of it is never honoured;
+ * - a name of a configured connector: a client of that connector, with its
+ *   lane, its options and its trust bits. `mta_tags` and `mta_names` are not
+ *   asked: the caller has chosen the connector;
+ * - RSPAMD_IDENTITY_HOP_UNIX: a unix socket client that no configured
+ *   connector has taken.
+ *
+ * Must be called before the request is parsed and before the identity is
+ * resolved. A resolver is told that an explanation is wanted (`ctx.explain`).
+ * @return FALSE if the name is of no connector, or the identity of the task
+ * is resolved already; the task is not changed then
+ */
+gboolean rspamd_task_simulate_identity_peer(struct rspamd_task *task,
+											const char *connector, gsize len);
 
 /**
  * rspamd_identity_peer_honours() for a task. Binds the connector.

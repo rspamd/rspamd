@@ -161,17 +161,67 @@ rspamd_protocol_escape_braces(struct rspamd_task *task, rspamd_ftok_t *in)
 /* Methods of the check commands, also the Allow field of a 405 reply */
 #define RSPAMD_PROTOCOL_CHECK_METHODS "GET, POST"
 
+void rspamd_protocol_query_to_headers(struct rspamd_task *task,
+									  struct rspamd_http_message *msg,
+									  const char *const *skip)
+{
+	GHashTable *query_args;
+	GHashTableIter it;
+	rspamd_ftok_t *key, *value;
+	gpointer k, v;
+
+	query_args = rspamd_http_message_parse_query(msg);
+
+	if (query_args == NULL) {
+		return;
+	}
+
+	/* Insert the query params as HTTP headers */
+	g_hash_table_iter_init(&it, query_args);
+
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		char *key_cpy;
+		gboolean skipped = FALSE;
+
+		key = k;
+		value = v;
+
+		if (memchr(key->begin, '\0', key->len) != NULL) {
+			/* The header name would be cut at the NUL byte */
+			msg_debug_protocol("skip query key with a NUL byte");
+			continue;
+		}
+
+		for (const char *const *cur = skip; cur != NULL && *cur != NULL; cur++) {
+			if (strlen(*cur) == key->len &&
+				rspamd_lc_cmp(*cur, key->begin, key->len) == 0) {
+				skipped = TRUE;
+				break;
+			}
+		}
+
+		if (skipped) {
+			continue;
+		}
+
+		key_cpy = rspamd_mempool_ftokdup(task->task_pool, key);
+
+		rspamd_http_message_add_header_len(msg, key_cpy,
+										   value->begin, value->len);
+		msg_debug_protocol("added header \"%T\" -> \"%T\" from HTTP query",
+						   key, value);
+	}
+
+	g_hash_table_unref(query_args);
+}
+
 static gboolean
 rspamd_protocol_handle_url(struct rspamd_task *task,
 						   struct rspamd_http_message *msg)
 {
-	GHashTable *query_args;
-	GHashTableIter it;
 	struct http_parser_url u;
 	const char *p;
 	gsize pathlen;
-	rspamd_ftok_t *key, *value;
-	gpointer k, v;
 
 	if (msg->url == NULL || msg->url->len == 0) {
 		g_set_error(&task->err, rspamd_protocol_quark(), 400, "missing command");
@@ -305,31 +355,7 @@ rspamd_protocol_handle_url(struct rspamd_task *task,
 
 	if (u.field_set & (1u << UF_QUERY)) {
 		/* In case if we have a query, we need to store it somewhere */
-		query_args = rspamd_http_message_parse_query(msg);
-
-		/* Insert the rest of query params as HTTP headers */
-		g_hash_table_iter_init(&it, query_args);
-
-		while (g_hash_table_iter_next(&it, &k, &v)) {
-			char *key_cpy;
-			key = k;
-			value = v;
-
-			if (memchr(key->begin, '\0', key->len) != NULL) {
-				/* The header name would be cut at the NUL byte */
-				msg_debug_protocol("skip query key with a NUL byte");
-				continue;
-			}
-
-			key_cpy = rspamd_mempool_ftokdup(task->task_pool, key);
-
-			rspamd_http_message_add_header_len(msg, key_cpy,
-											   value->begin, value->len);
-			msg_debug_protocol("added header \"%T\" -> \"%T\" from HTTP query",
-							   key, value);
-		}
-
-		g_hash_table_unref(query_args);
+		rspamd_protocol_query_to_headers(task, msg, NULL);
 	}
 
 	return TRUE;

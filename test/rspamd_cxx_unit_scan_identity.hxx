@@ -4103,6 +4103,138 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		}
 	}
 
+	TEST_CASE("simulated peers")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			seen = ctx
+			return { status = 'implicit', account = ctx.account }
+		end)",
+						   R"(identity { connectors {
+			mx { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["deliver_to"]; }
+			msa { clients = ["192.0.2.10"]; mta_tags = ["msa"]; lane = "outbound"; trust = ["user"]; }
+			api { clients = ["10.1.0.0/28"]; trust = ["identity", "user"]; }
+		} })"};
+
+		const auto trusts = [&](enum rspamd_identity_trust bit) {
+			return rspamd_task_identity_honours(f.task, bit, RSPAMD_IDENTITY_CARRIER_HEADER) != FALSE;
+		};
+
+		SUBCASE("a name that is no connector")
+		{
+			/* The caller itself is trusted for everything */
+			f.new_task();
+			CHECK_FALSE(rspamd_task_simulate_identity_peer(f.task, "nobody", 6));
+			CHECK(f.task->identity_peer.flags == 0);
+			/* The implicit connector has this name, and it is no configured one */
+			CHECK_FALSE(rspamd_task_simulate_identity_peer(f.task, "unix", 4));
+		}
+
+		SUBCASE("a client of no connector")
+		{
+			auto peer = f.conf.accept("10.1.0.5");
+
+			f.new_task();
+			/* Neither the connector of the caller nor its password is left */
+			peer.trust |= RSPAMD_IDENTITY_TRUST_IDENTITY | RSPAMD_IDENTITY_TRUST_USER;
+			rspamd_task_set_identity_peer(f.task, &peer);
+			REQUIRE(rspamd_task_simulate_identity_peer(f.task, nullptr, 0));
+
+			for (auto bit: {RSPAMD_IDENTITY_TRUST_IDENTITY, RSPAMD_IDENTITY_TRUST_USER,
+							RSPAMD_IDENTITY_TRUST_IP, RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+							RSPAMD_IDENTITY_TRUST_SETTINGS}) {
+				CHECK_FALSE(trusts(bit));
+			}
+
+			f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "bob@example.com");
+			f.process();
+			CHECK(rspamd_task_get_identity(f.task)->connector == nullptr);
+			CHECK(rspamd_task_get_identity(f.task)->lane == RSPAMD_IDENTITY_LANE_INBOUND);
+			CHECK(f.eval("seen.login") == "nil");
+			CHECK(f.eval("seen.explain") == "true");
+
+			/* An empty name is the same */
+			f.new_task();
+			REQUIRE(rspamd_task_simulate_identity_peer(f.task, "", 0));
+			CHECK_FALSE(trusts(RSPAMD_IDENTITY_TRUST_USER));
+		}
+
+		SUBCASE("a client of a connector")
+		{
+			f.new_task();
+			REQUIRE(rspamd_task_simulate_identity_peer(f.task, "msa", 3));
+			CHECK(trusts(RSPAMD_IDENTITY_TRUST_USER));
+			CHECK_FALSE(trusts(RSPAMD_IDENTITY_TRUST_DELIVER_TO));
+			CHECK_FALSE(trusts(RSPAMD_IDENTITY_TRUST_IDENTITY));
+			f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "Bob+x@Example.com");
+			f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "rcpt@example.com");
+			f.process();
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(f.str(id->connector) == "msa");
+			CHECK(id->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(f.str(id->account) == "bob@example.com");
+			CHECK(f.eval("seen.login") == "Bob+x@Example.com");
+			CHECK(f.eval("seen.deliver_to") == "nil");
+			CHECK(f.eval("seen.connector.name") == "msa");
+			CHECK(f.eval("seen.explain") == "true");
+		}
+
+		SUBCASE("an assertion needs the bit of the made-up client")
+		{
+			f.new_task();
+			REQUIRE(rspamd_task_simulate_identity_peer(f.task, "api", 3));
+			CHECK(trusts(RSPAMD_IDENTITY_TRUST_IDENTITY));
+
+			f.new_task();
+			REQUIRE(rspamd_task_simulate_identity_peer(f.task, "mx", 2));
+			CHECK_FALSE(trusts(RSPAMD_IDENTITY_TRUST_IDENTITY));
+		}
+
+		SUBCASE("a unix socket that no connector takes")
+		{
+			f.new_task();
+			REQUIRE(rspamd_task_simulate_identity_peer(f.task, RSPAMD_IDENTITY_HOP_UNIX,
+													   strlen(RSPAMD_IDENTITY_HOP_UNIX)));
+			CHECK(trusts(RSPAMD_IDENTITY_TRUST_IDENTITY));
+			CHECK(trusts(RSPAMD_IDENTITY_TRUST_SETTINGS));
+			f.process();
+			CHECK(f.str(rspamd_task_get_identity(f.task)->connector) == "unix");
+		}
+
+		SUBCASE("not after the identity is resolved")
+		{
+			f.new_task("192.0.2.10");
+			f.process();
+			CHECK_FALSE(rspamd_task_simulate_identity_peer(f.task, "api", 3));
+			CHECK(f.str(rspamd_task_get_identity(f.task)->connector) == "mx");
+		}
+
+		SUBCASE("a real request is not told to explain")
+		{
+			f.new_task("192.0.2.10");
+			f.process();
+			CHECK(f.eval("seen.explain") == "nil");
+		}
+	}
+
+	TEST_CASE("simulated peers: no connectors configured")
+	{
+		resolver_fixture f{nullptr, "options { }"};
+
+		f.new_task();
+		REQUIRE(rspamd_task_simulate_identity_peer(f.task, nullptr, 0));
+		/* The legacy inputs are open to everyone, an assertion never is */
+		CHECK(rspamd_task_identity_honours(f.task, RSPAMD_IDENTITY_TRUST_USER,
+										   RSPAMD_IDENTITY_CARRIER_HEADER));
+		CHECK_FALSE(rspamd_task_identity_honours(f.task, RSPAMD_IDENTITY_TRUST_IDENTITY,
+												 RSPAMD_IDENTITY_CARRIER_HEADER));
+		f.task->auth_user = rspamd_mempool_strdup(f.task->task_pool, "bob@example.com");
+		f.process();
+		CHECK(rspamd_task_get_identity(f.task)->lane == RSPAMD_IDENTITY_LANE_OUTBOUND);
+		CHECK(f.str(rspamd_task_get_identity(f.task)->account) == "bob@example.com");
+	}
+
 	TEST_CASE("names of lanes and trust bits")
 	{
 		auto lane = RSPAMD_IDENTITY_LANE_UNKNOWN;

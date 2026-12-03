@@ -90,6 +90,15 @@ enum rspamd_task_stage {
 								   RSPAMD_TASK_STAGE_LEARN |            \
 								   RSPAMD_TASK_STAGE_LEARN_POST |       \
 								   RSPAMD_TASK_STAGE_DONE)
+/*
+ * A request that only asks who a scan would be for: the identity is resolved
+ * and nothing else is done. No message is read, no symbol runs, nothing is
+ * classified or learned. Whoever runs such a task needs a fin callback of
+ * its own that enters rspamd_task_process again with this very mask: the
+ * callbacks of the scan and learn commands would go on with their stages.
+ */
+#define RSPAMD_TASK_PROCESS_IDENTITY (RSPAMD_TASK_STAGE_CONNECT | \
+									  RSPAMD_TASK_STAGE_DONE)
 
 #define RSPAMD_TASK_FLAG_MIME (1u << 0u)
 #define RSPAMD_TASK_FLAG_SKIP_PROCESS (1u << 1u)
