@@ -93,6 +93,62 @@ context("Recipient address of a scan", function()
     task:destroy()
   end)
 
+  -- What a message that was delivered once and is scanned again carries
+  local delivered = table.concat({
+    'Delivered-To: Box+Folder@Delivered.Example',
+    'From: <sender@example.net>',
+    'To: Somebody <Hdr.Rcpt+x@Example.org>',
+    'Subject: test',
+    '',
+    'hello',
+    '',
+  }, '\r\n')
+
+  test("A Delivered-To header: the address, not the principal recipient", function()
+    local res, task = rspamd_task.load_from_string(delivered, rspamd_config)
+
+    assert_true(res)
+    task:set_recipients('smtp', { { user = 'Env.Rcpt+y', domain = 'Example.com' } })
+    -- As in a scan: the identity and the principal recipient are fixed
+    -- before the message is parsed
+    assert_equal('env.rcpt@example.com', task:get_principal_recipient())
+    assert_nil(task:get_deliver_to())
+    task:process_message()
+    -- The request had no Deliver-To, so the parser has put the header there
+    assert_equal('Box+Folder@Delivered.Example', task:get_deliver_to())
+    -- For the address it goes before the envelope, as it always did
+    assert_equal('box+folder@delivered.example', lua_util.get_recipient_address(task))
+    -- The key and the identity are not made of it
+    assert_equal('env.rcpt@example.com', task:get_principal_recipient())
+    assert_equal('env.rcpt@example.com', task:get_account())
+    task:destroy()
+  end)
+
+  test("A Delivered-To header and no recipient in the request", function()
+    local res, task = rspamd_task.load_from_string(delivered, rspamd_config)
+
+    assert_true(res)
+    assert_nil(task:get_principal_recipient())
+    task:process_message()
+    assert_equal('box+folder@delivered.example', lua_util.get_recipient_address(task))
+    -- The last resort of the principal recipient is the To header alone
+    assert_equal('hdr.rcpt@example.org', task:get_principal_recipient())
+    assert_nil(task:get_account())
+    task:destroy()
+  end)
+
+  test("The Deliver-To of the request goes before a Delivered-To header", function()
+    local res, task = rspamd_task.load_from_string(delivered, rspamd_config)
+
+    assert_true(res)
+    assert_true(task:load_request_headers({ ['Deliver-To'] = '<Asked+z@Request.Example>' }))
+    task:process_message()
+    assert_equal('Asked+z@Request.Example', task:get_deliver_to())
+    assert_equal('asked+z@request.example', lua_util.get_recipient_address(task))
+    assert_equal('asked@request.example', task:get_principal_recipient())
+    task:destroy()
+  end)
+
   test("A rewrite of the headers does not move the principal recipient", function()
     local msg = table.concat({
       'From: <sender@example.net>',

@@ -319,14 +319,20 @@ end
 --[[[
 -- @function lua_util.get_recipient_address(task)
 -- The recipient that a scan is for as an address, for whoever tells it to
--- somebody else or looks it up in data that is written with addresses: the
--- `Deliver-To` of the request, else the first envelope recipient, else the
--- first recipient of the message headers, in lowercase. The addresses are
--- taken as the task shows them now, so after an alias rewrite it is the
+-- somebody else or looks it up in data that is written with addresses: what
+-- `task:get_deliver_to()` gives, else the first envelope recipient, else
+-- the first recipient of the message headers, in lowercase. The addresses
+-- are taken as the task shows them now, so after an alias rewrite it is the
 -- rewritten one.
+-- `task:get_deliver_to()` is the `Deliver-To` of the request. When the
+-- request has none, a parsed message gives its first `Delivered-To` header
+-- there, so that header goes before the envelope recipient here, as it did
+-- when this was the principal recipient.
 -- This is not `task:get_principal_recipient()`, which is a canonical form
--- (tags stripped, domains folded) of the same three sources as they were
--- received: a key to compare and to store by, and never an address.
+-- (tags stripped, domains folded): a key to compare and to store by, and
+-- never an address. Its sources are the `Deliver-To` of the request, the
+-- first envelope recipient and the first recipient of the To, Cc and Bcc
+-- headers, as they were received; a `Delivered-To` header is none of them.
 -- @param {rspamd_task} task
 -- @return {string} the address, nil when the scan has no recipient
 --]]
