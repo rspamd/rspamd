@@ -14,13 +14,86 @@ ${CONFIG}                         ${RSPAMD_TESTDIR}/configs/merged.conf
 ${FWD_CPANEL}                     ${RSPAMD_TESTDIR}/messages/fwd_cpanel.eml
 ${FWD_GENERIC}                    ${RSPAMD_TESTDIR}/messages/fwd_generic.eml
 ${FWD_SERVICES}                   ${RSPAMD_TESTDIR}/messages/fwd_services.eml
+${GOOGLEMAIL}                     ${RSPAMD_TESTDIR}/messages/aliases_googlemail.eml
 ${MESSAGE}                        ${RSPAMD_TESTDIR}/messages/spam_message.eml
+${PLUS_MESSAGE}                   ${RSPAMD_TESTDIR}/messages/aliases_plus.eml
 ${RSPAMD_ALIASES_MODE}            default
 ${RSPAMD_EXTERNAL_RELAY_ENABLED}  false
 ${RSPAMD_SCOPE}                   Suite
 
 *** Test Cases ***
-# The module as it is shipped
+# The module as it is shipped: ADDR_VIEW shows the addresses as a rule sees
+# them when it asks for no flavour
+
+DEFAULT - NOTHING IS REWRITTEN
+  [Documentation]  A tagged recipient, a dotted and tagged gmail sender: the
+  ...  envelope and the headers are what was received
+  Scan File  ${PLUS_MESSAGE}
+  ...  From=first.last+promo@gmail.com
+  ...  Rcpt=user+tag@example.com
+  Expect Symbol With Exact Options  ADDR_VIEW
+  ...  smtp_from=first.last+promo@gmail.com
+  ...  smtp_rcpt=user+tag@example.com
+  ...  mime_from=sender@external.com
+  ...  mime_rcpt=user+tag@example.com
+  Expect Symbol With Exact Options  TEST_RCPT  user+tag@example.com
+  Do Not Expect Symbol  ALIAS_RESOLVED
+  # The tags are still told
+  Expect Symbol With Exact Options  TAGGED_FROM  promo
+  Expect Symbol With Exact Options  TAGGED_RCPT  tag
+
+DEFAULT - THE FROM HEADER IS NOT REWRITTEN
+  [Documentation]  The dots of a googlemail local part stay (the rewrite
+  ...  drops them, see 360_aliases)
+  Scan File  ${GOOGLEMAIL}
+  ...  From=sender-gm@external.example
+  ...  Rcpt=user@example.com
+  Expect Symbol With Exact Options  GET_FROM  First Last,first.last@googlemail.com,first.last,googlemail.com
+  Expect Symbol With Option  ADDR_VIEW  mime_from=first.last@googlemail.com
+  Do Not Expect Symbol  ALIAS_RESOLVED
+  Do Not Expect Symbol  TAGGED_FROM
+
+DEFAULT - SPF AND DMARC OF A TAGGED SENDER
+  [Documentation]  The envelope sender that SPF and DMARC are given is the
+  ...  one that came
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/fail_none.eml
+  ...  IP=8.8.4.4
+  ...  From=foo+tag@spf.cacophony.za.org
+  ...  Rcpt=spf-user+box@example.com
+  Expect Symbol  R_SPF_ALLOW
+  Expect Symbol  DMARC_POLICY_ALLOW
+  Expect Symbol With Option  ADDR_VIEW  smtp_from=foo+tag@spf.cacophony.za.org
+  Expect Symbol With Option  ADDR_VIEW  smtp_rcpt=spf-user+box@example.com
+  Nothing Is Rewritten
+  Expect Symbol With Exact Options  TAGGED_FROM  tag
+  Expect Symbol With Exact Options  TAGGED_RCPT  box
+
+DEFAULT - DKIM AND DMARC WITH A TAGGED RECIPIENT
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/pass_none.eml
+  ...  From=foo@cacophony.za.org
+  ...  Rcpt=dkim-user+box@example.com
+  Expect Symbol  R_DKIM_ALLOW
+  Expect Symbol  DMARC_POLICY_ALLOW
+  Expect Symbol With Option  ADDR_VIEW  mime_from=foo@cacophony.za.org
+  Nothing Is Rewritten
+
+DEFAULT - THE LANE IS INBOUND WITHOUT A CREDENTIAL
+  [Documentation]  No list of local domains, no identity section: LOCAL_INBOUND
+  ...  and LOCAL_OUTBOUND are the lane of the scan identity
+  Scan File  ${MESSAGE}
+  ...  From=lane-sender@external.example
+  ...  Rcpt=lane-user@example.com
+  ...  IP=127.0.0.1
+  Expect Symbol  LOCAL_INBOUND
+  Do Not Expect Symbol  LOCAL_OUTBOUND
+
+DEFAULT - THE LANE IS OUTBOUND FOR AN AUTHENTICATED SENDER
+  Scan File  ${MESSAGE}
+  ...  From=lane-user@example.com
+  ...  Rcpt=lane-rcpt@external.example
+  ...  User=lane-user@example.com
+  Expect Symbol  LOCAL_OUTBOUND
+  Do Not Expect Symbol  LOCAL_INBOUND
 
 DEFAULT - FORWARDING IS DETECTED
   [Documentation]  The detectors are a module of their own, enabled by default
@@ -38,6 +111,30 @@ DEFAULT - FORWARDING EXCUSES A FORGED SENDER
   ...  Rcpt=srsdefault@example.com
   Expect Symbol  FWD_SRS
   Expect Symbol  FORGED_SENDER_FORWARDING
+
+# Alias tables with no opt-in: what an installation that has them gets
+# after an upgrade
+
+TABLES - NOTHING IS REWRITTEN WITHOUT THE OPT-IN
+  [Setup]  Restart Rspamd With Aliases  tables
+  # postmaster is a Unix alias, contact@ a virtual one, see 360_aliases
+  Scan File  ${MESSAGE}
+  ...  From=sender+tag@external.example
+  ...  Rcpt=postmaster@example.com
+  Expect Symbol With Option  ADDR_VIEW  smtp_rcpt=postmaster@example.com
+  Expect Symbol With Option  ADDR_VIEW  smtp_from=sender+tag@external.example
+  Nothing Is Rewritten
+  Do Not Expect Symbol  ALIAS_RESOLVED
+  Expect Symbol With Exact Options  TAGGED_FROM  tag
+  Scan File  ${MESSAGE}
+  ...  From=sender@external.example
+  ...  Rcpt=contact@example.com
+  Expect Symbol With Option  ADDR_VIEW  smtp_rcpt=contact@example.com
+  Nothing Is Rewritten
+  Do Not Expect Symbol  ALIAS_RESOLVED
+
+TABLES - THE OPERATOR IS TOLD
+  Rspamd Log Should Contain  alias tables are configured, but addresses are not rewritten
 
 # The module switched off: the detectors do not need it
 
@@ -146,6 +243,19 @@ DISABLED - FORWARDING EXCUSES FORGED RECIPIENTS
   Expect Symbol  FORGED_RECIPIENTS_FORWARDING
 
 *** Keywords ***
+Nothing Is Rewritten
+  [Documentation]  ADDR_VIEW has a `rewritten=<kind>` option for every kind
+  ...  of address whose default view is not what was received
+  Expect Symbol  ADDR_VIEW
+  FOR  ${kind}  IN  smtp_from  smtp_rcpt  mime_from  mime_rcpt
+    Do Not Expect Symbol With Option  ADDR_VIEW  rewritten=${kind}
+  END
+
+Rspamd Log Should Contain
+  [Arguments]  ${text}
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  Should Contain  ${log}  ${text}  msg=no '${text}' in rspamd.log  values=false
+
 Restart Rspamd With Aliases
   [Documentation]  The same configuration with the aliases module in another
   ...  mode: `default` (as shipped), `disabled`, or anything else for the

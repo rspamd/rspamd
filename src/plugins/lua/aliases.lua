@@ -18,13 +18,18 @@ limitations under the License.
 
 --[[[
 -- @module aliases
--- Email aliases resolution plugin
+-- Tags of addresses, the lane of a scan and the opt-in rewrite of addresses
 --
 -- This plugin:
--- - Resolves email aliases (Unix, virtual, service-specific)
--- - Applies plus-addressing and Gmail-specific rules
+-- - Tells the tags of the sender and of the recipients (TAGGED_FROM,
+--   TAGGED_RCPT): what the canonical form of a mailbox leaves out
 -- - Tells the lane of a scan (LOCAL_INBOUND, LOCAL_OUTBOUND), which the
 --   scan identity has decided: see the `identity` section
+-- - When asked to (`apply_to_smtp`, `apply_to_mime`; off by default),
+--   rewrites the addresses of a message in place: plus-addressing and
+--   Gmail-specific rules, then alias tables (Unix, virtual, inline).
+--   Nothing needs that rewrite any more: settings, statistics and the scan
+--   identity compare canonical forms of the addresses as they were received
 --]]
 
 local rspamd_logger = require "rspamd_logger"
@@ -46,6 +51,11 @@ aliases {
 
 #Virtual aliases
 	virtual_aliases = "/etc/postfix/virtual";
+
+#Rewrite the addresses of the envelope and of the headers through the
+#service rules and the alias tables (off by default)
+	apply_to_smtp = true;
+	apply_to_mime = true;
 
 #Options
 	max_recursion_depth = 10;
@@ -81,9 +91,9 @@ local settings = {
   max_recursion_depth = 10,
   track_chain = false,
 
-  --Application scope
-  apply_to_mime = true,
-  apply_to_smtp = true,
+  --Application scope: the rewrite of addresses is an opt-in
+  apply_to_mime = false,
+  apply_to_smtp = false,
 
   --Service - specific rules
   enable_gmail_rules = true,
@@ -420,6 +430,14 @@ if opts then
       description = 'Recipient has plus-tags',
       group = 'aliases',
     })
+
+    if not (settings.apply_to_smtp or settings.apply_to_mime) and
+        (settings.system_aliases or settings.virtual_aliases or settings.rspamd_aliases) then
+      -- What an installation that relied on the old default has to hear
+      rspamd_logger.warnx(rspamd_config, 'alias tables are configured, but ' ..
+          'addresses are not rewritten unless `apply_to_smtp` or ' ..
+          '`apply_to_mime` is set: the rewrite is off by default now')
+    end
 
     rspamd_logger.infox(rspamd_config, 'aliases plugin enabled')
   else

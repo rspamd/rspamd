@@ -23,6 +23,24 @@ PLUS ADDRESSING - BASIC
   Expect Symbol  TAGGED_RCPT
   Expect Symbol  LOCAL_INBOUND
 
+ADDRESS VIEW - THE REWRITE IS SEEN BY EVERY RULE
+  [Documentation]  What the opt-in does: a rule that asks for no flavour
+  ...  gets the rewritten addresses (365_aliases_default has the same scan
+  ...  with nothing rewritten)
+  Scan File  ${RSPAMD_TESTDIR}/messages/aliases_plus.eml
+  ...  From=first.last+promo@gmail.com
+  ...  Rcpt=view-user+tag@example.com
+  Expect Symbol With Exact Options  ADDR_VIEW
+  ...  smtp_from=firstlast@gmail.com
+  ...  smtp_rcpt=view-user@example.com
+  ...  mime_from=sender@external.com
+  ...  mime_rcpt=user@example.com
+  ...  rewritten=smtp_from
+  ...  rewritten=smtp_rcpt
+  ...  rewritten=mime_rcpt
+  Expect Symbol With Exact Options  TAGGED_FROM  promo
+  Expect Symbol With Exact Options  TAGGED_RCPT  tag
+
 # Lane tests: LOCAL_INBOUND and LOCAL_OUTBOUND tell the lane of the scan
 # identity. A credential decides, addresses and the client address do not;
 # there is no INTERNAL_MAIL any more

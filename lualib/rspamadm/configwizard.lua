@@ -521,24 +521,34 @@ local function setup_postfix(_cfg, changes)
     printf('Found Postfix configuration: %s', highlight(postfix_main_cf))
   end
 
-  -- Ask about enabling aliases module
-  if ask_yes_no('Do you want to enable the ' .. highlight('aliases') .. ' module for Postfix integration?', true) then
-    changes.l['aliases.conf'] = {
+  -- The rewrite of addresses through the alias tables of Postfix is an
+  -- opt-in: nothing in rspamd needs it, so the answer is `no` by default
+  if (rspamd_util.file_exists(system_aliases) or rspamd_util.file_exists(virtual_aliases)) and
+      ask_yes_no('Do you want the ' .. highlight('aliases') ..
+          ' module to rewrite addresses through the alias tables of Postfix ' ..
+          '(not needed for settings or statistics)?', false) then
+    local aliases_conf = {
       enabled = true,
     }
 
     -- Configure system aliases
     if rspamd_util.file_exists(system_aliases) then
       if ask_yes_no('Use system aliases from ' .. highlight(system_aliases) .. '?', true) then
-        changes.l['aliases.conf'].system_aliases = system_aliases
+        aliases_conf.system_aliases = system_aliases
       end
     end
 
     -- Configure virtual aliases
     if rspamd_util.file_exists(virtual_aliases) then
       if ask_yes_no('Use virtual aliases from ' .. highlight(virtual_aliases) .. '?', true) then
-        changes.l['aliases.conf'].virtual_aliases = virtual_aliases
+        aliases_conf.virtual_aliases = virtual_aliases
       end
+    end
+
+    if aliases_conf.system_aliases or aliases_conf.virtual_aliases then
+      aliases_conf.apply_to_smtp = true
+      aliases_conf.apply_to_mime = true
+      changes.l['aliases.conf'] = aliases_conf
     end
   end
 
