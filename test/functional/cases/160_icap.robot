@@ -52,6 +52,27 @@ F-SECURE GETS THE DELIVER-TO BEFORE THE ENVELOPE
   ...  mail-from=icap-sender@example.net  rcpt-to=icap.box+folder@example.org
   [Teardown]  Terminate Process  ${process}
 
+F-SECURE GETS A DELIVERED-TO HEADER BEFORE THE ENVELOPE
+  [Documentation]  For X-Rcpt-To the first Delivered-To header of the message goes
+  ...  before the envelope recipient, as it always did (ham.eml has
+  ...  `Delivered-To: cfrg@ietfa.amsl.com`). The principal recipient of a
+  ...  scan has the other order
+  ${process} =  Run Dummy Icap
+  Scan File  ${RSPAMD_TESTDIR}/messages/ham.eml  IP=192.0.2.34
+  ...  From=icap-sender@example.net  Rcpt=icap-env@example.org
+  Expect Symbol With Exact Options  ICAP_VIRUS
+  ...  mail-from=icap-sender@example.net  rcpt-to=cfrg@ietfa.amsl.com
+  [Teardown]  Terminate Process  ${process}
+
+F-SECURE GETS THE DELIVER-TO BEFORE A DELIVERED-TO HEADER
+  ${process} =  Run Dummy Icap
+  Scan File  ${RSPAMD_TESTDIR}/messages/ham.eml  IP=192.0.2.35
+  ...  From=icap-sender@example.net  Rcpt=icap-env@example.org
+  ...  Deliver-To=Icap.Asked+folder@example.org
+  Expect Symbol With Exact Options  ICAP_VIRUS
+  ...  mail-from=icap-sender@example.net  rcpt-to=icap.asked+folder@example.org
+  [Teardown]  Terminate Process  ${process}
+
 *** Keywords ***
 Run Dummy Icap
   ${pid} =  Set Variable  ${RSPAMD_TMP_PREFIX}/dummy_icap-${RSPAMD_PORT_ICAP}.pid
