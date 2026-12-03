@@ -428,7 +428,8 @@ A MAP THAT WAS NEVER READ - AN ERROR UNTIL IT IS SERVED
   ...  owns it": inbound scans go on with the base policy and an error
   ...  identity, outbound ones are deferred. Once the maps are served the
   ...  same scans resolve, and a rspamd that is started again when nobody
-  ...  serves them has their copies before its first scan.
+  ...  serves them has their copies before its first scan. An url that
+  ...  answers with nothing is not read.
   [Setup]  Restart Rspamd With Late Maps
   Late Maps Are An Error
   Rspamd Log Should Contain
@@ -448,6 +449,17 @@ A MAP THAT WAS NEVER READ - AN ERROR UNTIL IT IS SERVED
   Expect Identity  status=unresolved  tenant=-
   Do Not Expect Symbol  IDENTITY_ERROR
   Expect Action  no action
+  # The certificates are an url that answers with nothing. The maps code
+  # takes an empty reply for a fetch that has failed, so that map is not
+  # read and a certificate subject stays an error: a list with no entries
+  # yet has to be served with a comment line in it
+  Wait Until Keyword Succeeds  30x  1s  The Empty Map Was Refused
+  Scan File  ${MESSAGE}  MTA-Tag=msa  TLS-Cert-Subject=CN\=relay
+  Expect Symbol With Option  IDENTITY_EARLY  status=error
+  Expect Symbol  IDENTITY_ERROR
+  Expect Action  soft reject
+  Rspamd Log Should Contain
+  ...  identity: error: the backend `remote` has failed: the map `certs` was never read
   # Nobody serves the maps again, and another rspamd starts: it has read
   # the copies of the maps before it takes its first scan
   Dummy Http Teardown
@@ -521,6 +533,12 @@ Late Maps Resolve
   Expect Identity  status=resolved  tenant=remote-tenant  source=auth  lane=outbound
   No Policy Symbols
   Expect Action  no action
+
+The Empty Map Was Refused
+  [Documentation]  The worker that fetches maps has got the reply with no
+  ...  body after the helper was started
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  Should Match Regexp  ${log}  cannot read empty map
 
 Both Late Maps Have Failed
   [Documentation]  The worker that fetches maps has tried both urls and has

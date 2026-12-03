@@ -55,6 +55,13 @@ limitations under the License.
 -- once keeps what it has when an update of it fails, and a map that was
 -- read and has no keys is an empty map: neither is an error.
 --
+-- An url that answers with an empty body is the exception, as for every
+-- map of rspamd: the maps code takes such a reply for a fetch that has
+-- failed, so that a server which answers with nothing cannot wipe a map.
+-- Such a map is not read, and one that was read keeps its entries. A list
+-- that is served by an url and has no entries (not yet, or no more) must
+-- have a comment line in it. An empty file is read as an empty map.
+--
 -- Keys of `domains`, `addresses` and `tenants` are found whatever their case
 -- is, as in every key-value map; the directory asks in lowercase anyway.
 -- Logins and certificate subjects may differ by case alone, so these two
