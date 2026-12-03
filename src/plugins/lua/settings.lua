@@ -1008,7 +1008,9 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
     for _, what in ipairs({ 'tenant', 'lane', 'account' }) do
       if elt[what] ~= nil then
         local ok, err = settings_lib.check_identity_condition(what, elt[what])
-        local condition = ok and process_email_condition(elt[what])
+        -- An account is written here as an operator writes a mailbox
+        local spec = ok and settings_lib.fold_identity_condition(what, elt[what])
+        local condition = ok and process_email_condition(spec)
 
         if not condition then
           rspamd_logger.errx(rspamd_config, 'settings %s: bad `%s` condition: %s; the rule is ignored',
@@ -1021,7 +1023,7 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
         lua_util.debugm(N, rspamd_config, 'added %s condition to "%s": %s',
             what, name, condition)
         checks[what] = {
-          check = gen_check_closure(convert_to_table(elt[what], condition),
+          check = gen_check_closure(convert_to_table(spec, condition),
               check_addr_setting),
           extract = function(task)
             return settings_lib.identity_value(getter(task))

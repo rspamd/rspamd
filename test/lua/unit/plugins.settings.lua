@@ -49,6 +49,31 @@ context("Settings plugin helpers: conditions on the scan identity", function()
     end
   end)
 
+  test("An account is compared in lower case, whatever the rule has written", function()
+    -- The words of a condition are compared with the lowercased value of the
+    -- scan: `User@Example.com` as it is written would match no account
+    assert_equal('user@example.com', lib.fold_identity_condition('account', 'User@Example.com'))
+    assert_equal('@example.com', lib.fold_identity_condition('account', '@Example.COM'))
+    assert_equal('bob', lib.fold_identity_condition('account', 'Bob'))
+    assert_rspamd_table_eq({
+      expect = { 'user@example.com', '/@Example\\.com$/', 'map:Accounts' },
+      actual = lib.fold_identity_condition('account',
+          { 'User@Example.com', '/@Example\\.com$/', 'map:Accounts' }),
+    })
+
+    -- The list of the rule is not written to
+    local spec = { 'A@B.example' }
+    local folded = lib.fold_identity_condition('account', spec)
+    assert_equal('A@B.example', spec[1])
+    assert_equal('a@b.example', folded[1])
+
+    -- Tenants and lanes have one spelling, which is checked and not changed
+    assert_equal('acme', lib.fold_identity_condition('tenant', 'acme'))
+    assert_equal('inbound', lib.fold_identity_condition('lane', 'inbound'))
+    spec = { 'acme' }
+    assert_true(rawequal(spec, lib.fold_identity_condition('tenant', spec)))
+  end)
+
   test("Conditions that can never match are errors", function()
     local bad = {
       { 'tenant', 'Acme', 'cannot be a tenant' },

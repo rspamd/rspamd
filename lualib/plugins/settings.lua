@@ -141,6 +141,44 @@ exports.check_identity_condition = function(what, spec)
 end
 
 --[[[
+-- @function settings.fold_identity_condition(what, spec)
+-- Gives a `tenant`, `lane` or `account` condition the form that the values
+-- of a scan are compared in. The words of a condition are compared with the
+-- lowercased value of the scan, so a mailbox or a login that is written
+-- with capital letters would never match: the words of an `account`
+-- condition are lowercased. Regexps and maps are left as they are, and so
+-- are tenants and lanes, which have no other spelling.
+-- @param {string} what `tenant`, `lane` or `account`
+-- @param {string|table} spec a condition that `check_identity_condition` has accepted
+-- @return {string|table} the condition to compare with
+--]]
+exports.fold_identity_condition = function(what, spec)
+  if what ~= 'account' then
+    return spec
+  end
+
+  local function fold(value)
+    if type(value) ~= 'string' or value:sub(1, 4) == 'map:' or value:sub(1, 1) == '/' then
+      return value
+    end
+
+    return value:lower()
+  end
+
+  if type(spec) ~= 'table' then
+    return fold(spec)
+  end
+
+  local folded = {}
+
+  for i, value in ipairs(spec) do
+    folded[i] = fold(value)
+  end
+
+  return folded
+end
+
+--[[[
 -- @function settings.parse_identity_statuses(spec)
 -- Checks an `identity_status` condition of a rule: a status or a list of
 -- them
