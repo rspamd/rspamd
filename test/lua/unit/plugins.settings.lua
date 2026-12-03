@@ -425,10 +425,13 @@ context("Settings plugin helpers: templated Redis layers", function()
     assert_nil(err)
     assert_rspamd_table_eq({
       expect = {
-        { level = 'per_user', rank = 0, key = 'rs:set:t:${tenant}:${lane}', name = 'redis:rs:set:t:${tenant}:${lane}' },
-        { level = 'per_user', rank = 10, key = 'rs:set:d:${account_domain}', name = 'redis:rs:set:d:${account_domain}' },
-        { level = 'per_user', rank = 20, key = 'rs:set:a:${account}', name = 'redis:rs:set:a:${account}' },
-        { level = 'config', rank = 0, key = 'rs:set:all', name = 'redis:rs:set:all' },
+        { level = 'per_user', rank = 0, key = 'rs:set:t:${tenant}:${lane}',
+          name = 'redis:rs:set:t:${tenant}:${lane}', owned = true },
+        { level = 'per_user', rank = 10, key = 'rs:set:d:${account_domain}',
+          name = 'redis:rs:set:d:${account_domain}', owned = true },
+        { level = 'per_user', rank = 20, key = 'rs:set:a:${account}', name = 'redis:rs:set:a:${account}',
+          owned = true },
+        { level = 'config', rank = 0, key = 'rs:set:all', name = 'redis:rs:set:all', owned = false },
       },
       actual = layers,
     })
@@ -436,9 +439,16 @@ context("Settings plugin helpers: templated Redis layers", function()
     -- The defaults, and one layer that is written without a list
     layers = lib.parse_redis_layers({ key = 'rs:${account}' }, lua_redis.key_variables)
     assert_rspamd_table_eq({
-      expect = { { level = 'per_user', rank = 0, key = 'rs:${account}', name = 'redis:rs:${account}' } },
+      expect = { { level = 'per_user', rank = 0, key = 'rs:${account}', name = 'redis:rs:${account}',
+                   owned = true } },
       actual = layers,
     })
+
+    -- The lane and the facts of the message say nothing about an owner
+    layers = lib.parse_redis_layers({ { key = 'rs:${lane}:${ip}:${from_domain}' }, { key = 'rs:$Tenant' } },
+        lua_redis.key_variables)
+    assert_false(layers[1].owned)
+    assert_true(layers[2].owned)
 
     for _, level in ipairs({ 'config', 'profile', 'rule', 'per_user', 'http' }) do
       layers = lib.parse_redis_layers({ { level = level, rank = -5, key = 'k' } }, lua_redis.key_variables)
@@ -578,6 +588,55 @@ context("Settings plugin helpers: templated Redis layers", function()
       return ''
     end)
     assert_equal(0, #keys)
+  end)
+
+  test("Only a scan that is somebody's asks for the keys of a tenant and of an account", function()
+    local layers = lib.parse_redis_layers(spec, lua_redis.key_variables)
+
+    -- A resolver of the configuration that gives an account to a scan it
+    -- has found no owner for: every variable has a value
+    local function expand(key)
+      return (key:gsub('%${account}', 'x@example.com'):gsub('%${account_domain}', 'example.com')
+          :gsub('%${tenant}', 'acme'):gsub('%${lane}', 'inbound'))
+    end
+
+    for _, status in ipairs({ 'unresolved', 'cross', 'ambiguous', 'error' }) do
+      local keys, used, skipped = lib.expand_redis_layers(layers, expand, status)
+
+      -- What is for every scan, and nothing else
+      assert_rspamd_table_eq({ expect = { 'rs:set:all' }, actual = keys })
+      assert_equal(1, #used, status)
+      assert_equal(3, #skipped, status)
+
+      for _, skip in ipairs(skipped) do
+        assert_equal(status, skip.status)
+        assert_equal(0, #skip.unset)
+      end
+    end
+
+    for _, status in ipairs({ 'resolved', 'implicit' }) do
+      local keys, _, skipped = lib.expand_redis_layers(layers, expand, status)
+
+      assert_rspamd_table_eq({
+        expect = { 'rs:set:t:acme:inbound', 'rs:set:d:example.com', 'rs:set:a:x@example.com', 'rs:set:all' },
+        actual = keys,
+      })
+      assert_equal(0, #skipped, status)
+    end
+
+    -- A variable with no value is the reason that is told first
+    local _, _, skipped = lib.expand_redis_layers(layers, function(key)
+      if key:find('${tenant}', 1, true) then
+        return 'rs:set:t::inbound', { 'tenant' }
+      end
+
+      return expand(key)
+    end, 'unresolved')
+
+    assert_equal(3, #skipped)
+    assert_nil(skipped[1].status)
+    assert_rspamd_table_eq({ expect = { 'tenant' }, actual = skipped[1].unset })
+    assert_equal('unresolved', skipped[2].status)
   end)
 
   test("A variable that is empty is a variable with no value: the null sender", function()

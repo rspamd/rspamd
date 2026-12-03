@@ -429,6 +429,14 @@ local redis_layer_fields = {
 
 local max_rank = 2147483647
 
+-- The variables of a key that say whose the settings are. The lane is not
+-- one of them: it is a fact of the transport, and every scan has it
+local owner_variables = {
+  tenant = true,
+  account = true,
+  account_domain = true,
+}
+
 --[[[
 -- @function settings.parse_redis_layers(spec, key_variables)
 -- Checks the `layers` option of the `settings_redis` section: a list of
@@ -439,7 +447,7 @@ local max_rank = 2147483647
 -- scan has: a key with it would never be asked for.
 -- @param {table} spec the option as it is written
 -- @param {function} key_variables `lua_redis.key_variables`
--- @return {table} list of `{ level, rank, key, name }`; nil and an error text otherwise
+-- @return {table} list of `{ level, rank, key, name, owned }`, `owned` is true for a key with the tenant or the account in it; nil and an error text otherwise
 --]]
 exports.parse_redis_layers = function(spec, key_variables)
   if type(spec) ~= 'table' then
@@ -486,11 +494,17 @@ exports.parse_redis_layers = function(spec, key_variables)
       return bad('`key` is required and must be a string')
     end
 
-    local _, unknown = key_variables(key)
+    local names, unknown = key_variables(key)
 
     if unknown then
       return bad('the key `%s` has variables that do not exist: %s', key,
           table.concat(unknown, ', '))
+    end
+
+    local owned = false
+
+    for _, name in ipairs(names) do
+      owned = owned or owner_variables[name] or false
     end
 
     local level = elt.level
@@ -515,6 +529,7 @@ exports.parse_redis_layers = function(spec, key_variables)
       rank = rank,
       key = key,
       name = 'redis:' .. key,
+      owned = owned,
     }
   end
 
@@ -527,20 +542,31 @@ end
 -- key has a variable with no value for the scan is left out: its key is
 -- never asked for, neither with an empty place nor with a name where the
 -- value should be. So a scan with no tenant gets no layer of a tenant.
+--
+-- The layers of a tenant and of an account (`owned`) are for the scans
+-- that are somebody's: those whose identity is `resolved` or `implicit`.
+-- The resolver of rspamd gives no tenant and no account to any other scan,
+-- so their keys have nothing to expand with; a resolver of the
+-- configuration may give an account to an unresolved one, and that is why
+-- the status is looked at here and not just the values.
 -- @param {table} layers what `parse_redis_layers` returns
 -- @param {function} expand takes a key template, returns the key and the list of the variables that have no value (nil if all have one): `lua_redis.expand_key` for a task
+-- @param {string} status the status of the identity of the scan; nil when the caller has none to tell, and no layer is left out for it then
 -- @return {table} list of the keys to ask for
 -- @return {table} list of the layers of these keys, in the same order
--- @return {table} list of what was left out: `{ layer, unset }`
+-- @return {table} list of what was left out: `{ layer, unset }` for a variable with no value, `{ layer, unset = {}, status }` for the status
 --]]
-exports.expand_redis_layers = function(layers, expand)
+exports.expand_redis_layers = function(layers, expand, status)
   local keys, used, skipped = {}, {}, {}
+  local somebodys = status == nil or status == 'resolved' or status == 'implicit'
 
   for _, layer in ipairs(layers) do
     local key, unset = expand(layer.key)
 
     if unset or type(key) ~= 'string' or #key == 0 then
       skipped[#skipped + 1] = { layer = layer, unset = unset or {} }
+    elseif layer.owned and not somebodys then
+      skipped[#skipped + 1] = { layer = layer, unset = {}, status = status }
     else
       keys[#keys + 1] = key
       used[#used + 1] = layer

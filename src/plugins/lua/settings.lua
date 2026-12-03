@@ -1626,11 +1626,16 @@ local function gen_redis_layers_callback(layers)
   return function(task)
     local keys, used, skipped = settings_lib.expand_redis_layers(layers, function(key)
       return lua_redis.expand_key(task, key)
-    end)
+    end, task:get_identity().status)
 
     for _, skip in ipairs(skipped) do
-      lua_util.debugm(N, task, 'skip settings layer %s: no value for %s',
-          skip.layer.name, table.concat(skip.unset, ', '))
+      if skip.status then
+        lua_util.debugm(N, task, 'skip settings layer %s: the identity of the scan is %s',
+            skip.layer.name, skip.status)
+      else
+        lua_util.debugm(N, task, 'skip settings layer %s: no value for %s',
+            skip.layer.name, table.concat(skip.unset, ', '))
+      end
     end
 
     if not keys[1] then
