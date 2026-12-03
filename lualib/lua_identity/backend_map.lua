@@ -159,11 +159,13 @@ local function is_inline(src)
     return false
   end
 
-  local first = src[1]
+  -- A list of sources is a list of paths and urls, whatever flags the first
+  -- of them has before its scheme (`sign+`, `fallback+`, `key=...+`): the
+  -- same rule as lua_maps has, or a list would be sources here and lines
+  -- there
+  local first = lua_maps.strip_source_flags(src[1])
 
-  -- A list of sources is a list of paths and urls (`sign+`, `fallback+` and
-  -- the like before the scheme)
-  return not (first:find('^/') or first:find('^[a-z+]*https?://') or first:find('^[a-z+]*file://'))
+  return not (first:find('^/') or first:find('^https?://') or first:find('^file://'))
 end
 
 -- Lines of the configuration itself: read here, so that they are there at

@@ -411,6 +411,51 @@ context("Identity directory backends", function()
     end)
   end)
 
+  test("A list of sources with flags is not lines of the configuration", function()
+    with_scratch({
+      ['spare_domains.map'] = 'spare.example acme\n',
+      ['spare_logins.map'] = 'Bob acme\n',
+      ['signed.map'] = 'signed.example acme\n',
+    }, function(dir)
+      -- A key that is well formed and signs nothing here
+      local key = '7con3hnbzg8kowc16n84atmbxhb5e3b75f47o3bn1bfoezs3sfpy'
+      local instance = assert(backend_map.configure({
+        domains = {
+          'fallback+file://' .. dir .. '/spare_domains.map',
+          'http://127.0.0.1:1/identity_unit_flagged_domains.map',
+        },
+        logins = {
+          'fallback+file://' .. dir .. '/spare_logins.map',
+          'http://127.0.0.1:1/identity_unit_flagged_logins.map',
+        },
+        -- A signed file with no signature next to it cannot be read
+        addresses = { 'sign+key=' .. key .. '+file://' .. dir .. '/signed.map' },
+        tenants = { 'sign+key=' .. string.rep('0a', 32) .. ':' .. dir .. '/signed.map' },
+      }, new_ctx()))
+
+      local got, err = ask(instance, { 'd:spare.example' })
+      assert_nil(got)
+      assert_match('the map `domains` was never read', err)
+
+      read_maps()
+
+      -- The spare files were read, the urls have never answered
+      got, err = ask(instance, { 'd:spare.example', 'd:nobody.example', 'u:Bob', 'u:bob' })
+      assert_nil(err)
+      assert_equal('acme', got['d:spare.example'])
+      assert_nil(got['d:nobody.example'])
+      assert_equal('acme', got['u:Bob'])
+      assert_nil(got['u:bob'])
+
+      -- Not found is not what a source that was not read tells
+      for _, case in ipairs({ { 'a:user@signed.example', 'addresses' }, { 't:acme', 'tenants' } }) do
+        got, err = ask(instance, { case[1] })
+        assert_nil(got, case[1])
+        assert_match('the map `' .. case[2] .. '` was never read', err)
+      end
+    end)
+  end)
+
   test("The directory: an unread map fails the lookup and nothing is kept of it", function()
     with_scratch({}, function(dir, write)
       assert(lua_identity.setup(rspamd_config, {

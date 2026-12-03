@@ -143,6 +143,62 @@ context("Maps - is_loaded", function()
     end)
   end)
 
+  test("a list that starts with a flagged source is a list of sources", function()
+    with_scratch(function(dir, write)
+      write('spare.map', 'spare_key value\n')
+
+      -- The spare file goes first: the url has no copy here and nobody
+      -- serves it
+      local first = 'fallback+file://' .. dir .. '/spare.map'
+      local map = assert(lua_maps.map_add_from_ucl({
+        first,
+        'http://127.0.0.1:1/lua_maps_flagged_unit.map',
+      }, 'hash', 'is_loaded flagged list'))
+
+      -- Sources, not the keys of a map that is written in place
+      assert_false(map:is_loaded())
+      assert_false(map:get_key(first) and true or false)
+
+      read_maps()
+
+      assert_true(map:is_loaded())
+      assert_equal('value', map:get_key('spare_key'))
+      assert_false(map:get_key(first))
+
+      -- A regexp map takes the same road
+      local re = assert(lua_maps.map_add_from_ucl({
+        'fallback+file://' .. dir .. '/spare.map',
+        'http://127.0.0.1:1/lua_maps_flagged_unit_re.map',
+      }, 'regexp', 'is_loaded flagged regexp list'))
+
+      read_maps()
+      assert_true(re:is_loaded())
+      assert_equal('value', re:get_key('spare_key'))
+    end)
+  end)
+
+  test("the flags of a source are told from a line of a map", function()
+    local cases = {
+      { 'sign+file:///etc/x.map', 'file:///etc/x.map' },
+      { 'SIGN+Fallback+/etc/x.map', '/etc/x.map' },
+      { 'fallback+https://example.com/x.map', 'https://example.com/x.map' },
+      { 'sign+key=abcdefgh+file:///etc/x.map', 'file:///etc/x.map' },
+      { 'key=' .. string.rep('0a', 32) .. 'https://example.com/x', 'https://example.com/x' },
+      { 'key=' .. string.rep('0a', 32) .. ':/etc/x.map', '/etc/x.map' },
+      -- Nothing to take off
+      { '/etc/x.map', '/etc/x.map' },
+      { 'https://example.com/x.map', 'https://example.com/x.map' },
+      { 'example.com value', 'example.com value' },
+      { 'signed.example value', 'signed.example value' },
+      { 'key=short', 'key=short' },
+      { '', '' },
+    }
+
+    for _, case in ipairs(cases) do
+      assert_equal(case[2], lua_maps.strip_source_flags(case[1]), case[1])
+    end
+  end)
+
   test("lines of the configuration are always there", function()
     local map = assert(lua_maps.map_add_from_ucl({ 'is_loaded_key value', 'other' }, 'hash',
         'is_loaded lines'))
