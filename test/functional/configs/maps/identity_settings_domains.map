@@ -1,0 +1,8 @@
+# Domains of the map backend of 195_identity_settings
+acme.example {"tenant":"acme","apply":{"who":"domain","mid":"domain","l_domain":"acme.example"}}
+acme-two.example acme
+other.example {"tenant":"other","apply":{"who":"domain","l_domain":"other.example"}}
+foreign.example {"tenant":"acme","apply":{"tenant":"other","who":"foreign","l_foreign":"yes"}}
+owned.example {"tenant":"acme","apply":{"tenant":"acme","l_domain":"owned.example"}}
+plain.example plain
+all.example plain
