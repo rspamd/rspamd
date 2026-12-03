@@ -401,6 +401,19 @@ LANE PROFILE - A TENANT AND AN ACCOUNT CHOOSE NO SETTINGS ID
   Do Not Expect Dump  profile=outbound  profile=partner  profile=requested
   Expect Symbol  GATED_SYM
 
+NO REWRITE - AN ALIAS IS A DIRECTORY ENTRY
+  [Documentation]  What conf/identity.conf says about aliases: the entry of
+  ...  an address names the account of the mailbox behind it. The scan is one
+  ...  of that account, with its templated layer, and the rules still see the
+  ...  recipient that was received.
+  Scan File  ${MESSAGE}  Rcpt=sales+q4@acme.example
+  Expect Symbol With Option  IDENTITY_DUMP  status=resolved
+  Expect Symbol With Option  IDENTITY_DUMP  tenant=acme
+  Expect Symbol With Option  IDENTITY_DUMP  account=boss@acme.example
+  Expect Dump  r_account=boss  rcpt=sales+q4@acme.example
+  Do Not Expect Symbol  ALIAS_RESOLVED
+  Expect Symbol With Exact Options  TAGGED_RCPT  q4
+
 NO REWRITE - THE TAGS OF THE ADDRESSES ARE TOLD
   [Documentation]  TAGGED_FROM and TAGGED_RCPT are what the canonical form
   ...  of a mailbox leaves out, of the envelope and of the headers: they do
@@ -435,6 +448,8 @@ Identity Settings Setup
   # The directory
   Redis SET  rsid:a:boss@acme.example  {"tenant":"acme","apply":{"who":"account","l_account":"boss"}}
   Redis SET  rsid:t:acme  {"tenant":"acme","apply":{"who":"tenant","l_tenant":"entry"}}
+  # An alias: the entry of its address names the account behind it
+  Redis SET  rsid:a:sales@acme.example  {"tenant":"acme","account":"boss@acme.example"}
   # Templated layers
   Redis SET  rs:set:l:inbound  {"r_lane":"inbound"}
   Redis SET  rs:set:l:outbound  {"tenant":"acme","r_lane":"outbound-acme"}
