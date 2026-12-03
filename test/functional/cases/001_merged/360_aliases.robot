@@ -235,6 +235,28 @@ RCPT CROSS-DOMAIN ALIAS - NOT FORGED
   Do Not Expect Symbol  FORGED_RECIPIENTS
   Do Not Expect Symbol  FORGED_SENDER
 
+# Forwarding detection is a module of its own: with the rewrite on it still
+# looks at the addresses as they were received
+
+FORWARDING - GOOGLE WITH THE REWRITE ON
+  [Documentation]  The tag of the envelope sender is what tells a Google
+  ...  forward; the rewrite strips it from the sender that other rules see
+  Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
+  ...  From=someone+caf_=fwd-target+box=example.com@gmail.com
+  ...  Rcpt=fwd-target+box@example.com
+  Expect Symbol With Exact Options  FWD_GOOGLE  someone@gmail.com
+  Expect Symbol  ALIAS_RESOLVED
+  Expect Symbol With Exact Options  TAGGED_RCPT  box
+
+FORWARDING - SRS WITH AN ALIASED RECIPIENT
+  [Documentation]  The SRS sender names the recipient as it was received,
+  ...  not what the alias table makes of it (postmaster -> root)
+  Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
+  ...  From=SRS0=x1y2=ab=example.com=postmaster@forwarder.example
+  ...  Rcpt=postmaster@example.com
+  Expect Symbol  FWD_SRS
+  Expect Symbol  ALIAS_RESOLVED
+
 *** Keywords ***
 Rspamd Log Should Contain
   [Arguments]  ${text}

@@ -1,0 +1,12 @@
+From: Sender <sender@origin.example>
+To: first-hop@forwarder.example
+Subject: A message with the marks of three forwarders
+Date: Thu, 03 Dec 2026 10:00:00 +0000
+Message-ID: <fwd-services-1@origin.example>
+X-Yandex-Forward: 0123456789abcdef0123456789abcdef
+X-MailRu-Forward: 1
+X-Sieve-Redirected-From: first-hop@forwarder.example
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Which forwarder it was is told by the host of the client and by the envelope.
