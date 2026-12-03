@@ -37,6 +37,12 @@ limitations under the License.
 -- reloaded as all maps are, and a reload makes the directory forget what it
 -- has cached.
 --
+-- A map that was never read has no keys. A server reads it sooner or later;
+-- a tool (`rspamadm identity resolve`) asks once, so for a directory that a
+-- tool has built a key of such a map is an error, not a key that is not
+-- found. That is a map of an url that this host has no cached copy of, or a
+-- file that cannot be read.
+--
 -- Keys of `domains`, `addresses` and `tenants` are found whatever their case
 -- is, as in every key-value map; the directory asks in lowercase anyway.
 -- Logins and certificate subjects may differ by case alone, so these two
@@ -206,9 +212,26 @@ exports.configure = function(opts, ctx)
   local maps = {}
   local kinds = {}
   local nmaps = 0
+  -- kind -> the map has been read; lines of the configuration are there at once
+  local loaded = {}
+  -- kind -> the option of its map, for a message
+  local option_of = {}
 
-  local function on_load()
-    ctx.flush('a map is loaded')
+  local function loader(kind)
+    return function()
+      loaded[kind] = true
+      ctx.flush('a map is loaded')
+    end
+  end
+
+  -- @return an error text for a kind whose map a tool cannot tell anything by
+  local function unread(kind)
+    if ctx.tool and not loaded[kind] then
+      return string.format('the map `%s` was never read: it is not a file that can be ' ..
+          'read, and this host has no cached copy of it', option_of[kind])
+    end
+
+    return nil
   end
 
   local function check_source(option)
@@ -233,6 +256,7 @@ exports.configure = function(opts, ctx)
 
       if is_inline(src) then
         map = inline_map(src, true)
+        loaded[kind] = true
       else
         map = lua_maps.map_add_from_ucl(src, 'hash',
             string.format('Identity directory %s (%s)', option, ctx.name))
@@ -241,11 +265,12 @@ exports.configure = function(opts, ctx)
           return nil, string.format('cannot add the map `%s`', option)
         end
 
-        map:on_load(on_load)
+        map:on_load(loader(kind))
       end
 
       maps[kind] = map
       kinds[kind] = true
+      option_of[kind] = option
       nmaps = nmaps + 1
     end
   end
@@ -262,9 +287,10 @@ exports.configure = function(opts, ctx)
 
       if is_inline(src) then
         map = inline_map(src, false)
+        loaded[kind] = true
       else
         map = exact_map(src, string.format('Identity directory %s (%s)', option, ctx.name),
-            on_load)
+            loader(kind))
 
         if not map then
           return nil, string.format('cannot add the map `%s`', option)
@@ -273,6 +299,7 @@ exports.configure = function(opts, ctx)
 
       maps[kind] = map
       kinds[kind] = true
+      option_of[kind] = option
       nmaps = nmaps + 1
     end
   end
@@ -293,9 +320,13 @@ exports.configure = function(opts, ctx)
       return nil, 'cannot add the map `networks`'
     end
 
+    -- Networks that are written in the configuration are there at once
+    loaded.ip = is_inline(src)
+    option_of.ip = 'networks'
+
     -- Nothing of a radix is cached, but an entry that has matched a network
     -- may have decided what is
-    networks:on_load(on_load)
+    networks:on_load(loader('ip'))
 
     nmaps = nmaps + 1
   end
@@ -314,9 +345,18 @@ exports.configure = function(opts, ctx)
     local found = {}
 
     for _, key in ipairs(klist) do
-      local map = maps[key:sub(1, 1)]
+      local kind = key:sub(1, 1)
+      local map = maps[kind]
 
       if map then
+        local why = unread(kind)
+
+        if why then
+          cb(why)
+
+          return
+        end
+
         local value = map:get_key(key:sub(3))
 
         -- A map says `false` for a key that it does not have
@@ -331,6 +371,13 @@ exports.configure = function(opts, ctx)
 
   if networks then
     instance.lookup_ip = function(_, ip)
+      local why = unread('ip')
+
+      if why then
+        -- The directory takes an error of this function as a failure
+        error(why, 0)
+      end
+
       local value = networks:get_key(ip)
 
       if value == nil or value == false then

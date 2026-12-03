@@ -175,7 +175,9 @@ local hooks = {}
 --   `flush(reason)` to empty the cache, and `redis_attrs` when the
 --   directory is built by a tool and not by a server (see `setup`): a
 --   backend that can answer without a scan to wait in should then do so
---   and say `sync = true`.
+--   and say `sync = true`. `tool` is true for such a directory: it is asked
+--   once, so data that is not there yet (a map that was never read) is an
+--   error there and not a key that is not found.
 --
 -- A backend that waits must hold a session event of the task until it calls
 -- back (requests of `lua_redis`, `rspamd_http` and the like do), and must
@@ -394,6 +396,8 @@ exports.setup = function(cfg, directory, opts)
         timeout = st.timeout,
         prefix = prefix,
         redis_attrs = opts.redis_attrs,
+        -- Nobody will ask this directory again when its data has come
+        tool = st.tool,
         flush = function(reason)
           flush_state(st, string.format('%s: %s', where, reason or 'flush'))
         end,

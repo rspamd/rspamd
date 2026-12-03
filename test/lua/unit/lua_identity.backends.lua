@@ -132,6 +132,54 @@ context("Identity directory backends", function()
     assert_equal('a:user@other.example u:bob', asked)
   end)
 
+  test("A map that was never read: no keys for a server, an error for a tool", function()
+    -- Nobody serves this url, nothing has cached it and nobody reads maps
+    -- here: the map of the domains stays as it was made
+    local opts = {
+      domains = 'http://127.0.0.1:1/identity_unit_domains.map',
+      logins = { 'bob acme' },
+    }
+
+    local function ask(instance, klist)
+      local calls, got_err, got = 0, nil, nil
+
+      instance.lookup(task, klist, function(err, found)
+        calls = calls + 1
+        got_err, got = err, found
+      end)
+      assert(calls == 1, 'the callback must have been called once, not ' .. calls)
+
+      return got, got_err
+    end
+
+    local flushes = 0
+    local ctx = {
+      name = 'unread',
+      flush = function()
+        flushes = flushes + 1
+      end,
+    }
+    local server = assert(backend_map.configure(opts, ctx))
+    local got, err = ask(server, { 'd:example.com', 'u:bob' })
+
+    assert_nil(err)
+    assert_nil(got['d:example.com'])
+    assert_equal('acme', got['u:bob'])
+
+    ctx.tool = true
+
+    local tool = assert(backend_map.configure(opts, ctx))
+
+    got, err = ask(tool, { 'd:example.com', 'u:bob' })
+    assert_nil(got)
+    assert_match('the map `domains` was never read', err)
+    -- The lines of the configuration are there at once, for a tool as well
+    got, err = ask(tool, { 'u:bob' })
+    assert_nil(err)
+    assert_equal('acme', got['u:bob'])
+    assert_equal(0, flushes)
+  end)
+
   test("The options of a map backend are checked", function()
     local cases = {
       { { type = 'map' }, '^backend `map`: no map is defined' },

@@ -19,6 +19,7 @@ Variables       ${RSPAMD_TESTDIR}/lib/vars.py
 *** Variables ***
 ${CONFIG}                  ${RSPAMD_TESTDIR}/configs/identity_tools.conf
 ${MAP_CONFIG}              ${RSPAMD_TESTDIR}/configs/identity_tools_map.conf
+${HTTP_CONFIG}             ${RSPAMD_TESTDIR}/configs/identity_tools_http.conf
 ${PLUGIN_CONFIG}           ${RSPAMD_TESTDIR}/configs/identity_tools_plugin.conf
 ${CONTROLLER_ERRORS}       False
 ${ENABLE_PASSWORD}         identity-enable
@@ -368,6 +369,24 @@ IMPORT - A DIRECTORY OF THE WRITTEN MAPS RESOLVES
   Should Be Equal  ${res}[identity][tenant]  mapped
   Should Be Equal  ${res}[identity][account]  admin@acme.example
   Should Be Equal  ${res}[evidence][key]  d:mapped.example
+
+RSPAMADM RESOLVE - A MAP THAT WAS NEVER READ IS NOT AN EMPTY ONE
+  [Documentation]  The domains of this directory are a map of an url, and
+  ...  this host has no cached copy of it. A server reads the map when it
+  ...  runs; the tool cannot, and must not tell "nobody owns the recipient"
+  ...  from a map that it has never seen
+  ${result} =  Identity Tool  ${HTTP_CONFIG}  resolve  -C  mx  -r  x@acme.example  --json
+  Should Be Equal As Integers  ${result.rc}  0
+  ${res} =  Evaluate  json.loads($result.stdout)
+  Should Be Equal  ${res}[identity][status]  error
+  Dictionary Should Not Contain Key  ${res}[identity]  tenant
+  Should Contain  ${res}[evidence][error]  the map `domains` was never read
+  # A question that the lines of the configuration answer is answered
+  ${result} =  Identity Tool  ${HTTP_CONFIG}  resolve  -C  msa  -u  bob@acme.example  --json
+  Should Be Equal As Integers  ${result.rc}  0
+  ${res} =  Evaluate  json.loads($result.stdout)
+  Should Be Equal  ${res}[identity][status]  resolved
+  Should Be Equal  ${res}[identity][tenant]  acme
 
 IMPORT - A MAP NEEDS NO DIRECTORY THAT THE TOOL CAN BUILD
   [Documentation]  The directory of this configuration has a backend of a
