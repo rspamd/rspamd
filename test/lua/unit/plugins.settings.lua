@@ -229,3 +229,113 @@ context("Settings plugin helpers: addresses as received and their canonical form
     assert_false(lib.match_addresses(groups, {}, 'all', match))
   end)
 end)
+
+context("Settings plugin helpers: layers that come with an identity", function()
+  local lib = require "plugins/settings"
+
+  test("The consistency rule: a layer of a tenant is for that tenant only", function()
+    assert_true(lib.check_layer_tenant({ actions = {} }, 'acme'))
+    assert_true(lib.check_layer_tenant({ actions = {} }, nil))
+    assert_true(lib.check_layer_tenant({ tenant = 'acme' }, 'acme'))
+
+    local cases = {
+      { { tenant = 'other' }, 'acme', 'it is of the tenant `other` and the scan is of the tenant `acme`' },
+      { { tenant = 'acme' }, nil, 'it is of the tenant `acme` and the scan is of no tenant' },
+      { { tenant = 'Acme' }, 'acme', 'it is of the tenant `Acme`' },
+      { { tenant = '' }, nil, 'the scan is of no tenant' },
+      { { tenant = 1 }, 'acme', 'its `tenant` is a number' },
+      { { tenant = { 'acme' } }, 'acme', 'its `tenant` is a table' },
+      { { tenant = true }, 'acme', 'its `tenant` is a boolean' },
+    }
+
+    for _, case in ipairs(cases) do
+      local ok, why = lib.check_layer_tenant(case[1], case[2])
+      assert_false(ok)
+      assert_not_nil(tostring(why):find(case[3], 1, true),
+          string.format('`%s` has no `%s`', tostring(why), case[3]))
+    end
+  end)
+
+  test("Directory entries: tenant layer 0, domain layer 10, mailbox layer 20", function()
+    local tenant_apply = { subject = 'tenant' }
+    local domain_apply = { subject = 'domain' }
+    local mailbox_apply = { subject = 'mailbox' }
+    local resolved = { status = 'resolved', tenant = 'acme' }
+
+    local layers, dropped = lib.directory_layers(resolved, {
+      { kind = 'd', key = 'd:acme.example', tenant = 'acme', apply = domain_apply },
+      { kind = 'a', key = 'a:boss@acme.example', tenant = 'acme', apply = mailbox_apply },
+    })
+
+    assert_equal(0, #dropped)
+    assert_rspamd_table_eq({
+      expect = {
+        { level = 'per_user', rank = 10, name = 'identity:d:acme.example', apply = domain_apply },
+        { level = 'per_user', rank = 20, name = 'identity:a:boss@acme.example', apply = mailbox_apply },
+      },
+      actual = layers,
+    })
+    -- The settings of the entry itself, to be read only: no copy is made here
+    assert_true(rawequal(layers[1].apply, domain_apply))
+
+    -- What stands for the tenant as such
+    for _, kind in ipairs({ 't', 'u', 'c', 'ip' }) do
+      layers = lib.directory_layers(resolved, {
+        { kind = kind, key = kind .. ':x', tenant = 'acme', apply = tenant_apply },
+      })
+      assert_equal(1, #layers)
+      assert_equal(0, layers[1].rank, kind)
+      assert_equal('per_user', layers[1].level)
+    end
+
+    -- A network and the domain of the sender, an outbound scan
+    layers = lib.directory_layers(resolved, {
+      { kind = 'ip', key = 'ip', tenant = 'acme', apply = tenant_apply },
+      { kind = 'd', key = 'd:acme.example', tenant = 'acme', apply = domain_apply },
+    })
+    assert_equal(0, layers[1].rank)
+    assert_equal('identity:ip', layers[1].name)
+    assert_equal(10, layers[2].rank)
+
+    -- An entry that names no tenant (an alias of a mailbox) is of the scan
+    layers = lib.directory_layers(resolved, {
+      { kind = 'a', key = 'a:sales@acme.example', apply = mailbox_apply },
+    })
+    assert_equal(1, #layers)
+  end)
+
+  test("Only a resolved scan gets the layers of the directory", function()
+    local entries = { { kind = 'd', key = 'd:acme.example', tenant = 'acme', apply = { subject = 'x' } } }
+
+    for _, status in ipairs({ 'implicit', 'unresolved', 'cross', 'ambiguous', 'error' }) do
+      local layers, dropped = lib.directory_layers({ status = status, tenant = 'acme' }, entries)
+      assert_equal(0, #layers, status)
+      assert_equal(0, #dropped, status)
+    end
+
+    -- No tenant, whatever the status says
+    assert_equal(0, #lib.directory_layers({ status = 'resolved' }, entries))
+    assert_equal(0, #lib.directory_layers({ status = 'resolved', tenant = 'acme' }, nil))
+    assert_equal(0, #lib.directory_layers({ status = 'resolved', tenant = 'acme' }, {}))
+  end)
+
+  test("Directory entries: what names another tenant is dropped", function()
+    local resolved = { status = 'resolved', tenant = 'acme' }
+    local layers, dropped = lib.directory_layers(resolved, {
+      { kind = 'd', key = 'd:acme.example', tenant = 'acme', apply = { tenant = 'other', subject = 'foreign' } },
+      { kind = 'a', key = 'a:x@acme.example', tenant = 'other', apply = { subject = 'entry' } },
+      { kind = 'a', key = 'a:y@acme.example', tenant = 'acme', apply = { tenant = 'acme', subject = 'own' } },
+      { kind = 'q', key = 'q:what', tenant = 'acme', apply = { subject = 'kind' } },
+      { kind = 'd', key = 'd:bad.example', tenant = 'acme', apply = 'text' },
+    })
+
+    assert_equal(1, #layers)
+    assert_equal('identity:a:y@acme.example', layers[1].name)
+    assert_equal(4, #dropped)
+    assert_equal('identity:d:acme.example', dropped[1].name)
+    assert_not_nil(dropped[1].reason:find('it is of the tenant `other` and the scan is of the tenant `acme`', 1, true))
+    assert_not_nil(dropped[2].reason:find('the entry is of the tenant `other`', 1, true))
+    assert_not_nil(dropped[3].reason:find('entries of the kind `q` carry no settings', 1, true))
+    assert_not_nil(dropped[4].reason:find('not an object', 1, true))
+  end)
+end)

@@ -1580,6 +1580,36 @@ if redis_section then
   end, redis_key_handlers)
 end
 
+-- The settings that the entries of the identity directory carry (`apply`)
+-- are layers of the scan that these entries have decided. They are taken
+-- when the identity is sealed, in the connect stage, and SETTINGS_APPLY
+-- merges them with everything else: nothing is applied here. The entries
+-- are shared with the cache of the directory and are only read; the layer
+-- gets its own copy of the settings when it is collected.
+local identity_options = type(rspamd_config.get_identity_options) == 'function'
+    and rspamd_config:get_identity_options()
+
+if identity_options and identity_options.directory then
+  require("lua_identity").add_hook(function(task, _, evidence)
+    local layers, dropped = settings_lib.directory_layers(task:get_identity(), evidence.layers)
+
+    for _, drop in ipairs(dropped) do
+      rspamd_logger.warnx(task, 'settings layer %s is dropped: %s', drop.name, drop.reason)
+    end
+
+    for _, layer in ipairs(layers) do
+      local ok, err = lua_settings.collect_layer(task, layer)
+
+      if ok then
+        lua_util.debugm(N, task, 'collected settings layer %s (level=%s, rank=%s)',
+            layer.name, layer.level, layer.rank)
+      else
+        rspamd_logger.errx(task, 'cannot collect settings layer %s: %s', layer.name, err)
+      end
+    end
+  end)
+end
+
 module_sym_id = rspamd_config:register_symbol({
   name = 'SETTINGS_CHECK',
   type = 'prefilter',

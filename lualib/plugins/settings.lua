@@ -17,8 +17,10 @@ limitations under the License.
 --[[[
 -- @module plugins/settings
 -- The parts of the settings plugin that work on plain values: what a rule
--- compares with the identity of a scan and with its addresses, and how. The
--- plugin (`src/plugins/lua/settings.lua`) does the rest.
+-- compares with the identity of a scan and with its addresses, which
+-- settings layers come with an identity (from the entries of the identity
+-- directory and from templated Redis keys) and which of them are admitted.
+-- The plugin (`src/plugins/lua/settings.lua`) does the rest.
 --]]
 
 local rspamd_regexp = require "rspamd_regexp"
@@ -257,6 +259,106 @@ exports.match_addresses = function(groups, expected, mode, match)
   end
 
   return all
+end
+
+--[[[
+-- @function settings.check_layer_tenant(apply, tenant)
+-- The consistency rule of the settings that come from where identities do
+-- (an entry of the identity directory, a templated Redis key): settings that
+-- say whose they are (`tenant = "id"`) are taken only for a scan of that
+-- tenant. Settings that say nothing are taken as they are.
+-- @param {table} apply the settings of the layer
+-- @param {string} tenant the tenant of the scan, nil if it has none
+-- @return {boolean} true if the layer is admitted; false and the reason otherwise
+--]]
+exports.check_layer_tenant = function(apply, tenant)
+  local claimed = apply.tenant
+
+  if claimed == nil then
+    return true
+  end
+
+  if type(claimed) ~= 'string' then
+    return false, string.format('its `tenant` is a %s, not a tenant id', type(claimed))
+  end
+
+  if claimed ~= tenant then
+    return false, string.format('it is of the tenant `%s` and the scan is of %s', claimed,
+        tenant and string.format('the tenant `%s`', tenant) or 'no tenant')
+  end
+
+  return true
+end
+
+-- Where the settings of a directory entry go inside the `per_user` level, by
+-- the kind of the entry. An entry of a domain is the layer of that domain
+-- whether or not it is also the entry that has named the tenant: what a
+-- directory says about one domain is not said about the other domains of
+-- the tenant. The settings of the whole tenant come with what stands for
+-- the tenant as such: its own entry, a login, a certificate or a network.
+local directory_ranks = {
+  t = 0,
+  u = 0,
+  c = 0,
+  ip = 0,
+  d = 10,
+  a = 20,
+}
+
+exports.directory_ranks = directory_ranks
+
+--[[[
+-- @function settings.directory_layers(identity, entries)
+-- Makes settings layers of what the entries of the identity directory that
+-- have decided a scan carry in their `apply`. Only a scan that is resolved
+-- to one tenant gets any. The layers are of the `per_user` level: rank 0 for
+-- the settings of the tenant (the entries of a tenant, a login, a
+-- certificate and a network), rank 10 for those of a domain and rank 20 for
+-- those of a mailbox. A layer that names another tenant than the scan has
+-- is dropped (see `check_layer_tenant`), and so is one whose entry does.
+-- The `apply` tables are the ones of the entries, which are shared: they are
+-- to be read only.
+-- @param {table} identity `status` and `tenant` of the scan, as `task:get_identity()` has them
+-- @param {table} entries `evidence.layers` of `lua_identity.decide`: `{ kind, key, tenant, apply }`
+-- @return {table} list of layers for `lua_settings.collect_layer`
+-- @return {table} list of what was dropped: `{ name, reason }`
+--]]
+exports.directory_layers = function(identity, entries)
+  local layers, dropped = {}, {}
+
+  if type(entries) ~= 'table' or identity.status ~= 'resolved' or not identity.tenant then
+    return layers, dropped
+  end
+
+  for _, entry in ipairs(entries) do
+    local name = 'identity:' .. tostring(entry.key)
+    local rank = directory_ranks[entry.kind]
+    local ok, why
+
+    if not rank then
+      ok, why = false, string.format('entries of the kind `%s` carry no settings', tostring(entry.kind))
+    elseif type(entry.apply) ~= 'table' then
+      ok, why = false, 'its settings are not an object'
+    elseif entry.tenant ~= nil and entry.tenant ~= identity.tenant then
+      ok, why = false, string.format('the entry is of the tenant `%s` and the scan is of the tenant `%s`',
+          tostring(entry.tenant), identity.tenant)
+    else
+      ok, why = exports.check_layer_tenant(entry.apply, identity.tenant)
+    end
+
+    if ok then
+      layers[#layers + 1] = {
+        level = 'per_user',
+        rank = rank,
+        name = name,
+        apply = entry.apply,
+      }
+    else
+      dropped[#dropped + 1] = { name = name, reason = why }
+    end
+  end
+
+  return layers, dropped
 end
 
 return exports
