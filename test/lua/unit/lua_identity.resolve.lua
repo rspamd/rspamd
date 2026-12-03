@@ -270,6 +270,63 @@ context("Identity resolver over the directory", function()
     task:destroy()
   end)
 
+  test("The networks are asked only for a scan that can use them", function()
+    local b = fake_backend(data, { networks = { ['192.0.2.1'] = 'acme' } })
+    local asked = 0
+    local memory = b.lookup_ip
+
+    -- Networks that cannot tell anything, as a map that was never read
+    b.lookup_ip = function(...)
+      asked = asked + 1
+
+      if b.ip_fail then
+        error(b.ip_fail, 0)
+      end
+
+      return memory(...)
+    end
+    setup(b)
+    b.ip_fail = 'the map `networks` was never read'
+
+    local ip = rspamd_ip.from_string('192.0.2.1')
+
+    -- Inbound: the recipients decide, the client has no say
+    local task = new_task({ 'boss@acme.example' }, 'news@acme.example')
+    local got = resolve(task, { lane = 'inbound', ip = ip })
+    assert_equal('resolved', got.result.status)
+    assert_equal('acme', got.result.tenant)
+    assert_equal(0, asked)
+
+    -- A lane that is not known resolves nothing, and asks nothing
+    got = resolve(task, { lane = 'unknown', ip = ip })
+    assert_equal('unresolved', got.result.status)
+    assert_equal(0, asked)
+
+    -- An asserted tenant, of the request or of the connector
+    got = resolve(task, { lane = 'outbound', ip = ip, asserted = { tenant = 'acme' } })
+    assert_equal('resolved', got.result.status)
+    assert_equal('asserted', got.result.source)
+    got = resolve(task, { lane = 'outbound', ip = ip, connector = { name = 'static', tenant = 'acme' } })
+    assert_equal('resolved', got.result.status)
+    assert_equal('connector', got.result.source)
+    assert_equal(0, asked)
+
+    -- Outbound with nothing asserted: the rules come to the network, so
+    -- networks that cannot answer are a failure of the directory
+    got = resolve(task, { lane = 'outbound', ip = ip })
+    assert_equal(1, asked)
+    assert_equal('error', got.result.status)
+    assert_equal('outbound', got.result.lane)
+    assert_nil(got.result.tenant)
+
+    b.ip_fail = nil
+    got = resolve(task, { lane = 'outbound', ip = ip })
+    assert_equal(2, asked)
+    assert_equal('resolved', got.result.status)
+    assert_equal('ip_sender', got.result.source)
+    task:destroy()
+  end)
+
   test("A backend that fails: the status is error, not unresolved", function()
     local b = fake_backend(data)
     setup(b)

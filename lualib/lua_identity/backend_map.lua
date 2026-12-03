@@ -41,6 +41,9 @@ limitations under the License.
 -- map with no keys: a key of its kind (an address, for `networks`) is an
 -- error of the backend, in a server and in a tool alike, so the lookup
 -- fails as a whole and nothing of it is cached. The error names the map.
+-- The directory asks for the keys that the rules of a scan can look at and
+-- no others, so an unread `logins`, `certs` or `networks` map fails outbound
+-- scans and leaves inbound ones alone.
 --
 -- Maps are read as all maps of rspamd are. Files, and urls that this host
 -- has a cached copy of, are read when the configuration is loaded, before

@@ -361,6 +361,33 @@ context("Identity precedence rules", function()
     }))
   end)
 
+  test("Outbound 4: who can use the network of the client", function()
+    local precedence = require "lua_identity.precedence"
+    local trusted = { ip = true, identity = true }
+    local cases = {
+      { true, { lane = 'outbound', directory = true, trust = trusted } },
+      { true, { lane = 'outbound', directory = true, trust = trusted, connector = { name = 'msa' } } },
+      -- An assertion from a source that is not trusted for it is no claim
+      { true, { lane = 'outbound', directory = true, trust = { ip = true }, asserted = { tenant = 'acme' } } },
+      { false, { lane = 'inbound', directory = true, trust = trusted } },
+      { false, { lane = 'unknown', directory = true, trust = trusted } },
+      { false, { directory = true, trust = trusted } },
+      { false, { lane = 'outbound', trust = trusted } },
+      { false, { lane = 'outbound', directory = true } },
+      { false, { lane = 'outbound', directory = true, trust = { identity = true } } },
+      { false, { lane = 'outbound', directory = true, trust = trusted, asserted = { tenant = 'acme' } } },
+      { false, { lane = 'outbound', directory = true, trust = trusted,
+                 connector = { name = 'static', tenant = 'acme' } } },
+      -- An account alone asserts no tenant
+      { true, { lane = 'outbound', directory = true, trust = trusted,
+                asserted = { account = 'bob@acme.example' } } },
+    }
+
+    for i, case in ipairs(cases) do
+      assert_equal(case[1], precedence.uses_network(case[2]), 'case ' .. i)
+    end
+  end)
+
   test("Outbound 5: nobody, and the sender that belongs to somebody else", function()
     assert_equal(6, run({
       { 'no credential at all; recipients and their owners are not looked at',

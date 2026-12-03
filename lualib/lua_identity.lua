@@ -57,7 +57,8 @@ limitations under the License.
 -- tells what is known without asking anybody who has to be waited for.
 --
 -- Networks are not cached and never cost a request: `lookup_ip` asks the
--- radix maps that are in memory.
+-- radix maps that are in memory. The resolver asks them only for a scan
+-- whose rules can use the answer: an outbound one with no asserted tenant.
 --
 -- ## Resolver
 --
@@ -1121,7 +1122,10 @@ exports.resolve = function(task, ctx, done)
     answer({ status = 'error', lane = ctx.lane, source = 'none' }, { rule = 'error', layers = {}, error = err })
   end
 
-  if st and ctx.ip then
+  -- Only where the rules can use the answer: a directory that cannot tell
+  -- the network of a client (a map of networks that was never read) must
+  -- not fail a scan that is decided by its recipients or by an assertion
+  if st and ctx.ip and precedence.uses_network(facts) then
     local entry, err = exports.lookup_ip(task, ctx.ip)
 
     if err then
@@ -1245,7 +1249,8 @@ end
 --   `error` (a directory that has failed), `tenants` (of a cross tenant
 --   scan), `sender_tenant`, `keys` (every key that was looked up, in the
 --   order of the lookup: `{ key, found, tenant, account, flags, settings }`),
---   `network` (the entry of the network of the client), `layers` (the
+--   `network` (the entry of the network of the client, when the rules of
+--   the scan can look at it: outbound, with no asserted tenant), `layers` (the
 --   settings layers that such a scan collects from the directory:
 --   `{ name, level, rank }`) and `dropped_layers` (`{ name, reason }`).
 --

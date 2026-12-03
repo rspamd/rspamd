@@ -36,6 +36,7 @@ limitations under the License.
 -- * `asserted`: `{ tenant, account }` (the account in its canonical form)
 -- * `login`, `cert_subject`: the credentials
 -- * `ip`: the directory entry of the network of the SMTP client, if any
+--   (`uses_network` tells whether the rules can look at it)
 -- * `sender`: the envelope sender as it was received (a string, or a table
 --   with `user` and `domain`); nil or an empty one is the null sender
 -- * `rcpts`: the envelope recipients as they were received (strings or such
@@ -363,6 +364,41 @@ local function prepare(facts, task)
 end
 
 exports.prepare = prepare
+
+--[[[
+-- @function lua_identity.precedence.uses_network(facts)
+-- Tells whether the rules can look at the entry of the network of the SMTP
+-- client at all: only the outbound rules do, and only when no tenant is
+-- asserted. Whoever fetches that entry for `facts.ip` need not ask for it
+-- otherwise, and a directory that cannot tell it is no failure of a scan
+-- that would never have looked at it.
+-- @param {table} facts the facts, with or without `ip`
+-- @return {boolean} true if `facts.ip` can take part in the decision
+--]]
+local function uses_network(facts)
+  if facts.lane ~= 'outbound' or not facts.directory then
+    return false
+  end
+
+  local trust = facts.trust or {}
+
+  if not trust.ip then
+    return false
+  end
+
+  local conn = facts.connector or {}
+
+  -- The same claim as `decide` sees: with one the lane rules are for the
+  -- account only, and the network has no account to give
+  if conn.tenant or (trust.identity and type(facts.asserted) == 'table'
+      and facts.asserted.tenant) then
+    return false
+  end
+
+  return true
+end
+
+exports.uses_network = uses_network
 
 -- What the directory says about a domain: the first entry that names a
 -- tenant among the domain, its equivalent and the parents that cover it
