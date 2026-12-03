@@ -83,6 +83,18 @@ DISABLED - FWD_SRS
   Do Not Expect Symbol  FWD_SIEVE
   Do Not Expect Symbol  FWD_CPANEL
 
+DISABLED - FWD_SRS WITH A HYPHEN
+  [Documentation]  The recipient is compared as it is written: a hyphen or
+  ...  a percent sign in it is not a part of a Lua pattern
+  Scan File  ${MESSAGE}
+  ...  From=SRS0=x1y2=ab=my-domain.example=srs-box@forwarder.example
+  ...  Rcpt=srs-box@my-domain.example
+  Expect Symbol  FWD_SRS
+  Scan File  ${MESSAGE}
+  ...  From=SRS0=x1y2=ab=my-domain.example=srs-box%@forwarder.example
+  ...  Rcpt=srs-box%@my-domain.example
+  Expect Symbol  FWD_SRS
+
 DISABLED - FWD_SIEVE
   [Documentation]  An SRS sender that does not name the recipient, and the
   ...  header of a Sieve redirect

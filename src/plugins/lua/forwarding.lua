@@ -109,10 +109,11 @@ local function check_fwd_srs(task)
   if #envrcpts > 1 then
     return false
   end
+  -- The recipient is looked for as it is written: it is no pattern
   local srs = '=' .. envrcpts[1].domain:lower() ..
       '=' .. envrcpts[1].user:lower()
   if envfrom[1].user:lower():find('^srs[01]=') and
-      envfrom[1].user:lower():find(srs, 1, false) then
+      envfrom[1].user:lower():find(srs, 1, true) then
     return true, 'srs'
   end
   return false
