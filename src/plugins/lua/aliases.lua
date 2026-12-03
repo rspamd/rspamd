@@ -69,13 +69,14 @@ end
 -- Options that are gone and what to tell whoever still sets them
 local no_internal_mail = 'there is no INTERNAL_MAIL symbol any more: a scan ' ..
     'is either of the inbound or of the outbound lane'
+local expand_multiple_gone = 'an alias with several targets is resolved to ' ..
+    'the first one, as it always was'
 local removed_options = {
   { 'local_domains', 'LOCAL_INBOUND and LOCAL_OUTBOUND tell the lane of the ' ..
       'scan identity now (see the `identity` section), no list of domains is needed' },
   { 'symbol_internal_mail', no_internal_mail },
   { 'score_internal_mail', no_internal_mail },
-  { 'expand_multiple', 'an alias with several targets is resolved to the ' ..
-      'first one, as it always was' },
+  { 'expand_multiple', expand_multiple_gone },
 }
 
 -- Configuration
@@ -345,7 +346,19 @@ if opts then
       'enable_plus_aliases',
       'apply_to_smtp',
       'apply_to_mime',
+      -- Gone, but it was dynamic: an override that was stored for it is
+      -- taken and does nothing. Were the path refused, the whole stored
+      -- update of the module would be, with the options that still count
+      'expand_multiple',
     },
+    on_change = function(_, changed)
+      for _, path in ipairs(changed or {}) do
+        if path == 'expand_multiple' then
+          rspamd_logger.warnx(rspamd_config, 'dynamic option `expand_multiple` of ' ..
+              'the %s module is ignored: %s', N, expand_multiple_gone)
+        end
+      end
+    end,
   })
   if not dyn_settings then
     rspamd_logger.errx(rspamd_config, 'cannot configure %s: %s', N, dyn_err)
