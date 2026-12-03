@@ -344,9 +344,12 @@ exports.get_recipient_address = function(task)
     return deliver_to:lower()
   end
 
-  -- The first header of that name that says something, as it came
+  -- The first header of that name that says something, as it came. Whoever
+  -- has written the message has written the header, so it is trimmed in one
+  -- pass: `^%s*(.-)%s*$` takes a time that is the square of the length of a
+  -- run of spaces inside of the value
   for _, hdr in ipairs(task:get_header_full('Delivered-To') or {}) do
-    local delivered_to = (hdr.decoded or ''):match('^%s*(.-)%s*$')
+    local delivered_to = rspamd_str_trim(hdr.decoded or '')
 
     if #delivered_to > 0 then
       return delivered_to:lower()

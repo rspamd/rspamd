@@ -184,6 +184,35 @@ context("Recipient address of a scan", function()
     task:destroy()
   end)
 
+  test("A Delivered-To header with a long run of spaces is trimmed in one pass", function()
+    -- The author of a message chooses the header: trimming it must not take
+    -- the square of what is inside
+    local run = string.rep(' ', 100000)
+    local msg = table.concat({
+      'Delivered-To: \t Box' .. run .. 'Folder@Delivered.Example \t ',
+      'From: <sender@example.net>',
+      'To: Somebody <Hdr.Rcpt+x@Example.org>',
+      'Subject: test',
+      '',
+      'hello',
+      '',
+    }, '\r\n')
+    local res, task = rspamd_task.load_from_string(msg, rspamd_config)
+
+    assert_true(res)
+    task:set_recipients('smtp', { { user = 'Env.Rcpt+y', domain = 'Example.com' } })
+    task:process_message()
+
+    local start = os.clock()
+    local addr = lua_util.get_recipient_address(task)
+    local spent = os.clock() - start
+
+    -- The spaces around are gone, what is inside stays as it came
+    assert_equal('box' .. run .. 'folder@delivered.example', addr)
+    assert_true(spent < 2, 'took ' .. spent)
+    task:destroy()
+  end)
+
   test("The Deliver-To of the request goes before a Delivered-To header", function()
     local res, task = rspamd_task.load_from_string(delivered, rspamd_config)
 
