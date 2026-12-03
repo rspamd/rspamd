@@ -16,14 +16,14 @@ limitations under the License.
 
 --[[[
 -- @module lua_aliases
--- Email aliases resolution and local domains management
+-- Email aliases resolution and mailbox identities
 --
 -- This module provides functionality for:
 -- - Parsing Unix-style aliases (/etc/aliases format)
 -- - Parsing virtual aliases (Postfix virtual format)
 -- - Resolving email addresses through alias chains
--- - Detecting local vs external domains
--- - Classifying message direction (inbound/outbound/internal)
+-- - Comparing mailboxes by their canonical form (a wrapper over the
+--   canonicaliser of the core, `rspamd_util.mailbox_identity`)
 --]]
 
 local rspamd_logger = require "rspamd_logger"
@@ -51,7 +51,6 @@ end
 local module_state = {
   initialized = false,
   config = nil,
-  local_domains = {},   -- Set of local domains or backend
   unix_aliases = {},    -- Unix aliases map or backend
   virtual_aliases = {}, -- Virtual aliases map or backend
   rspamd_aliases = {},  -- Rspamd-specific aliases
@@ -168,7 +167,6 @@ end
 -- Forward declarations for parser functions
 local parse_unix_aliases
 local parse_virtual_aliases
-local parse_local_domains
 
 --- Create backend from configuration
 -- @param rspamd_config rspamd config object
@@ -222,35 +220,6 @@ local function init(rspamd_config, opts)
 
   module_state.config = rspamd_config
   opts = opts or {}
-
-  -- Load local domains
-  if opts.local_domains then
-    if type(opts.local_domains) == 'table' and not opts.local_domains.type then
-      -- Inline array of domains
-      for _, domain in ipairs(opts.local_domains) do
-        module_state.local_domains[domain:lower()] = true
-      end
-      rspamd_logger.infox(rspamd_config, 'loaded %s local domains from inline config',
-        #opts.local_domains)
-    else
-      -- Backend configuration
-      local backend = create_backend(rspamd_config, opts.local_domains, parse_local_domains)
-      if backend then
-        module_state.backends.local_domains = backend
-        rspamd_logger.infox(rspamd_config, 'initialized local domains backend: %s',
-          backend:type())
-
-        -- For file backend, load immediately
-        if backend.type and backend:type() == 'file' then
-          if backend:load() then
-            module_state.local_domains = backend.data
-            rspamd_logger.infox(rspamd_config, 'loaded %s local domains',
-              table_length(module_state.local_domains))
-          end
-        end
-      end
-    end
-  end
 
   -- Load system aliases
   if opts.system_aliases then
@@ -456,42 +425,6 @@ end
 
 exports.parse_virtual_aliases = parse_virtual_aliases
 
---- Parse local domains file (one domain per line)
--- Format:
---   example.com
---   mail.example.com
---   # comments
---
--- @param file_path path to local domains file
--- @return set of domains {domain -> true} or nil on error
-function parse_local_domains(file_path)
-  local domains = {}
-
-  local f, err = io.open(file_path, 'r')
-  if not f then
-    if module_state.config then
-      rspamd_logger.warnx(module_state.config,
-        'cannot open local domains file %s: %s', file_path, err)
-    end
-    return nil
-  end
-
-  for line in f:lines() do
-    -- Skip empty lines and comments
-    if not line:match('^%s*$') and not line:match('^%s*#') then
-      local domain = line:match('^%s*(%S+)')
-      if domain then
-        domains[domain:lower()] = true
-      end
-    end
-  end
-
-  f:close()
-  return domains
-end
-
-exports.parse_local_domains = parse_local_domains
-
 --- Get value from backend or table
 -- @param source backend object or table
 -- @param key lookup key
@@ -509,41 +442,6 @@ local function get_from_source(source, key)
   -- Otherwise treat as plain table
   return source[key]
 end
-
---- Check if a domain is local
--- @param domain domain name to check
--- @return true if domain is local, false otherwise
-local function is_local_domain(domain)
-  if not domain then
-    return false
-  end
-
-  domain = domain:lower()
-  local result = get_from_source(module_state.local_domains, domain)
-
-  lua_util.debugm(N, module_state.config,
-      'is_local_domain: domain=%s result=%s',
-      domain, result)
-
-  return result ~= nil and result ~= false
-end
-exports.is_local_domain = is_local_domain
-
---- Check if an email address is local
--- @param addr email address (string or table with 'domain' field)
--- @return true if address is in local domain, false otherwise
-local function is_local_address(addr)
-  local domain
-
-  if type(addr) == 'string' then
-    domain = addr:match('@([^@]+)$')
-  elseif type(addr) == 'table' and addr.domain then
-    domain = addr.domain
-  end
-
-  return is_local_domain(domain)
-end
-exports.is_local_address = is_local_address
 
 -- Options of the canonicaliser (rspamd_util.mailbox_identity) for the service
 -- rules: the case is kept, as the result may be written back as an address,
@@ -898,142 +796,6 @@ end
 exports.resolve_address = resolve_address
 exports.resolve_address_recursive = resolve_address_recursive
 
---- Classify message direction (inbound/outbound/internal/forwarded)
--- @param task rspamd task
--- @param opts classification options
--- @return classification table with direction, from_local, to_local, canonical addresses, etc.
-local function classify_message(task, opts)
-  opts = opts or {}
-  local resolve_opts = {
-    max_depth = opts.max_depth or 10,
-    track_chain = opts.track_chain or false,
-    expand_multiple = opts.expand_multiple or true,
-  }
-
-  local classification = {
-    direction = nil,
-    from_local = false,
-    to_local = false,
-    canonical_from = nil,
-    canonical_recipients = {},
-    forwarding_detected = nil,
-    aliases_resolved = {
-      from = nil,
-      recipients = {},
-    }
-  }
-
-  -- Get authenticated user and IP
-  local user = task:get_user()
-  local ip = task:get_ip()
-  local is_authenticated = user ~= nil
-  local is_local_ip = ip and ip:is_local()
-
-  -- Resolve From address
-  local from_smtp = task:get_from('smtp')
-  if from_smtp and from_smtp[1] then
-    local from_addr = from_smtp[1]
-
-    -- Check if from is local domain
-    classification.from_local = is_local_address(from_addr)
-
-    -- Apply service rules to extract tags (but don't modify addr in task)
-    local from_copy = {
-      addr = from_addr.addr,
-      user = from_addr.user,
-      domain = from_addr.domain,
-      name = from_addr.name,
-    }
-    local _, tags = apply_service_rules(from_copy)
-    if tags and #tags > 0 then
-      classification.from_tagged = tags
-    end
-
-    -- Resolve from address
-    local canonical_from, from_chain, from_meta = resolve_address_recursive(
-      from_addr, resolve_opts)
-
-    classification.canonical_from = canonical_from
-    classification.aliases_resolved.from = {
-      chain = from_chain,
-      metadata = from_meta,
-    }
-  end
-
-  -- Resolve recipients
-  local rcpts_smtp = task:get_recipients('smtp')
-  if rcpts_smtp then
-    local any_local = false
-    local rcpt_count = 0
-
-    for _, rcpt in ipairs(rcpts_smtp) do
-      rcpt_count = rcpt_count + 1
-      -- Check if recipient is local
-      local rcpt_is_local = is_local_address(rcpt)
-      if rcpt_is_local then
-        any_local = true
-      end
-
-      -- Resolve recipient
-      local canonical_rcpt, rcpt_chain, rcpt_meta = resolve_address_recursive(
-        rcpt, resolve_opts)
-
-      -- Handle multiple expansions
-      if type(canonical_rcpt) == 'table' then
-        for _, addr in ipairs(canonical_rcpt) do
-          table.insert(classification.canonical_recipients, addr)
-        end
-      else
-        table.insert(classification.canonical_recipients, canonical_rcpt)
-      end
-
-      table.insert(classification.aliases_resolved.recipients, {
-        original = rcpt.addr,
-        canonical = canonical_rcpt,
-        chain = rcpt_chain,
-        metadata = rcpt_meta,
-        is_local = rcpt_is_local,
-      })
-    end
-
-    classification.to_local = (rcpt_count > 0) and any_local
-  end
-
-  -- Determine direction
-  if classification.from_local and classification.to_local then
-    classification.direction = 'internal'
-  elseif classification.from_local and not classification.to_local then
-    classification.direction = 'outbound'
-  elseif not classification.from_local and classification.to_local then
-    classification.direction = 'inbound'
-  else
-    -- Neither from nor to is local - might be forwarded or external
-    classification.direction = 'external'
-  end
-
-  -- Check for forwarding (from opts if provided by plugin)
-  if opts.forwarding_detected then
-    classification.forwarding_detected = {
-      type = opts.forwarding_type,
-      info = opts.forwarding_info,
-    }
-    classification.direction = 'forwarded'
-  end
-
-  -- Override with authenticated/local IP logic
-  if is_authenticated or is_local_ip then
-    -- Authenticated users or local IPs sending mail = outbound
-    if not classification.to_local then
-      classification.direction = 'outbound'
-    elseif classification.to_local and classification.from_local then
-      classification.direction = 'internal'
-    end
-  end
-
-  return classification
-end
-exports.classify_message = classify_message
-
 --- Get module state (for debugging)
 -- @return module state table
 local function get_state()
@@ -1046,7 +808,6 @@ local function reset()
   module_state = {
     initialized = false,
     config = nil,
-    local_domains = {},
     unix_aliases = {},
     virtual_aliases = {},
     rspamd_aliases = {},

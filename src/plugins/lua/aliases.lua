@@ -18,13 +18,13 @@ limitations under the License.
 
 --[[[
 -- @module aliases
--- Email aliases resolution and message classification plugin
+-- Email aliases resolution plugin
 --
 -- This plugin:
 -- - Resolves email aliases (Unix, virtual, service-specific)
--- - Classifies message direction (inbound/outbound/internal)
 -- - Applies plus-addressing and Gmail-specific rules
--- - Inserts classification symbols
+-- - Tells the lane of a scan (LOCAL_INBOUND, LOCAL_OUTBOUND), which the
+--   scan identity has decided: see the `identity` section
 --]]
 
 local rspamd_logger = require "rspamd_logger"
@@ -222,7 +222,7 @@ end
 
 if confighelp then
   rspamd_config:add_example(nil, N,
-    "Email aliases resolution and message classification",
+    "Email aliases resolution and the lane symbols",
     [[
 aliases {
 	enabled = true;
@@ -233,18 +233,26 @@ aliases {
 #Virtual aliases
 	virtual_aliases = "/etc/postfix/virtual";
 
-#Local domains
-	local_domains = ["example.com", "mail.example.com"];
-
 #Options
 	max_recursion_depth = 10;
-	expand_multiple = true;
 	enable_gmail_rules = true;
 	enable_plus_aliases = true;
 }
 ]])
   return
 end
+
+-- Options that are gone and what to tell whoever still sets them
+local no_internal_mail = 'there is no INTERNAL_MAIL symbol any more: a scan ' ..
+    'is either of the inbound or of the outbound lane'
+local removed_options = {
+  { 'local_domains', 'LOCAL_INBOUND and LOCAL_OUTBOUND tell the lane of the ' ..
+      'scan identity now (see the `identity` section), no list of domains is needed' },
+  { 'symbol_internal_mail', no_internal_mail },
+  { 'score_internal_mail', no_internal_mail },
+  { 'expand_multiple', 'an alias with several targets is resolved to the ' ..
+      'first one, as it always was' },
+}
 
 -- Configuration
 local settings = {
@@ -253,12 +261,10 @@ local settings = {
   --Backend configurations
   system_aliases = nil,
   virtual_aliases = nil,
-  local_domains = nil,
   rspamd_aliases = nil,
 
   --Resolution options
   max_recursion_depth = 10,
-  expand_multiple = true,
   track_chain = false,
 
   --Application scope
@@ -272,7 +278,6 @@ local settings = {
   --Symbol names
   symbol_local_inbound = 'LOCAL_INBOUND',
   symbol_local_outbound = 'LOCAL_OUTBOUND',
-  symbol_internal_mail = 'INTERNAL_MAIL',
   symbol_alias_resolved = 'ALIAS_RESOLVED',
   symbol_tagged_from = 'TAGGED_FROM',
   symbol_tagged_rcpt = 'TAGGED_RCPT',
@@ -280,7 +285,6 @@ local settings = {
   --Symbol scores
   score_local_inbound = 0.0,
   score_local_outbound = 0.0,
-  score_internal_mail = 0.0,
   score_alias_resolved = 0.0,
   score_tagged_from = 0.0,
   score_tagged_rcpt = 0.0,
@@ -329,16 +333,6 @@ local function aliases_callback(task)
 
   -- Detect forwarding BEFORE any modifications
   local forwarding_detected, fwd_type, fwd_info = detect_forwarding(task)
-
-  -- Classify message BEFORE modifying addresses (important!)
-  local classification = lua_aliases.classify_message(task, {
-    max_depth = settings.max_recursion_depth,
-    track_chain = false,
-    expand_multiple = settings.expand_multiple,
-    forwarding_detected = forwarding_detected,
-    forwarding_type = fwd_type,
-    forwarding_info = fwd_info,
-  })
 
   --- Check and resolve From address
   -- The From address is the sender's identity: SPF, DKIM and DMARC all key on
@@ -500,27 +494,19 @@ local function aliases_callback(task)
     lua_util.debugm(N, task, 'detected forwarding: %s', fwd_type)
   end
 
-  -- Insert classification symbols (classification was done at the beginning)
-  if classification.direction == 'inbound' then
+  -- The lane of the scan identity: the transport or a trusted credential has
+  -- decided it before any symbol, addresses take no part
+  local lane = task:get_lane()
+  if lane == 'inbound' then
     task:insert_result(settings.symbol_local_inbound, 1.0)
-  elseif classification.direction == 'outbound' then
+  elseif lane == 'outbound' then
     task:insert_result(settings.symbol_local_outbound, 1.0)
-  elseif classification.direction == 'internal' then
-    task:insert_result(settings.symbol_internal_mail, 1.0)
   end
 
   -- Insert alias resolution symbol
   if alias_resolved then
     task:insert_result(settings.symbol_alias_resolved, 1.0)
   end
-
-  -- Store classification in task cache for other plugins
-  task:cache_set('aliases_classification', classification)
-
-  lua_util.debugm(N, task, 'classification: %s, from_local: %s, to_local: %s',
-    classification.direction,
-    classification.from_local,
-    classification.to_local)
 end
 
 -- Module initialization
@@ -532,7 +518,6 @@ if opts then
     dynamic = {
       'max_recursion_depth',
       'track_chain',
-      'expand_multiple',
       'enable_gmail_rules',
       'enable_plus_aliases',
       'apply_to_smtp',
@@ -546,12 +531,18 @@ if opts then
   end
   settings = dyn_settings
 
+  for _, removed in ipairs(removed_options) do
+    if opts[removed[1]] ~= nil then
+      rspamd_logger.warnx(rspamd_config, 'option `%s` of the %s module is ' ..
+          'ignored: %s', removed[1], N, removed[2])
+    end
+  end
+
   if settings.enabled then
     -- Initialize lua_aliases library
     local init_opts = {
       system_aliases = settings.system_aliases,
       virtual_aliases = settings.virtual_aliases,
-      local_domains = settings.local_domains,
       rspamd_aliases = settings.rspamd_aliases,
     }
 
@@ -577,7 +568,7 @@ if opts then
       type = 'virtual',
       parent = id,
       score = settings.score_local_inbound,
-      description = 'Mail from external to local domain',
+      description = 'Scan of the inbound lane',
       group = 'aliases',
     })
 
@@ -586,16 +577,7 @@ if opts then
       type = 'virtual',
       parent = id,
       score = settings.score_local_outbound,
-      description = 'Mail from local to external domain',
-      group = 'aliases',
-    })
-
-    rspamd_config:register_symbol({
-      name = settings.symbol_internal_mail,
-      type = 'virtual',
-      parent = id,
-      score = settings.score_internal_mail,
-      description = 'Mail from local to local domain',
+      description = 'Scan of the outbound lane',
       group = 'aliases',
     })
 

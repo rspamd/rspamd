@@ -521,27 +521,6 @@ local function setup_postfix(_cfg, changes)
     printf('Found Postfix configuration: %s', highlight(postfix_main_cf))
   end
 
-  -- Get mydestination for local domains using postconf
-  local local_domains = {}
-  local mydest = get_postconf_param('mydestination')
-  if mydest then
-    -- Split by comma/space
-    for domain in mydest:gmatch('[^%s,]+') do
-      -- Skip special values like $myhostname, $mydomain, localhost
-      if not domain:match('^%$') and domain ~= 'localhost' and domain ~= 'localhost.localdomain' then
-        table.insert(local_domains, domain)
-      end
-    end
-  end
-
-  if #local_domains > 0 then
-    printf('Found local domains from mydestination:')
-    for _, domain in ipairs(local_domains) do
-      printf('  - %s', highlight(domain))
-    end
-    printf()
-  end
-
   -- Ask about enabling aliases module
   if ask_yes_no('Do you want to enable the ' .. highlight('aliases') .. ' module for Postfix integration?', true) then
     changes.l['aliases.conf'] = {
@@ -559,25 +538,6 @@ local function setup_postfix(_cfg, changes)
     if rspamd_util.file_exists(virtual_aliases) then
       if ask_yes_no('Use virtual aliases from ' .. highlight(virtual_aliases) .. '?', true) then
         changes.l['aliases.conf'].virtual_aliases = virtual_aliases
-      end
-    end
-
-    -- Configure local domains
-    if #local_domains > 0 then
-      if ask_yes_no('Use local domains from mydestination?', true) then
-        changes.l['aliases.conf'].local_domains = local_domains
-      end
-    else
-      printf('No local domains found in mydestination.')
-      if ask_yes_no('Do you want to manually specify local domains?', true) then
-        local domains_input = readline_default('Enter local domains separated by comma: ', '')
-        if #domains_input > 0 then
-          local domains = {}
-          for domain in domains_input:gmatch('[^,]+') do
-            table.insert(domains, lua_util.rspamd_str_trim(domain))
-          end
-          changes.l['aliases.conf'].local_domains = domains
-        end
       end
     end
   end
