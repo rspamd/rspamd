@@ -104,3 +104,128 @@ context("Settings plugin helpers: conditions on the scan identity", function()
     end
   end)
 end)
+
+context("Settings plugin helpers: addresses as received and their canonical forms", function()
+  local lib = require "plugins/settings"
+  local rspamd_util = require "rspamd_util"
+
+  -- The canonicaliser of rspamd with its defaults: `+` tags, gmail dots
+  local function canon(addr)
+    local canonical, _, user, domain = rspamd_util.mailbox_identity(addr, {})
+
+    return canonical, user, domain
+  end
+
+  local function addr(user, domain)
+    return { addr = user .. '@' .. domain, user = user, domain = domain }
+  end
+
+  -- What the plugin compares a configured value with: the whole address,
+  -- `@domain` or a local part
+  local function match(value, forms)
+    for _, form in ipairs(forms) do
+      if value == form.addr or value == '@' .. tostring(form.domain) or value == form.user then
+        return true
+      end
+    end
+
+    return false
+  end
+
+  test("Every address has its wire form and, if another one, its canonical form", function()
+    local groups = lib.address_forms({
+      addr('User+folder', 'Example.com'),
+      addr('plain', 'example.com'),
+      addr('First.Last+x', 'gmail.com'),
+    }, canon)
+
+    assert_equal(3, #groups)
+    assert_rspamd_table_eq({
+      expect = {
+        { addr = 'User+folder@Example.com', user = 'User+folder', domain = 'Example.com' },
+        { addr = 'user@example.com', user = 'user', domain = 'example.com' },
+      },
+      actual = groups[1],
+    })
+    -- Canonical already: one form
+    assert_rspamd_table_eq({
+      expect = { { addr = 'plain@example.com', user = 'plain', domain = 'example.com' } },
+      actual = groups[2],
+    })
+    assert_equal('firstlast@gmail.com', groups[3][2].addr)
+    assert_equal('firstlast', groups[3][2].user)
+  end)
+
+  test("No address, no forms; an address with no domain has one form", function()
+    assert_nil(lib.address_forms(nil, canon))
+    assert_nil(lib.address_forms({}, canon))
+    assert_nil(lib.address_forms('user@example.com', canon))
+
+    local calls = 0
+    local groups = lib.address_forms({ { addr = '', user = '', domain = '' },
+                                       { addr = 'local', user = 'local' } }, function(a)
+      calls = calls + 1
+
+      return canon(a)
+    end)
+
+    assert_equal(2, #groups)
+    assert_equal(1, #groups[1])
+    assert_equal(1, #groups[2])
+    assert_equal(0, calls)
+
+    -- A canonicaliser that has nothing to say
+    groups = lib.address_forms({ addr('a', 'example.com') }, function()
+      return nil
+    end)
+    assert_equal(1, #groups[1])
+  end)
+
+  test("rcpt_match: any and all", function()
+    assert_equal('any', lib.parse_rcpt_match(nil))
+    assert_equal('any', lib.parse_rcpt_match('any'))
+    assert_equal('all', lib.parse_rcpt_match('all'))
+
+    for _, bad in ipairs({ 'ALL', 'both', '', true, 1, {} }) do
+      local mode, err = lib.parse_rcpt_match(bad)
+      assert_nil(mode)
+      assert_not_nil(tostring(err):find('`any` or `all` is expected', 1, true))
+    end
+  end)
+
+  test("A condition matches an address by any of its forms", function()
+    local tagged = lib.address_forms({ addr('user+folder', 'example.com') }, canon)
+
+    -- The canonical form: what issue 5768 is about
+    assert_true(lib.match_addresses(tagged, { 'user@example.com' }, 'any', match))
+    -- The wire form is still there
+    assert_true(lib.match_addresses(tagged, { 'user+folder@example.com' }, 'any', match))
+    assert_true(lib.match_addresses(tagged, { 'user+folder' }, 'any', match))
+    assert_true(lib.match_addresses(tagged, { 'user' }, 'any', match))
+    assert_true(lib.match_addresses(tagged, { 'nobody@example.com', '@example.com' }, 'any', match))
+    assert_false(lib.match_addresses(tagged, { 'other@example.com', '@example.org' }, 'any', match))
+    assert_false(lib.match_addresses(tagged, {}, 'any', match))
+  end)
+
+  test("any: one recipient is enough; all: every recipient, and at least one", function()
+    local groups = lib.address_forms({
+      addr('a+tag', 'one.example'),
+      addr('b', 'one.example'),
+      addr('c', 'two.example'),
+    }, canon)
+
+    assert_true(lib.match_addresses(groups, { '@two.example' }, 'any', match))
+    assert_false(lib.match_addresses(groups, { '@two.example' }, 'all', match))
+    assert_false(lib.match_addresses(groups, { '@one.example' }, 'all', match))
+    -- Each recipient by one of the values, and by any of its forms
+    assert_true(lib.match_addresses(groups, { '@one.example', '@two.example' }, 'all', match))
+    assert_true(lib.match_addresses(groups, { 'a@one.example', 'b', 'c@two.example' }, 'all', match))
+    assert_false(lib.match_addresses(groups, { 'a@one.example', 'b' }, 'all', match))
+
+    -- No recipient at all satisfies nothing
+    assert_false(lib.match_addresses(nil, { '@one.example' }, 'all', match))
+    assert_false(lib.match_addresses({}, { '@one.example' }, 'all', match))
+    assert_false(lib.match_addresses(nil, { '@one.example' }, 'any', match))
+    assert_false(lib.match_addresses(groups, {}, 'all', match))
+  end)
+end)

@@ -27,6 +27,7 @@ local lua_maps = require "lua_maps"
 local lua_util = require "lua_util"
 local rspamd_ip = require "rspamd_ip"
 local rspamd_regexp = require "rspamd_regexp"
+local rspamd_util = require "rspamd_util"
 local lua_selectors = require "lua_selectors"
 local lua_settings = require "lua_settings"
 local settings_lib = require "plugins/settings"
@@ -369,12 +370,16 @@ end
 
 -- Check limit for a task
 local function check_settings(task)
+  -- What the rules of this scan have looked at already: the addresses of a
+  -- scan are made ready once, however many rules look at them
+  local seen = {}
+
   local function check_specific_setting(rule, matched)
     local function process_atom(atom)
       local elt = rule.checks[atom]
 
       if elt then
-        local input = elt.extract(task)
+        local input = elt.extract(task, seen)
         if not input then
           return false
         end
@@ -777,6 +782,59 @@ local function gen_check_closure(expected, check_func)
   end
 end
 
+-- The canonical form of an address of a scan, by the options of the
+-- `identity` section: a form to compare with, never an address
+local function canonical_address(addr)
+  local canonical, _, user, domain = rspamd_util.mailbox_identity(addr, rspamd_config)
+
+  return canonical, user, domain
+end
+
+-- Gives the addresses of one kind for a scan in the forms that the address
+-- conditions compare with; `seen` keeps them for the other rules of the scan
+local function gen_address_extract(what, getter)
+  return function(task, seen)
+    local groups = seen and seen[what]
+
+    if groups == nil then
+      groups = settings_lib.address_forms(getter(task), canonical_address) or false
+
+      if seen then
+        seen[what] = groups
+      end
+    end
+
+    return groups or nil
+  end
+end
+
+-- The addresses as they were received: the `orig` flavour is the wire view
+-- when something has rewritten them and the only view when nothing has
+local address_matchers = {
+  from = {
+    extract = gen_address_extract('from', function(task)
+      return task:get_from({ 'smtp', 'orig' })
+    end),
+  },
+  rcpt = {
+    rcpt = true,
+    extract = gen_address_extract('rcpt', function(task)
+      return task:get_recipients({ 'smtp', 'orig' })
+    end),
+  },
+  from_mime = {
+    extract = gen_address_extract('from_mime', function(task)
+      return task:get_from({ 'mime', 'orig' })
+    end),
+  },
+  rcpt_mime = {
+    rcpt = true,
+    extract = gen_address_extract('rcpt_mime', function(task)
+      return task:get_recipients({ 'mime', 'orig' })
+    end),
+  },
+}
+
 -- Process settings based on their priority
 local function process_settings_table(tbl, allow_ids, mempool, is_static)
 
@@ -862,65 +920,37 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
       end
     end
 
-    if elt.from then
-      local from_condition = process_email_condition(elt.from)
+    -- The addresses of a scan are compared as they were received, whether
+    -- or not something has rewritten them since, and each one in two forms:
+    -- as it came and as its canonical form (no tag, see the `identity`
+    -- section). A rule for `user@example.com` is so the rule of
+    -- `user+folder@example.com` too, with no rewrite of addresses.
+    -- `rcpt_match = "all"` asks every recipient to match, not just one.
+    local rcpt_match, rcpt_match_err = settings_lib.parse_rcpt_match(elt.rcpt_match)
 
-      if from_condition then
-        lua_util.debugm(N, rspamd_config, 'added from condition to "%s": %s',
-            name, from_condition)
-        checks.from = {
-          check = gen_check_closure(convert_to_table(elt.from, from_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_from(1)
-          end,
-        }
-      end
+    if not rcpt_match then
+      rspamd_logger.errx(rspamd_config, 'settings %s: bad `rcpt_match`: %s; the rule is ignored',
+          name, rcpt_match_err)
+      return nil
     end
 
-    if elt.rcpt then
-      local rcpt_condition = process_email_condition(elt.rcpt)
-      if rcpt_condition then
-        lua_util.debugm(N, rspamd_config, 'added rcpt condition to "%s": %s',
-            name, rcpt_condition)
-        checks.rcpt = {
-          check = gen_check_closure(convert_to_table(elt.rcpt, rcpt_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_recipients(1)
-          end,
-        }
-      end
-    end
+    for _, what in ipairs({ 'from', 'rcpt', 'from_mime', 'rcpt_mime' }) do
+      if elt[what] then
+        local condition = process_email_condition(elt[what])
 
-    if elt.from_mime then
-      local from_mime_condition = process_email_condition(elt.from_mime)
+        if condition then
+          local expected = convert_to_table(elt[what], condition)
+          local mode = address_matchers[what].rcpt and rcpt_match or 'any'
 
-      if from_mime_condition then
-        lua_util.debugm(N, rspamd_config, 'added from_mime condition to "%s": %s',
-            name, from_mime_condition)
-        checks.from_mime = {
-          check = gen_check_closure(convert_to_table(elt.from_mime, from_mime_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_from(2)
-          end,
-        }
-      end
-    end
-
-    if elt.rcpt_mime then
-      local rcpt_mime_condition = process_email_condition(elt.rcpt_mime)
-      if rcpt_mime_condition then
-        lua_util.debugm(N, rspamd_config, 'added rcpt mime condition to "%s": %s',
-            name, rcpt_mime_condition)
-        checks.rcpt_mime = {
-          check = gen_check_closure(convert_to_table(elt.rcpt_mime, rcpt_mime_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_recipients(2)
-          end,
-        }
+          lua_util.debugm(N, rspamd_config, 'added %s condition to "%s" (match %s): %s',
+              what, name, mode, condition)
+          checks[what] = {
+            check = function(groups)
+              return settings_lib.match_addresses(groups, expected, mode, check_addr_setting)
+            end,
+            extract = address_matchers[what].extract,
+          }
+        end
       end
     end
 

@@ -17,8 +17,8 @@ limitations under the License.
 --[[[
 -- @module plugins/settings
 -- The parts of the settings plugin that work on plain values: what a rule
--- compares with the identity of a scan and how. The plugin
--- (`src/plugins/lua/settings.lua`) does the rest.
+-- compares with the identity of a scan and with its addresses, and how. The
+-- plugin (`src/plugins/lua/settings.lua`) does the rest.
 --]]
 
 local rspamd_regexp = require "rspamd_regexp"
@@ -166,6 +166,97 @@ exports.parse_identity_statuses = function(spec)
   end
 
   return set
+end
+
+--[[[
+-- @function settings.parse_rcpt_match(value)
+-- Checks the `rcpt_match` option of a rule: `any` (the default) when one
+-- recipient that matches is enough, `all` when every recipient has to match
+-- @param {string} value the option, nil for the default
+-- @return {string} `any` or `all`; nil and an error text otherwise
+--]]
+exports.parse_rcpt_match = function(value)
+  if value == nil then
+    return 'any'
+  end
+
+  if value == 'any' or value == 'all' then
+    return value
+  end
+
+  return nil, string.format('`any` or `all` is expected, got `%s`', tostring(value))
+end
+
+--[[[
+-- @function settings.address_forms(addrs, canon)
+-- Makes of the addresses of a scan, as they were received, what the address
+-- conditions of a rule compare with: for every address the list of its
+-- forms, the address itself and then its canonical form when that is
+-- another one. A condition matches an address when it matches any of its
+-- forms, so a rule for `user@example.com` is also the rule of
+-- `User+folder@example.com`, and no address has to be rewritten for it.
+-- @param {table} addrs list of addresses: tables with `addr`, `user` and `domain`
+-- @param {function} canon takes an address, returns its canonical form, the local part and the domain of that form (nil for an address that has none)
+-- @return {table} list of lists of forms, one per address; nil if there is no address
+--]]
+exports.address_forms = function(addrs, canon)
+  if type(addrs) ~= 'table' or not addrs[1] then
+    return nil
+  end
+
+  local groups = {}
+
+  for i, addr in ipairs(addrs) do
+    local forms = { addr }
+
+    if type(addr.domain) == 'string' and #addr.domain > 0 then
+      local canonical, user, domain = canon(addr)
+
+      if canonical and canonical ~= addr.addr then
+        forms[2] = { addr = canonical, user = user, domain = domain }
+      end
+    end
+
+    groups[i] = forms
+  end
+
+  return groups
+end
+
+--[[[
+-- @function settings.match_addresses(groups, expected, mode, match)
+-- Tells if the addresses of a scan satisfy an address condition of a rule
+-- @param {table} groups what `address_forms` returns
+-- @param {table} expected list of the configured values of the condition
+-- @param {string} mode `any`: one address that matches is enough; `all`: every address has to match (and there has to be one)
+-- @param {function} match `match(value, forms)` is true if a configured value matches any of the forms
+-- @return {boolean} true if the condition holds
+--]]
+exports.match_addresses = function(groups, expected, mode, match)
+  local all = mode == 'all'
+
+  if type(groups) ~= 'table' or not groups[1] then
+    return false
+  end
+
+  for _, forms in ipairs(groups) do
+    local hit = false
+
+    for _, value in ipairs(expected) do
+      if match(value, forms) then
+        hit = true
+        break
+      end
+    end
+
+    if hit and not all then
+      return true
+    elseif all and not hit then
+      return false
+    end
+  end
+
+  return all
 end
 
 return exports
