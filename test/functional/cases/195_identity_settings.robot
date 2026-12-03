@@ -401,6 +401,15 @@ LANE PROFILE - A TENANT AND AN ACCOUNT CHOOSE NO SETTINGS ID
   Do Not Expect Dump  profile=outbound  profile=partner  profile=requested
   Expect Symbol  GATED_SYM
 
+NO REWRITE - THE TAGS OF THE ADDRESSES ARE TOLD
+  [Documentation]  TAGGED_FROM and TAGGED_RCPT are what the canonical form
+  ...  of a mailbox leaves out, of the envelope and of the headers: they do
+  ...  not need the rewrite
+  Scan File  ${PLUS_MESSAGE}  From=sender+promo@from.example  Rcpt=user+folder@plain.example
+  Expect Symbol With Exact Options  TAGGED_FROM  promo
+  Expect Symbol With Exact Options  TAGGED_RCPT  folder  tag
+  Do Not Expect Symbol  ALIAS_RESOLVED
+
 REWRITE ON - THE RULES STILL SEE WHAT WAS RECEIVED
   [Documentation]  The same configuration with the rewrite of the aliases
   ...  module on (what installations have today). A rule matches the address

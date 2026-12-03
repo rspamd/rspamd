@@ -30,7 +30,6 @@ limitations under the License.
 local rspamd_logger = require "rspamd_logger"
 local lua_util = require "lua_util"
 local lua_aliases = require "lua_aliases"
-local fun = require "fun"
 local dynconf = require "lua_dynconf"
 
 local N = "aliases"
@@ -134,6 +133,42 @@ local function set_addr(addr, new_user, new_domain)
   end
 end
 
+-- The addresses as they were received
+local wire_flavours = {
+  { 'smtp', 'orig' },
+  { 'mime', 'orig' },
+}
+
+--- Collects the tags of the sender and of the recipients, envelope and
+-- headers alike. The tags are what the canonical form of a mailbox leaves
+-- out (see the `identity` section); the addresses are read as they were
+-- received, whether anything gets rewritten or not
+-- @param task rspamd task
+-- @param tagged_from list to add the tags of the sender to
+-- @param tagged_rcpt list to add the tags of the recipients to
+local function collect_tags(task, tagged_from, tagged_rcpt)
+  local function add(dst, addr)
+    local tags = lua_aliases.mailbox_tags(addr, rspamd_config)
+
+    if tags then
+      for _, t in ipairs(tags) do
+        dst[#dst + 1] = t
+      end
+    end
+  end
+
+  for _, flavour in ipairs(wire_flavours) do
+    local from = task:get_from(flavour)
+    if from and from[1] then
+      add(tagged_from, from[1])
+    end
+
+    for _, rcpt in ipairs(task:get_recipients(flavour) or {}) do
+      add(tagged_rcpt, rcpt)
+    end
+  end
+end
+
 --- Process aliases callback (prefilter)
 local function aliases_callback(task)
   local resolve_opts = {
@@ -145,6 +180,11 @@ local function aliases_callback(task)
   local alias_resolved = false
   local tagged_from = {}
   local tagged_rcpt = {}
+
+  -- Before anything is rewritten
+  if settings.enable_gmail_rules or settings.enable_plus_aliases then
+    collect_tags(task, tagged_from, tagged_rcpt)
+  end
 
   --- Check and resolve From address
   -- The From address is the sender's identity: SPF, DKIM and DMARC all key on
@@ -167,7 +207,7 @@ local function aliases_callback(task)
 
     -- Apply service-specific rules (Gmail, plus-aliases)
     if settings.enable_gmail_rules or settings.enable_plus_aliases then
-      local nu, tags, nd = lua_aliases.apply_service_rules(addr)
+      local nu, _, nd = lua_aliases.apply_service_rules(addr)
 
       if nd and not same_domain(nd) then
         lua_util.debugm(N, task, 'refuse to rewrite %s from domain: %s -> %s',
@@ -177,15 +217,6 @@ local function aliases_callback(task)
 
       if nu or nd then
         set_addr(addr, nu, nd)
-
-        if tags and #tags > 0 then
-          fun.each(function(t)
-            if t and #t > 0 then
-              table.insert(tagged_from, t)
-            end
-          end, tags)
-        end
-
         modified = true
       end
     end
@@ -228,18 +259,9 @@ local function aliases_callback(task)
 
       -- Apply service-specific rules
       if settings.enable_gmail_rules or settings.enable_plus_aliases then
-        local nu, tags, nd = lua_aliases.apply_service_rules(addr)
+        local nu, _, nd = lua_aliases.apply_service_rules(addr)
         if nu or nd then
           set_addr(addr, nu, nd)
-
-          if tags and #tags > 0 then
-            fun.each(function(t)
-              if t and #t > 0 then
-                table.insert(tagged_rcpt, t)
-              end
-            end, tags)
-          end
-
           modified = true
           alias_resolved = true
         end

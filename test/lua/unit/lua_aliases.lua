@@ -129,3 +129,69 @@ context("Lua aliases - mailbox_identity", function()
         { external = true, backend = 'http://127.0.0.1:1/backend' }))
   end)
 end)
+
+context("Lua aliases - mailbox_tags", function()
+  local lua_aliases = require 'lua_aliases'
+
+  local function mk_addr(user, domain)
+    return {
+      user = user,
+      domain = domain,
+      addr = string.format('%s@%s', user, domain),
+    }
+  end
+
+  test('plus tags of an address table, as they were written', function()
+    assert_rspamd_table_eq({
+      actual = lua_aliases.mailbox_tags(mk_addr('User+News+Shop', 'Example.COM')),
+      expect = { 'News', 'Shop' },
+    })
+  end)
+
+  test('an address string', function()
+    assert_rspamd_table_eq({
+      actual = lua_aliases.mailbox_tags('first.last+tag@gmail.com'),
+      expect = { 'tag' },
+    })
+  end)
+
+  test('empty pieces are no tags', function()
+    assert_rspamd_table_eq({
+      actual = lua_aliases.mailbox_tags(mk_addr('user++tag+', 'example.com')),
+      expect = { 'tag' },
+    })
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('user+', 'example.com')))
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('user++', 'example.com')))
+  end)
+
+  test('no tag: nil', function()
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('user', 'example.com')))
+    -- Dots of a gmail local part are not tags
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('first.last', 'gmail.com')))
+    -- A delimiter in the first position starts no tag
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('+tag', 'example.com')))
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('', 'example.com')))
+    assert_nil(lua_aliases.mailbox_tags(nil))
+    assert_nil(lua_aliases.mailbox_tags(''))
+  end)
+
+  test('the delimiters are those of the options', function()
+    local opts = { tag_delimiters = '+-' }
+    assert_rspamd_table_eq({
+      actual = lua_aliases.mailbox_tags(mk_addr('user-list+tag', 'example.com'), opts),
+      expect = { 'list', 'tag' },
+    })
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('user-list', 'example.com')))
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('user+tag', 'example.com'),
+        { tag_delimiters = '' }))
+  end)
+
+  test('the options of the identity section', function()
+    -- No identity section in the configuration of the unit tests: the defaults
+    assert_rspamd_table_eq({
+      actual = lua_aliases.mailbox_tags(mk_addr('user+tag', 'example.com'), rspamd_config),
+      expect = { 'tag' },
+    })
+    assert_nil(lua_aliases.mailbox_tags(mk_addr('user-list', 'example.com'), rspamd_config))
+  end)
+end)

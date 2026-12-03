@@ -599,6 +599,36 @@ local function mailbox_identity(addr)
 end
 exports.mailbox_identity = mailbox_identity
 
+--- Tags of a mailbox: the pieces that the canonical form leaves out
+-- A wrapper over the canonicaliser in the core that drops the empty pieces
+-- (`user++tag` has one tag, `user+` has none)
+-- @param addr email address table (user/domain fields) or a 'user@domain' string
+-- @param opts options of rspamd_util.mailbox_identity, or rspamd_config for
+--   the options of the `identity` section; the defaults of the canonicaliser
+--   (`+` starts a tag) when nil
+-- @return {table} list of the tags as they were written, or nil if there is none
+local function mailbox_tags(addr, opts)
+  local _, tags = rspamd_util.mailbox_identity(addr, opts)
+
+  if not tags then
+    return nil
+  end
+
+  local res = {}
+  for _, t in ipairs(tags) do
+    if #t > 0 then
+      res[#res + 1] = t
+    end
+  end
+
+  if #res == 0 then
+    return nil
+  end
+
+  return res
+end
+exports.mailbox_tags = mailbox_tags
+
 --- Resolve one step of aliasing
 -- @param email_str normalized email string
 -- @return result (string, array of strings, or nil), rule_type
