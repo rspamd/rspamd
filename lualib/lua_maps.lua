@@ -340,7 +340,20 @@ local function rspamd_map_add_from_ucl(opt, mtype, description, callback)
     end,
     on_load = function(t, cb)
       t.__data:on_load(cb)
-    end
+    end,
+    -- True when the data is there: a map that was never read has no keys,
+    -- and that is not an empty map (see `map:is_loaded`). What is written
+    -- in the configuration or asked from an external source on every
+    -- request is never waited for.
+    is_loaded = function(t)
+      local data = t.__data
+
+      if type(data) == 'userdata' then
+        return data:is_loaded()
+      end
+
+      return true
+    end,
   }
   local ret_mt = {
     __index = function(t, k, key_callback, task_or_ctx)

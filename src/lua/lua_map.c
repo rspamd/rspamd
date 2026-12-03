@@ -172,6 +172,18 @@ LUA_FUNCTION_DEF(map, get_data_digest);
 LUA_FUNCTION_DEF(map, get_nelts);
 
 /***
+ * @method map:is_loaded()
+ * Tells whether the data of a map has been read in this process at least
+ * once: at start (files, static data, cached copies of HTTP maps) or by a
+ * worker later on. A map that was read stays loaded when an update of it
+ * fails, as it keeps the data it has. A map that was never read has no keys
+ * because nothing is known about it, which this method tells from a map that
+ * was read and is empty. A file that does not exist was not read.
+ * @return {boolean} true if the map has been read
+ */
+LUA_FUNCTION_DEF(map, is_loaded);
+
+/***
  * @method map:trigger_hyperscan_compilation()
  * Trigger hyperscan compilation for regexp scopes that may have been updated by this map
  * This should be called after map loading is complete for maps that update regexp scopes
@@ -191,6 +203,7 @@ static const struct luaL_reg maplib_m[] = {
 	LUA_INTERFACE_DEF(map, on_load),
 	LUA_INTERFACE_DEF(map, get_data_digest),
 	LUA_INTERFACE_DEF(map, get_nelts),
+	LUA_INTERFACE_DEF(map, is_loaded),
 	LUA_INTERFACE_DEF(map, trigger_hyperscan_compilation),
 	{"__tostring", rspamd_lua_class_tostring},
 	{NULL, NULL}};
@@ -1377,6 +1390,22 @@ lua_map_get_nelts(lua_State *L)
 
 	if (map != NULL) {
 		lua_pushinteger(L, map->map->nelts);
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
+lua_map_is_loaded(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_lua_map *map = lua_check_map(L, 1);
+
+	if (map != NULL) {
+		lua_pushboolean(L, map->map->has_data);
 	}
 	else {
 		return luaL_error(L, "invalid arguments");

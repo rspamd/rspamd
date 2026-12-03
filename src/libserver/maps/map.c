@@ -3303,7 +3303,14 @@ void rspamd_map_preload(struct rspamd_config *cfg)
 				}
 
 				map->seen = true;
-				map->has_data = true;
+
+				/*
+				 * A file that does not exist is skipped and not read: such a
+				 * map has got nothing, which is not the same as an empty map
+				 */
+				if (fake_cbd.cbdata.cur_data != NULL) {
+					map->has_data = true;
+				}
 			}
 			else {
 				msg_info_map("preload of %s failed", map->name);
