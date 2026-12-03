@@ -76,8 +76,10 @@ A DRY RUN CHANGES NOTHING
   Should Contain  ${result.stdout}  mode=dry-run complete=yes
   Should Contain  ${result.stdout}  BAYES_SPAM: ${OLD} -> ${NEW}
   Should Contain  ${result.stdout}  BAYES_HAM: ${OLD} -> ${NEW}
-  # The second old user of the same canonical one is a merge
-  Should Contain  ${result.stdout}  BAYES_SPAM: RSTest+two@Example.com -> ${NEW} (merge)
+  # Two old users have one canonical form. The one that Redis lists second
+  # is a merge, and Redis lists the members of a set in no order of ours
+  Should Contain  ${result.stdout}  BAYES_SPAM: RSTest+two@Example.com -> ${NEW}
+  Should Contain X Times  ${result.stdout}  -> ${NEW} (merge)  1
   Should Contain  ${result.stdout}  BAYES_SPAM: RSdots.user@gmail.com -> RSdotsuser@gmail.com
   Should Not Contain  ${result.stdout}  RSother@example.com
   Should Contain  ${result.stdout}  BAYES_SPAM: users seen=4, to move=3, merged into a user that exists=1
