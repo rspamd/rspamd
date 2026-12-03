@@ -1655,7 +1655,10 @@ if redis_section then
       rspamd_logger.errx(rspamd_config, '%s', err)
       lua_util.config_utils.push_config_error(N, err)
     elseif not redis_params then
-      rspamd_logger.errx(rspamd_config, 'settings_redis: `layers` are set and no Redis server is')
+      -- The same: layers that are never asked for are no configuration
+      err = 'settings_redis: `layers` are set and no Redis server is, no templated layer is used'
+      rspamd_logger.errx(rspamd_config, '%s', err)
+      lua_util.config_utils.push_config_error(N, err)
     else
       redis_layers = layers
     end
