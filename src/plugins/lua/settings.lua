@@ -185,15 +185,46 @@ local function apply_settings_side_effects(task, to_apply)
   end
 end
 
--- Checks for overridden settings within query params and returns 3 values:
+-- The settings id of a scan is either what its request has asked for (a
+-- `Settings-ID`) or what the identity step has bound to it: the profile of
+-- its connector or of its lane (see the `identity` section). The second is
+-- the configuration speaking, not the request. Returns the settings element
+-- when the settings id of the task is such a profile
+local function bound_profile(task, settings_id)
+  if not settings_id or not settings_initialized then
+    return nil
+  end
+
+  local name = task:get_identity().profile
+
+  if not name then
+    return nil
+  end
+
+  local cached = lua_settings.settings_by_id(settings_id)
+
+  if cached and cached.name == name then
+    return cached
+  end
+
+  return nil
+end
+
+-- Checks for overridden settings within query params and returns 4 values:
 -- * Apply element
 -- * Settings ID element if found
 -- * Priority of the settings according to the place where it is found
+-- * The profile of the lane or of the connector (a settings element), when
+--   the scan has one and the request has changed nothing in it: with a
+--   settings ID element it is that element, and what is returned is no
+--   choice of the request at all; without one it is still to be collected
+--   under the settings of the request
 --
 -- If no override has been found, it returns `false`
 local function check_query_settings(task)
   -- Try 'settings' attribute
   local settings_id = task:get_settings_id()
+  local profile = bound_profile(task, settings_id)
   local query_set = task:get_request_header('settings')
   if query_set then
 
@@ -201,14 +232,14 @@ local function check_query_settings(task)
     local parser = ucl.untrusted_parser()
     local res, err = parser:parse_text(tostring(query_set))
     if res then
-      if settings_id then
+      if settings_id and not profile then
         rspamd_logger.warnx(task, "both settings-id '%s' and settings headers are presented, ignore settings-id; ",
             tostring(settings_id))
       end
       local settings_obj = parser:get_object()
 
       -- Treat as low priority
-      return settings_obj, nil, 1
+      return settings_obj, nil, 1, profile
     else
       rspamd_logger.errx(task, 'Parse error: %s', err)
     end
@@ -262,7 +293,9 @@ local function check_query_settings(task)
       if apply and nset then
         apply = lua_util.override_defaults(nset, apply)
       end
-      return apply, cached, cached.priority or 1
+      -- With the score limits of the request merged in, the profile of a
+      -- lane is what a Settings-ID with these limits has always been
+      return apply, cached, cached.priority or 1, (not nset) and profile or nil
     else
       rspamd_logger.warnx(task, 'no settings id "%s" has been found', settings_id)
       if nset then
@@ -421,7 +454,28 @@ local function check_settings(task)
   fold_legacy_layers(task)
 
   -- Check if we have override as query argument
-  local query_apply, id_elt, priority = check_query_settings(task)
+  local query_apply, id_elt, priority, profile = check_query_settings(task)
+
+  -- The profile of a lane or of a connector is what the configuration says
+  -- about every scan of that lane: the lowest layer, with the rules of every
+  -- priority over it. A request that has chosen settings itself (a
+  -- Settings-ID, a `Settings` header, score limits) is not shown the rules
+  -- of the low priority, as it never was
+  local of_lane = profile ~= nil and id_elt ~= nil and id_elt.id == profile.id
+  local of_request = query_apply and not of_lane
+
+  if profile and not id_elt then
+    -- Settings of the request on a lane that has a profile: they are merged
+    -- over the profile (which gates the symbols of the scan all the same),
+    -- they do not take its place. A profile that only whitelists gives way
+    local elt = profile.settings
+
+    if type(elt) == 'table' and elt.apply and not elt.whitelist then
+      collect_settings_layer(task, 'profile', profile.name, profile.id, elt.apply)
+      rspamd_logger.infox(task, "apply settings id %s(%s) of the lane under the settings of the request",
+          profile.name, profile.id)
+    end
+  end
 
   -- A whitelisting Settings-ID has no apply: all it says is that the scan is
   -- skipped. The merge keeps a whitelist that any layer sets, so under a rule
@@ -459,16 +513,18 @@ local function check_settings(task)
 
   local min_pri = 1
   if query_apply then
-    if priority >= min_pri then
-      -- Do not check lower or equal priorities
-      min_pri = priority + 1
-    end
+    if of_request then
+      if priority >= min_pri then
+        -- Do not check lower or equal priorities
+        min_pri = priority + 1
+      end
 
-    if priority > max_pri then
-      -- Our internal priorities are lower then a priority from query, so no need to check
-      maybe_collect_query_settings()
+      if priority > max_pri then
+        -- Our internal priorities are lower then a priority from query, so no need to check
+        maybe_collect_query_settings()
 
-      return
+        return
+      end
     end
   elseif id_elt and type(id_elt.settings) == 'table' and id_elt.settings.external_map then
     local external_map = id_elt.settings.external_map
@@ -529,7 +585,7 @@ local function check_settings(task)
             applied = true
           elseif s.rule.external_map then
             -- Skip external map query if settings were provided via header
-            if query_apply then
+            if of_request then
               lua_util.debugm(N, task, "skip external map %s: settings provided via header", s.name)
             else
               local external_map = s.rule.external_map
@@ -557,8 +613,8 @@ local function check_settings(task)
     maybe_collect_query_settings()
   elseif id_whitelist then
     rspamd_logger.infox(task, "ignore whitelist of settings id %s(%s): " ..
-        "a rule of a higher priority has matched",
-        id_elt.name, id_elt.id)
+        "a rule %s has matched",
+        id_elt.name, id_elt.id, of_lane and "of the scan" or "of a higher priority")
   end
 
 end
