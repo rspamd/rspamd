@@ -37,3 +37,28 @@ Tagged And Plain Forms Are One User
   Should Contain  ${all.stdout}  "RStagged@example.com":
   Should Not Contain  ${all.stdout}  RStagged+
   Should Not Contain  ${all.stdout}  RSTagged
+
+A To Header Names The User Of A Learn Request
+  [Documentation]  A learn request with no envelope recipient and no
+  ...  Deliver-To (the WebUI, `rspamc learn_ham` with no `-r` or `-d`) teaches
+  ...  the key of the first recipient of the message headers, not the shared
+  ...  key, and a scan for that user reads the same key
+  # ham.eml has `To: user@example.com`
+  Learn  ${EMPTY}  ham  ${MESSAGE_HAM}
+  ${learns} =  Redis Reply  HGET  RSuser@example.com  learns_ham
+  Should Be Equal As Strings  ${learns}  1
+  ${users} =  Redis Reply  SMEMBERS  BAYES_HAM_keys
+  Should Contain  ${users}  RSuser@example.com
+  # The key that no user has got nothing
+  ${exists} =  Redis Reply  EXISTS  RS
+  Should Be Equal As Strings  ${exists}  0
+  Learn  user@example.com  spam  ${MESSAGE_SPAM}
+  # The envelope names the user, in a tagged form
+  Scan File  ${MESSAGE_HAM}  Rcpt=User+tag@Example.COM
+  Expect Symbol  BAYES_HAM
+  # A scan with no recipient but that header is for the same user
+  Scan File  ${MESSAGE_HAM}
+  Expect Symbol  BAYES_HAM
+  # The envelope goes first: another user has no statistics
+  Scan File  ${MESSAGE_HAM}  Rcpt=nobody@example.com
+  Do Not Expect Symbol  BAYES_HAM
