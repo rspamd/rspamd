@@ -2423,6 +2423,11 @@ auto collect_facts(struct rspamd_task *task) -> facts
 		f.login = task->auth_user;
 	}
 
+	/*
+	 * The `Deliver-To` of the request and nothing else: the parser of the
+	 * message never writes a `Delivered-To` header into this field, so the
+	 * gate has judged what is here, whenever the message was parsed
+	 */
 	if (task->deliver_to != nullptr && task->deliver_to[0] != '\0' &&
 		believed(RSPAMD_IDENTITY_TRUST_DELIVER_TO)) {
 		f.deliver_to = task->deliver_to;

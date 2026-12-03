@@ -319,15 +319,17 @@ end
 --[[[
 -- @function lua_util.get_recipient_address(task)
 -- The recipient that a scan is for as an address, for whoever tells it to
--- somebody else or looks it up in data that is written with addresses: what
--- `task:get_deliver_to()` gives, else the first envelope recipient, else
--- the first recipient of the message headers, in lowercase. The addresses
--- are taken as the task shows them now, so after an alias rewrite it is the
--- rewritten one.
--- `task:get_deliver_to()` is the `Deliver-To` of the request. When the
--- request has none, a parsed message gives its first `Delivered-To` header
--- there, so that header goes before the envelope recipient here, as it did
--- when this was the principal recipient.
+-- somebody else or looks it up in data that is written with addresses: the
+-- `Deliver-To` of the request (`task:get_deliver_to()`), else what the first
+-- `Delivered-To` header of the message says, else the first envelope
+-- recipient, else the first recipient of the To, Cc and Bcc headers, in
+-- lowercase. The addresses are taken as the task shows them now, so after an
+-- alias rewrite it is the rewritten one.
+-- The `Delivered-To` header goes before the envelope recipient here, as it
+-- did when this was the principal recipient: the `X-Rcpt-To` of the icap
+-- scanner and `reporting.exclude_recipients` of the dmarc module get what
+-- they always got. The header is read as a header: it is no `Deliver-To` of
+-- the request, and nothing that a request has to be trusted for looks at it.
 -- This is not `task:get_principal_recipient()`, which is a canonical form
 -- (tags stripped, domains folded): a key to compare and to store by, and
 -- never an address. Its sources are the `Deliver-To` of the request, the
@@ -341,6 +343,15 @@ exports.get_recipient_address = function(task)
 
   if deliver_to and #deliver_to > 0 then
     return deliver_to:lower()
+  end
+
+  -- The first header of that name that says something, as it came
+  for _, hdr in ipairs(task:get_header_full('Delivered-To') or {}) do
+    local delivered_to = (hdr.decoded or ''):match('^%s*(.-)%s*$')
+
+    if #delivered_to > 0 then
+      return delivered_to:lower()
+    end
   end
 
   for _, kind in ipairs({ 'smtp', 'mime' }) do

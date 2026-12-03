@@ -183,9 +183,11 @@ rspamd_mime_header_check_special(struct rspamd_task *task,
 		rh->flags = RSPAMD_HEADER_RETURN_PATH | RSPAMD_HEADER_UNIQUE;
 		break;
 	case 0xB9EEFAD2E93C2161ULL: /* delivered-to */
-		if (task->deliver_to == NULL) {
-			task->deliver_to = rh->decoded;
-		}
+		/*
+		 * Only flagged. task->deliver_to is the `Deliver-To` of the request,
+		 * which its source has to be trusted for: a header of the message is
+		 * never put there. Who wants the header reads the header.
+		 */
 		rh->flags = RSPAMD_HEADER_DELIVERED_TO;
 		break;
 	case 0x2EC3BFF3C393FC10ULL: /* date */

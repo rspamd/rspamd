@@ -598,13 +598,9 @@ LUA_FUNCTION_DEF(task, get_principal_recipient);
  * metadata) as the client has sent it, without the angle brackets. The
  * request has none when the client has sent none or is not trusted for it.
  *
- * For a task with none from the request, the parser of the message puts the
- * value of the first `Delivered-To` header of the message here, as it comes.
- * So after the message is parsed the result can be what the author of the
- * message has written. The scan identity and the principal recipient of a
- * scan do not use it: they are fixed before the message is parsed. A task
- * that is made in Lua and parsed before anybody has asked for its identity
- * is not in that order: for such a task the header counts as its Deliver-To.
+ * This is never a header of the message: a `Delivered-To` header is read
+ * with `task:get_header('Delivered-To')`, and a parsed message changes
+ * nothing in what this method returns.
  * @return {string} the address or `nil`
  */
 LUA_FUNCTION_DEF(task, get_deliver_to);

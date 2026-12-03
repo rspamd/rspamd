@@ -222,7 +222,7 @@ struct rspamd_task {
 	char *queue_id;                                     /**< queue id if specified							*/
 	rspamd_inet_addr_t *from_addr;                      /**< from addr for a task							*/
 	rspamd_inet_addr_t *client_addr;                    /**< address of connected socket					*/
-	char *deliver_to;                                   /**< address to deliver								*/
+	char *deliver_to;                                   /**< Deliver-To of the request, never a header		*/
 	char *auth_user;                                    /**< SMTP authenticated user								*/
 	const char *hostname;                               /**< hostname reported by MTA						*/
 	khash_t(rspamd_req_headers_hash) * request_headers; /**< HTTP headers in a request						*/

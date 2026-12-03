@@ -2019,6 +2019,157 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		}
 	}
 
+	TEST_CASE("identity: a Delivered-To header is no Deliver-To of the request")
+	{
+		identity_config c{"options { }"};
+		const auto principal = [](identity_task &t) -> std::string {
+			const auto *r = rspamd_task_get_principal_recipient(t.task);
+			return r != nullptr ? r : "(null)";
+		};
+		/* A list message that was delivered to a mailbox and is scanned again */
+		constexpr auto delivered = "Delivered-To: Mail.Box+folder@GMail.com\r\n"
+								   "Delivered-To: <earlier@example.org>\r\n"
+								   "From: <sender@example.net>\r\n"
+								   "To: The List <List+tag@Lists.Example.org>\r\n"
+								   "Subject: test\r\n"
+								   "\r\n"
+								   "hello\r\n";
+
+		SUBCASE("the parser makes no Deliver-To of the header")
+		{
+			identity_task t{c};
+
+			t.message(delivered);
+			CHECK(t.task->deliver_to == nullptr);
+
+			/* The header is there for whoever wants the header */
+			const auto *rh = rspamd_message_get_header_array(t.task, "Delivered-To", FALSE);
+			REQUIRE(rh != nullptr);
+			CHECK((rh->flags & RSPAMD_HEADER_DELIVERED_TO) != 0);
+			CHECK(std::string{rh->decoded} == "Mail.Box+folder@GMail.com");
+		}
+
+		SUBCASE("the header never goes before the envelope recipient")
+		{
+			/* Whoever has written or relayed the message has written the header */
+			identity_task asked_first{c}, parsed_first{c};
+
+			asked_first.rcpt("<Rcpt+x@example.com>");
+			CHECK(principal(asked_first) == "rcpt@example.com");
+			asked_first.message(delivered);
+			CHECK(principal(asked_first) == "rcpt@example.com");
+			CHECK(asked_first.account() == "rcpt@example.com");
+
+			parsed_first.rcpt("<Rcpt+x@example.com>").message(delivered);
+			CHECK(principal(parsed_first) == "rcpt@example.com");
+			CHECK(parsed_first.account() == "rcpt@example.com");
+		}
+
+		SUBCASE("parsed before the identity is resolved: the identity is not made of the header")
+		{
+			/*
+			 * A task that does not go through the stages (made in Lua, a
+			 * tool): the message is parsed, then somebody asks
+			 */
+			identity_task envelope{c}, nobody{c}, outbound{c};
+
+			envelope.message(delivered).rcpt("<Rcpt+x@example.com>");
+			REQUIRE(envelope.task->identity == nullptr);
+			CHECK(envelope.account() == "rcpt@example.com");
+			CHECK(principal(envelope) == "rcpt@example.com");
+
+			nobody.message(delivered);
+			REQUIRE(nobody.task->identity == nullptr);
+			CHECK(nobody.identity()->account == nullptr);
+			CHECK(nobody.identity()->tenant == nullptr);
+			CHECK(nobody.identity()->status == RSPAMD_IDENTITY_STATUS_IMPLICIT);
+			CHECK(nobody.identity()->source == RSPAMD_IDENTITY_SOURCE_IMPLICIT);
+			CHECK(nobody.lane() == RSPAMD_IDENTITY_LANE_INBOUND);
+
+			outbound.message(delivered).user("bob@example.com");
+			CHECK(outbound.lane() == RSPAMD_IDENTITY_LANE_OUTBOUND);
+			CHECK(outbound.account() == "bob@example.com");
+		}
+
+		SUBCASE("the gate of the request has nothing to open for a header")
+		{
+			identity_config gated{R"(identity { connectors {
+				mx    { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip", "deliver_to"]; }
+				blind { clients = ["192.0.2.30"]; trust = ["ip", "user"]; }
+			} })"};
+
+			REQUIRE_MESSAGE(gated.ok(), gated.error);
+
+			/* Trusted for a Deliver-To, not trusted for it, a client of no connector */
+			for (const auto *peer: {"192.0.2.10", "192.0.2.30", "203.0.113.5"}) {
+				identity_task envelope{gated, peer}, nobody{gated, peer};
+
+				CAPTURE(peer);
+				envelope.message(delivered).rcpt("<Rcpt+x@example.com>");
+				nobody.message(delivered);
+				CHECK(envelope.account() == "rcpt@example.com");
+				CHECK(principal(envelope) == "rcpt@example.com");
+				CHECK(nobody.identity()->account == nullptr);
+			}
+		}
+	}
+
+	TEST_CASE("resolver: a message header is no Deliver-To of the request")
+	{
+		resolver_fixture f{R"(return function(task, ctx, done)
+			seen = tostring(ctx.deliver_to) .. ' ' .. tostring(ctx.account) .. ' ' ..
+				tostring(task:get_deliver_to())
+			return { status = 'unresolved', account = ctx.account }
+		end)"};
+		constexpr auto delivered = "Delivered-To: Mail.Box+folder@example.org\r\n"
+								   "From: <sender@example.net>\r\n"
+								   "To: <List+tag@lists.example.org>\r\n"
+								   "Subject: test\r\n"
+								   "\r\n"
+								   "hello\r\n";
+
+		SUBCASE("a task that is parsed before anybody asks for its identity")
+		{
+			f.new_plain_task();
+			identity_task::read_message(f.task, delivered);
+			REQUIRE(f.task->identity == nullptr);
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(f.eval("seen") == "nil nil nil");
+			CHECK(id->account == nullptr);
+		}
+
+		SUBCASE("the same task with an envelope recipient")
+		{
+			f.new_plain_task();
+			identity_task::read_message(f.task, delivered);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope,
+							rspamd_email_address_from_smtp("<Rcpt+x@example.com>",
+														   sizeof("<Rcpt+x@example.com>") - 1));
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(f.eval("seen") == "nil rcpt@example.com nil");
+			CHECK(f.str(id->account) == "rcpt@example.com");
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "rcpt@example.com");
+		}
+
+		SUBCASE("the Deliver-To of the request is told, whatever the message has")
+		{
+			f.new_plain_task();
+			f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "Asked+z@example.net");
+			identity_task::read_message(f.task, delivered);
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(f.eval("seen") == "Asked+z@example.net asked@example.net Asked+z@example.net");
+			CHECK(f.str(id->account) == "asked@example.net");
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "asked@example.net");
+		}
+	}
+
 	TEST_CASE("principal recipient: options of the identity section")
 	{
 		identity_config c{R"(identity {
