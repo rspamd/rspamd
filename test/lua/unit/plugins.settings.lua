@@ -554,4 +554,40 @@ context("Settings plugin helpers: templated Redis layers", function()
     end)
     assert_equal(0, #keys)
   end)
+
+  test("A variable that is empty is a variable with no value: the null sender", function()
+    local layers = lib.parse_redis_layers({
+      { rank = 10, key = 'rs:set:s:${from_domain}' },
+      { rank = 20, key = 'rs:set:f:${from}' },
+      { level = 'config', key = 'rs:set:all' },
+    }, lua_redis.key_variables)
+
+    local task = load_task()
+    -- `MAIL FROM:<>` as the SMTP parser leaves it
+    task:set_from('smtp', { user = '', domain = '', addr = '' })
+
+    local keys, used, skipped = lib.expand_redis_layers(layers, function(key)
+      return lua_redis.expand_key(task, key)
+    end)
+
+    -- Neither `rs:set:s:` nor `rs:set:f:`
+    assert_rspamd_table_eq({ expect = { 'rs:set:all' }, actual = keys })
+    assert_equal(1, #used)
+    assert_equal(2, #skipped)
+    assert_rspamd_table_eq({ expect = { 'from_domain' }, actual = skipped[1].unset })
+    assert_rspamd_table_eq({ expect = { 'from' }, actual = skipped[2].unset })
+    task:destroy()
+
+    -- A sender that has an address
+    task = load_task()
+    task:set_from('smtp', { user = 'sender', domain = 'example.org' })
+    keys = lib.expand_redis_layers(layers, function(key)
+      return lua_redis.expand_key(task, key)
+    end)
+    assert_rspamd_table_eq({
+      expect = { 'rs:set:s:example.org', 'rs:set:f:sender@example.org', 'rs:set:all' },
+      actual = keys,
+    })
+    task:destroy()
+  end)
 end)

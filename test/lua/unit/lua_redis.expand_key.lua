@@ -125,6 +125,27 @@ context("Redis key templates and the scan identity", function()
     task:destroy()
   end)
 
+  test("An empty value is no value: the null sender", function()
+    local task = load_task()
+    -- `MAIL FROM:<>` as the SMTP parser leaves it
+    task:set_from('smtp', { user = '', domain = '', addr = '' })
+
+    -- What the template is given for such a sender
+    local from = task:get_from('smtp')[1]
+    assert_equal('', from.addr)
+    assert_equal('', from.domain)
+
+    -- The expansion is the historic one, and the variables are reported
+    local key, unset = lua_redis.expand_key(task, 'rs:set:s:${from_domain}')
+    assert_equal('rs:set:s:', key)
+    assert_rspamd_table_eq({ expect = { 'from_domain' }, actual = unset })
+
+    key, unset = lua_redis.expand_key(task, 'k:${from}:${from_domain}:$from:${lane}')
+    assert_equal('k::::inbound', key)
+    assert_rspamd_table_eq({ expect = { 'from', 'from_domain' }, actual = unset })
+    task:destroy()
+  end)
+
   test("The variables of a template are known without a task", function()
     local names, unknown = lua_redis.key_variables('rs:set:t:${tenant}:${Lane}:$tenant:${account_domain}')
     assert_rspamd_table_eq({ expect = { 'tenant', 'lane', 'account_domain' }, actual = names })

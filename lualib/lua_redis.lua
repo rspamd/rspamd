@@ -1238,12 +1238,14 @@ local function get_key_expansion_metadata(task)
         v = gen_meta[k](task)
         rawset(self, k, v)
       end
-      if v == nil then
+      -- An empty string is no value either (the domain of the null sender):
+      -- it expands as it always has, to nothing, and is told as unset
+      if v == nil or v == '' then
         if not unset[k] then
           unset[k] = true
           unset[#unset + 1] = k
         end
-        if unset_is_empty[k] then
+        if v == nil and unset_is_empty[k] then
           return ''
         end
       end
@@ -1269,7 +1271,9 @@ end
 -- A variable that has no value for the task is left as its bare name, except
 -- for the identity ones, which give an empty string: a scan with no tenant
 -- never gets the key of a tenant. The second result tells which variables
--- had no value, for a caller that must not use such a key at all.
+-- had no value, for a caller that must not use such a key at all. A value
+-- that is an empty string (the address and the domain of the null sender)
+-- is no value: it expands to nothing and is in that list.
 -- @param {rspamd_task} task task object
 -- @param {string} key key template
 -- @return {string} the expanded key
