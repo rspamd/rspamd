@@ -2417,6 +2417,7 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		resolver_fixture f{R"(return function(task, ctx, done)
 			seen = tostring(ctx.deliver_to) .. ' ' .. tostring(ctx.account) .. ' ' ..
 				tostring(task:get_deliver_to())
+			principal = tostring(task:get_principal_recipient())
 			return { status = 'unresolved', account = ctx.account }
 		end)"};
 		constexpr auto delivered = "Delivered-To: Mail.Box+folder@example.org\r\n"
@@ -2435,7 +2436,11 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			const auto *id = rspamd_task_get_identity(f.task);
 
 			CHECK(f.eval("seen") == "nil nil nil");
+			/* As in the order of a scan: the resolver hears of no header */
+			CHECK(f.eval("principal") == "nil");
 			CHECK(id->account == nullptr);
+			/* And that was not kept: the header counts once the identity is there */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "mail.box@example.org");
 		}
 
 		SUBCASE("the same task with an envelope recipient")
@@ -2450,6 +2455,8 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			const auto *id = rspamd_task_get_identity(f.task);
 
 			CHECK(f.eval("seen") == "nil rcpt@example.com nil");
+			/* What the request names is fixed before the resolver is called */
+			CHECK(f.eval("principal") == "rcpt@example.com");
 			CHECK(f.str(id->account) == "rcpt@example.com");
 			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "rcpt@example.com");
 		}
@@ -2463,8 +2470,110 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			const auto *id = rspamd_task_get_identity(f.task);
 
 			CHECK(f.eval("seen") == "Asked+z@example.net asked@example.net Asked+z@example.net");
+			CHECK(f.eval("principal") == "asked@example.net");
 			CHECK(f.str(id->account) == "asked@example.net");
 			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "asked@example.net");
+		}
+	}
+
+	TEST_CASE("resolver: the principal recipient of a header is no account")
+	{
+		/* A resolver of an operator that takes the principal recipient for the owner */
+		resolver_fixture f{R"(return function(task, ctx, done)
+			calls = calls + 1
+			seen = tostring(task:get_principal_recipient())
+
+			if wait then
+				saved_done = done
+				return nil
+			end
+
+			return { status = 'unresolved', account = task:get_principal_recipient() }
+		end)"};
+		constexpr auto delivered = "Delivered-To: Victim+folder@example.org\r\n"
+								   "From: <sender@example.net>\r\n"
+								   "To: <List+tag@lists.example.org>\r\n"
+								   "Subject: test\r\n"
+								   "\r\n"
+								   "hello\r\n";
+		constexpr auto to_only = "From: <sender@example.net>\r\n"
+								 "To: <List+tag@lists.example.org>\r\n"
+								 "Subject: test\r\n"
+								 "\r\n"
+								 "hello\r\n";
+
+		f.run("wait = false");
+
+		SUBCASE("parsed before the identity is resolved: Delivered-To")
+		{
+			f.new_plain_task();
+			identity_task::read_message(f.task, delivered);
+			REQUIRE(f.task->identity == nullptr);
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(f.eval("seen") == "nil");
+			CHECK(id->status == RSPAMD_IDENTITY_STATUS_UNRESOLVED);
+			CHECK(id->account == nullptr);
+			/* The key of statistics and of limits has its last resort */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "victim@example.org");
+			CHECK(rspamd_task_get_identity(f.task)->account == nullptr);
+		}
+
+		SUBCASE("parsed before the identity is resolved: To")
+		{
+			f.new_plain_task();
+			identity_task::read_message(f.task, to_only);
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(f.eval("seen") == "nil");
+			CHECK(id->account == nullptr);
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "list@lists.example.org");
+		}
+
+		SUBCASE("the principal recipient is asked first: the same")
+		{
+			f.new_plain_task();
+			identity_task::read_message(f.task, delivered);
+			REQUIRE(f.task->identity == nullptr);
+			/* This question is what starts the resolver */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "victim@example.org");
+			CHECK(f.eval("calls") == "1");
+			CHECK(f.eval("seen") == "nil");
+			CHECK(rspamd_task_get_identity(f.task)->account == nullptr);
+		}
+
+		SUBCASE("a recipient of the request is an account as before")
+		{
+			f.new_plain_task();
+			identity_task::read_message(f.task, delivered);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope,
+							rspamd_email_address_from_smtp("<Rcpt+x@example.com>",
+														   sizeof("<Rcpt+x@example.com>") - 1));
+
+			const auto *id = rspamd_task_get_identity(f.task);
+
+			CHECK(f.eval("seen") == "rcpt@example.com");
+			CHECK(f.str(id->account) == "rcpt@example.com");
+		}
+
+		SUBCASE("a resolver that answers later: nobody while it is at work")
+		{
+			f.run("wait = true");
+			f.new_task();
+			identity_task::read_message(f.task, delivered);
+			f.process();
+			REQUIRE_FALSE(f.sealed());
+			CHECK(f.eval("seen") == "nil");
+			/* Whoever asks in the meantime gets no header, and that is not kept */
+			CHECK(rspamd_task_get_principal_recipient(f.task) == nullptr);
+			f.run("done_result = { saved_done({ status = 'unresolved' }) }");
+			REQUIRE(f.sealed());
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "victim@example.org");
+			CHECK(rspamd_task_get_identity(f.task)->account == nullptr);
+			ev_run(f.loop, EVRUN_NOWAIT);
 		}
 	}
 

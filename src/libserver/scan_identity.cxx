@@ -2348,10 +2348,11 @@ struct task_state {
 	/*
 	 * The request has named no recipient, and the headers of the message
 	 * (`Delivered-To`, then To, Cc and Bcc), the last resort, were not
-	 * looked at yet. The first question after the message is parsed fixes
-	 * the principal recipient and clears this. A message that was parsed
-	 * before the identity is resolved changes nothing in that: the headers
-	 * are read in one place, header_recipient, and only for this.
+	 * looked at yet. The first question after the message is parsed and the
+	 * identity is sealed fixes the principal recipient and clears this. A
+	 * message that was parsed before the identity is resolved changes
+	 * nothing in that: the headers are read in one place, header_recipient,
+	 * and only for this, and never while a resolver is at work.
 	 */
 	bool rcpt_pending;
 	/* The call of the Lua resolver, if there was one */
@@ -3933,12 +3934,16 @@ rspamd_task_get_principal_recipient(struct rspamd_task *task)
 	/* The record is the first member of what the task keeps */
 	auto *st = reinterpret_cast<task_state *>(task->identity);
 
-	if (st->rcpt_pending && task->message != nullptr) {
+	if (st->rcpt_pending && st->sealed() && task->message != nullptr) {
 		/*
 		 * The request has named nobody and the message is parsed now: the
 		 * headers are looked at once, and what they give (somebody or
 		 * nobody) is final, as the sources of the request are. Before that
 		 * there is no answer, and no answer is remembered.
+		 *
+		 * A resolver at work is before that too, also in a task that was
+		 * parsed before anybody asked for its identity: it gets no answer in
+		 * either order, so it has no header to make an account of.
 		 */
 		st->principal_rcpt = header_recipient(task);
 		st->rcpt_pending = false;

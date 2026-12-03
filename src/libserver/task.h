@@ -409,15 +409,16 @@ struct rspamd_email_address *rspamd_task_get_original_sender(struct rspamd_task 
  *   received.
  * The identity step owns the value (see scan_identity.h). The first two are
  * fixed when the identity of the task is resolved, in the CONNECT stage of a
- * scan and of a learn request alike. The headers are the last resort and can
- * be read only when the message is parsed: until then such a task has no
- * principal recipient (and that answer is not kept), then the value is fixed
- * as well, right after the parsing for a task that goes through the stages
- * and at the first call for any other. A later rewrite of the recipients
- * changes none of them. A `Delivered-To` header never goes before the
- * envelope recipient, and the answer does not depend on whether the message
- * was parsed before the identity was resolved or after it. The scan identity
- * (tenant, account, lane) is never made of a header.
+ * scan and of a learn request alike. The headers are the last resort and are
+ * read only when the message is parsed and the identity is sealed: until
+ * then such a task has no principal recipient (and that answer is not kept),
+ * then the value is fixed as well, right after the parsing for a task that
+ * goes through the stages and at the first call for any other. A later
+ * rewrite of the recipients changes none of them. A `Delivered-To` header
+ * never goes before the envelope recipient, and no answer depends on whether
+ * the message was parsed before the identity was resolved or after it: an
+ * identity resolver at work gets no header in either order. The scan
+ * identity (tenant, account, lane) is never made of a header.
  * @param task
  * @return a string in the task pool or NULL if the task has no such recipient
  */

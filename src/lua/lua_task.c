@@ -587,8 +587,9 @@ LUA_FUNCTION_DEF(task, get_recipients);
  *
  * The first two are fixed when the identity of the task is resolved, for a
  * scan and for a learn request alike. The headers are the last resort: they
- * count only once the message is parsed, so before that (in a connection
- * filter, in an identity resolver) such a task has no principal recipient.
+ * count only once the message is parsed and the identity is resolved, so
+ * before that (in a connection filter, in an identity resolver, whenever the
+ * message of the task was parsed) such a task has no principal recipient.
  * A later rewrite of the recipients changes none of them. A `Delivered-To`
  * header never goes before the envelope recipient: the headers are written
  * by whoever has written or relayed the message. The scan identity
