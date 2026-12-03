@@ -120,9 +120,11 @@ local settings = {
     groups = {},
     symbols = {},
   },
-  -- Inject a curated set of extra_columns from a named preset. Currently
-  -- supported: "outbound" (per-sender outbound traffic profiling columns:
-  -- languages, hour-of-day, envelope-from domain, recipient domains, etc.).
+  -- Inject a curated set of extra_columns from a named preset, or from
+  -- several (a list of names). Currently supported: "outbound" (per-sender
+  -- outbound traffic profiling columns: languages, hour-of-day, envelope-from
+  -- domain, recipient domains, etc.) and "identity" (who a scan is for:
+  -- tenant, account and lane of the scan identity).
   -- User-supplied entries with the same name take precedence. Schema
   -- migration reuses the existing extra_columns path. Unset by default.
   preset = nil,
@@ -155,6 +157,32 @@ local extra_column_presets = {
       selector = 'fuzzy_digest',
       default_value = '',
       comment = 'outbound preset: strong fuzzy digest of largest text part (for fan-out aggregations)',
+    },
+  },
+  -- Who a scan is for. A scan with no tenant or no account has an empty
+  -- string there: these selectors yield nothing for an unset value, never a
+  -- placeholder, and the default of the column is what is stored then.
+  identity = {
+    {
+      name = 'Tenant',
+      type = 'LowCardinality(String)',
+      selector = 'tenant',
+      default_value = '',
+      comment = 'identity preset: tenant of the scan identity, empty when the scan has no single tenant',
+    },
+    {
+      name = 'Account',
+      type = 'String',
+      selector = 'account',
+      default_value = '',
+      comment = 'identity preset: account (canonical mailbox or login) the scan is for, empty when there is no single one',
+    },
+    {
+      name = 'Lane',
+      type = 'LowCardinality(String)',
+      selector = 'lane',
+      default_value = '',
+      comment = 'identity preset: lane of the scan (inbound, outbound or unknown)',
     },
   },
 }
@@ -1993,11 +2021,24 @@ if opts then
           settings.exceptions, N)
     end
 
-    if settings.preset then
-      local preset_cols = extra_column_presets[settings.preset]
+    -- One name or a list of names: the presets are injected in that order
+    local preset_names = settings.preset
+
+    if type(preset_names) == 'string' then
+      preset_names = { preset_names }
+    elseif type(preset_names) ~= 'table' then
+      if preset_names ~= nil then
+        rspamd_logger.errx(rspamd_config,
+            'clickhouse: preset must be a name or a list of names, ignoring')
+      end
+      preset_names = {}
+    end
+
+    for _, preset_name in ipairs(preset_names) do
+      local preset_cols = extra_column_presets[preset_name]
       if not preset_cols then
         rspamd_logger.errx(rspamd_config,
-            'clickhouse: unknown preset %s, ignoring', settings.preset)
+            'clickhouse: unknown preset %s, ignoring', preset_name)
       else
         -- Inject curated extra_columns from the named preset. User-supplied
         -- entries with the same name take precedence, so we collect existing
@@ -2041,7 +2082,7 @@ if opts then
         if #injected > 0 then
           rspamd_logger.infox(rspamd_config,
               'clickhouse: preset %s injected extra_columns: %s',
-              settings.preset, table.concat(injected, ', '))
+              preset_name, table.concat(injected, ', '))
         end
       end
     end
