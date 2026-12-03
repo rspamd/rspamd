@@ -732,13 +732,6 @@ local function generic_reputation_init(rule)
         'Whitelisted selectors')
   end
 
-  if cfg.exclusion_map then
-    cfg.exclusion_map = lua_maps.map_add('reputation',
-        'generic_exclusion',
-        'set',
-        'Excluded selectors')
-  end
-
   return true
 end
 
@@ -1422,21 +1415,23 @@ local function parse_rule(name, tbl)
   end
 
   -- Parse exclusion_map for reputation exclusion lists
-  if rule.config.exclusion_map then
+  local exclusion_map = rule.config.exclusion_map or rule.selector.config.exclusion_map
+  if exclusion_map then
     local map_type = 'set' -- Default to set for string-based selectors (dkim, url, spf, generic)
     if sel_type == 'ip' or sel_type == 'sender' then
       map_type = 'radix' -- Use radix for IP-based selectors
     end
-    local map = lua_maps.map_add_from_ucl(rule.config.exclusion_map,
+    local map = lua_maps.map_add_from_ucl(exclusion_map,
         map_type,
         sel_type .. ' reputation exclusion map')
     if not map then
       rspamd_logger.errx(rspamd_config, "cannot parse exclusion map config for %s: (%s)",
           sel_type,
-          rule.config.exclusion_map)
+          exclusion_map)
       return false
     end
     rule.config.exclusion_map = map
+    rule.selector.config.exclusion_map = map
   end
 
   local symbol = rule.selector.config.symbol or name
