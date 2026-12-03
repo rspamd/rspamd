@@ -361,4 +361,142 @@ exports.directory_layers = function(identity, entries)
   return layers, dropped
 end
 
+-- The levels that a layer may name, see lua_settings.collect_layer
+local layer_levels = {
+  config = true,
+  profile = true,
+  rule = true,
+  per_user = true,
+  http = true,
+}
+
+local redis_layer_fields = {
+  level = true,
+  rank = true,
+  key = true,
+}
+
+local max_rank = 2147483647
+
+--[[[
+-- @function settings.parse_redis_layers(spec, key_variables)
+-- Checks the `layers` option of the `settings_redis` section: a list of
+-- `{ level = "per_user"; rank = 0; key = "rs:set:t:${tenant}"; }`. `key` is
+-- a key template (see `lua_redis.expand_key`) and is required; `level` is
+-- the name of a layer level (`per_user` by default); `rank` is an integer
+-- (0 by default). Anything else is an error, and so is a variable that no
+-- scan has: a key with it would never be asked for.
+-- @param {table} spec the option as it is written
+-- @param {function} key_variables `lua_redis.key_variables`
+-- @return {table} list of `{ level, rank, key, name }`; nil and an error text otherwise
+--]]
+exports.parse_redis_layers = function(spec, key_variables)
+  if type(spec) ~= 'table' then
+    return nil, string.format('a list of layers is expected, got %s', type(spec))
+  end
+
+  if spec.key ~= nil then
+    -- One layer that is written without the brackets of a list
+    spec = { spec }
+  end
+
+  local nfields = 0
+
+  for _ in pairs(spec) do
+    nfields = nfields + 1
+  end
+
+  if nfields == 0 then
+    return nil, 'the list of layers is empty'
+  elseif nfields ~= #spec then
+    return nil, 'a list of layers is expected: every layer needs a `key`'
+  end
+
+  local layers = {}
+
+  for i, elt in ipairs(spec) do
+    local function bad(fmt, ...)
+      return nil, string.format('layer %d: ' .. fmt, i, ...)
+    end
+
+    if type(elt) ~= 'table' then
+      return bad('an object is expected, got %s', type(elt))
+    end
+
+    for field in pairs(elt) do
+      if not redis_layer_fields[field] then
+        return bad('unknown option `%s`', tostring(field))
+      end
+    end
+
+    local key = elt.key
+
+    if type(key) ~= 'string' or #key == 0 then
+      return bad('`key` is required and must be a string')
+    end
+
+    local _, unknown = key_variables(key)
+
+    if unknown then
+      return bad('the key `%s` has variables that do not exist: %s', key,
+          table.concat(unknown, ', '))
+    end
+
+    local level = elt.level
+
+    if level == nil then
+      level = 'per_user'
+    elseif type(level) ~= 'string' or not layer_levels[level] then
+      return bad('`%s` is not a level (%s)', tostring(level), sorted_names(layer_levels))
+    end
+
+    local rank = elt.rank
+
+    if rank == nil then
+      rank = 0
+    elseif type(rank) ~= 'number' or rank ~= math.floor(rank)
+        or rank < -max_rank or rank > max_rank then
+      return bad('`rank` must be an integer, got `%s`', tostring(rank))
+    end
+
+    layers[i] = {
+      level = level,
+      rank = rank,
+      key = key,
+      name = 'redis:' .. key,
+    }
+  end
+
+  return layers
+end
+
+--[[[
+-- @function settings.expand_redis_layers(layers, expand)
+-- Makes the Redis keys of the templated layers for one scan. A layer whose
+-- key has a variable with no value for the scan is left out: its key is
+-- never asked for, neither with an empty place nor with a name where the
+-- value should be. So a scan with no tenant gets no layer of a tenant.
+-- @param {table} layers what `parse_redis_layers` returns
+-- @param {function} expand takes a key template, returns the key and the list of the variables that have no value (nil if all have one): `lua_redis.expand_key` for a task
+-- @return {table} list of the keys to ask for
+-- @return {table} list of the layers of these keys, in the same order
+-- @return {table} list of what was left out: `{ layer, unset }`
+--]]
+exports.expand_redis_layers = function(layers, expand)
+  local keys, used, skipped = {}, {}, {}
+
+  for _, layer in ipairs(layers) do
+    local key, unset = expand(layer.key)
+
+    if unset or type(key) ~= 'string' or #key == 0 then
+      skipped[#skipped + 1] = { layer = layer, unset = unset or {} }
+    else
+      keys[#keys + 1] = key
+      used[#used + 1] = layer
+    end
+  end
+
+  return keys, used, skipped
+end
+
 return exports

@@ -339,3 +339,203 @@ context("Settings plugin helpers: layers that come with an identity", function()
     assert_not_nil(dropped[4].reason:find('not an object', 1, true))
   end)
 end)
+
+context("Settings plugin helpers: templated Redis layers", function()
+  local lib = require "plugins/settings"
+  local lua_redis = require "lua_redis"
+  local rspamd_task = require "rspamd_task"
+
+  local msg = table.concat({
+    'From: Sender <sender@example.com>',
+    'To: Header Rcpt <header-rcpt@example.com>',
+    'Subject: test',
+    'Content-Type: text/plain',
+    '',
+    'Test.',
+    '',
+  }, '\r\n')
+
+  local function load_task()
+    local res, task = rspamd_task.load_from_string(msg, rspamd_config)
+    assert(res, "failed to load message")
+    task:process_message()
+    return task
+  end
+
+  local function with_resolver(resolver, body)
+    rspamd_config:set_identity_resolver(resolver)
+    local ok, err = pcall(body)
+    rspamd_config:set_identity_resolver(nil)
+    if not ok then
+      error(err, 0)
+    end
+  end
+
+  local spec = {
+    { level = 'per_user', rank = 0, key = 'rs:set:t:${tenant}:${lane}' },
+    { level = 'per_user', rank = 10, key = 'rs:set:d:${account_domain}' },
+    { level = 'per_user', rank = 20, key = 'rs:set:a:${account}' },
+    { level = 'config', key = 'rs:set:all' },
+  }
+
+  test("The option as the specification writes it", function()
+    local layers, err = lib.parse_redis_layers(spec, lua_redis.key_variables)
+
+    assert_nil(err)
+    assert_rspamd_table_eq({
+      expect = {
+        { level = 'per_user', rank = 0, key = 'rs:set:t:${tenant}:${lane}', name = 'redis:rs:set:t:${tenant}:${lane}' },
+        { level = 'per_user', rank = 10, key = 'rs:set:d:${account_domain}', name = 'redis:rs:set:d:${account_domain}' },
+        { level = 'per_user', rank = 20, key = 'rs:set:a:${account}', name = 'redis:rs:set:a:${account}' },
+        { level = 'config', rank = 0, key = 'rs:set:all', name = 'redis:rs:set:all' },
+      },
+      actual = layers,
+    })
+
+    -- The defaults, and one layer that is written without a list
+    layers = lib.parse_redis_layers({ key = 'rs:${account}' }, lua_redis.key_variables)
+    assert_rspamd_table_eq({
+      expect = { { level = 'per_user', rank = 0, key = 'rs:${account}', name = 'redis:rs:${account}' } },
+      actual = layers,
+    })
+
+    for _, level in ipairs({ 'config', 'profile', 'rule', 'per_user', 'http' }) do
+      layers = lib.parse_redis_layers({ { level = level, rank = -5, key = 'k' } }, lua_redis.key_variables)
+      assert_equal(level, layers[1].level)
+      assert_equal(-5, layers[1].rank)
+    end
+  end)
+
+  test("What is wrong with the option is told when it is read", function()
+    local bad = {
+      { 'rs:${tenant}', 'a list of layers is expected, got string' },
+      { true, 'got boolean' },
+      { {}, 'the list of layers is empty' },
+      { { level = 'per_user' }, 'a list of layers is expected' },
+      { { { key = 'a' }, extra = { key = 'b' } }, 'a list of layers is expected' },
+      { { 'rs:${tenant}' }, 'layer 1: an object is expected, got string' },
+      { { { level = 'per_user' } }, 'layer 1: `key` is required' },
+      { { { key = '' } }, 'layer 1: `key` is required' },
+      { { { key = 1 } }, 'layer 1: `key` is required' },
+      { { { key = 'a' }, { key = 'rs:${tenent}' } }, 'layer 2: the key `rs:${tenent}` has variables that do not exist: tenent' },
+      { { { key = 'rs:$user:${nope}' } }, 'variables that do not exist: user, nope' },
+      { { { key = 'a', level = 'user' } }, 'layer 1: `user` is not a level (config, http, per_user, profile, rule)' },
+      { { { key = 'a', level = 3 } }, '`3` is not a level' },
+      { { { key = 'a', rank = 1.5 } }, 'layer 1: `rank` must be an integer, got `1.5`' },
+      { { { key = 'a', rank = '10' } }, '`rank` must be an integer' },
+      { { { key = 'a', rank = 1e12 } }, '`rank` must be an integer' },
+      { { { key = 'a', name = 'x' } }, 'layer 1: unknown option `name`' },
+      { { { key = 'a', settings_id = 'x' } }, 'unknown option `settings_id`' },
+    }
+
+    for _, case in ipairs(bad) do
+      local layers, err = lib.parse_redis_layers(case[1], lua_redis.key_variables)
+      assert_nil(layers)
+      assert_not_nil(tostring(err):find(case[2], 1, true),
+          string.format('`%s` has no `%s`', tostring(err), case[2]))
+    end
+  end)
+
+  test("A resolved scan asks for every key", function()
+    local layers = lib.parse_redis_layers(spec, lua_redis.key_variables)
+
+    with_resolver(function(_, ctx)
+      return { status = 'resolved', tenant = 'unit-tenant', account = ctx.account }
+    end, function()
+      local task = load_task()
+      task:set_recipients('smtp', { { user = 'Rcpt+tag', domain = 'Example.com' } })
+
+      local keys, used, skipped = lib.expand_redis_layers(layers, function(key)
+        return lua_redis.expand_key(task, key)
+      end)
+
+      assert_rspamd_table_eq({
+        expect = {
+          'rs:set:t:unit-tenant:inbound',
+          'rs:set:d:example.com',
+          'rs:set:a:rcpt@example.com',
+          'rs:set:all',
+        },
+        actual = keys,
+      })
+      assert_equal(4, #used)
+      assert_equal(0, #skipped)
+      assert_true(rawequal(used[3], layers[3]))
+      task:destroy()
+    end)
+  end)
+
+  test("A key with a variable that has no value is never asked for", function()
+    local layers = lib.parse_redis_layers(spec, lua_redis.key_variables)
+
+    -- A scan with an account and no tenant (no directory: the implicit identity)
+    local task = load_task()
+    task:set_recipients('smtp', { { user = 'rcpt', domain = 'example.com' } })
+
+    local function expand(key)
+      return lua_redis.expand_key(task, key)
+    end
+
+    local keys, used, skipped = lib.expand_redis_layers(layers, expand)
+
+    -- Neither `rs:set:t::inbound` nor `rs:set:t:tenant:inbound`
+    assert_rspamd_table_eq({
+      expect = { 'rs:set:d:example.com', 'rs:set:a:rcpt@example.com', 'rs:set:all' },
+      actual = keys,
+    })
+    assert_equal(3, #used)
+    assert_equal(20, used[2].rank)
+    assert_equal(1, #skipped)
+    assert_true(rawequal(skipped[1].layer, layers[1]))
+    assert_rspamd_table_eq({ expect = { 'tenant' }, actual = skipped[1].unset })
+    task:destroy()
+
+    -- A scan with nothing: two recipients, so no account either
+    with_resolver(function()
+      return { status = 'cross', n_tenants = 2 }
+    end, function()
+      task = load_task()
+      task:set_recipients('smtp', { { user = 'a', domain = 'one.example' },
+                                    { user = 'b', domain = 'two.example' } })
+
+      keys, used, skipped = lib.expand_redis_layers(layers, expand)
+      assert_rspamd_table_eq({ expect = { 'rs:set:all' }, actual = keys })
+      assert_equal(1, #used)
+      assert_equal(3, #skipped)
+
+      for _, key in ipairs(keys) do
+        assert_nil(key:find('::', 1, true))
+      end
+      task:destroy()
+    end)
+  end)
+
+  test("Skipping does not depend on what the expansion leaves in the key", function()
+    local layers = lib.parse_redis_layers({
+      { key = 'a:${tenant}' },
+      { key = 'b:${ip}' },
+      { key = 'c' },
+    }, lua_redis.key_variables)
+
+    -- An expander that puts a word, or nothing, where a value is missing
+    local keys, used, skipped = lib.expand_redis_layers(layers, function(key)
+      if key == 'a:${tenant}' then
+        return 'a:', { 'tenant' }
+      elseif key == 'b:${ip}' then
+        return 'b:ip', { 'ip' }
+      end
+
+      return key
+    end)
+
+    assert_rspamd_table_eq({ expect = { 'c' }, actual = keys })
+    assert_equal(1, #used)
+    assert_equal(2, #skipped)
+
+    -- A key that has become empty is no key
+    keys = lib.expand_redis_layers(layers, function()
+      return ''
+    end)
+    assert_equal(0, #keys)
+  end)
+end)

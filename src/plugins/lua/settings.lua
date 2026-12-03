@@ -28,6 +28,7 @@ local lua_util = require "lua_util"
 local rspamd_ip = require "rspamd_ip"
 local rspamd_regexp = require "rspamd_regexp"
 local rspamd_util = require "rspamd_util"
+local lua_redis = require "lua_redis"
 local lua_selectors = require "lua_selectors"
 local lua_settings = require "lua_settings"
 local settings_lib = require "plugins/settings"
@@ -37,6 +38,7 @@ local rspamd_mempool = require "rspamd_mempool"
 
 local redis_params
 local redis_sym_names -- populated if redis settings are configured
+local redis_layers_symbol = 'REDIS_SETTINGS_LAYERS'
 
 local settings = {}
 local N = "settings"
@@ -1524,7 +1526,7 @@ local function gen_redis_callback(handler, id)
     end
     key = keys[1]
 
-    local ret, _, _ = rspamd_redis_make_request(task,
+    local ret, _, _ = lua_redis.rspamd_redis_make_request(task,
         redis_params, -- connect params
         key, -- hash key
         false, -- is write
@@ -1538,13 +1540,135 @@ local function gen_redis_callback(handler, id)
   end
 end
 
+-- Settings that come from where identities do say whose they are with a
+-- `tenant` key, and are taken only for a scan of that tenant
+local function admit_identity_layer(task, name, apply)
+  local ok, why = settings_lib.check_layer_tenant(apply, task:get_tenant())
+
+  if not ok then
+    rspamd_logger.warnx(task, 'settings layer %s is dropped: %s', name, why)
+  end
+
+  return ok
+end
+
+-- Templated layers (`settings_redis { layers = [...] }`): the keys of all the
+-- layers are asked for with one MGET, and every key that is found is a layer
+-- of its own, with the level and the rank of its template
+local function gen_redis_layers_callback(layers)
+  -- The keys are expanded here and are data from then on: a `$` in the
+  -- account of a scan is no variable
+  local connection = redis_params
+
+  if redis_params.expand_keys then
+    connection = lua_util.shallowcopy(redis_params)
+    connection.expand_keys = false
+  end
+
+  return function(task)
+    local keys, used, skipped = settings_lib.expand_redis_layers(layers, function(key)
+      return lua_redis.expand_key(task, key)
+    end)
+
+    for _, skip in ipairs(skipped) do
+      lua_util.debugm(N, task, 'skip settings layer %s: no value for %s',
+          skip.layer.name, table.concat(skip.unset, ', '))
+    end
+
+    if not keys[1] then
+      return
+    end
+
+    local function redis_layers_cb(err, data)
+      if err then
+        rspamd_logger.errx(task, 'Redis error: %s', err)
+
+        return
+      elseif type(data) ~= 'table' then
+        return
+      end
+
+      for i, layer in ipairs(used) do
+        local value = data[i]
+
+        if type(value) == 'string' then
+          -- Data of users: neither macros nor includes
+          local parser = ucl.untrusted_parser()
+          local res, ucl_err = parser:parse_text(value)
+          local obj = res and parser:get_object()
+
+          if type(obj) ~= 'table' then
+            rspamd_logger.warnx(task, 'cannot parse settings layer %s (key %s) from redis: %s',
+                layer.name, keys[i], ucl_err or 'not an object')
+          elseif admit_identity_layer(task, layer.name, obj) then
+            local ok, layer_err = lua_settings.collect_layer(task, {
+              level = layer.level,
+              rank = layer.rank,
+              name = layer.name,
+              apply = obj,
+            })
+
+            if ok then
+              rspamd_logger.infox(task, "<%s> apply settings layer %s from redis (level %s, rank %s)",
+                  task:get_message_id(), layer.name, layer.level, layer.rank)
+            else
+              rspamd_logger.errx(task, 'cannot collect settings layer %s: %s',
+                  layer.name, layer_err)
+            end
+          end
+        end
+      end
+    end
+
+    local ret = lua_redis.rspamd_redis_make_request(task,
+        connection, -- connect params
+        keys[1], -- hash key
+        false, -- is write
+        redis_layers_cb, --callback
+        'MGET', -- command
+        keys -- arguments
+    )
+
+    if not ret then
+      rspamd_logger.errx(task, 'Redis MGET of the settings layers failed')
+    end
+  end
+end
+
 local redis_section = rspamd_config:get_all_opt("settings_redis")
 local redis_key_handlers = {}
+local redis_layers
 
 if redis_section then
-  redis_params = rspamd_parse_redis_server('settings_redis')
+  redis_params = lua_redis.rspamd_parse_redis_server('settings_redis')
+
+  if redis_section.layers ~= nil then
+    -- Checked whether or not there is a server to ask
+    local layers, err = settings_lib.parse_redis_layers(redis_section.layers,
+        lua_redis.key_variables)
+
+    if not layers then
+      -- None of them is used: half of a stack of layers is another policy
+      err = string.format('settings_redis: bad `layers`, no templated layer is used: %s', err)
+      rspamd_logger.errx(rspamd_config, '%s', err)
+      lua_util.config_utils.push_config_error(N, err)
+    elseif not redis_params then
+      rspamd_logger.errx(rspamd_config, 'settings_redis: `layers` are set and no Redis server is')
+    else
+      redis_layers = layers
+    end
+  end
+
   if redis_params then
     local handlers = redis_section.handlers
+
+    if handlers == nil then
+      handlers = {}
+    elseif type(handlers) ~= 'table' then
+      rspamd_logger.errx(rspamd_config, 'settings_redis: `handlers` must be an object, got %s',
+          type(handlers))
+      handlers = {}
+    end
 
     for id, h in pairs(handlers) do
       local chunk, err = load(h)
@@ -1557,6 +1681,9 @@ if redis_section then
         if not res then
           rspamd_logger.errx(rspamd_config, 'Cannot add handler from string: %s',
               tostring(func))
+        elseif redis_layers and 'REDIS_SETTINGS' .. tostring(id) == redis_layers_symbol then
+          rspamd_logger.errx(rspamd_config, 'settings_redis: the handler `%s` is ignored: ' ..
+              'its symbol %s is the one of the templated layers', id, redis_layers_symbol)
         else
           redis_key_handlers[id] = func
         end
@@ -1578,6 +1705,20 @@ if redis_section then
     })
     redis_sym_names[#redis_sym_names + 1] = redis_sym_name
   end, redis_key_handlers)
+
+  if redis_layers then
+    rspamd_config:register_symbol({
+      name = redis_layers_symbol,
+      type = 'prefilter',
+      callback = gen_redis_layers_callback(redis_layers),
+      priority = lua_util.symbols_priorities.top,
+      -- The settings id of a lane must not switch the layers of its users off
+      flags = 'empty,nostat,explicit_disable',
+      augmentations = { string.format("timeout=%f", redis_params.timeout or 0.0) },
+    })
+    redis_sym_names[#redis_sym_names + 1] = redis_layers_symbol
+    rspamd_logger.infox(rspamd_config, 'settings_redis: %s templated layers', #redis_layers)
+  end
 end
 
 -- The settings that the entries of the identity directory carry (`apply`)
