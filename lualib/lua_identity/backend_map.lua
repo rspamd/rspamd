@@ -37,11 +37,20 @@ limitations under the License.
 -- reloaded as all maps are, and a reload makes the directory forget what it
 -- has cached.
 --
--- A map that was never read has no keys. A server reads it sooner or later;
--- a tool (`rspamadm identity resolve`) asks once, so for a directory that a
--- tool has built a key of such a map is an error, not a key that is not
--- found. That is a map of an url that this host has no cached copy of, or a
--- file that cannot be read.
+-- A map that was never read tells nothing, and that is not the same as a
+-- map with no keys: a key of its kind (an address, for `networks`) is an
+-- error of the backend, in a server and in a tool alike, so the lookup
+-- fails as a whole and nothing of it is cached. The error names the map.
+--
+-- Maps are read as all maps of rspamd are. Files, and urls that this host
+-- has a cached copy of, are read when the configuration is loaded, before
+-- any worker can scan. An url with no cached copy is read when it is first
+-- fetched, a moment after the start if it answers, and is tried again as
+-- any map is if it does not. A file that does not exist, or that cannot be
+-- read (a signed one whose signature is wrong), is not read until it is
+-- there. Lines of the configuration are always read. A map that was read
+-- once keeps what it has when an update of it fails, and a map that was
+-- read and has no keys is an empty map: neither is an error.
 --
 -- Keys of `domains`, `addresses` and `tenants` are found whatever their case
 -- is, as in every key-value map; the directory asks in lowercase anyway.
@@ -183,6 +192,12 @@ local function exact_map(src, description, on_load)
     return holder.data[key]
   end
 
+  -- The callback below is not called for a map with nothing in it, so the
+  -- map itself is asked whether it was read
+  holder.is_loaded = function()
+    return holder.map:is_loaded()
+  end
+
   local map = rspamd_config:add_map({
     type = 'callback',
     url = src,
@@ -212,26 +227,29 @@ exports.configure = function(opts, ctx)
   local maps = {}
   local kinds = {}
   local nmaps = 0
-  -- kind -> the map has been read; lines of the configuration are there at once
+  -- kind -> the map has been read: that never changes back, so the map is
+  -- asked until it says so and not after that
   local loaded = {}
   -- kind -> the option of its map, for a message
   local option_of = {}
 
-  local function loader(kind)
-    return function()
-      loaded[kind] = true
-      ctx.flush('a map is loaded')
-    end
+  local function loader()
+    ctx.flush('a map is loaded')
   end
 
-  -- @return an error text for a kind whose map a tool cannot tell anything by
-  local function unread(kind)
-    if ctx.tool and not loaded[kind] then
-      return string.format('the map `%s` was never read: it is not a file that can be ' ..
-          'read, and this host has no cached copy of it', option_of[kind])
+  -- @return an error text for a kind whose map can tell nothing yet
+  local function unread(kind, map)
+    if loaded[kind] then
+      return nil
+    elseif map:is_loaded() then
+      loaded[kind] = true
+
+      return nil
     end
 
-    return nil
+    return string.format('the map `%s` was never read: its file does not exist or cannot ' ..
+        'be read, or its url has not answered and this host has no cached copy of it',
+        option_of[kind])
   end
 
   local function check_source(option)
@@ -265,7 +283,7 @@ exports.configure = function(opts, ctx)
           return nil, string.format('cannot add the map `%s`', option)
         end
 
-        map:on_load(loader(kind))
+        map:on_load(loader)
       end
 
       maps[kind] = map
@@ -290,7 +308,7 @@ exports.configure = function(opts, ctx)
         loaded[kind] = true
       else
         map = exact_map(src, string.format('Identity directory %s (%s)', option, ctx.name),
-            loader(kind))
+            loader)
 
         if not map then
           return nil, string.format('cannot add the map `%s`', option)
@@ -326,7 +344,7 @@ exports.configure = function(opts, ctx)
 
     -- Nothing of a radix is cached, but an entry that has matched a network
     -- may have decided what is
-    networks:on_load(loader('ip'))
+    networks:on_load(loader)
 
     nmaps = nmaps + 1
   end
@@ -349,7 +367,7 @@ exports.configure = function(opts, ctx)
       local map = maps[kind]
 
       if map then
-        local why = unread(kind)
+        local why = unread(kind, map)
 
         if why then
           cb(why)
@@ -371,7 +389,7 @@ exports.configure = function(opts, ctx)
 
   if networks then
     instance.lookup_ip = function(_, ip)
-      local why = unread('ip')
+      local why = unread('ip', networks)
 
       if why then
         -- The directory takes an error of this function as a failure

@@ -7,6 +7,8 @@ context("Identity directory backends", function()
   local lua_redis = require "lua_redis"
   local backend_map = require "lua_identity.backend_map"
   local rspamd_task = require "rspamd_task"
+  local rspamd_ip = require "rspamd_ip"
+  local rspamd_util = require "rspamd_util"
 
   local msg = 'From: <sender@example.com>\r\nSubject: test\r\n\r\nTest.\r\n'
   local res, task = rspamd_task.load_from_string(msg, rspamd_config)
@@ -132,52 +134,293 @@ context("Identity directory backends", function()
     assert_equal('a:user@other.example u:bob', asked)
   end)
 
-  test("A map that was never read: no keys for a server, an error for a tool", function()
-    -- Nobody serves this url, nothing has cached it and nobody reads maps
-    -- here: the map of the domains stays as it was made
-    local opts = {
-      domains = 'http://127.0.0.1:1/identity_unit_domains.map',
-      logins = { 'bob acme' },
-    }
+  -- Asks a backend as the directory does
+  local function ask(instance, klist)
+    local calls, got_err, got = 0, nil, nil
 
-    local function ask(instance, klist)
-      local calls, got_err, got = 0, nil, nil
+    instance.lookup(task, klist, function(err, found)
+      calls = calls + 1
+      got_err, got = err, found
+    end)
+    assert(calls == 1, 'the callback must have been called once, not ' .. calls)
 
-      instance.lookup(task, klist, function(err, found)
-        calls = calls + 1
-        got_err, got = err, found
-      end)
-      assert(calls == 1, 'the callback must have been called once, not ' .. calls)
+    return got, got_err
+  end
 
-      return got, got_err
-    end
-
-    local flushes = 0
-    local ctx = {
-      name = 'unread',
+  local function new_ctx(name)
+    return {
+      name = name or 'unit',
       flush = function()
-        flushes = flushes + 1
       end,
     }
-    local server = assert(backend_map.configure(opts, ctx))
-    local got, err = ask(server, { 'd:example.com', 'u:bob' })
+  end
 
-    assert_nil(err)
-    assert_nil(got['d:example.com'])
-    assert_equal('acme', got['u:bob'])
+  -- Reads what a server reads before its workers start: files and lists
+  local function read_maps()
+    rspamd_config:init_subsystem('maps')
+  end
 
-    ctx.tool = true
+  -- Runs `body(dir, write, spoil)` with a directory of its own: `write(name,
+  -- text)` makes a file there, `spoil(name)` puts something that is there
+  -- and cannot be read in place of a file
+  local function with_scratch(files, body)
+    local dir = os.tmpname()
+    os.remove(dir)
+    assert(rspamd_util.mkdir(dir))
 
-    local tool = assert(backend_map.configure(opts, ctx))
+    local made, spoilt = {}, {}
 
-    got, err = ask(tool, { 'd:example.com', 'u:bob' })
-    assert_nil(got)
-    assert_match('the map `domains` was never read', err)
-    -- The lines of the configuration are there at once, for a tool as well
-    got, err = ask(tool, { 'u:bob' })
-    assert_nil(err)
-    assert_equal('acme', got['u:bob'])
-    assert_equal(0, flushes)
+    local function write(name, text)
+      local f = assert(io.open(dir .. '/' .. name, 'wb'))
+      f:write(text)
+      f:close()
+      made[name] = true
+    end
+
+    local function spoil(name)
+      os.remove(dir .. '/' .. name)
+      made[name] = nil
+      -- Reading a directory fails; a file in it gives it a size everywhere
+      assert(rspamd_util.mkdir(dir .. '/' .. name))
+      write(name .. '/file', 'x')
+      made[name .. '/file'] = nil
+      spoilt[name] = true
+    end
+
+    for name, text in pairs(files) do
+      write(name, text)
+    end
+
+    local ok, err = pcall(body, dir, write, spoil)
+
+    for name in pairs(spoilt) do
+      os.remove(dir .. '/' .. name .. '/file')
+      os.remove(dir .. '/' .. name)
+    end
+    for name in pairs(made) do
+      os.remove(dir .. '/' .. name)
+    end
+    os.remove(dir)
+
+    if not ok then
+      error(err, 0)
+    end
+  end
+
+  test("Maps of files: nothing before they are read, their keys after", function()
+    with_scratch({
+      ['domains.map'] = 'example.com acme\n',
+      ['logins.map'] = 'Bob acme\nbob other\n',
+      ['networks.map'] = '192.0.2.0/24 acme\n',
+    }, function(dir)
+      local instance = assert(backend_map.configure({
+        domains = dir .. '/domains.map',
+        logins = dir .. '/logins.map',
+        networks = dir .. '/networks.map',
+      }, new_ctx()))
+
+      -- Nobody has read the maps of this configuration yet
+      local got, err = ask(instance, { 'd:example.com' })
+      assert_nil(got)
+      assert_match('the map `domains` was never read', err)
+      got, err = ask(instance, { 'u:Bob' })
+      assert_nil(got)
+      assert_match('the map `logins` was never read', err)
+
+      read_maps()
+
+      got, err = ask(instance, { 'd:example.com', 'd:nobody.example', 'u:Bob', 'u:bob', 'u:BOB' })
+      assert_nil(err)
+      assert_equal('acme', got['d:example.com'])
+      -- A key that a map which was read does not have is not found, no more
+      assert_nil(got['d:nobody.example'])
+      assert_equal('acme', got['u:Bob'])
+      assert_equal('other', got['u:bob'])
+      assert_nil(got['u:BOB'])
+      assert_equal('acme', instance.lookup_ip(task, rspamd_ip.from_string('192.0.2.7')))
+      assert_nil(instance.lookup_ip(task, rspamd_ip.from_string('198.51.100.7')))
+    end)
+  end)
+
+  test("A map that was never read is an error for the keys of its kind", function()
+    with_scratch({}, function(dir, write)
+      -- Files that do not exist, and an url that nobody serves and that
+      -- nothing has cached
+      local instance = assert(backend_map.configure({
+        domains = dir .. '/domains.map',
+        addresses = 'http://127.0.0.1:1/identity_unit_addresses.map',
+        certs = dir .. '/certs.map',
+        networks = dir .. '/networks.map',
+        logins = { 'bob acme' },
+      }, new_ctx()))
+
+      read_maps()
+
+      local cases = {
+        { 'd:example.com', 'domains' },
+        { 'a:user@example.com', 'addresses' },
+        { 'c:CN=relay', 'certs' },
+      }
+
+      for _, case in ipairs(cases) do
+        local got, err = ask(instance, { case[1] })
+        assert_nil(got, case[1])
+        assert_match('the map `' .. case[2] .. '` was never read', err)
+      end
+
+      -- One such key fails the answer as a whole
+      local got, err = ask(instance, { 'u:bob', 'd:example.com' })
+      assert_nil(got)
+      assert_match('the map `domains` was never read', err)
+      -- The lines of the configuration are always read
+      got, err = ask(instance, { 'u:bob', 'u:nobody' })
+      assert_nil(err)
+      assert_equal('acme', got['u:bob'])
+      assert_nil(got['u:nobody'])
+
+      local ok, why = pcall(instance.lookup_ip, task, rspamd_ip.from_string('192.0.2.7'))
+      assert_false(ok)
+      assert_match('the map `networks` was never read', why)
+
+      -- The files appear and are read: the same questions are answered
+      write('domains.map', 'example.com acme\n')
+      write('certs.map', '"CN=relay" acme\n')
+      write('networks.map', '192.0.2.0/24 acme\n')
+      read_maps()
+
+      got, err = ask(instance, { 'd:example.com', 'c:CN=relay', 'c:CN=other' })
+      assert_nil(err)
+      assert_equal('acme', got['d:example.com'])
+      assert_equal('acme', got['c:CN=relay'])
+      assert_nil(got['c:CN=other'])
+      assert_equal('acme', instance.lookup_ip(task, rspamd_ip.from_string('192.0.2.7')))
+      -- And the url is as silent as it was
+      got, err = ask(instance, { 'd:example.com', 'a:user@example.com' })
+      assert_nil(got)
+      assert_match('the map `addresses` was never read', err)
+    end)
+  end)
+
+  test("A map that was read and has no keys is an empty map", function()
+    with_scratch({
+      ['domains.map'] = '',
+      ['logins.map'] = '',
+      ['tenants.map'] = '# nobody yet\n',
+      ['networks.map'] = '',
+    }, function(dir)
+      local instance = assert(backend_map.configure({
+        domains = dir .. '/domains.map',
+        logins = dir .. '/logins.map',
+        tenants = dir .. '/tenants.map',
+        networks = dir .. '/networks.map',
+      }, new_ctx()))
+
+      read_maps()
+
+      local got, err = ask(instance, { 'd:example.com', 'u:bob', 't:acme' })
+      assert_nil(err)
+      assert_nil(next(got))
+      assert_nil(instance.lookup_ip(task, rspamd_ip.from_string('192.0.2.7')))
+    end)
+  end)
+
+  test("A map that was read keeps what it has when it cannot be read again", function()
+    with_scratch({
+      ['domains.map'] = 'kept.example acme\n',
+      ['logins.map'] = 'Bob acme\n',
+      ['networks.map'] = '192.0.2.0/24 acme\n',
+    }, function(dir, _, spoil)
+      local instance = assert(backend_map.configure({
+        domains = dir .. '/domains.map',
+        logins = dir .. '/logins.map',
+        networks = dir .. '/networks.map',
+      }, new_ctx()))
+
+      local function check()
+        local got, err = ask(instance, { 'd:kept.example', 'd:nobody.example', 'u:Bob' })
+        assert_nil(err)
+        assert_equal('acme', got['d:kept.example'])
+        assert_nil(got['d:nobody.example'])
+        assert_equal('acme', got['u:Bob'])
+        assert_equal('acme', instance.lookup_ip(task, rspamd_ip.from_string('192.0.2.7')))
+      end
+
+      read_maps()
+      check()
+
+      spoil('domains.map')
+      spoil('logins.map')
+      spoil('networks.map')
+      read_maps()
+      check()
+    end)
+  end)
+
+  test("The directory: an unread map fails the lookup and nothing is kept of it", function()
+    with_scratch({}, function(dir, write)
+      assert(lua_identity.setup(rspamd_config, {
+        backends = { {
+          type = 'map',
+          name = 'files',
+          domains = dir .. '/late_domains.map',
+          networks = dir .. '/late_networks.map',
+          logins = { 'bob acme' },
+        } }
+      }, { clock = clock }))
+      read_maps()
+
+      local got, err = lookup({ 'd:example.com', 'u:bob' })
+      assert_nil(got)
+      assert_match('the backend `files` has failed: the map `domains` was never read', err)
+      -- Not even what the lines of the configuration have told for it
+      assert_equal(0, lua_identity.stats().cached)
+
+      -- What can be told at once: nothing, an unread map may have any key
+      local entries, unknown = lua_identity.known(task, { 'd:example.com', 'u:bob' })
+      assert_nil(next(entries))
+      assert_rspamd_table_eq({ expect = { 'd:example.com', 'u:bob' }, actual = unknown })
+
+      -- A question that needs no map which is unread is answered
+      got, err = lookup({ 'u:bob' })
+      assert_nil(err)
+      assert_equal('acme', got['u:bob'].tenant)
+
+      -- The networks are asked with no key, and tell the same
+      local entry, ip_err = lua_identity.lookup_ip(task, '192.0.2.7')
+      assert_nil(entry)
+      assert_match('the backend `files` has failed: the map `networks` was never read', ip_err)
+
+      -- So a scan whose client has an address gets no identity but an error
+      local answer
+      lua_identity.resolve(task, { lane = 'outbound', login = 'bob', ip = rspamd_ip.from_string('192.0.2.7') },
+          function(result)
+            answer = result
+            return true
+          end)
+      assert_equal('error', answer.status)
+      assert_nil(answer.tenant)
+
+      write('late_domains.map', 'example.com acme\n')
+      write('late_networks.map', '192.0.2.0/24 net-tenant\n')
+      read_maps()
+
+      got, err = lookup({ 'd:example.com', 'd:nobody.example', 'u:bob' })
+      assert_nil(err)
+      assert_equal('acme', got['d:example.com'].tenant)
+      assert_nil(got['d:nobody.example'])
+      entry, ip_err = lua_identity.lookup_ip(task, '192.0.2.7')
+      assert_nil(ip_err)
+      assert_equal('net-tenant', entry.tenant)
+
+      answer = nil
+      lua_identity.resolve(task, { lane = 'outbound', login = 'bob', ip = rspamd_ip.from_string('192.0.2.7') },
+          function(result)
+            answer = result
+            return true
+          end)
+      assert_equal('resolved', answer.status)
+      assert_equal('acme', answer.tenant)
+    end)
   end)
 
   test("The options of a map backend are checked", function()
