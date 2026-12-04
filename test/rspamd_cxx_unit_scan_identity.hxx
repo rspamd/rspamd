@@ -21,6 +21,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
 #include "doctest/doctest.h"
+#include "rspamd_test_fake_time.hxx"
 
 #include "libserver/cfg_file.h"
 #include "libserver/scan_identity.h"
@@ -409,6 +410,18 @@ public:
 	[[nodiscard]] unsigned int pending() const
 	{
 		return rspamd_session_events_pending(task->s);
+	}
+
+	/* One pass over what is due now; the loop never waits */
+	void turn()
+	{
+		ev_run(loop, EVRUN_NOWAIT);
+	}
+
+	/* No watcher is left in the loop: no timer, nothing that is yet to run */
+	[[nodiscard]] bool idle()
+	{
+		return ev_run(loop, EVRUN_NOWAIT) == 0;
 	}
 
 	/* Runs a chunk, fails the test on an error */
@@ -3630,6 +3643,13 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 	TEST_CASE("resolver: an answer that comes later")
 	{
 		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; saved_done = done end"};
+		/*
+		 * The time of the loop is moved by hand. With a real clock one
+		 * iteration of the loop promises nothing: it may come back before a
+		 * timer is due (a coarse clock, an interrupted wait) or with all of
+		 * them fired at once (a machine that has stalled).
+		 */
+		rspamd_test::fake_clock clock{1000.0, f.loop};
 
 		f.new_task();
 		f.process();
@@ -3715,14 +3735,15 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 
 		SUBCASE("no answer: the timeout makes it an error")
 		{
-			const auto started = ev_time();
+			/* Nothing but the timer of the core is in the loop: 30 ms */
+			clock.advance(0.02);
+			f.turn();
+			CHECK_FALSE(f.sealed());
+			CHECK(f.pending() == 1);
+			CHECK(f.fin_calls == 0);
 
-			/* Nothing but the timer of the core is in the loop */
-			ev_run(f.loop, 0);
-
-			const auto waited = ev_time() - started;
-			CHECK(waited >= 0.02);
-			CHECK(waited < 5.0);
+			clock.advance(0.02);
+			f.turn();
 			CHECK(f.sealed());
 			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
 			CHECK(id->tenant == nullptr);
@@ -3765,9 +3786,9 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(id->tenant == nullptr);
 
 			/* And the timer of the core is not left behind */
-			const auto started = ev_time();
-			ev_run(f.loop, 0);
-			CHECK(ev_time() - started < 0.02);
+			CHECK(f.idle());
+			clock.advance(1.0);
+			CHECK(f.idle());
 			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
 		}
 
@@ -3782,9 +3803,9 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(f.eval("done_result[2]") == "the task is gone");
 
 			/* No timer was left behind to fire into the freed task */
-			const auto started = ev_time();
-			ev_run(f.loop, 0);
-			CHECK(ev_time() - started < 0.02);
+			CHECK(f.idle());
+			clock.advance(1.0);
+			CHECK(f.idle());
 		}
 
 		SUBCASE("the task is gone after the answer, before it went on")
@@ -3823,9 +3844,9 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(f.eval("done_result[2]") == "the task is gone");
 
 			/* Neither the timeout nor a continuation is left in the loop */
-			const auto started = ev_time();
-			ev_run(f.loop, 0);
-			CHECK(ev_time() - started < 0.02);
+			CHECK(f.idle());
+			clock.advance(1.0);
+			CHECK(f.idle());
 
 			rspamd_mempool_delete(pool);
 			f.run("done_result = { saved_done({ status = 'unresolved' }) }");
@@ -3837,9 +3858,14 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			f.run("saved_done = nil; collectgarbage(); collectgarbage()");
 
 			/* The task still times out on its own */
-			ev_run(f.loop, 0);
+			clock.advance(0.02);
+			f.turn();
+			CHECK_FALSE(f.sealed());
+			clock.advance(0.02);
+			f.turn();
 			CHECK(f.processed());
 			CHECK(id->status == RSPAMD_IDENTITY_STATUS_ERROR);
+			CHECK(f.idle());
 		}
 	}
 
@@ -3877,23 +3903,46 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 	{
 		/* The lookup takes 150 ms and never answers; the timeout is 30 ms */
 		resolver_fixture f{"return function(task, ctx, done) task:add_timer(0.15, function() end) end"};
+		/*
+		 * The time of the loop is moved by hand, between the two timers: one
+		 * iteration of a loop with a real clock may fire neither of them or
+		 * both, and then nobody can tell which one has sealed the identity
+		 */
+		rspamd_test::fake_clock clock{1000.0, f.loop};
 
 		f.new_task();
 		f.process();
 		CHECK(f.pending() == 2);
 
+		/* Nothing is due yet */
+		clock.advance(0.02);
+		f.turn();
+		CHECK_FALSE(f.sealed());
+		CHECK(f.pending() == 2);
+
 		/* The first thing to happen is the timeout of the core */
-		ev_run(f.loop, EVRUN_ONCE);
+		clock.advance(0.02);
+		f.turn();
 		CHECK(f.sealed());
 		CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_ERROR);
 		/* The event of the lookup is not ours to cancel: the stage is left
 		 * when that lookup gives up on its own */
 		CHECK(f.pending() == 1);
 		CHECK_FALSE(f.processed());
+		CHECK(f.fin_calls == 0);
 
-		ev_run(f.loop, 0);
+		/* Still nothing at 100 ms: only the lookup is waited for */
+		clock.advance(0.06);
+		f.turn();
+		CHECK(f.pending() == 1);
+		CHECK_FALSE(f.processed());
+
+		clock.advance(0.1);
+		f.turn();
 		CHECK(f.processed());
 		CHECK(f.pending() == 0);
+		CHECK(f.fin_calls == 1);
+		CHECK(f.idle());
 	}
 
 	TEST_CASE("resolver: a task that cannot wait gets no second chance")
