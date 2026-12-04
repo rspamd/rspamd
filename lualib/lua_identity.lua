@@ -1234,9 +1234,12 @@ end
 --   `profile` (the settings id that the lane or the connector binds), `flags`
 --   (a list of names), `n_tenants`, `n_unowned`;
 -- * `principal_recipient`: the canonical recipient that statistics and
---   limits are keyed by, as the request names it: the tools read no
---   message, so the last resort of a scan, a `Delivered-To` header or a
---   recipient of the message headers, is never shown here;
+--   limits are keyed by, as the request alone names it (the `Deliver-To`,
+--   else the envelope recipient). The tools read no message, so what a
+--   message adds is never shown here: unless the request has a trusted
+--   `Deliver-To`, a `Delivered-To` header of the scanned message goes
+--   before the envelope recipient, and its To, Cc and Bcc headers stand in
+--   when the request names nobody;
 -- * `trust`: what the client of the request is trusted for, by the name of
 --   the trust bit;
 -- * `inputs`: what of the request has passed the trust gate and was used:

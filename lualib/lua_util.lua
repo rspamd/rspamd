@@ -325,15 +325,17 @@ end
 -- recipient, else the first recipient of the To, Cc and Bcc headers, in
 -- lowercase. The addresses are taken as the task shows them now, so after an
 -- alias rewrite it is the rewritten one.
--- The `Delivered-To` header goes before the envelope recipient here, as it
--- did when this was the principal recipient: the `X-Rcpt-To` of the icap
--- scanner and `reporting.exclude_recipients` of the dmarc module get what
--- they always got. The header is read as a header: it is no `Deliver-To` of
--- the request, and nothing that a request has to be trusted for looks at it.
+-- The sources and their order are those of the principal recipient, so the
+-- `X-Rcpt-To` of the icap scanner and `reporting.exclude_recipients` of the
+-- dmarc module get what they always got. The header is read as a header: it
+-- is no `Deliver-To` of the request, and nothing that a request has to be
+-- trusted for looks at it.
 -- This is not `task:get_principal_recipient()`, which is a canonical form
 -- (tags stripped, domains folded): a key to compare and to store by, and
--- never an address. There the headers are the last resort: the envelope
--- recipient goes before a `Delivered-To` header.
+-- never an address. Two more things differ: the principal recipient is
+-- fixed once and is made of the addresses as they were received, and it
+-- skips a `Delivered-To` header whose value has no canonical form, which is
+-- returned here as it is.
 -- @param {rspamd_task} task
 -- @return {string} the address, nil when the scan has no recipient
 --]]
