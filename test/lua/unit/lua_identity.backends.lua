@@ -740,6 +740,11 @@ context("Identity directory backends", function()
       local ok, err = setup_redis({ timeout = 0.5 }, nil, 0.2)
       assert_false(ok)
       assert_match('^backend `redis`: `timeout` %(0.5%) is above identity.timeout %(0.2%)', err)
+      -- Whole seconds read the same whatever the Lua: floats here, as the
+      -- times of the configuration are
+      ok, err = setup_redis({ timeout = 2.0 }, nil, 1.0)
+      assert_false(ok)
+      assert_match('^backend `redis`: `timeout` %(2%) is above identity.timeout %(1%):', err)
       ok, err = setup_redis({ timeout = 0 }, nil, 0.2)
       assert_false(ok)
       assert_equal('backend `redis`: `timeout` must be a positive time', err)

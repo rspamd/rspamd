@@ -43,6 +43,7 @@ limitations under the License.
 
 local lua_redis = require "lua_redis"
 local lua_util = require "lua_util"
+local logger = require "rspamd_logger"
 
 local exports = {}
 
@@ -88,7 +89,8 @@ exports.configure = function(opts, ctx)
     if not timeout or timeout <= 0 then
       return nil, '`timeout` must be a positive time'
     elseif timeout > ctx.timeout then
-      return nil, string.format('`timeout` (%s) is above identity.timeout (%s): ' ..
+      -- Not `string.format`: it prints one second as `1.0` under Lua 5.3+
+      return nil, logger.slog('`timeout` (%s) is above identity.timeout (%s): ' ..
           'a scan would wait for this backend longer than for its identity',
           timeout, ctx.timeout)
     end

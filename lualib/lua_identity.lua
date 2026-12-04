@@ -260,7 +260,8 @@ local function check_number(directory, name, min, max, whole)
   if v == nil then
     return defaults[name]
   elseif type(v) ~= 'number' or v ~= v or v < min or v > max or (whole and v ~= math.floor(v)) then
-    return nil, string.format('`%s` must be a %snumber from %s to %s', name,
+    -- Not `string.format`: it prints a limit as `86400.0` under Lua 5.3+
+    return nil, logger.slog('`%s` must be a %snumber from %s to %s', name,
         whole and 'whole ' or '', min, max)
   end
 
