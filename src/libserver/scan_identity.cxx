@@ -3617,7 +3617,11 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 	const auto lane = decide_lane(f);
 	const auto rcpt = recipient_source(task, f);
 	const auto src = implicit_account_source(f, lane, rcpt);
-	/* On inbound the account and the principal recipient are one string */
+	/*
+	 * On inbound the implicit account and what the request alone names as
+	 * the principal recipient are one string. A `Delivered-To` header of
+	 * the message may replace the latter later, never the account.
+	 */
 	const auto same = lane == RSPAMD_IDENTITY_LANE_INBOUND;
 	const auto cap = src.capacity();
 	const auto rcpt_cap = same ? 0 : rcpt.capacity();

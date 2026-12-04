@@ -1965,7 +1965,7 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		}
 	}
 
-	TEST_CASE("principal recipient: the stage that reads the message fixes the last resort")
+	TEST_CASE("principal recipient: the stage that reads the message fixes it")
 	{
 		constexpr auto stages = RSPAMD_TASK_STAGE_CONNECT | RSPAMD_TASK_STAGE_READ_MESSAGE |
 								RSPAMD_TASK_STAGE_DONE;
@@ -2727,7 +2727,7 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(f.eval("seen") == "nil");
 			CHECK(id->status == RSPAMD_IDENTITY_STATUS_UNRESOLVED);
 			CHECK(id->account == nullptr);
-			/* The key of statistics and of limits has its last resort */
+			/* The key of statistics and of limits is of the header */
 			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "victim@example.org");
 			CHECK(rspamd_task_get_identity(f.task)->account == nullptr);
 		}

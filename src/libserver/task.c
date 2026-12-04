@@ -1239,9 +1239,13 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 		}
 		else {
 			/*
-			 * The headers are there. A request that has named no recipient
-			 * has its principal recipient fixed from them now, before any
-			 * symbol can rewrite them.
+			 * The headers are there. Unless the request has a `Deliver-To`
+			 * that its source is trusted for, the principal recipient is
+			 * fixed from them now, before any symbol can rewrite them: a
+			 * `Delivered-To` header goes before the envelope recipient, and
+			 * To, Cc and Bcc stand in for a request that has named nobody.
+			 * So this call matters for a scan with an envelope recipient as
+			 * well.
 			 */
 			(void) rspamd_task_get_principal_recipient(task);
 		}
