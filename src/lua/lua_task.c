@@ -579,21 +579,26 @@ LUA_FUNCTION_DEF(task, get_recipients);
  * section applied, see `rspamd_util.mailbox_identity`) of
  *
  * - the deliver-to request header, when the source of the request is trusted for it
+ * - else what the first `Delivered-To` header of the message names
  * - else the first envelope recipient as it was received
- * - else, when the request names no recipient at all, what the first
- *   `Delivered-To` header of the message names
- * - else the first recipient of the message headers (To, Cc, Bcc) as it was
- *   received
+ * - else, when the request names no recipient at all, the first recipient of
+ *   the message headers (To, Cc, Bcc) as it was received
  *
- * The first two are fixed when the identity of the task is resolved, for a
- * scan and for a learn request alike. The headers are the last resort: they
- * count only once the message is parsed and the identity is resolved, so
- * before that (in a connection filter, in an identity resolver, whenever the
- * message of the task was parsed) such a task has no principal recipient.
- * A later rewrite of the recipients changes none of them. A `Delivered-To`
- * header never goes before the envelope recipient: the headers are written
- * by whoever has written or relayed the message. The scan identity
- * (`task:get_account()`) is never made of a header.
+ * So a `Delivered-To` header of the message goes before the envelope
+ * recipient, as it always did; one whose value has no canonical form is
+ * skipped. The headers count only once the message is parsed and the
+ * identity is resolved. Before that (in a connection filter, in an identity
+ * resolver, whenever the message of the task was parsed) the answer is what
+ * the request alone names: the deliver-to, else the envelope recipient, else
+ * nothing. Unless the request has a trusted deliver-to, that early answer
+ * is not final: after the parsing a `Delivered-To` header replaces it. From
+ * then on the value is fixed, and a later rewrite of the recipients or of
+ * the headers does not change it.
+ *
+ * The headers are written by whoever has written or relayed the message.
+ * The scan identity is never made of them: `task:get_account()` of an
+ * inbound scan is the deliver-to of the request, else the envelope
+ * recipient, so it may name another mailbox than the principal recipient.
  * @return {string} principal recipient or `nil`
  */
 LUA_FUNCTION_DEF(task, get_principal_recipient);

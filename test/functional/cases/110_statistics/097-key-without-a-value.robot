@@ -17,6 +17,9 @@ THE STATISTICS OF THE SERVER NEED NO KEY
   ${result} =  Learn For Recipient  user@example.com  ham  ${MESSAGE_HAM}
   Check Rspamc  ${result}
   Statistics Keys Should Be  BAYES_SPAM  user@example.com
+  # The ham message carries `Delivered-To: cfrg@ietfa.amsl.com`: that header
+  # goes before the envelope recipient of the learn request
+  Statistics Keys Should Be  BAYES_HAM  cfrg@ietfa.amsl.com
   # `rspamc stat` has no recipient: the pattern gives no key for it
   ${result} =  Run Rspamc  -h  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_CONTROLLER}  stat
   Should Be Equal As Integers  ${result.rc}  0

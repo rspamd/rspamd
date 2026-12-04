@@ -104,23 +104,26 @@ context("Recipient address of a scan", function()
     '',
   }, '\r\n')
 
-  test("A Delivered-To header: the address, not the principal recipient", function()
+  test("A Delivered-To header goes before the envelope recipient", function()
     local res, task = rspamd_task.load_from_string(delivered, rspamd_config)
 
     assert_true(res)
     task:set_recipients('smtp', { { user = 'Env.Rcpt+y', domain = 'Example.com' } })
-    -- As in a scan: the identity and the principal recipient are fixed
-    -- before the message is parsed
+    -- As in a scan: the identity is resolved before the message is parsed.
+    -- Nobody knows the header then, so the request answers, and that
+    -- answer is not kept
+    assert_equal('env.rcpt@example.com', task:get_principal_recipient())
     assert_equal('env.rcpt@example.com', task:get_principal_recipient())
     assert_nil(task:get_deliver_to())
     task:process_message()
     -- The request had no Deliver-To, and a header of the message is none
     assert_nil(task:get_deliver_to())
     assert_equal('Box+Folder@Delivered.Example', task:get_header('Delivered-To'))
-    -- For the address the header goes before the envelope, as it always did
+    -- The header goes before the envelope, as it always did: for the
+    -- address and for the key, which is the same mailbox in another form
     assert_equal('box+folder@delivered.example', lua_util.get_recipient_address(task))
-    -- The key and the identity are not made of it
-    assert_equal('env.rcpt@example.com', task:get_principal_recipient())
+    assert_equal('box@delivered.example', task:get_principal_recipient())
+    -- The identity is not made of a header: the account is of the request
     assert_equal('env.rcpt@example.com', task:get_account())
     task:destroy()
   end)
@@ -135,7 +138,8 @@ context("Recipient address of a scan", function()
     assert_nil(task:get_deliver_to())
     -- The same answers as in the order of a scan
     assert_equal('env.rcpt@example.com', task:get_account())
-    assert_equal('env.rcpt@example.com', task:get_principal_recipient())
+    assert_equal('box@delivered.example', task:get_principal_recipient())
+    assert_equal('env.rcpt@example.com', task:get_account())
     assert_equal('box+folder@delivered.example', lua_util.get_recipient_address(task))
     task:destroy()
   end)
@@ -148,7 +152,7 @@ context("Recipient address of a scan", function()
     task:process_message()
     assert_nil(task:get_deliver_to())
     assert_equal('box+folder@delivered.example', lua_util.get_recipient_address(task))
-    -- The last resort of the principal recipient: this header, then To
+    -- The principal recipient as well: this header, then To
     assert_equal('box@delivered.example', task:get_principal_recipient())
     -- The identity is made of no header
     assert_nil(task:get_account())

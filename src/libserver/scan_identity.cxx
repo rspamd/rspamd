@@ -2339,22 +2339,29 @@ struct task_state {
 	/* What a resolver is given to start with, never changed */
 	const char *implicit_account;
 	/*
-	 * The principal recipient: the canonical `Deliver-To` of the request,
-	 * else the canonical first envelope recipient, as they were when the
-	 * identity was resolved. Never changed, whatever the resolver answers
-	 * and whoever rewrites the recipients later
+	 * The principal recipient. While `rcpt_pending` is set it is what the
+	 * request alone names: the canonical `Deliver-To` of the request, else
+	 * the canonical first envelope recipient, as they were when the identity
+	 * was resolved. No answer of a resolver and no later rewrite of the
+	 * recipients changes it
 	 */
 	const char *principal_rcpt;
 	/*
-	 * The request has named no recipient, and the headers of the message
-	 * (`Delivered-To`, then To, Cc and Bcc), the last resort, were not
-	 * looked at yet. The first question after the message is parsed and the
-	 * identity is sealed fixes the principal recipient and clears this. A
-	 * message that was parsed before the identity is resolved changes
-	 * nothing in that: the headers are read in one place, header_recipient,
-	 * and only for this, and never while a resolver is at work.
+	 * The request has no `Deliver-To` that its source is trusted for, so a
+	 * `Delivered-To` header of the message goes first, as it always did,
+	 * and the message was not looked at yet. The first question after the
+	 * message is parsed and the identity is sealed fixes the principal
+	 * recipient and clears this. A message that was parsed before the
+	 * identity is resolved changes nothing in that: the headers are read in
+	 * one place, rspamd_task_get_principal_recipient, and only for this,
+	 * and never while a resolver is at work.
 	 */
 	bool rcpt_pending;
+	/*
+	 * The request had an envelope recipient when the identity was resolved:
+	 * the To, Cc and Bcc headers, the last resort, are not asked then
+	 */
+	bool rcpt_named;
 	/* The call of the Lua resolver, if there was one */
 	resolve_ctx *rctx;
 	/*
@@ -2543,8 +2550,9 @@ auto split_mailbox(std::string_view addr, account_source &src) noexcept -> void
  * The recipient a scan is for, whatever its lane is: a `Deliver-To` that the
  * source of the request is believed for, else the first envelope recipient
  * as it was received. Headers of the message (`Delivered-To`, To, Cc, Bcc)
- * are never used here: the identity is not made of them (see
- * header_recipient for what the principal recipient does with them).
+ * are never used here: the identity is not made of them. The principal
+ * recipient is (see rspamd_task_get_principal_recipient), so the account of
+ * an inbound scan and its principal recipient may name different mailboxes.
  */
 auto recipient_source(struct rspamd_task *task, const facts &f) noexcept -> account_source
 {
@@ -3512,44 +3520,12 @@ auto call_resolver(struct rspamd_task *task, task_state *st, const config &conf,
 }
 
 /*
- * The last resort of the principal recipient, for a request that has named no
- * recipient: the canonical form of what the first `Delivered-To` header of
- * the message names, else of the first recipient of the To, Cc and Bcc
- * headers, as they were received. A message that is learned from a mailbox
- * carries the `Delivered-To` of that mailbox, and its To header may name a
- * list.
- *
- * Both are the last resort and nothing more: a header never goes before the
- * envelope recipient (it did once, when the parser took a `Delivered-To`
- * header for the `Deliver-To` of the request). Whoever writes or relays a
- * message writes its headers, so they do not choose the key of a scan that
- * names its recipient. And only the principal recipient is made of them,
- * never the account or anything else of the identity.
- *
- * A header that names somebody decides: when a `Delivered-To` has a value
- * and that value has no canonical form, the answer is nobody and To is not
- * asked, as for the recipients that a request names.
- * @return a string in the task pool or nullptr
+ * The canonical form of a mailbox that a header of the message names, with
+ * the same bounds as for the sources that a request names.
+ * @return a string in the task pool or nullptr if there is no such form
  */
-auto header_recipient(struct rspamd_task *task) -> const char *
+auto header_mailbox(struct rspamd_task *task, const account_source &src) -> const char *
 {
-	account_source src;
-
-	if (const auto delivered_to = first_delivered_to(task); !delivered_to.empty()) {
-		split_mailbox(delivered_to, src);
-	}
-	else if (const auto *addr = first_wire_mime_rcpt(task); addr != nullptr) {
-		if (addr->user_len > 0 && addr->user != nullptr) {
-			/* The parts, not the string: the parser has unquoted them */
-			src.local = {addr->user, addr->user_len};
-			src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
-		}
-		else {
-			/* What the parser could not take apart, e.g. a name with no domain */
-			split_mailbox({addr->addr, addr->addr_len}, src);
-		}
-	}
-
 	const auto cap = src.capacity();
 
 	if (cap == 0) {
@@ -3559,8 +3535,71 @@ auto header_recipient(struct rspamd_task *task) -> const char *
 	auto *buf = static_cast<char *>(rspamd_mempool_alloc(task->task_pool, cap));
 	const auto *rcpt = write_account(task, src, buf, cap);
 
-	/* The same bounds as for the sources that a request names */
 	return rcpt != nullptr && account_is_usable(rcpt) ? rcpt : nullptr;
+}
+
+/*
+ * The mailbox that the first `Delivered-To` header of the message names, in
+ * its canonical form. For the principal recipient it goes before the
+ * envelope recipient, as it always did: a message that is scanned or learned
+ * from a mailbox carries the `Delivered-To` of that mailbox, whatever the
+ * request says of its recipients. Only a `Deliver-To` of the request that
+ * its source is trusted for goes before it.
+ *
+ * Whoever has written or relayed a message has written its headers, so this
+ * header chooses the key of per-user statistics and limits of a scan. It
+ * chooses nothing else: the account and everything else of the identity are
+ * made of the request alone, so the two may name different mailboxes.
+ *
+ * A value that has no canonical form (no local part, too long) is skipped,
+ * and so is the header: it must not erase the recipient that the request
+ * names. No later `Delivered-To` header is tried then.
+ * @return a string in the task pool or nullptr
+ */
+auto delivered_to_recipient(struct rspamd_task *task) -> const char *
+{
+	const auto delivered_to = first_delivered_to(task);
+
+	if (delivered_to.empty()) {
+		return nullptr;
+	}
+
+	account_source src;
+
+	split_mailbox(delivered_to, src);
+
+	return header_mailbox(task, src);
+}
+
+/*
+ * The last resort of the principal recipient, for a request that has named
+ * no recipient and a message with no `Delivered-To` header to take: the
+ * canonical form of the first recipient of the To, Cc and Bcc headers, as
+ * they were received. It never goes before a recipient that the request
+ * names, and the identity is not made of it either.
+ * @return a string in the task pool or nullptr
+ */
+auto mime_recipient(struct rspamd_task *task) -> const char *
+{
+	const auto *addr = first_wire_mime_rcpt(task);
+
+	if (addr == nullptr) {
+		return nullptr;
+	}
+
+	account_source src;
+
+	if (addr->user_len > 0 && addr->user != nullptr) {
+		/* The parts, not the string: the parser has unquoted them */
+		src.local = {addr->user, addr->user_len};
+		src.domain = {addr->domain != nullptr ? addr->domain : "", addr->domain_len};
+	}
+	else {
+		/* What the parser could not take apart, e.g. a name with no domain */
+		split_mailbox({addr->addr, addr->addr_len}, src);
+	}
+
+	return header_mailbox(task, src);
 }
 
 /*
@@ -3602,8 +3641,9 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 	}
 
 	/*
-	 * The principal recipient is a fact of the request, like the lane: it is
-	 * fixed here and no answer of a resolver and no assertion changes it
+	 * What the request tells of the principal recipient is a fact, like the
+	 * lane: it is fixed here and no answer of a resolver and no assertion
+	 * changes it
 	 */
 	if (same) {
 		st->principal_rcpt = st->implicit_account;
@@ -3618,13 +3658,16 @@ auto resolve(struct rspamd_task *task, bool may_wait) -> task_state *
 	}
 
 	/*
-	 * A request that names no recipient at all leaves the headers of the
-	 * message as the last resort. They are not read here, not even when the
-	 * message is parsed already: see rspamd_task_get_principal_recipient. A
-	 * recipient that was named and has no canonical form stays what it is,
-	 * none.
+	 * A `Deliver-To` that the source of the request is trusted for is final,
+	 * also when it has no canonical form. Without one the message has its
+	 * say: a `Delivered-To` header goes before the envelope recipient, and
+	 * To, Cc and Bcc stand in when the request has named nobody. The headers
+	 * are not read here, not even when the message is parsed already: see
+	 * rspamd_task_get_principal_recipient. Until then the answer is what
+	 * the request names.
 	 */
-	st->rcpt_pending = f.deliver_to.empty() && first_wire_rcpt(task) == nullptr;
+	st->rcpt_pending = f.deliver_to.empty();
+	st->rcpt_named = first_wire_rcpt(task) != nullptr;
 
 	if (f.asserted_account != nullptr) {
 		/* A trusted source has told who the scan is for */
@@ -3928,7 +3971,7 @@ rspamd_task_get_identity_profile(struct rspamd_task *task)
 const char *
 rspamd_task_get_principal_recipient(struct rspamd_task *task)
 {
-	/* Fixed when the resolution has started: a resolver at work changes nothing */
+	/* What the request names is fixed when the resolution has started */
 	rspamd_task_get_identity(task);
 
 	/* The record is the first member of what the task keeps */
@@ -3936,16 +3979,27 @@ rspamd_task_get_principal_recipient(struct rspamd_task *task)
 
 	if (st->rcpt_pending && st->sealed() && task->message != nullptr) {
 		/*
-		 * The request has named nobody and the message is parsed now: the
-		 * headers are looked at once, and what they give (somebody or
-		 * nobody) is final, as the sources of the request are. Before that
-		 * there is no answer, and no answer is remembered.
+		 * The request has no trusted `Deliver-To` and the message is parsed
+		 * now: its headers are looked at once, and the answer is final from
+		 * here on. The order is the one that was always there: the
+		 * `Delivered-To` header of the message, else the envelope recipient
+		 * (what is stored already), else, for a request that has named no
+		 * recipient, the To, Cc and Bcc headers.
 		 *
-		 * A resolver at work is before that too, also in a task that was
-		 * parsed before anybody asked for its identity: it gets no answer in
+		 * Before that the answer is what the request alone names, the
+		 * envelope recipient or nobody, and it is not final: nobody knows
+		 * the header of a message that was not read. A resolver at work is
+		 * before that too, also in a task that was parsed before anybody
+		 * asked for its identity: it gets the answer of the request in
 		 * either order, so it has no header to make an account of.
 		 */
-		st->principal_rcpt = header_recipient(task);
+		if (const auto *delivered_to = delivered_to_recipient(task); delivered_to != nullptr) {
+			st->principal_rcpt = delivered_to;
+		}
+		else if (!st->rcpt_named) {
+			st->principal_rcpt = mime_recipient(task);
+		}
+
 		st->rcpt_pending = false;
 	}
 

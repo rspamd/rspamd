@@ -69,10 +69,8 @@ A To Header Names The User Of A Learn Request
 A Delivered-To Header Names The Mailbox Of A Learn Request
   [Documentation]  A message that is taken from a mailbox carries the
   ...  Delivered-To of that mailbox, and its To header may name a list. A
-  ...  learn request with no envelope recipient and no Deliver-To teaches
-  ...  the key of the mailbox, not of the list, and a scan for the mailbox
-  ...  reads it. The header is a last resort only: it never goes before the
-  ...  envelope recipient of a scan
+  ...  learn request with no Deliver-To teaches the key of the mailbox, not
+  ...  of the list, and a scan of such a message reads that key
   ${message} =  Ham Message With Headers  ham-delivered.eml
   ...  MailBox+Folder@Example.NET  list@lists.example.net
   Learn  ${EMPTY}  ham  ${message}
@@ -90,15 +88,60 @@ A Delivered-To Header Names The Mailbox Of A Learn Request
   # A scan with no recipient goes the way of the learn request
   Scan File  ${message}
   Expect Symbol  BAYES_HAM
-  # The envelope goes first: the header of the mailbox moves no scan for
-  # somebody else to the statistics of the mailbox
+
+A Delivered-To Header Goes Before The Envelope Recipient Of A Scan
+  [Documentation]  The Delivered-To header of a message names the user of
+  ...  its scan also when the request has an envelope recipient, as it
+  ...  always did. Only a Deliver-To of the request goes before the header,
+  ...  and a message with no such header is for its envelope recipient
+  ${message} =  Ham Message With Headers  ham-delivered-scan.eml
+  ...  Scan.Box+Folder@Example.NET  list@lists.example.net
+  ${plain} =  Ham Message With Headers  ham-plain-scan.eml  ${EMPTY}  list@lists.example.net
+  Learn  scan.box@example.net  ham  ${message}
+  Learn  scan.box@example.net  spam  ${MESSAGE_SPAM}
+  # What was learned for the mailbox is read by a scan for somebody else
   Scan File  ${message}  Rcpt=nobody@example.com
-  Do Not Expect Symbol  BAYES_HAM
+  Expect Symbol  BAYES_HAM
   Scan File  ${message}  Rcpt=list@lists.example.net
+  Expect Symbol  BAYES_HAM
+  # The same message with no such header: the envelope recipient it is
+  Scan File  ${plain}  Rcpt=nobody@example.com
   Do Not Expect Symbol  BAYES_HAM
-  # And the mailbox that a Deliver-To of the request names goes before both
-  Scan File  ${message}  Deliver-To=nobody@example.com  Rcpt=mailbox@example.net
+  Scan File  ${plain}  Rcpt=Scan.Box+tag@Example.NET
+  Expect Symbol  BAYES_HAM
+  # A Deliver-To of the request names the user, whatever the header says
+  Scan File  ${message}  Deliver-To=nobody@example.com  Rcpt=scan.box@example.net
   Do Not Expect Symbol  BAYES_HAM
+  Scan File  ${message}  Deliver-To=nobody@example.com
+  Do Not Expect Symbol  BAYES_HAM
+  Scan File  ${plain}  Deliver-To=scan.box+x@example.net  Rcpt=nobody@example.com
+  Expect Symbol  BAYES_HAM
+
+A Delivered-To Header Goes Before The Envelope Recipient Of A Learn Request
+  [Documentation]  `rspamc learn_ham -r somebody` of a message that carries a
+  ...  Delivered-To header teaches the key of the mailbox of the header, and
+  ...  `-d somebody` (the Deliver-To of the request) teaches the key of
+  ...  somebody
+  ${message} =  Ham Message With Headers  ham-delivered-learn.eml
+  ...  Second.Box+Folder@Example.NET  list@lists.example.net
+  ${result} =  Learn For Recipient  Envelope+x@Example.ORG  ham  ${message}
+  Check Rspamc  ${result}
+  ${learns} =  Redis Reply  HGET  RSsecond.box@example.net  learns_ham
+  Should Be Equal As Strings  ${learns}  1
+  ${exists} =  Redis Reply  EXISTS  RSenvelope@example.org  RSlist@lists.example.net
+  Should Be Equal As Strings  ${exists}  0
+  # A message with no such header goes to the envelope recipient
+  ${plain} =  Ham Message With Headers  ham-plain-learn.eml  ${EMPTY}  list@lists.example.net
+  ${result} =  Learn For Recipient  Envelope+x@Example.ORG  ham  ${plain}
+  Check Rspamc  ${result}
+  ${learns} =  Redis Reply  HGET  RSenvelope@example.org  learns_ham
+  Should Be Equal As Strings  ${learns}  1
+  # And the Deliver-To of the request goes before the header
+  Learn  Asked+y@Example.ORG  ham  ${message}
+  ${learns} =  Redis Reply  HGET  RSasked@example.org  learns_ham
+  Should Be Equal As Strings  ${learns}  1
+  ${learns} =  Redis Reply  HGET  RSsecond.box@example.net  learns_ham
+  Should Be Equal As Strings  ${learns}  1
 
 *** Keywords ***
 Ham Message With Headers

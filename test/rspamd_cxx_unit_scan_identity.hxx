@@ -2044,7 +2044,40 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(f.task->deliver_to == nullptr);
 		}
 
-		SUBCASE("the envelope recipient of a scan is not replaced by a Delivered-To header")
+		SUBCASE("a Delivered-To header goes before the envelope recipient of a scan")
+		{
+			/* The resolver is asked before the message is read: the request only */
+			resolver_fixture f{R"(return function(task, ctx, done)
+				seen = tostring(task:get_principal_recipient()) .. ' ' ..
+					tostring(ctx.deliver_to) .. ' ' .. tostring(ctx.account)
+				return { status = 'unresolved', account = ctx.account }
+			end)"};
+			constexpr auto delivered = "Delivered-To: Mail.Box+folder@example.org\r\n"
+									   "From: <sender@example.net>\r\n"
+									   "To: <List+tag@lists.example.org>\r\n"
+									   "Subject: test\r\n"
+									   "\r\n"
+									   "hello\r\n";
+
+			f.new_task();
+			rspamd_lua_set_path(f.L, nullptr, nullptr);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope,
+							rspamd_email_address_from_smtp("<Rcpt+x@example.com>",
+														   sizeof("<Rcpt+x@example.com>") - 1));
+			f.task->msg.begin = delivered;
+			f.task->msg.len = strlen(delivered);
+			rspamd_task_process(f.task, stages);
+			REQUIRE(f.task->message != nullptr);
+			CHECK(f.eval("seen") == "rcpt@example.com nil rcpt@example.com");
+			/* Nobody has asked after the parsing: the stage has fixed it */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "mail.box@example.org");
+			/* The account is of the request, and so the two differ */
+			CHECK(f.str(rspamd_task_get_identity(f.task)->account) == "rcpt@example.com");
+			CHECK(f.task->deliver_to == nullptr);
+		}
+
+		SUBCASE("the stage fixes the header: a rewrite of the headers comes too late")
 		{
 			resolver_fixture f{nullptr};
 			constexpr auto delivered = "Delivered-To: Mail.Box+folder@example.org\r\n"
@@ -2064,8 +2097,37 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			f.task->msg.len = strlen(delivered);
 			rspamd_task_process(f.task, stages);
 			REQUIRE(f.task->message != nullptr);
-			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "rcpt@example.com");
-			CHECK(f.str(rspamd_task_get_identity(f.task)->account) == "rcpt@example.com");
+
+			/* What a symbol does to the header later is no source */
+			auto *rh = rspamd_message_get_header_array(f.task, "Delivered-To", FALSE);
+			REQUIRE(rh != nullptr);
+			rh->decoded = rspamd_mempool_strdup(f.task->task_pool, "late@example.net");
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "mail.box@example.org");
+		}
+
+		SUBCASE("a trusted Deliver-To of the request goes before the header of a scan")
+		{
+			resolver_fixture f{nullptr};
+			constexpr auto delivered = "Delivered-To: Mail.Box+folder@example.org\r\n"
+									   "From: <sender@example.net>\r\n"
+									   "To: <List+tag@lists.example.org>\r\n"
+									   "Subject: test\r\n"
+									   "\r\n"
+									   "hello\r\n";
+
+			f.new_task();
+			rspamd_lua_set_path(f.L, nullptr, nullptr);
+			f.task->deliver_to = rspamd_mempool_strdup(f.task->task_pool, "Asked+z@example.net");
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope,
+							rspamd_email_address_from_smtp("<Rcpt+x@example.com>",
+														   sizeof("<Rcpt+x@example.com>") - 1));
+			f.task->msg.begin = delivered;
+			f.task->msg.len = strlen(delivered);
+			rspamd_task_process(f.task, stages);
+			REQUIRE(f.task->message != nullptr);
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "asked@example.net");
+			CHECK(f.str(rspamd_task_get_identity(f.task)->account) == "asked@example.net");
 		}
 	}
 
@@ -2099,20 +2161,26 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(std::string{rh->decoded} == "Mail.Box+folder@GMail.com");
 		}
 
-		SUBCASE("the header never goes before the envelope recipient")
+		SUBCASE("the header goes before the envelope recipient, the account is of the request")
 		{
-			/* Whoever has written or relayed the message has written the header */
+			/*
+			 * The principal recipient is of the header, as it always was. The
+			 * identity is made of the request alone, so the two name different
+			 * mailboxes here
+			 */
 			identity_task asked_first{c}, parsed_first{c};
 
 			asked_first.rcpt("<Rcpt+x@example.com>");
+			/* Before the parsing nobody knows the header: the request answers */
 			CHECK(principal(asked_first) == "rcpt@example.com");
 			asked_first.message(delivered);
-			CHECK(principal(asked_first) == "rcpt@example.com");
+			CHECK(principal(asked_first) == "mailbox@gmail.com");
 			CHECK(asked_first.account() == "rcpt@example.com");
 
 			parsed_first.rcpt("<Rcpt+x@example.com>").message(delivered);
-			CHECK(principal(parsed_first) == "rcpt@example.com");
+			CHECK(principal(parsed_first) == "mailbox@gmail.com");
 			CHECK(parsed_first.account() == "rcpt@example.com");
+			CHECK(parsed_first.task->deliver_to == nullptr);
 		}
 
 		SUBCASE("parsed before the identity is resolved: the identity is not made of the header")
@@ -2126,7 +2194,10 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			envelope.message(delivered).rcpt("<Rcpt+x@example.com>");
 			REQUIRE(envelope.task->identity == nullptr);
 			CHECK(envelope.account() == "rcpt@example.com");
-			CHECK(principal(envelope) == "rcpt@example.com");
+			/* The header names the principal recipient and nothing else */
+			CHECK(principal(envelope) == "mailbox@gmail.com");
+			CHECK(envelope.account() == "rcpt@example.com");
+			CHECK(envelope.identity()->source == RSPAMD_IDENTITY_SOURCE_IMPLICIT);
 
 			nobody.message(delivered);
 			REQUIRE(nobody.task->identity == nullptr);
@@ -2158,7 +2229,8 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 				envelope.message(delivered).rcpt("<Rcpt+x@example.com>");
 				nobody.message(delivered);
 				CHECK(envelope.account() == "rcpt@example.com");
-				CHECK(principal(envelope) == "rcpt@example.com");
+				CHECK(principal(envelope) == "mailbox@gmail.com");
+				CHECK(envelope.account() == "rcpt@example.com");
 				CHECK(nobody.identity()->account == nullptr);
 			}
 		}
@@ -2186,19 +2258,29 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 							   "\r\n"
 							   "hello\r\n";
 
-		SUBCASE("the order: Deliver-To, the envelope, Delivered-To, To")
+		SUBCASE("the order: Deliver-To, Delivered-To, the envelope, To")
 		{
-			identity_task all{c}, envelope{c}, header{c}, to{c};
+			identity_task all{c}, both{c}, header{c}, envelope{c}, to{c};
 
 			all.rcpt("<Rcpt+x@example.com>").deliver_to("Box+folder@Example.COM").message(delivered);
-			envelope.rcpt("<Rcpt+x@example.com>").message(delivered);
+			both.rcpt("<Rcpt+x@example.com>").message(delivered);
 			header.message(delivered);
+			envelope.rcpt("<Rcpt+x@example.com>").message(plain);
 			to.message(plain);
+			/* The Deliver-To of the request, which its source is trusted for */
 			CHECK(principal(all) == "box@example.com");
-			CHECK(principal(envelope) == "rcpt@example.com");
 			/* The first Delivered-To header, in the same canonical form */
+			CHECK(principal(both) == "mailbox@gmail.com");
 			CHECK(principal(header) == "mailbox@gmail.com");
+			/* A message with no such header: the envelope, then To */
+			CHECK(principal(envelope) == "rcpt@example.com");
 			CHECK(principal(to) == "list@lists.example.org");
+			/* The account is of the request in all of them, never of a header */
+			CHECK(all.account() == "box@example.com");
+			CHECK(both.account() == "rcpt@example.com");
+			CHECK(header.identity()->account == nullptr);
+			CHECK(envelope.account() == "rcpt@example.com");
+			CHECK(to.identity()->account == nullptr);
 		}
 
 		SUBCASE("parsing first and resolving first give the same answers")
@@ -2210,14 +2292,17 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 				const char *principal;
 				const char *account;
 			};
-			const std::array<request, 6> requests{{
+			const std::array<request, 8> requests{{
 				{nullptr, nullptr, nullptr, "mailbox@gmail.com", "(null)"},
-				{"<Rcpt+x@example.com>", nullptr, nullptr, "rcpt@example.com", "rcpt@example.com"},
+				/* The header names the key, the envelope names the account */
+				{"<Rcpt+x@example.com>", nullptr, nullptr, "mailbox@gmail.com", "rcpt@example.com"},
 				{nullptr, "Box+folder@Example.COM", nullptr, "box@example.com", "box@example.com"},
 				{"<Rcpt+x@example.com>", "Box+folder@Example.COM", nullptr, "box@example.com", "box@example.com"},
 				{nullptr, nullptr, "bob@example.com", "mailbox@gmail.com", "bob@example.com"},
+				{"<Rcpt+x@example.com>", nullptr, "bob@example.com", "mailbox@gmail.com", "bob@example.com"},
 				/* A Deliver-To that was named and is no key: no header for it */
 				{nullptr, "@example.com", nullptr, "(null)", "(null)"},
+				{"<Rcpt+x@example.com>", "@example.com", nullptr, "(null)", "(null)"},
 			}};
 
 			for (const auto &r: requests) {
@@ -2251,7 +2336,7 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			}
 		}
 
-		SUBCASE("an untrusted Deliver-To of the request: the header is still the last resort")
+		SUBCASE("an untrusted Deliver-To of the request is none: the header, then the envelope")
 		{
 			identity_config gated{R"(identity { connectors {
 				mx    { clients = ["192.0.2.10"]; lane = "inbound"; trust = ["ip", "deliver_to"]; }
@@ -2260,25 +2345,47 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 
 			REQUIRE_MESSAGE(gated.ok(), gated.error);
 
-			/* The gate is closed for the request: the envelope, then the headers */
+			/* The gate is closed for the request: the header, then the envelope */
 			for (const auto parse_first: {false, true}) {
-				identity_task envelope{gated, "192.0.2.30"}, nobody{gated, "192.0.2.30"};
+				identity_task envelope{gated, "192.0.2.30"}, nobody{gated, "192.0.2.30"},
+					no_header{gated, "192.0.2.30"};
 
 				CAPTURE(parse_first);
 				envelope.rcpt("<Rcpt+x@example.com>").deliver_to("victim@example.com");
 				nobody.deliver_to("victim@example.com");
+				no_header.rcpt("<Rcpt+x@example.com>").deliver_to("victim@example.com");
 
 				if (!parse_first) {
 					rspamd_task_resolve_identity(envelope.task);
 					rspamd_task_resolve_identity(nobody.task);
+					rspamd_task_resolve_identity(no_header.task);
 				}
 
 				envelope.message(delivered);
 				nobody.message(delivered);
-				CHECK(principal(envelope) == "rcpt@example.com");
+				no_header.message(plain);
+				CHECK(principal(envelope) == "mailbox@gmail.com");
 				CHECK(envelope.account() == "rcpt@example.com");
 				CHECK(principal(nobody) == "mailbox@gmail.com");
 				CHECK(nobody.identity()->account == nullptr);
+				CHECK(principal(no_header) == "rcpt@example.com");
+				CHECK(no_header.account() == "rcpt@example.com");
+			}
+
+			/* The gate is open: the request has said it, and no header goes before */
+			for (const auto parse_first: {false, true}) {
+				identity_task t{gated, "192.0.2.10"};
+
+				CAPTURE(parse_first);
+				t.rcpt("<Rcpt+x@example.com>").deliver_to("Asked+z@Example.NET");
+
+				if (!parse_first) {
+					rspamd_task_resolve_identity(t.task);
+				}
+
+				t.message(delivered);
+				CHECK(principal(t) == "asked@example.net");
+				CHECK(t.account() == "asked@example.net");
 			}
 
 			/* The gate is no matter of a header: a stranger's message has it too */
@@ -2302,9 +2409,37 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(principal(t) == "mailbox@gmail.com");
 		}
 
+		SUBCASE("before the message is parsed the request answers, and that is not kept")
+		{
+			identity_task t{c}, no_header{c}, deliver_to{c};
+
+			t.rcpt("<Rcpt+x@example.com>");
+			/* Nobody knows the header yet: the envelope recipient, each time */
+			CHECK(principal(t) == "rcpt@example.com");
+			CHECK(principal(t) == "rcpt@example.com");
+			REQUIRE(t.task->identity != nullptr);
+			CHECK((t.task->identity->flags & RSPAMD_IDENTITY_FLAG_SEALED) != 0);
+			t.message(delivered);
+			CHECK(principal(t) == "mailbox@gmail.com");
+			CHECK(t.account() == "rcpt@example.com");
+
+			/* With no such header the answer stays what it was */
+			no_header.rcpt("<Rcpt+x@example.com>");
+			const auto *before = rspamd_task_get_principal_recipient(no_header.task);
+			no_header.message(plain);
+			CHECK(rspamd_task_get_principal_recipient(no_header.task) == before);
+			CHECK(principal(no_header) == "rcpt@example.com");
+
+			/* A trusted Deliver-To of the request is final at once */
+			deliver_to.rcpt("<Rcpt+x@example.com>").deliver_to("Box+folder@Example.COM");
+			CHECK(principal(deliver_to) == "box@example.com");
+			deliver_to.message(delivered);
+			CHECK(principal(deliver_to) == "box@example.com");
+		}
+
 		SUBCASE("fixed once: what comes later is no source")
 		{
-			identity_task t{c};
+			identity_task t{c}, envelope{c};
 
 			t.message(delivered);
 
@@ -2313,6 +2448,27 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(std::string{before} == "mailbox@gmail.com");
 			t.rcpt("<late@example.org>").deliver_to("later@example.org");
 			CHECK(rspamd_task_get_principal_recipient(t.task) == before);
+
+			/* The header is read once: what is written into it later is not */
+			envelope.rcpt("<Rcpt+x@example.com>").message(delivered);
+			before = rspamd_task_get_principal_recipient(envelope.task);
+			REQUIRE(before != nullptr);
+			CHECK(std::string{before} == "mailbox@gmail.com");
+
+			auto *rh = rspamd_message_get_header_array(envelope.task, "Delivered-To", FALSE);
+			REQUIRE(rh != nullptr);
+			rh->decoded = rspamd_mempool_strdup(envelope.task->task_pool, "late@example.net");
+			CHECK(rspamd_task_get_principal_recipient(envelope.task) == before);
+		}
+
+		SUBCASE("an envelope recipient that comes after the identity is no source")
+		{
+			identity_task t{c};
+
+			rspamd_task_resolve_identity(t.task);
+			/* Nobody was named when the identity was resolved */
+			t.rcpt("<late@example.org>").message(plain);
+			CHECK(principal(t) == "list@lists.example.org");
 		}
 
 		SUBCASE("the first header that has a value, brackets or not")
@@ -2335,33 +2491,87 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			CHECK(principal(spaces) == "spaced@example.org");
 		}
 
-		SUBCASE("a header with no value at all leaves To")
+		SUBCASE("a header with no value at all leaves the envelope recipient, then To")
 		{
-			identity_task t{c};
+			identity_task t{c}, envelope{c};
+			constexpr auto blank = "Delivered-To:\r\n"
+								   "To: <List+x@lists.example.org>\r\n"
+								   "Subject: test\r\n\r\nhello\r\n";
 
-			t.message("Delivered-To:\r\n"
-					  "To: <List+x@lists.example.org>\r\n"
-					  "Subject: test\r\n\r\nhello\r\n");
+			t.message(blank);
 			CHECK(principal(t) == "list@lists.example.org");
+			envelope.rcpt("<Rcpt+x@example.com>").message(blank);
+			CHECK(principal(envelope) == "rcpt@example.com");
 		}
 
-		SUBCASE("a header that names somebody who is no key: nobody, To does not stand in")
+		SUBCASE("a header that names nobody who is a key is skipped: the envelope, then To")
 		{
-			identity_task t{c}, too_long{c};
-
-			t.message("Delivered-To: @example.com\r\n"
-					  "To: <List+x@lists.example.org>\r\n"
-					  "Subject: test\r\n\r\nhello\r\n");
-			CHECK(rspamd_task_get_principal_recipient(t.task) == nullptr);
-
+			/*
+			 * The header goes before a recipient that the request names, so a
+			 * broken one must not erase that recipient
+			 */
+			constexpr auto no_local = "Delivered-To: @example.com\r\n"
+									  "To: <List+x@lists.example.org>\r\n"
+									  "Subject: test\r\n\r\nhello\r\n";
 			/* The bounds of a key, as conf/statistic.conf tells them */
 			const std::string rest{"@example.com\r\n"
 								   "To: <List+x@lists.example.org>\r\n"
 								   "Subject: test\r\n\r\nhello\r\n"};
-			const auto msg = "Delivered-To: " + std::string(600, 'a') + rest;
+			const auto too_long = "Delivered-To: " + std::string(600, 'a') + rest;
 
-			too_long.message(msg.c_str());
-			CHECK(rspamd_task_get_principal_recipient(too_long.task) == nullptr);
+			for (const auto *msg: {no_local, too_long.c_str()}) {
+				for (const auto parse_first: {false, true}) {
+					identity_task envelope{c}, nobody{c};
+
+					CAPTURE(parse_first);
+					envelope.rcpt("<Rcpt+x@example.com>");
+
+					if (!parse_first) {
+						rspamd_task_resolve_identity(envelope.task);
+						rspamd_task_resolve_identity(nobody.task);
+					}
+
+					envelope.message(msg);
+					nobody.message(msg);
+					CHECK(principal(envelope) == "rcpt@example.com");
+					CHECK(envelope.account() == "rcpt@example.com");
+					CHECK(principal(nobody) == "list@lists.example.org");
+					CHECK(nobody.identity()->account == nullptr);
+				}
+			}
+		}
+
+		SUBCASE("a header that is no key does not make the next header count")
+		{
+			identity_task t{c};
+
+			/* Only the first header that has a value is looked at */
+			t.rcpt("<Rcpt+x@example.com>")
+				.message("Delivered-To: @example.com\r\n"
+						 "Delivered-To: second@example.org\r\n"
+						 "To: <List+x@lists.example.org>\r\n"
+						 "Subject: test\r\n\r\nhello\r\n");
+			CHECK(principal(t) == "rcpt@example.com");
+		}
+
+		SUBCASE("an envelope recipient that is no key: a header stands in, To does not")
+		{
+			identity_task header{c}, to{c};
+
+			/* A recipient that was named and has no canonical form */
+			for (auto *t: {&header, &to}) {
+				t->rcpt("<rcpt@example.com>");
+
+				auto *addr = static_cast<struct rspamd_email_address *>(
+					g_ptr_array_index(t->task->rcpt_envelope, 0));
+				addr->user_len = 0;
+			}
+
+			header.message(delivered);
+			to.message(plain);
+			CHECK(principal(header) == "mailbox@gmail.com");
+			CHECK(header.identity()->account == nullptr);
+			CHECK(rspamd_task_get_principal_recipient(to.task) == nullptr);
 		}
 
 		SUBCASE("what a list manager writes there is taken whole")
@@ -2455,10 +2665,12 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 			const auto *id = rspamd_task_get_identity(f.task);
 
 			CHECK(f.eval("seen") == "nil rcpt@example.com nil");
-			/* What the request names is fixed before the resolver is called */
+			/* A resolver at work hears what the request names, never the header */
 			CHECK(f.eval("principal") == "rcpt@example.com");
 			CHECK(f.str(id->account) == "rcpt@example.com");
-			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "rcpt@example.com");
+			/* The identity is there: now the header names the principal recipient */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "mail.box@example.org");
+			CHECK(f.str(rspamd_task_get_identity(f.task)->account) == "rcpt@example.com");
 		}
 
 		SUBCASE("the Deliver-To of the request is told, whatever the message has")
@@ -2557,6 +2769,46 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 
 			CHECK(f.eval("seen") == "rcpt@example.com");
 			CHECK(f.str(id->account) == "rcpt@example.com");
+			/* The header is for the key of statistics and of limits alone */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "victim@example.org");
+			CHECK(f.str(rspamd_task_get_identity(f.task)->account) == "rcpt@example.com");
+		}
+
+		SUBCASE("the principal recipient is asked first, with an envelope recipient")
+		{
+			f.new_plain_task();
+			identity_task::read_message(f.task, delivered);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope,
+							rspamd_email_address_from_smtp("<Rcpt+x@example.com>",
+														   sizeof("<Rcpt+x@example.com>") - 1));
+			REQUIRE(f.task->identity == nullptr);
+			/* This question is what starts the resolver */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "victim@example.org");
+			CHECK(f.eval("calls") == "1");
+			CHECK(f.eval("seen") == "rcpt@example.com");
+			CHECK(f.str(rspamd_task_get_identity(f.task)->account) == "rcpt@example.com");
+		}
+
+		SUBCASE("a resolver that answers later: the request only while it is at work")
+		{
+			f.run("wait = true");
+			f.new_task();
+			identity_task::read_message(f.task, delivered);
+			f.task->rcpt_envelope = g_ptr_array_sized_new(1);
+			g_ptr_array_add(f.task->rcpt_envelope,
+							rspamd_email_address_from_smtp("<Rcpt+x@example.com>",
+														   sizeof("<Rcpt+x@example.com>") - 1));
+			f.process();
+			REQUIRE_FALSE(f.sealed());
+			CHECK(f.eval("seen") == "rcpt@example.com");
+			/* Whoever asks in the meantime gets no header, and that is not kept */
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "rcpt@example.com");
+			f.run("done_result = { saved_done({ status = 'unresolved' }) }");
+			REQUIRE(f.sealed());
+			CHECK(f.str(rspamd_task_get_principal_recipient(f.task)) == "victim@example.org");
+			CHECK(rspamd_task_get_identity(f.task)->account == nullptr);
+			ev_run(f.loop, EVRUN_NOWAIT);
 		}
 
 		SUBCASE("a resolver that answers later: nobody while it is at work")

@@ -402,23 +402,31 @@ struct rspamd_email_address *rspamd_task_get_original_sender(struct rspamd_task 
  * and limits are kept for. It is the canonical form (the canonicaliser of
  * mailbox_canon.h with the options of the `identity` section) of
  * - the `Deliver-To` of the request, when its source is trusted for it,
+ * - else what the first `Delivered-To` header of the message names,
  * - else the first envelope recipient as it was received,
- * - else, for a request that names no recipient at all, what the first
- *   `Delivered-To` header of the message names,
- * - else the first recipient of the message headers (To, Cc, Bcc) as it was
- *   received.
- * The identity step owns the value (see scan_identity.h). The first two are
- * fixed when the identity of the task is resolved, in the CONNECT stage of a
- * scan and of a learn request alike. The headers are the last resort and are
- * read only when the message is parsed and the identity is sealed: until
- * then such a task has no principal recipient (and that answer is not kept),
- * then the value is fixed as well, right after the parsing for a task that
- * goes through the stages and at the first call for any other. A later
- * rewrite of the recipients changes none of them. A `Delivered-To` header
- * never goes before the envelope recipient, and no answer depends on whether
- * the message was parsed before the identity was resolved or after it: an
- * identity resolver at work gets no header in either order. The scan
- * identity (tenant, account, lane) is never made of a header.
+ * - else, for a request that names no recipient at all, the first recipient
+ *   of the message headers (To, Cc, Bcc) as it was received.
+ * So a `Delivered-To` header goes before the envelope recipient, as it
+ * always did. A header whose value has no canonical form is skipped.
+ *
+ * The identity step owns the value (see scan_identity.h). What the request
+ * names is fixed when the identity of the task is resolved, in the CONNECT
+ * stage of a scan and of a learn request alike, and a trusted `Deliver-To`
+ * is final at once. Without one the headers are read once, when the message
+ * is parsed and the identity is sealed: right after the parsing for a task
+ * that goes through the stages and at the first call for any other. Until
+ * then the answer is what the request alone names, the envelope recipient
+ * or nobody, and it is not kept: after the parsing a `Delivered-To` header
+ * replaces it. From then on the value is fixed, and a later rewrite of the
+ * recipients or of the headers changes nothing. The final answer does not
+ * depend on whether the message was parsed before the identity was resolved
+ * or after it, and an identity resolver at work gets no header in either
+ * order.
+ *
+ * The scan identity (tenant, account, lane) is never made of a header: the
+ * account of an inbound scan is the `Deliver-To` of the request, else the
+ * envelope recipient. So for a message with a `Delivered-To` header the
+ * principal recipient and the account may name different mailboxes.
  * @param task
  * @return a string in the task pool or NULL if the task has no such recipient
  */
