@@ -53,7 +53,8 @@ local function string_identity(str)
   end
 
   str = str:match('<([^>]*)>') or str
-  str = str:match('^%s*(.-)%s*$')
+  -- One pass: `^%s*(.-)%s*$` is quadratic on a long run of spaces
+  str = lua_util.str_trim(str)
 
   return lua_aliases.mailbox_identity(str)
 end
