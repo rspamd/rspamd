@@ -204,6 +204,13 @@ local keywords = {
   },
 }
 
+-- The ttl of a bucket as Redis wants it: an integer. `expire` written as a
+-- time (`2d`) is a float, and plain Lua 5.3+ prints a whole float with a
+-- fraction (`172800.0`), which EXPIRE refuses
+local function expire_arg()
+  return tostring(math.floor(settings.expire))
+end
+
 local function gen_rate_key(task, rtype, bucket)
   local key_t = { tostring(lua_util.round(100000.0 / bucket.burst)) }
   local key_keywords = lua_util.str_split(rtype, '_')
@@ -478,7 +485,7 @@ local function ratelimit_cb(task)
           { key = value.hash, task = task, is_write = true },
           gen_check_cb(pr, bucket, value.name, value.hash),
           { value.hash, tostring(now), tostring(rate), tostring(bucket.burst),
-            tostring(settings.expire), tostring(bincr), tostring(bucket.dyn_rate_enabled),
+            expire_arg(), tostring(bincr), tostring(bucket.dyn_rate_enabled),
             tostring(settings.lfb_cache_prefix), tostring(settings.lfb_max_cache_size) })
     end
   end
@@ -515,7 +522,7 @@ local function maybe_cleanup_pending(task)
         lua_redis.exec_redis_script(bucket_cleanup_id,
             { key = v.hash, task = task, is_write = true },
             cleanup_cb,
-            { v.hash, tostring(now), tostring(settings.expire), tostring(bincr) })
+            { v.hash, tostring(now), expire_arg(), tostring(bincr) })
       end
     end
   end
@@ -594,7 +601,7 @@ local function ratelimit_update_cb(task)
           update_bucket_cb,
           { v.hash, tostring(now), tostring(mult_rate), tostring(mult_burst),
             tostring(bucket.max_rate_mult), tostring(bucket.max_bucket_mult),
-            tostring(settings.expire), tostring(bincr), tostring(bucket.dyn_rate_enabled) })
+            expire_arg(), tostring(bincr), tostring(bucket.dyn_rate_enabled) })
     end
   end
 end

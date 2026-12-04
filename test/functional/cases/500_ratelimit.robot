@@ -40,6 +40,22 @@ Basic Test
   Basic Test Scan  ${from}  ${rcpt}
   Expect Action  soft reject
 
+Buckets Without TTL
+  # "<number of buckets>:<number of them that have no ttl>"
+  ${script} =  Catenate  SEPARATOR=${SPACE}
+  ...  local n, bad = 0, 0
+  ...  for _, k in ipairs(redis.call('KEYS', 'RL*')) do
+  ...  if redis.call('TYPE', k).ok == 'hash' then
+  ...  n = n + 1
+  ...  if redis.call('TTL', k) < 0 then bad = bad + 1 end
+  ...  end
+  ...  end
+  ...  return n .. ':' .. bad
+  ${result} =  Run Process  redis-cli  -h  ${RSPAMD_REDIS_ADDR}  -p  ${RSPAMD_REDIS_PORT}
+  ...  EVAL  ${script}  0
+  Should Be Equal As Integers  ${result.rc}  0
+  RETURN  ${result.stdout}
+
 *** Test Cases ***
 RATELIMIT CHECK BUILTIN
   Basic Test  ${EMPTY}  foobar@example.net  4
@@ -52,3 +68,9 @@ RATELIMIT CHECK MULTIPLE BUCKETS
   # restrictive one must fire. Before the fix only the last bucket (burst 20)
   # was tracked, so a soft reject would never happen at the third message.
   Basic Test  bar@example.net  multi@example.net  2
+
+RATELIMIT BUCKETS EXPIRE
+  # `expire` is a time in the config, which is a float in Lua. Printed as
+  # `86400.0` it is refused by EXPIRE and the buckets stay forever
+  ${counts} =  Buckets Without TTL
+  Should Match Regexp  ${counts}  ^[1-9][0-9]*:0$
