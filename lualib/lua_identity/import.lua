@@ -51,6 +51,12 @@ exports.max_warnings = 50
 
 local ascii_lower = keys.ascii_lower
 
+-- A limit above this one is this one: the largest size that a number of
+-- Lua 5.1 and an integer of Lua 5.3+ both hold exactly
+local max_limit = 2 ^ 53
+-- Bytes that one `read` of a file asks for
+local read_piece = 64 * 1024
+
 --[[[
 -- @function lua_identity.import.read_file(path[, max_size])
 -- Reads a whole file that is not larger than the limit
@@ -59,9 +65,17 @@ local ascii_lower = keys.ascii_lower
 -- @return {string} the content; nil and an error text otherwise
 --]]
 exports.read_file = function(path, max_size)
-  -- Whole bytes: `read` and `%d` of Lua 5.3+ raise an error for a number
-  -- with a fraction, where Lua 5.1 drops the fraction
-  max_size = math.floor(max_size or exports.max_file_size)
+  local limit = tonumber(max_size or exports.max_file_size)
+
+  -- A NaN is what `tonumber('nan')` of LuaJIT gives
+  if not limit or limit ~= limit or limit < 0 then
+    return nil, string.format('the size limit must be a number of bytes, got %s', tostring(max_size))
+  end
+
+  -- Whole bytes, and no more of them than every Lua counts exactly: `%d` of
+  -- Lua 5.3+ raises an error for a number with a fraction or for one that
+  -- is no integer of its own, where Lua 5.1 drops what does not fit
+  max_size = math.floor(math.min(limit, max_limit))
 
   local f, err = io.open(path, 'rb')
 
@@ -79,19 +93,33 @@ exports.read_file = function(path, max_size)
 
   f:seek('set', 0)
 
+  -- In pieces: `read` takes the memory for all that it was asked for before
+  -- it reads, so a single call with the limit costs the limit, not the file.
   -- One byte above the limit tells a file that is larger than it has said
   -- (it grows, or it is no regular file)
-  local text = f:read(max_size + 1)
+  local pieces, total = {}, 0
+
+  while total <= max_size do
+    local piece
+    piece, err = f:read(math.min(read_piece, max_size + 1 - total))
+
+    if not piece then
+      break
+    end
+
+    pieces[#pieces + 1] = piece
+    total = total + #piece
+  end
 
   f:close()
 
-  if not text then
-    return ''
-  elseif #text > max_size then
+  if err then
+    return nil, string.format('cannot read %s: %s', path, tostring(err))
+  elseif total > max_size then
     return nil, string.format('%s is above the limit of %d bytes', path, max_size)
   end
 
-  return text
+  return table.concat(pieces)
 end
 
 local function new_report()

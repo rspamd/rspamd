@@ -416,6 +416,25 @@ IMPORT - A FILE ABOVE THE LIMIT IS NOT READ
   Should Be Equal As Integers  ${result.rc}  1
   Should Contain  ${result.stderr}  above the limit of 16
 
+IMPORT - A LIMIT THAT NO INTEGER HOLDS
+  # Lua 5.3 and later have no integer for it: the limit is a very large one
+  ${result} =  Identity Tool  ${CONFIG}  import  --max-size  1e19  -D  imported.example
+  ...  ${RSPAMD_TMPDIR}/virtual
+  Should Be Equal As Integers  ${result.rc}  0
+  Should Contain  ${result.stdout}  sales@acme.example {"account":"bob@acme.example"}
+  Should Not Contain  ${result.stderr}  integer
+  ${result} =  Identity Tool  ${CONFIG}  import  --max-size  16.5  ${RSPAMD_TMPDIR}/virtual
+  Should Be Equal As Integers  ${result.rc}  1
+  Should Contain  ${result.stderr}  above the limit of 16
+  ${result} =  Identity Tool  ${CONFIG}  import  --max-size\=-1  ${RSPAMD_TMPDIR}/virtual
+  Should Be Equal As Integers  ${result.rc}  1
+  Should Contain  ${result.stderr}  the size limit must be a number of bytes, got -1
+
+IMPORT - A DIRECTORY IS NO EMPTY TABLE
+  ${result} =  Identity Tool  ${CONFIG}  import  ${RSPAMD_TMPDIR}
+  Should Be Equal As Integers  ${result.rc}  1
+  Should Match Regexp  ${result.stderr}  cannot read|above the limit of
+
 *** Keywords ***
 Identity Tools Setup
   Run Redis

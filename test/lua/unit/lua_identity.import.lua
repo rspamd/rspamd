@@ -383,6 +383,97 @@ context("Identity directory import", function()
       assert_match('has 5 bytes, which is above the limit of 4$', why)
     end)
 
+    test("A limit that no integer holds is a very large limit", function()
+      -- What `--max-size 1e19` gives. Lua 5.3+ has no integer for these, and
+      -- its `read` and `%d` take nothing else
+      for _, limit in ipairs({ 1e19, 2 ^ 63, 2 ^ 53, 2 ^ 53 + 2, math.huge, '1e19' }) do
+        assert_equal('a: b\n', import.read_file(path, limit))
+      end
+    end)
+
+    test("A limit that is no size is refused", function()
+      for _, limit in ipairs({ -1, -0.5, 0 / 0, -math.huge, 'many', {} }) do
+        local text, why = import.read_file(path, limit)
+        assert_nil(text)
+        assert_match('^the size limit must be a number of bytes, got ', why)
+      end
+    end)
+
+    test("A limit of zero bytes", function()
+      local text, why = import.read_file(path, 0)
+      assert_nil(text)
+      assert_match('has 5 bytes, which is above the limit of 0$', why)
+    end)
+
+    test("A file of many pieces", function()
+      -- More than one `read`, the last one is short
+      local line = string.rep('x', 62) .. '\n'
+      local content = string.rep(line, 3000) .. 'end'
+      local big = os.tmpname()
+      local f = assert(io.open(big, 'w'))
+      f:write(content)
+      f:close()
+
+      assert_equal(189003, #content)
+      assert_true(import.read_file(big) == content)
+      assert_true(import.read_file(big, #content) == content)
+      -- A limit as large as this one costs no memory of its own
+      assert_true(import.read_file(big, 2 ^ 50) == content)
+
+      local text, why = import.read_file(big, #content - 1)
+      assert_nil(text)
+      assert_match('has 189003 bytes, which is above the limit of 189002$', why)
+
+      -- The end of a piece is the end of the file
+      f = assert(io.open(big, 'w'))
+      f:write(string.rep('y', 2 * 64 * 1024))
+      f:close()
+      assert_equal(131072, #import.read_file(big))
+      assert_equal(131072, #import.read_file(big, 131072))
+
+      text, why = import.read_file(big, 131071)
+      assert_nil(text)
+      assert_match('has 131072 bytes, which is above the limit of 131071$', why)
+
+      f = assert(io.open(big, 'w'))
+      f:close()
+      assert_equal('', import.read_file(big))
+      assert_equal('', import.read_file(big, 0))
+
+      os.remove(big)
+    end)
+
+    test("A file that is larger than it says", function()
+      -- A device tells no size and never ends: the limit ends it
+      local dev = io.open('/dev/zero', 'rb')
+
+      if dev then
+        dev:close()
+
+        local text, why = import.read_file('/dev/zero', 100000)
+        assert_nil(text)
+        assert_match('/dev/zero is above the limit of 100000 bytes$', why)
+
+        text, why = import.read_file('/dev/zero', 0)
+        assert_nil(text)
+        assert_match('/dev/zero is above the limit of 0 bytes$', why)
+      end
+    end)
+
+    test("A file that cannot be read is no empty table", function()
+      -- A directory opens for reading and fails at the first `read`, unless
+      -- it has told a size of its own that is above every limit
+      local dir = io.open('/', 'rb')
+
+      if dir then
+        dir:close()
+
+        local text, why = import.read_file('/')
+        assert_nil(text)
+        assert_true(why:find('^cannot read /: ') ~= nil or why:find('above the limit of') ~= nil)
+      end
+    end)
+
     test("A file that is not there", function()
       os.remove(path)
       local text, why = import.read_file(path)
