@@ -3514,9 +3514,12 @@ auto call_resolver(struct rspamd_task *task, task_state *st, const config &conf,
 		/*
 		 * A timer counts from the time that the loop has cached, and that
 		 * is as old as everything the worker has done since it last waited:
-		 * the resolver must not pay for it with its timeout
+		 * the resolver must not pay for it with its timeout. The clock is
+		 * read whatever it costs: where a loop has no coarse clock, the
+		 * `_if_cheap` call does nothing and the timer starts in the past.
+		 * It is one read for a scan that waits for a backend anyway.
 		 */
-		ev_now_update_if_cheap(rctx->loop);
+		ev_now_update(rctx->loop);
 		ev_timer_init(&rctx->timer, resolve_timeout_cb, conf.timeout, 0.0);
 		ev_timer_start(rctx->loop, &rctx->timer);
 		rctx->timer_active = true;

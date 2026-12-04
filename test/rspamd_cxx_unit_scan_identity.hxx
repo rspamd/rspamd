@@ -3949,32 +3949,20 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 	{
 		/*
 		 * A worker that has been busy since its loop has last looked at the
-		 * clock: the loop is not told that a second has passed
+		 * clock: the loop is not told that a second has passed. This holds
+		 * on every host, also where the loop has no coarse clock to read.
 		 */
 		rspamd_test::fake_clock clock{1000.0};
-
-		{
-			/* A loop refreshes its time only where the clock is cheap to read */
-			auto *probe = ev_loop_new(EVFLAG_AUTO);
-
-			clock.advance(1.0);
-			ev_now_update_if_cheap(probe);
-			const auto cheap = ev_now(probe) > 1000.5;
-			ev_loop_destroy(probe);
-
-			if (!cheap) {
-				MESSAGE("no cheap clock here, the time of a loop is not refreshed");
-				return;
-			}
-		}
-
 		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; saved_done = done end"};
 
 		ev_now_resync(f.loop);
 		clock.advance(1.0);
+		REQUIRE(ev_now(f.loop) < 1000.5);
 		f.new_task();
 		f.process();
 		REQUIRE(f.pending() == 1);
+		/* The call has made the loop look at the clock */
+		CHECK(ev_now(f.loop) > 1000.5);
 
 		/* The second that was spent before the call is not a part of the 30 ms */
 		f.turn();
