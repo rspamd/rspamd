@@ -189,6 +189,51 @@ context("Content handlers limits", function()
     assert_true(res.flags.text_truncated)
   end)
 
+  test("Fonts that name each other in their resources are searched for urls in linear time", function()
+    local pool = require("rspamd_mempool").create()
+    local urls = 0
+    local task = {
+      get_mempool = function()
+        return pool
+      end,
+      inject_url = function()
+        urls = urls + 1
+      end,
+    }
+
+    -- A Type3 font has resources of its own, and a page draws with the fonts
+    -- of an inline /Font dictionary: every font is reachable from every other
+    local function timed(nfonts)
+      local names = {}
+
+      for i = 1, nfonts do
+        names[i] = string.format('/F%d %d 0 R', i, i + 4)
+      end
+
+      local resources = '<< /Font << ' .. table.concat(names, ' ') .. ' >> >>'
+      local objs = { catalog, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+                     '<< /Type /Page /Parent 2 0 R /Resources ' .. resources .. ' /Contents 4 0 R ' ..
+                         '/Annots [<< /Subtype /Link /A << /S /URI /URI (http://example.com/) >> >>] >>',
+                     stream('BT /F1 12 Tf (hello) Tj ET') }
+
+      for _ = 1, nfonts do
+        objs[#objs + 1] = '<< /Type /Font /Subtype /Type3 /Resources ' .. resources .. ' >>'
+      end
+
+      urls = 0
+      local t = os.clock()
+      pdf.process(build(objs), nil, task)
+
+      return os.clock() - t
+    end
+
+    local small = timed(4)
+    local large = timed(64)
+    assert_true(large < small * 256 + 0.5, string.format('%.3f s and %.3f s', small, large))
+    assert_equal(1, urls)
+    pool:destroy()
+  end)
+
   test("A calendar keeps a bounded number of properties", function()
     local ical = require "lua_content/ical"
     local pool = require("rspamd_mempool").create()

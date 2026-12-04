@@ -2060,8 +2060,15 @@ local function resources_fonts(task, pdf, resources)
     return nil
   end
 
-  if fonts.rspamd_fonts then
-    return fonts.rspamd_fonts
+  -- An inline /Font is the parsed dictionary itself: the cache stays out of
+  -- it, or the objects it leads to become a part of the dictionary
+  local cache = pdf.resources_fonts
+
+  if not cache then
+    cache = {}
+    pdf.resources_fonts = cache
+  elseif cache[fonts] then
+    return cache[fonts]
   end
 
   local res = {}
@@ -2074,7 +2081,7 @@ local function resources_fonts(task, pdf, resources)
     end
   end
 
-  fonts.rspamd_fonts = res
+  cache[fonts] = res
 
   return res
 end
@@ -2481,7 +2488,7 @@ end
 
 -- This function searches objects for `/URI` key and parses it's content
 local function search_urls(task, pdf, mpart)
-  local function recursive_object_traverse(obj, dict, rec)
+  local function recursive_object_traverse(obj, dict, rec, seen)
     if rec > 10 then
       lua_util.debugm(N, task, 'object %s:%s recurses too much',
           obj.major, obj.minor)
@@ -2492,9 +2499,17 @@ local function search_urls(task, pdf, mpart)
       return
     end
 
+    -- A table reached by two paths is walked once: shared tables would make
+    -- the walk exponential in the depth
+    if seen[dict] then
+      return
+    end
+
+    seen[dict] = true
+
     for k, v in pairs(dict) do
       if type(v) == 'table' then
-        recursive_object_traverse(obj, v, rec + 1)
+        recursive_object_traverse(obj, v, rec + 1, seen)
       elseif k == 'URI' then
         v = maybe_dereference_object(v, pdf, task)
         if type(v) == 'string' then
@@ -2525,7 +2540,7 @@ local function search_urls(task, pdf, mpart)
   for _, obj in ipairs(pdf.objects) do
     if obj.dict and type(obj.dict) == 'table' then
       -- Wrap the traversal in pcall to handle any unexpected errors
-      local ok, err = pcall(recursive_object_traverse, obj, obj.dict, 0)
+      local ok, err = pcall(recursive_object_traverse, obj, obj.dict, 0, {})
       if not ok then
         lua_util.debugm(N, task, 'error traversing object %s:%s for URLs: %s',
             obj.major, obj.minor, err)
