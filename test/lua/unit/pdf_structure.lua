@@ -138,6 +138,31 @@ context("PDF structure parsing", function()
     end)
   end
 
+  -- More than ten escaped names make a file suspicious on their own
+  local function suspicious_names(name)
+    local objs = { catalog, pages }
+
+    for _ = 1, 11 do
+      objs[#objs + 1] = '<< /Type /Font /BaseFont ' .. name .. ' >>'
+    end
+
+    return process(build(objs)).suspicious or 0
+  end
+
+  for _, name in ipairs({ '/DEVEXP#2BArial#2CBold', '/Identity#2DH', '/GTS#5FPDFA1',
+                          '/Times#20New#20Roman', '/A#23B', '/A#28B#29', '/A#2FB', '/#E9t#E9' }) do
+    test("An escape that writers make is not suspicious: " .. name, function()
+      assert_equal(0, suspicious_names(name))
+    end)
+  end
+
+  for _, name in ipairs({ '/J#61vaScript', '/#4AS', '/#4a#53', '/Op#65nAction', '/L#61unch', '/#41A',
+                          '/F#31' }) do
+    test("An escaped letter or digit is suspicious: " .. name, function()
+      assert_equal(1, suspicious_names(name))
+    end)
+  end
+
   test("Escapes of a string are decoded", function()
     local res = process(build({ catalog, pages,
                                 '<< /Type /Annot /V (a\\(b\\)c\\\\d\\101\\1012\\8\\\n!\\t) >>' }))

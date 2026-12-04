@@ -2844,8 +2844,10 @@ processors.suspicious = function(input, task, positions, pdf_object, pdf_output)
         enc_data = tonumber(tostring(enc_data), 16)
 
         if enc_data then
-          -- Legit encode cases are non printable characters (e.g. spaces)
-          if enc_data < 0x21 or enc_data >= 0x7f then
+          -- Writers escape white space, delimiters and other punctuation in
+          -- names (`/Identity#2DH`, `/ABCDEF#2BArial`), while an escaped
+          -- letter or digit only hides a name such as /JavaScript
+          if not string.char(enc_data):find('^[0-9A-Za-z]$') then
             legal_escape = true
           end
         end
