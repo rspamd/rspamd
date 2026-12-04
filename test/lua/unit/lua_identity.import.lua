@@ -372,6 +372,17 @@ context("Identity directory import", function()
       assert_match('above the limit of 4', why)
     end)
 
+    test("A limit with a fraction is a limit in whole bytes", function()
+      -- What `--max-size 5.5` gives: an error of `read` and of `%d` under
+      -- Lua 5.3+ unless the fraction is dropped first
+      assert_equal('a: b\n', import.read_file(path, 5.5))
+      assert_equal('a: b\n', import.read_file(path, 5.0))
+
+      local text, why = import.read_file(path, 4.75)
+      assert_nil(text)
+      assert_match('has 5 bytes, which is above the limit of 4$', why)
+    end)
+
     test("A file that is not there", function()
       os.remove(path)
       local text, why = import.read_file(path)

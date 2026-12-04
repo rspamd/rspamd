@@ -59,7 +59,9 @@ local ascii_lower = keys.ascii_lower
 -- @return {string} the content; nil and an error text otherwise
 --]]
 exports.read_file = function(path, max_size)
-  max_size = max_size or exports.max_file_size
+  -- Whole bytes: `read` and `%d` of Lua 5.3+ raise an error for a number
+  -- with a fraction, where Lua 5.1 drops the fraction
+  max_size = math.floor(max_size or exports.max_file_size)
 
   local f, err = io.open(path, 'rb')
 
