@@ -3511,6 +3511,12 @@ auto call_resolver(struct rspamd_task *task, task_state *st, const config &conf,
 	else {
 		rctx->has_event = true;
 		rctx->timer.data = rctx;
+		/*
+		 * A timer counts from the time that the loop has cached, and that
+		 * is as old as everything the worker has done since it last waited:
+		 * the resolver must not pay for it with its timeout
+		 */
+		ev_now_update_if_cheap(rctx->loop);
 		ev_timer_init(&rctx->timer, resolve_timeout_cb, conf.timeout, 0.0);
 		ev_timer_start(rctx->loop, &rctx->timer);
 		rctx->timer_active = true;

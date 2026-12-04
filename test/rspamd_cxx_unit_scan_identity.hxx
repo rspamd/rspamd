@@ -3945,6 +3945,52 @@ identity { connectors { mx { clients = ["192.0.2.1"]; } } }
 		CHECK(f.idle());
 	}
 
+	TEST_CASE("resolver: the timeout counts from the call of the resolver")
+	{
+		/*
+		 * A worker that has been busy since its loop has last looked at the
+		 * clock: the loop is not told that a second has passed
+		 */
+		rspamd_test::fake_clock clock{1000.0};
+
+		{
+			/* A loop refreshes its time only where the clock is cheap to read */
+			auto *probe = ev_loop_new(EVFLAG_AUTO);
+
+			clock.advance(1.0);
+			ev_now_update_if_cheap(probe);
+			const auto cheap = ev_now(probe) > 1000.5;
+			ev_loop_destroy(probe);
+
+			if (!cheap) {
+				MESSAGE("no cheap clock here, the time of a loop is not refreshed");
+				return;
+			}
+		}
+
+		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; saved_done = done end"};
+
+		ev_now_resync(f.loop);
+		clock.advance(1.0);
+		f.new_task();
+		f.process();
+		REQUIRE(f.pending() == 1);
+
+		/* The second that was spent before the call is not a part of the 30 ms */
+		f.turn();
+		CHECK_FALSE(f.sealed());
+		clock.advance(0.02);
+		f.turn();
+		CHECK_FALSE(f.sealed());
+		CHECK(f.pending() == 1);
+
+		clock.advance(0.02);
+		f.turn();
+		CHECK(f.sealed());
+		CHECK(rspamd_task_get_identity(f.task)->status == RSPAMD_IDENTITY_STATUS_ERROR);
+		CHECK(f.processed());
+	}
+
 	TEST_CASE("resolver: a task that cannot wait gets no second chance")
 	{
 		resolver_fixture f{"return function(task, ctx, done) calls = calls + 1; saved_done = done end"};
