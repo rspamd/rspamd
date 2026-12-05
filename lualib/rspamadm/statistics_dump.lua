@@ -134,10 +134,13 @@ canonicalize:option "-b --batch-size"
             :convert(tonumber)
             :default(1000)
 canonicalize:option "--max-batches"
-            :description "Stop after this number of SCAN steps (0: no limit); run again to go on"
+            :description "Stop after this many SCAN steps and print a continuation token (0: unlimited)"
             :argname("<n>")
             :convert(tonumber)
             :default(0)
+canonicalize:option "--resume"
+            :description "Continue from the token printed by the previous run with the same configuration and mode"
+            :argname("<token>")
 canonicalize:flag "--lua-users"
             :description("Also for a classifier whose `per_user` is a Lua function: " ..
     "only right when that function returns the principal recipient")
@@ -1505,7 +1508,6 @@ local function canon_prepare(cls, opts)
     targets = {},
     ntargets = 0,
     batches = 0,
-    stopped = false,
     stats = {
       token_keys = 0,
       token_errors = 0,
@@ -1532,7 +1534,6 @@ local function canon_prepare(cls, opts)
   -- One more SCAN step may be made
   function ctx.may_scan()
     if opts.max_batches > 0 and ctx.batches >= opts.max_batches then
-      ctx.stopped = true
       return false
     end
 
@@ -1594,14 +1595,13 @@ end
 -- Step one: the hashes of the tokens. One walk over the keys of a shard; a
 -- key is moved when it is `<user key>_<token id>` of a user that the
 -- statfiles list and whose canonical form is another one.
-local function canon_move_tokens(ctx, shard)
+local function canon_move_tokens(ctx, shard, cursor)
   local conn = shard.conn
-  local cursor = '0'
   local batch_size = tostring(ctx.opts.batch_size)
 
   repeat
     if not ctx.may_scan() then
-      return false
+      return cursor
     end
 
     conn:add_cmd('SCAN', { cursor, 'MATCH', ctx.scan_match, 'COUNT', batch_size })
@@ -1759,8 +1759,6 @@ local function canon_move_tokens(ctx, shard)
       end
     end
   until cursor == '0'
-
-  return true
 end
 
 -- In a dry run nothing appears in Redis, so the targets are remembered to
@@ -1836,15 +1834,14 @@ end
 -- Step two: the users of one statfile on one shard. The hash with the learn
 -- counts moves, the stored tokens move, and the list of the statfile names
 -- the canonical user instead of the old one.
-local function canon_move_users(ctx, shard, sym)
+local function canon_move_users(ctx, shard, sym, cursor)
   local conn = shard.conn
   local sym_keys = sym.symbol .. '_keys'
   local stats = ctx.stats.symbols[sym.symbol]
-  local cursor = '0'
 
   repeat
     if not ctx.may_scan() then
-      return false
+      return cursor
     end
 
     conn:add_cmd('SSCAN', { sym_keys, cursor, 'COUNT', tostring(ctx.opts.batch_size) })
@@ -1934,8 +1931,54 @@ local function canon_move_users(ctx, shard, sym)
       end
     end
   until cursor == '0'
+end
 
-  return true
+-- Stable step order allows a new process to resume even if the configuration
+-- loader enumerates its statfiles or upstreams in another order.
+local function canon_run(ctx)
+  local steps = {}
+  table.sort(ctx.shards, function(a, b) return a.name < b.name end)
+  table.sort(ctx.matchers, function(a, b) return a.sym.symbol < b.sym.symbol end)
+  local signature = require('rspamd_cryptobox_hash').create()
+  local function add_step(shard, sym)
+    steps[#steps + 1] = { shard = shard, sym = sym }
+    signature:update(shard.name .. '\0' .. (sym and sym.symbol or '') .. '\0' ..
+        (sym and sym.stat_label or '') .. '\0')
+  end
+  signature:update(table.concat({ ctx.cls.name, ctx.cls.prefix_pattern,
+      tostring(ctx.cls.redis_params.db), ctx.opts.write and 'write' or 'dry-run' }, '\0') .. '\0')
+  for _, shard in ipairs(ctx.shards) do
+    add_step(shard)
+  end
+  for _, shard in ipairs(ctx.shards) do
+    for _, m in ipairs(ctx.matchers) do
+      add_step(shard, m.sym)
+    end
+  end
+
+  local id = signature:hex()
+  local first, cursor = 1, '0'
+  if ctx.opts.resume then
+    local saved, index, pos = ctx.opts.resume:match('^(%x+):(%d+):(%d+)$')
+    first = tonumber(index)
+    if saved ~= id or not first or not steps[first] then
+      canon_fail('invalid continuation token for this classifier and mode')
+    end
+    cursor = pos
+  end
+
+  for i = first, #steps do
+    local step = steps[i]
+    if step.sym then
+      cursor = canon_move_users(ctx, step.shard, step.sym, cursor)
+    else
+      cursor = canon_move_tokens(ctx, step.shard, cursor)
+    end
+    if cursor then
+      return string.format('%s:%d:%s', id, i, cursor)
+    end
+    cursor = '0'
+  end
 end
 
 local function canonicalize_handler(opts)
@@ -1958,28 +2001,12 @@ local function canonicalize_handler(opts)
 
     -- All the tokens first: a user that the statfiles do not list any more
     -- could not be told from a foreign key
-    local complete = true
-
-    for _, shard in ipairs(ctx.shards) do
-      if complete then
-        complete = canon_move_tokens(ctx, shard)
-      end
-    end
-
-    if complete then
-      for _, shard in ipairs(ctx.shards) do
-        for _, m in ipairs(ctx.matchers) do
-          if complete then
-            complete = canon_move_users(ctx, shard, m.sym)
-          end
-        end
-      end
-    end
+    local resume = canon_run(ctx)
 
     local verb = opts.write and 'moved' or 'to move'
 
     io.write(string.format('classifier %s: mode=%s complete=%s scan_steps=%d\n', cls.name,
-        opts.write and 'write' or 'dry-run', complete and 'yes' or 'no', ctx.batches))
+        opts.write and 'write' or 'dry-run', resume and 'no' or 'yes', ctx.batches))
     io.write(string.format('token keys %s: %d (not hashes, left alone: %d)\n', verb,
         stats.token_keys, stats.token_errors))
 
@@ -1992,9 +2019,9 @@ local function canonicalize_handler(opts)
           ctx.targets_dropped and 'at least ' or '', st.merged, st.left))
     end
 
-    if not complete then
-      io.write(string.format('stopped after %d SCAN steps (--max-batches): the users are ' ..
-          'moved after all their tokens, run again to go on\n', ctx.batches))
+    if resume then
+      io.write(string.format('stopped after %d SCAN steps; continue with --resume %s\n',
+          ctx.batches, resume))
     end
   end
 end

@@ -168,6 +168,24 @@ A SECOND RUN FINDS NOTHING TO DO
   ${after} =  Redis Snapshot
   Should Be Equal  ${before}  ${after}
 
+BOUNDED WRITE RUNS RESUME THROUGH THE TOKEN AND USER SCANS
+  ${before} =  Redis Snapshot
+  Redis Reply  EVAL  ${AGE_SCRIPT}  0  ${NEW}  ${OLD}
+  ${args} =  Create List
+  FOR  ${i}  IN RANGE  200
+    ${result} =  Statistics Dump  canonicalize  --lua-users  --write
+    ...  --batch-size  256  --max-batches  1  @{args}
+    IF  'complete=yes' in $result.stdout  BREAK
+    ${token} =  Fetch From Right  ${result.stdout}  --resume${SPACE}
+    ${token} =  Strip String  ${token}
+    Should Match Regexp  ${token}  ^[0-9a-f]+:[0-9]+:[0-9]+$
+    ${args} =  Create List  --resume  ${token}
+  END
+  Should Contain  ${result.stdout}  complete=yes
+  Should Be True  ${i} >= 2
+  ${after} =  Redis Snapshot
+  Should Be Equal  ${before}  ${after}
+
 *** Keywords ***
 Plant Users
   [Documentation]  A second old form of the same user with a token that the

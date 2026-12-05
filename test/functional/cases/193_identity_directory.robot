@@ -119,7 +119,8 @@ REVISION - A CHANGED REV KEY EMPTIES THE CACHE
   Expect Directory  requests=0  flushes=0
   Scan File  ${MESSAGE}  Rcpt=user@rev-trigger.example  Dir-Mode=domain
   Expect Identity  status=unresolved
-  Expect Directory  redis=1  flushes=1
+  # The triggering lookup discards the old generation and reads again.
+  Expect Directory  redis=2  flushes=1
   Scan File  ${MESSAGE}  Rcpt=user@rev.example  Dir-Mode=domain
   Expect Identity  status=resolved  tenant=rev-tenant-2
   Expect Directory  redis=1  flushes=0

@@ -629,7 +629,7 @@ end
 -- @param {function} cb
 -- @param {table} opts `sync = true`: the task cannot wait, so only the cache and the backends that answer at once are asked, and a key that needs another backend is an error
 --]]
-exports.lookup = function(task, klist, cb, opts)
+local function lookup(task, klist, cb, opts, retried)
   local st = state
 
   if not st then
@@ -698,6 +698,18 @@ exports.lookup = function(task, klist, cb, opts)
       return
     end
 
+    if lk.gen ~= st.gen then
+      if opts and opts.replan then
+        opts.replan()
+      elseif retried then
+        st.errors = st.errors + 1
+        cb('directory changed during lookup')
+      else
+        lookup(task, klist, cb, opts, true)
+      end
+      return
+    end
+
     local tnow = st.clock()
 
     for _, key in ipairs(missing) do
@@ -722,14 +734,11 @@ exports.lookup = function(task, klist, cb, opts)
       end
     end
 
-    -- What was read before the cache was emptied may be what it was emptied for
-    if lk.gen == st.gen then
-      for _, key in ipairs(missing) do
-        if found[key] then
-          st.cache:set(key, found[key], tnow)
-        elseif lk.asked[key] and (st.tool or may_cache_negative(st, found, key, tnow)) then
-          st.cache:set_negative(key, tnow)
-        end
+    for _, key in ipairs(missing) do
+      if found[key] then
+        st.cache:set(key, found[key], tnow)
+      elseif lk.asked[key] and (st.tool or may_cache_negative(st, found, key, tnow)) then
+        st.cache:set_negative(key, tnow)
       end
     end
 
@@ -768,13 +777,11 @@ exports.lookup = function(task, klist, cb, opts)
             b.errors = b.errors + 1
             lk.err = lk.err or string.format('the backend `%s` has given no table', b.name)
           else
-            if rev ~= nil then
+            if rev ~= nil and lk.gen == st.gen then
               rev = tostring(rev)
 
               if b.rev ~= nil and b.rev ~= rev then
                 flush_state(st, string.format('the revision of the backend `%s` has changed', b.name))
-                -- This answer is as new as the revision is
-                lk.gen = st.gen
               end
 
               b.rev = rev
@@ -833,6 +840,8 @@ exports.lookup = function(task, klist, cb, opts)
     complete()
   end
 end
+
+exports.lookup = lookup
 
 --[[[
 -- @function lua_identity.known(task, keys)
@@ -1078,7 +1087,7 @@ end
 -- @param {table} ctx what the core knows, see `rspamd_config:set_identity_resolver`
 -- @param {function} done takes the result
 --]]
-exports.resolve = function(task, ctx, done)
+local function resolve(task, ctx, done, retried)
   local st = state
   local facts = gather_facts(task, ctx)
   -- Somebody asks why (`/identity/resolve`, `rspamadm identity resolve`):
@@ -1123,6 +1132,16 @@ exports.resolve = function(task, ctx, done)
     answer({ status = 'error', lane = ctx.lane, source = 'none' }, { rule = 'error', layers = {}, error = err })
   end
 
+  local function replan()
+    if retried then
+      fail('directory changed during resolution')
+    else
+      resolve(task, ctx, done, true)
+    end
+  end
+
+  local gen = st and st.gen
+
   -- Only where the rules can use the answer: a directory that cannot tell
   -- the network of a client (a map of networks that was never read) must
   -- not fail a scan that is decided by its recipients or by an assertion
@@ -1158,6 +1177,11 @@ exports.resolve = function(task, ctx, done)
   if has_mailboxes and kind_waits(st, 'a') then
     local known, unknown = exports.known(task, domain_keys)
 
+    if gen ~= st.gen then
+      replan()
+      return
+    end
+
     klist = precedence.plan(case, known, unknown)
   end
 
@@ -1181,8 +1205,10 @@ exports.resolve = function(task, ctx, done)
 
       answer(precedence.decide(case, entries))
     end
-  end, { sync = ctx.sync })
+  end, { sync = ctx.sync, replan = replan })
 end
+
+exports.resolve = resolve
 
 local function sorted_names(set)
   local names = {}

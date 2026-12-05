@@ -72,7 +72,7 @@ context("Identity resolver over the directory", function()
         for _, k in ipairs(klist) do
           found[k] = b.data[k]
         end
-        cb(nil, found)
+        cb(nil, found, b.rev)
       end
 
       if opts.async then
@@ -424,6 +424,33 @@ context("Identity resolver over the directory", function()
     assert_equal('resolved', got.result.status)
     assert_equal('acme', got.result.tenant)
     assert_equal(1, #all.calls)
+    task:destroy()
+  end)
+
+  test("A revision change replans mailboxes omitted by cached no_addrs", function()
+    local all = fake_backend({
+      ['d:quiet.example'] = data['d:quiet.example'],
+      ['d:acme.example'] = 'acme',
+    }, { async = true })
+    all.rev = '1'
+    setup(all)
+    local task = new_task({ 'one@quiet.example' })
+    local got = resolve(task)
+    table.remove(all.waiting, 1)()
+    assert_equal('acme', got.answers[1].tenant)
+    task:destroy()
+
+    all.rev = '2'
+    all.data['d:quiet.example'] = 'acme'
+    all.data['a:two@quiet.example'] = 'other'
+    task = new_task({ 'two@quiet.example', 'one@acme.example' })
+    got = resolve(task)
+    table.remove(all.waiting, 1)()
+    assert_equal(0, #got.answers)
+    assert_match('a:two@quiet%.example', all.calls[#all.calls])
+    table.remove(all.waiting, 1)()
+    assert_equal(1, #got.answers)
+    assert_equal('ambiguous', got.answers[1].status)
     task:destroy()
   end)
 

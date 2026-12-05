@@ -493,7 +493,8 @@ context("Identity directory lookups", function()
     assert_equal('acme', lookup({ 'd:example.com' })['d:example.com'].tenant)
 
     -- Any miss brings the revision
-    lookup({ 'd:third.example' })
+    local mixed = lookup({ 'd:example.com', 'd:third.example' })
+    assert_equal('moved', mixed['d:example.com'].tenant)
     assert_equal(1, lua_identity.stats().flushes)
     assert_equal('moved', lookup({ 'd:example.com' })['d:example.com'].tenant)
 
@@ -502,7 +503,7 @@ context("Identity directory lookups", function()
     assert_equal(1, lua_identity.stats().flushes)
   end)
 
-  test("An answer that is older than a flush is not cached", function()
+  test("An in-flight lookup is repeated after a flush", function()
     local slow = fake_backend({ ['d:example.com'] = 'old' }, { async = true, rev = '1' })
     setup({ slow })
 
@@ -517,10 +518,11 @@ context("Identity directory lookups", function()
     -- The cache is emptied while the request is on its way
     lua_identity.flush('test')
     slow.release()
-    -- The scan that has asked gets what was read
-    assert_equal('old', first['d:example.com'].tenant)
-    -- Nobody else does
-    assert_equal(0, lua_identity.stats().cached)
+    assert_nil(first)
+    slow.data['d:example.com'] = 'new'
+    slow.release()
+    assert_equal('new', first['d:example.com'].tenant)
+    assert_equal(1, lua_identity.stats().cached)
   end)
 
   test("Keys are checked before anything is asked", function()

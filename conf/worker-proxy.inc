@@ -43,22 +43,11 @@ quarantine_on_reject = false; # Tell MTA to quarantine rejected messages
 spam_header = "X-Spam"; # Use the specific spam header
 reject_message = "Spam message rejected"; # Use custom rejection message
 
-# Milter mode: the name of the CA that issues your client certificates, as
-# the MTA reports it in the {cert_issuer} macro. The subject of a certificate
-# of this issuer is passed to the scan as a credential, in the
-# `TLS-Cert-Subject` and `User` request headers. A certificate of any other
-# issuer is none: SMTP clients often present one of a public CA.
+# Accept certificate credentials only from this MTA-reported issuer.
 # client_ca_name = "Example Mail CA";
 
-# Milter mode: more macros of the MTA to pass as request headers, on top of
-# the built-in ones ({auth_authen}, {daemon_name}, i and so on). A macro is
-# written as the MTA sends it: "{name}", or one character. The MTA has to be
-# told to send it (Postfix: milter_connect_macros, milter_mail_macros, ...).
-# A macro that comes with CONNECT or HELO is kept for the connection, any
-# other one for a single message. A header that the session sets itself
-# (User, From, Rcpt, IP, Hostname, MTA-Name, ...) cannot be a target.
-# `Identity-*`, `Deliver-To` and `Settings-ID` targets are honoured only if
-# the connector of the MTA is trusted for them, see identity.conf.
+# Configure the MTA to send these macros. The MTA connector must have the
+# trust bits required by the target headers (see identity.conf).
 # milter_macros {
 #   "{daemon_port}" = "MTA-Tag";
 #   "{rspamd_tenant}" = "Identity-Tenant";
