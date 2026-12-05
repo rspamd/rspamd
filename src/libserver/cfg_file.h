@@ -390,21 +390,22 @@ struct rspamd_config {
 	gboolean composites_inverted_index; /**< Use inverted index for composite lookup			*/
 	gboolean composites_stats_always;   /**< Always collect composite stats (not sampled)		*/
 
-	gsize max_cores_size;        /**< maximum size occupied by rspamd core files			*/
-	gsize max_cores_count;       /**< maximum number of core files						*/
-	char *cores_dir;             /**< directory for core files							*/
-	gsize max_message;           /**< maximum size for messages							*/
-	gsize max_pic_size;          /**< maximum size for a picture to process				*/
-	gsize max_lua_http_response; /**< maximum size of a reply in the Lua HTTP client		*/
-	gsize images_cache_size;     /**< size of LRU cache for DCT data from images			*/
-	double task_timeout;         /**< maximum message processing time					*/
-	int default_max_shots;       /**< default maximum count of symbols hits permitted (-1 for unlimited) */
-	int url_rewrite_fold_limit;  /**< line fold limit for URL rewrite MIME encoding (default 76) */
-	int32_t heartbeats_loss_max; /**< number of heartbeats lost to consider worker's termination */
-	double heartbeat_interval;   /**< interval for heartbeats for workers				*/
-	int32_t hang_blacklist_strikes; /**< worker kills blamed on one message before it is blacklisted (0 - disabled) */
-	double hang_blacklist_window;   /**< strikes older than this do not add up				*/
-	double hang_blacklist_ttl;      /**< how long a blacklisted message is soft rejected		*/
+	gsize max_cores_size;                 /**< maximum size occupied by rspamd core files			*/
+	gsize max_cores_count;                /**< maximum number of core files						*/
+	char *cores_dir;                      /**< directory for core files							*/
+	gsize max_message;                    /**< maximum size for messages							*/
+	gsize max_pic_size;                   /**< maximum size for a picture to process				*/
+	gsize max_lua_http_response;          /**< maximum size of a reply in the Lua HTTP client		*/
+	gsize images_cache_size;              /**< size of LRU cache for DCT data from images			*/
+	double task_timeout;                  /**< maximum message processing time					*/
+	int default_max_shots;                /**< default maximum count of symbols hits permitted (-1 for unlimited) */
+	int url_rewrite_fold_limit;           /**< line fold limit for URL rewrite MIME encoding (default 76) */
+	int32_t heartbeats_loss_max;          /**< number of heartbeats lost to consider worker's termination */
+	double heartbeat_interval;            /**< interval for heartbeats for workers				*/
+	int32_t hang_blacklist_strikes;       /**< worker kills blamed on one message before it is blacklisted (0 - disabled) */
+	double hang_blacklist_window;         /**< strikes older than this do not add up				*/
+	double hang_blacklist_ttl;            /**< how long a blacklisted message is soft rejected		*/
+	double hang_blacklist_probe_interval; /**< first probe of a blacklisted message is let through after this (0 - no probes) */
 
 	enum rspamd_log_type log_type;                      /**< log type											*/
 	int log_facility;                                   /**< log facility in case of syslog						*/

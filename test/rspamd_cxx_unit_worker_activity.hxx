@@ -24,13 +24,41 @@
 
 #include "config.h"
 #include <cstring>
+#include <cmath>
 #include <string>
 #include <cstdint>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 #include "libserver/worker_activity.h"
 
 namespace {
+unsigned int
+hang_real_entries(const struct rspamd_hang_blacklist *bl)
+{
+	unsigned int n = 0;
+
+	for (const auto &e: bl->entries) {
+		n += e.fingerprint != 0;
+	}
+
+	return n;
+}
+
+unsigned int
+hang_real_strikes(const struct rspamd_hang_blacklist *bl)
+{
+	unsigned int n = 0;
+
+	for (const auto &e: bl->strikes) {
+		n += e.fingerprint != 0;
+	}
+
+	return n;
+}
+
 struct activity_slot_fixture {
 	struct rspamd_worker_activity *slot;
 	struct rspamd_worker_activity *saved;
@@ -511,37 +539,40 @@ TEST_SUITE("worker_activity")
 		CHECK(rspamd_hang_blacklist_contains(bl, 0, 100) == false);
 		CHECK(rspamd_hang_blacklist_contains(bl, 5, 100) == false);
 
-		rspamd_hang_blacklist_add(bl, 5, 200, 100);
+		rspamd_hang_blacklist_add(bl, 5, 200, 100, RSPAMD_HANG_NO_PROBE);
 		CHECK(rspamd_hang_blacklist_contains(bl, 5, 100));
 		CHECK(rspamd_hang_blacklist_contains(bl, 5, 199));
 		CHECK(rspamd_hang_blacklist_contains(bl, 5, 200) == false); /* expired */
 		CHECK(rspamd_hang_blacklist_contains(bl, 6, 100) == false);
 
 		/* Refresh in place: no second entry */
-		rspamd_hang_blacklist_add(bl, 5, 300, 100);
+		rspamd_hang_blacklist_add(bl, 5, 300, 100, RSPAMD_HANG_NO_PROBE);
 		CHECK(rspamd_hang_blacklist_contains(bl, 5, 250));
 		int used = 0;
 		for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
-			if (bl->entries[i].expiry != 0) used++;
+			if (bl->entries[i].fingerprint != 0) used++;
 		}
 		CHECK(used == 1);
+		CHECK(bl->live_entries == 1);
 
 		/* Make the first entry long lived so that it is not the soonest to expire */
-		rspamd_hang_blacklist_add(bl, 5, 9000, 100);
+		rspamd_hang_blacklist_add(bl, 5, 9000, 100, RSPAMD_HANG_NO_PROBE);
 
 		/* Fill up: fingerprints 1000+i expire at 1000+i (i = 0..62) */
 		for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE - 1; i++) {
-			rspamd_hang_blacklist_add(bl, 1000 + i, 1000 + i, 100);
+			rspamd_hang_blacklist_add(bl, 1000 + i, 1000 + i, 100, RSPAMD_HANG_NO_PROBE);
 		}
+		CHECK(bl->live_entries == RSPAMD_HANG_BLACKLIST_SIZE);
 		/* Full, nothing expired at now = 100: the soonest to expire (1000) goes */
-		rspamd_hang_blacklist_add(bl, 7777, 5000, 100);
+		rspamd_hang_blacklist_add(bl, 7777, 5000, 100, RSPAMD_HANG_NO_PROBE);
 		CHECK(rspamd_hang_blacklist_contains(bl, 7777, 100));
 		CHECK(rspamd_hang_blacklist_contains(bl, 1000, 100) == false);
 		CHECK(rspamd_hang_blacklist_contains(bl, 1001, 100));
 		CHECK(rspamd_hang_blacklist_contains(bl, 5, 100));
+		CHECK(bl->live_entries == RSPAMD_HANG_BLACKLIST_SIZE);
 
 		/* An expired entry is replaced before any live one (now = 1010: 1000..1009 are expired) */
-		rspamd_hang_blacklist_add(bl, 8888, 6000, 1010);
+		rspamd_hang_blacklist_add(bl, 8888, 6000, 1010, RSPAMD_HANG_NO_PROBE);
 		CHECK(rspamd_hang_blacklist_contains(bl, 8888, 1010));
 		CHECK(rspamd_hang_blacklist_contains(bl, 1002, 1000));
 		int live_small = 0;
@@ -563,135 +594,606 @@ TEST_SUITE("worker_activity")
 
 	TEST_CASE("hang strikes")
 	{
-		struct rspamd_hang_strikes st;
-		memset(&st, 0, sizeof(st));
+		struct rspamd_hang_blacklist *st = rspamd_hang_blacklist_alloc();
+		REQUIRE(st != nullptr);
 		unsigned int n = 0;
 		const double window = 3600.0;
 
 		/* Strike 1 does not blacklist, strike 2 within the window does */
-		CHECK(rspamd_hang_strikes_record(&st, 42, 1000.0, 2, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 42, 1000.0, 2, window, &n) == false);
 		CHECK(n == 1);
-		CHECK(rspamd_hang_strikes_record(&st, 42, 1100.0, 2, window, &n) == true);
+		CHECK(rspamd_hang_strikes_record(st, 42, 1100.0, 2, window, &n) == true);
 		CHECK(n == 2);
+		CHECK(st->live_strikes == 0); /* the record is gone */
 		/* Forgotten after blacklisting: starts again */
-		CHECK(rspamd_hang_strikes_record(&st, 42, 1200.0, 2, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 42, 1200.0, 2, window, &n) == false);
 		CHECK(n == 1);
 
 		/* The previous strike is older than the window: restart at 1 */
-		CHECK(rspamd_hang_strikes_record(&st, 43, 1000.0, 2, window, &n) == false);
-		CHECK(rspamd_hang_strikes_record(&st, 43, 1000.0 + window + 1, 2, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 43, 1000.0, 2, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 43, 1000.0 + window + 1, 2, window, &n) == false);
 		CHECK(n == 1);
-		CHECK(rspamd_hang_strikes_record(&st, 43, 1000.0 + window + 2, 2, window, &n) == true);
+		CHECK(rspamd_hang_strikes_record(st, 43, 1000.0 + window + 2, 2, window, &n) == true);
 
 		/* Different fingerprints do not add up */
-		CHECK(rspamd_hang_strikes_record(&st, 50, 10.0, 2, window, &n) == false);
-		CHECK(rspamd_hang_strikes_record(&st, 51, 11.0, 2, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 50, 10.0, 2, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 51, 11.0, 2, window, &n) == false);
 		CHECK(n == 1);
 
 		/* Disabled: nothing recorded, never blacklists */
-		CHECK(rspamd_hang_strikes_record(&st, 60, 10.0, 0, window, &n) == false);
-		CHECK(rspamd_hang_strikes_record(&st, 60, 11.0, 0, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 60, 10.0, 0, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 60, 11.0, 0, window, &n) == false);
 		CHECK(n == 0);
 		/* One strike needed: the first one blacklists */
-		CHECK(rspamd_hang_strikes_record(&st, 61, 10.0, 1, window, &n) == true);
+		CHECK(rspamd_hang_strikes_record(st, 61, 10.0, 1, window, &n) == true);
 		/* Zero fingerprint is never recorded */
-		CHECK(rspamd_hang_strikes_record(&st, 0, 10.0, 2, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 0, 10.0, 2, window, &n) == false);
 		CHECK(n == 0);
+		CHECK(rspamd_hang_strikes_record(nullptr, 7, 10.0, 2, window, &n) == false);
+		rspamd_hang_blacklist_free(st);
 
 		/* The table is bounded: overflowing it keeps working */
-		struct rspamd_hang_strikes big;
-		memset(&big, 0, sizeof(big));
+		struct rspamd_hang_blacklist *big = rspamd_hang_blacklist_alloc();
+		REQUIRE(big != nullptr);
 		for (unsigned int i = 0; i < RSPAMD_HANG_STRIKES_MAX * 3; i++) {
-			rspamd_hang_strikes_record(&big, 1000 + i, (double) i, 5, window, &n);
-			CHECK(big.n <= RSPAMD_HANG_STRIKES_MAX);
+			rspamd_hang_strikes_record(big, 1000 + i, (double) i, 5, window, &n);
+			CHECK(big->live_strikes <= RSPAMD_HANG_STRIKES_MAX);
 		}
+		CHECK(big->live_strikes == RSPAMD_HANG_STRIKES_MAX);
+		/*
+		 * The newest MAX records survive (fingerprints 1000+512 .. 1000+767, all
+		 * strike 1 at t < 768), the older ones were evicted. A second strike at
+		 * t = 800 (within the window of every first strike) counts as 2 only if the
+		 * record survived; a record that was evicted starts again at 1.
+		 */
+		const unsigned int first_kept = RSPAMD_HANG_STRIKES_MAX * 3 - RSPAMD_HANG_STRIKES_MAX;
+		CHECK(rspamd_hang_strikes_record(big, 1000 + first_kept, 800.0, 5, window, &n) == false);
+		CHECK(n == 2); /* the oldest survivor */
+		CHECK(rspamd_hang_strikes_record(big, 1000 + first_kept - 1, 800.0, 5, window, &n) == false);
+		CHECK(n == 1); /* the newest evicted one */
+		CHECK(rspamd_hang_strikes_record(big, 1000, 800.0, 5, window, &n) == false);
+		CHECK(n == 1); /* the very first one */
+		CHECK(rspamd_hang_strikes_record(big, 1000 + RSPAMD_HANG_STRIKES_MAX * 3 - 1, 800.0, 5, window, &n) == false);
+		CHECK(n == 2); /* the newest one */
 		/* Old entries are dropped once they are out of the window */
-		rspamd_hang_strikes_record(&big, 999999, 10.0 * window, 5, window, &n);
-		CHECK(big.n == 1);
+		rspamd_hang_strikes_record(big, 999999, 10.0 * window, 5, window, &n);
+		CHECK(big->live_strikes == 1);
+		rspamd_hang_blacklist_free(big);
 	}
+
+	TEST_CASE("hang strikes: eviction picks the oldest last strike")
+	{
+		struct rspamd_hang_blacklist *st = rspamd_hang_blacklist_alloc();
+		REQUIRE(st != nullptr);
+		unsigned int n = 0;
+
+		/* All fresh (window is huge); fingerprint 1 is the oldest, then it gets a strike */
+		for (unsigned int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+			rspamd_hang_strikes_record(st, 1 + i, 10.0 + i, 5, 1e9, &n);
+		}
+		/* fingerprint 1 gets a fresh strike: fingerprint 2 is now the oldest by last strike */
+		rspamd_hang_strikes_record(st, 1, 5000.0, 5, 1e9, &n);
+		CHECK(n == 2);
+		rspamd_hang_strikes_record(st, 9999, 6000.0, 5, 1e9, &n);
+		CHECK(st->live_strikes == RSPAMD_HANG_STRIKES_MAX);
+
+		bool has1 = false, has2 = false, has9999 = false;
+		for (const auto &e: st->strikes) {
+			has1 |= e.fingerprint == 1;
+			has2 |= e.fingerprint == 2;
+			has9999 |= e.fingerprint == 9999;
+		}
+		CHECK(has1);
+		CHECK(has2 == false);
+		CHECK(has9999);
+		rspamd_hang_blacklist_free(st);
+	}
+
 	TEST_CASE("hang strikes: window runs from the first strike")
 	{
-		struct rspamd_hang_strikes st;
-		memset(&st, 0, sizeof(st));
+		struct rspamd_hang_blacklist *st = rspamd_hang_blacklist_alloc();
+		REQUIRE(st != nullptr);
 		unsigned int n = 0;
 
 		/* 3 strikes needed within 100 s of the first one */
-		CHECK(rspamd_hang_strikes_record(&st, 9, 0.0, 3, 100.0, &n) == false);
-		CHECK(rspamd_hang_strikes_record(&st, 9, 60.0, 3, 100.0, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 9, 0.0, 3, 100.0, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 9, 60.0, 3, 100.0, &n) == false);
 		CHECK(n == 2);
 		/* 120 s after the first strike, only 60 s after the previous one: a new series */
-		CHECK(rspamd_hang_strikes_record(&st, 9, 120.0, 3, 100.0, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 9, 120.0, 3, 100.0, &n) == false);
 		CHECK(n == 1);
-		CHECK(rspamd_hang_strikes_record(&st, 9, 150.0, 3, 100.0, &n) == false);
-		CHECK(rspamd_hang_strikes_record(&st, 9, 200.0, 3, 100.0, &n) == true);
+		CHECK(rspamd_hang_strikes_record(st, 9, 150.0, 3, 100.0, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 9, 200.0, 3, 100.0, &n) == true);
 		CHECK(n == 3);
+		rspamd_hang_blacklist_free(st);
 	}
 
-	TEST_CASE("hang strikes: partial compaction keeps the fresh entries")
+	TEST_CASE("hang strikes: dropping stale records keeps the fresh entries")
 	{
-		struct rspamd_hang_strikes st;
-		memset(&st, 0, sizeof(st));
+		struct rspamd_hang_blacklist *st = rspamd_hang_blacklist_alloc();
+		REQUIRE(st != nullptr);
 		unsigned int n = 0;
 		const double window = 100.0;
 
 		/* Fill the table: even fingerprints are old, odd ones are fresh */
 		for (unsigned int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
-			rspamd_hang_strikes_record(&st, 1 + i, (i % 2 == 0) ? 0.0 : 950.0, 5, window, &n);
+			rspamd_hang_strikes_record(st, 1 + i, (i % 2 == 0) ? 0.0 : 950.0, 5, window, &n);
 		}
-		REQUIRE(st.n == RSPAMD_HANG_STRIKES_MAX);
+		REQUIRE(st->live_strikes == RSPAMD_HANG_STRIKES_MAX);
 
 		/* A new fingerprint at t = 1000: the old half is dropped, the fresh half stays */
-		rspamd_hang_strikes_record(&st, 5000, 1000.0, 5, window, &n);
-		CHECK(st.n == RSPAMD_HANG_STRIKES_MAX / 2 + 1);
+		rspamd_hang_strikes_record(st, 5000, 1000.0, 5, window, &n);
+		CHECK(st->live_strikes == RSPAMD_HANG_STRIKES_MAX / 2 + 1);
 
-		unsigned int fresh = 0, old = 0, added = 0;
-		for (unsigned int i = 0; i < st.n; i++) {
-			if (st.entries[i].fingerprint == 5000) {
+		unsigned int fresh = 0, old = 0, added = 0, live = 0;
+		for (const auto &e: st->strikes) {
+			if (e.fingerprint == 0) {
+				continue;
+			}
+			live++;
+			if (e.fingerprint == 5000) {
 				added++;
 			}
-			else if (st.entries[i].first == 950.0) {
+			else if (e.first == 950.0) {
 				fresh++;
 			}
 			else {
 				old++;
 			}
 		}
+		CHECK(live == st->live_strikes);
 		CHECK(added == 1);
 		CHECK(fresh == RSPAMD_HANG_STRIKES_MAX / 2);
 		CHECK(old == 0);
 		/* A kept entry still carries its count */
-		CHECK(rspamd_hang_strikes_record(&st, 2, 1001.0, 5, window, &n) == false);
+		CHECK(rspamd_hang_strikes_record(st, 2, 1001.0, 5, window, &n) == false);
 		CHECK(n == 2);
+		rspamd_hang_blacklist_free(st);
 	}
 
 	TEST_CASE("hang blacklist and strikes flush")
 	{
 		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
 		REQUIRE(bl != nullptr);
-		struct rspamd_hang_strikes st;
-		memset(&st, 0, sizeof(st));
 		unsigned int n = 0;
 
 		CHECK(rspamd_hang_blacklist_flush(nullptr) == 0);
+		CHECK(rspamd_hang_strikes_flush(nullptr) == 0);
 		CHECK(rspamd_hang_blacklist_flush(bl) == 0);
 
-		rspamd_hang_blacklist_add(bl, 11, 500, 100);
-		rspamd_hang_blacklist_add(bl, 12, 500, 100);
-		rspamd_hang_strikes_record(&st, 21, 1.0, 3, 100.0, &n);
-		rspamd_hang_strikes_record(&st, 22, 1.0, 3, 100.0, &n);
-		rspamd_hang_strikes_record(&st, 23, 1.0, 3, 100.0, &n);
+		rspamd_hang_blacklist_add(bl, 11, 500, 100, 200);
+		rspamd_hang_blacklist_add(bl, 12, 500, 100, 200);
+		rspamd_hang_strikes_record(bl, 21, 1.0, 3, 100.0, &n);
+		rspamd_hang_strikes_record(bl, 22, 1.0, 3, 100.0, &n);
+		rspamd_hang_strikes_record(bl, 23, 1.0, 3, 100.0, &n);
 
 		CHECK(rspamd_hang_blacklist_flush(bl) == 2);
 		CHECK(rspamd_hang_blacklist_contains(bl, 11, 100) == false);
 		CHECK(rspamd_hang_blacklist_contains(bl, 12, 100) == false);
-		CHECK(rspamd_hang_strikes_flush(&st) == 3);
-		CHECK(st.n == 0);
+		CHECK(rspamd_hang_strikes_flush(bl) == 3);
+		CHECK(rspamd_hang_state_has_entries(bl) == false);
 		/* The strike counts start from scratch */
-		CHECK(rspamd_hang_strikes_record(&st, 21, 2.0, 3, 100.0, &n) == false);
+		CHECK(rspamd_hang_strikes_record(bl, 21, 2.0, 3, 100.0, &n) == false);
 		CHECK(n == 1);
 		/* The table is usable again */
-		rspamd_hang_blacklist_add(bl, 13, 500, 100);
+		rspamd_hang_blacklist_add(bl, 13, 500, 100, 200);
 		CHECK(rspamd_hang_blacklist_contains(bl, 13, 100));
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang blacklist probe: claim, doubling, expiry, disabled")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int pr = 0;
+		const uint64_t fp = 0x1234;
+		const uint64_t interval = 600;
+
+		/* Empty table, NULL, zero fingerprint: clean, and *probes is zeroed */
+		pr = 77;
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1000, interval, &pr) == RSPAMD_HANG_CHECK_CLEAN);
+		CHECK(pr == 0);
+		CHECK(rspamd_hang_blacklist_check(nullptr, fp, 1000, interval, &pr) == RSPAMD_HANG_CHECK_CLEAN);
+		CHECK(rspamd_hang_blacklist_check(bl, 0, 1000, interval, &pr) == RSPAMD_HANG_CHECK_CLEAN);
+
+		/* Blacklisted at t = 1000 for a day, first probe in 10 min */
+		rspamd_hang_blacklist_add(bl, fp, 1000 + 86400, 1000, 1000 + interval);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1000, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1599, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_check(bl, 0x999, 1700, interval, &pr) == RSPAMD_HANG_CHECK_CLEAN);
+
+		/* First probe: the wait doubles, 10 -> 20 min; a second caller does not get it */
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1600, interval, &pr) == RSPAMD_HANG_CHECK_PROBE);
+		CHECK(pr == 1);
+		CHECK(bl->entries[0].next_probe == 1600 + 2 * interval);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1600, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_contains(bl, fp, 1600)); /* still blacklisted */
+
+		/* Second probe: 20 -> 40 min */
+		uint64_t t2 = 1600 + 2 * interval;
+		CHECK(rspamd_hang_blacklist_check(bl, fp, t2 - 1, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, t2, interval, &pr) == RSPAMD_HANG_CHECK_PROBE);
+		CHECK(pr == 2);
+		CHECK(bl->entries[0].next_probe == t2 + 4 * interval);
+		CHECK(bl->entries[0].probes == 2);
+
+		/* Third: 40 -> 80 min */
+		uint64_t t3 = t2 + 4 * interval;
+		CHECK(rspamd_hang_blacklist_check(bl, fp, t3 + 5, interval, &pr) == RSPAMD_HANG_CHECK_PROBE);
+		CHECK(pr == 3);
+		CHECK(bl->entries[0].next_probe == t3 + 5 + 8 * interval);
+
+		/* Probing disabled in the config of the caller */
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 80000, 0, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_flush(bl) == 1);
+
+		/* Disabled by main: no next probe, whatever the time */
+		rspamd_hang_blacklist_add(bl, fp, 1000 + 86400, 1000, RSPAMD_HANG_NO_PROBE);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1000 + 86399, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_flush(bl) == 1);
+
+		/* A probe is allowed while the entry is live, even if the next one falls after the expiry */
+		rspamd_hang_blacklist_add(bl, fp, 1000 + 3000, 1000, 1000 + interval);
+		/* t = 1600: next 1600 + 1200 = 2800 < 4000 */
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1600, interval, &pr) == RSPAMD_HANG_CHECK_PROBE);
+		/* t = 2800: next 2800 + 2400 = 5200 > 4000: still a probe (the last one) */
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 2800, interval, &pr) == RSPAMD_HANG_CHECK_PROBE);
+		CHECK(pr == 2);
+		CHECK(bl->entries[0].next_probe == 5200);
+		/* Nothing is due before the expiry, and then the entry is gone */
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 3999, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 4000, interval, &pr) == RSPAMD_HANG_CHECK_CLEAN); /* expired */
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 5200, interval, &pr) == RSPAMD_HANG_CHECK_CLEAN);
+
+		/* A ttl shorter than 3 intervals still gets its probe */
+		rspamd_hang_blacklist_flush(bl);
+		rspamd_hang_blacklist_add(bl, fp, 1000 + 1000, 1000, 1000 + interval);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1599, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1600, interval, &pr) == RSPAMD_HANG_CHECK_PROBE);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1601, interval, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		/* The first probe due exactly at the last second of the entry */
+		rspamd_hang_blacklist_flush(bl);
+		rspamd_hang_blacklist_add(bl, fp, 1600 + 1, 1000, 1600);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1600, interval, &pr) == RSPAMD_HANG_CHECK_PROBE);
+
+		/* A huge interval does not overflow: the next probe saturates (never) */
+		rspamd_hang_blacklist_flush(bl);
+		rspamd_hang_blacklist_add(bl, fp, UINT64_MAX - 1, 1000, 1000);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1000, UINT64_MAX / 2, &pr) == RSPAMD_HANG_CHECK_PROBE);
+		CHECK(bl->entries[0].next_probe == UINT64_MAX);
+		CHECK(rspamd_hang_blacklist_check(bl, fp, 1000000, UINT64_MAX / 2, &pr) == RSPAMD_HANG_CHECK_BLOCKED);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang probe interval helper rounds sub-second values up")
+	{
+		CHECK(rspamd_hang_probe_interval(0.0) == 0);
+		CHECK(rspamd_hang_probe_interval(-5.0) == 0);
+		CHECK(rspamd_hang_probe_interval(std::nan("")) == 0);
+		CHECK(rspamd_hang_probe_interval(0.001) == 1);
+		CHECK(rspamd_hang_probe_interval(0.5) == 1);
+		CHECK(rspamd_hang_probe_interval(0.999) == 1);
+		CHECK(rspamd_hang_probe_interval(1.0) == 1);
+		CHECK(rspamd_hang_probe_interval(1.9) == 1);
+		CHECK(rspamd_hang_probe_interval(600.0) == 600);
+		CHECK(rspamd_hang_probe_interval(1e300) == 1000000000000ULL);
+		CHECK(rspamd_hang_probe_interval(INFINITY) == 1000000000000ULL);
+
+		/* A sub-second interval still probes */
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int pr = 0;
+		rspamd_hang_blacklist_add(bl, 3, 100000, 1000, 1001);
+		CHECK(rspamd_hang_blacklist_check(bl, 3, 1001, rspamd_hang_probe_interval(0.3), &pr) == RSPAMD_HANG_CHECK_PROBE);
+		CHECK(bl->entries[0].next_probe == 1001 + 2);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang blacklist probe: only one of many racers wins")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		const int nthreads = 8;
+
+		for (int round = 0; round < 200; round++) {
+			uint64_t fp = 0x5000 + round;
+
+			rspamd_hang_blacklist_add(bl, fp, 1000000, 1000, 1600);
+
+			std::atomic<int> ready{0};
+			std::atomic<int> winners{0}, blocked{0};
+			std::vector<std::thread> threads;
+
+			for (int t = 0; t < nthreads; t++) {
+				threads.emplace_back([&]() {
+					ready++;
+					while (ready.load() < nthreads) {
+					}
+					unsigned int pr = 0;
+					auto r = rspamd_hang_blacklist_check(bl, fp, 1600, 600, &pr);
+					if (r == RSPAMD_HANG_CHECK_PROBE) {
+						winners++;
+					}
+					else if (r == RSPAMD_HANG_CHECK_BLOCKED) {
+						blocked++;
+					}
+				});
+			}
+			for (auto &th: threads) {
+				th.join();
+			}
+
+			CHECK(winners.load() == 1);
+			CHECK(blocked.load() == nthreads - 1);
+			rspamd_hang_blacklist_flush(bl);
+		}
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang blacklist refresh keeps the probe schedule")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int pr = 0;
+		uint64_t np = 0;
+		unsigned int probes = 99;
+
+		/* Nothing to refresh */
+		CHECK(rspamd_hang_blacklist_refresh(bl, 7, 5000, 1000, &np, &probes) == false);
+		CHECK(rspamd_hang_blacklist_refresh(nullptr, 7, 5000, 1000, &np, &probes) == false);
+
+		rspamd_hang_blacklist_add(bl, 7, 5000, 1000, 1600);
+		CHECK(rspamd_hang_blacklist_check(bl, 7, 1600, 600, &pr) == RSPAMD_HANG_CHECK_PROBE);
+
+		/* The probe hung again: expiry moves, the schedule and the counter stay */
+		CHECK(rspamd_hang_blacklist_refresh(bl, 7, 90000, 1700, &np, &probes));
+		CHECK(np == 2800);
+		CHECK(probes == 1);
+		CHECK(rspamd_hang_blacklist_contains(bl, 7, 80000));
+		CHECK(bl->entries[0].next_probe == 2800);
+		CHECK(bl->entries[0].probes == 1);
+
+		/* add() of a live fingerprint is a refresh too, whatever next_probe it is given */
+		rspamd_hang_blacklist_add(bl, 7, 95000, 1700, 1700 + 600);
+		CHECK(bl->entries[0].next_probe == 2800);
+		CHECK(bl->entries[0].probes == 1);
+		CHECK(rspamd_hang_blacklist_contains(bl, 7, 94000));
+		CHECK(bl->live_entries == 1);
+
+		/* Refresh with NULL outputs works; an expired entry is not refreshed */
+		CHECK(rspamd_hang_blacklist_refresh(bl, 7, 99000, 1800, nullptr, nullptr));
+		CHECK(rspamd_hang_blacklist_refresh(bl, 7, 199000, 99000, nullptr, nullptr) == false);
+
+		/* The expired entry of the same message starts a fresh schedule in place */
+		rspamd_hang_blacklist_add(bl, 7, 300000, 100000, 100600);
+		CHECK(bl->entries[0].next_probe == 100600);
+		CHECK(bl->entries[0].probes == 0);
+		CHECK(bl->live_entries == 1);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang state: clear by fingerprint")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int nbl = 99, ns = 99, n = 0;
+
+		/* Nothing there: no work, zeroed outputs */
+		CHECK(rspamd_hang_state_clear(bl, 10, &nbl, &ns) == false);
+		CHECK(nbl == 0);
+		CHECK(ns == 0);
+		CHECK(rspamd_hang_state_clear(nullptr, 10, &nbl, &ns) == false);
+		CHECK(rspamd_hang_state_clear(bl, 0, nullptr, nullptr) == false);
+
+		rspamd_hang_blacklist_add(bl, 10, 5000, 100, 700);
+		rspamd_hang_blacklist_add(bl, 11, 5000, 100, 700);
+		rspamd_hang_strikes_record(bl, 10, 1.0, 3, 100.0, &n);
+		rspamd_hang_strikes_record(bl, 12, 1.0, 3, 100.0, &n);
+		CHECK(bl->live_entries == 2);
+		CHECK(bl->live_strikes == 2);
+
+		/* Both the entry and the strike record of 10 go, nothing else */
+		CHECK(rspamd_hang_state_clear(bl, 10, &nbl, &ns));
+		CHECK(nbl == 1);
+		CHECK(ns == 1);
+		CHECK(rspamd_hang_blacklist_contains(bl, 10, 100) == false);
+		CHECK(rspamd_hang_blacklist_check(bl, 10, 100000, 600, nullptr) == RSPAMD_HANG_CHECK_CLEAN);
+		CHECK(rspamd_hang_blacklist_contains(bl, 11, 100));
+		/* Workers never touch the hints: they stay upper bounds until main sweeps */
+		CHECK(hang_real_entries(bl) == 1);
+		CHECK(hang_real_strikes(bl) == 1);
+		CHECK(bl->live_entries == 2);
+		CHECK(bl->live_strikes == 2);
+		/* The strike count of 10 starts from scratch */
+		CHECK(rspamd_hang_strikes_record(bl, 10, 2.0, 3, 100.0, &n) == false);
+		CHECK(n == 1);
+
+		/* Clearing twice removes nothing the second time */
+		CHECK(rspamd_hang_state_clear(bl, 11, &nbl, &ns));
+		CHECK(nbl == 1);
+		CHECK(ns == 0);
+		CHECK(rspamd_hang_state_clear(bl, 11, &nbl, &ns) == false);
+		CHECK(hang_real_entries(bl) == 0);
+		CHECK(rspamd_hang_state_has_entries(bl)); /* the hint is stale until the sweep */
+		CHECK(rspamd_hang_state_sweep(bl, 100, 100.0) == 0);
+		CHECK(bl->live_entries == 0);
+		CHECK(bl->live_strikes == hang_real_strikes(bl));
+
+		/* Only the strike of 12 and 10 are left */
+		CHECK(rspamd_hang_state_clear(bl, 12, &nbl, nullptr));
+		CHECK(nbl == 0);
+		CHECK(hang_real_strikes(bl) == 1);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang state: main reuses a slot a worker cleared")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int n = 0;
+
+		/* Full table of live entries, the middle one is cleared by a worker */
+		for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+			rspamd_hang_blacklist_add(bl, 100 + i, 10000 + i, 100, 700);
+		}
+		CHECK(rspamd_hang_state_clear(bl, 100 + 30, nullptr, nullptr));
+		CHECK(hang_real_entries(bl) == RSPAMD_HANG_BLACKLIST_SIZE - 1);
+		CHECK(bl->entries[30].fingerprint == 0);
+
+		/* The new entry takes the free slot and evicts nothing alive, although it expires later than the soonest */
+		rspamd_hang_blacklist_add(bl, 5000, 99999, 100, 700);
+		CHECK(bl->entries[30].fingerprint == 5000);
+		CHECK(hang_real_entries(bl) == RSPAMD_HANG_BLACKLIST_SIZE);
+		CHECK(bl->live_entries >= RSPAMD_HANG_BLACKLIST_SIZE);
+		for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+			if (i != 30) {
+				CHECK(rspamd_hang_blacklist_contains(bl, 100 + i, 100));
+			}
+		}
+		CHECK(rspamd_hang_blacklist_contains(bl, 5000, 100));
+		/* The reused slot has a fresh schedule, not the leftovers of the cleared entry */
+		CHECK(bl->entries[30].probes == 0);
+		CHECK(bl->entries[30].next_probe == 700);
+
+		/* Same for strikes */
+		for (unsigned int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+			rspamd_hang_strikes_record(bl, 1 + i, 10.0 + i, 5, 1e9, &n);
+		}
+		CHECK(rspamd_hang_state_clear(bl, 1 + 77, nullptr, nullptr));
+		CHECK(hang_real_strikes(bl) == RSPAMD_HANG_STRIKES_MAX - 1);
+		/* A new fingerprint goes to the free slot; the oldest live record is not evicted */
+		rspamd_hang_strikes_record(bl, 9999, 5000.0, 5, 1e9, &n);
+		CHECK(bl->strikes[77].fingerprint == 9999);
+		CHECK(hang_real_strikes(bl) == RSPAMD_HANG_STRIKES_MAX);
+		CHECK(bl->live_strikes >= RSPAMD_HANG_STRIKES_MAX);
+		CHECK(rspamd_hang_strikes_record(bl, 1, 5001.0, 5, 1e9, &n) == false);
+		CHECK(n == 2);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang state: the empty table hint and the sweep")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int n = 0;
+
+		CHECK(rspamd_hang_state_has_entries(nullptr) == false);
+		CHECK(rspamd_hang_state_has_entries(bl) == false);
+		CHECK(rspamd_hang_state_sweep(bl, 1000, 100.0) == 0);
+
+		rspamd_hang_blacklist_add(bl, 5, 2000, 1000, 1600);
+		CHECK(rspamd_hang_state_has_entries(bl));
+		CHECK(rspamd_hang_state_clear(bl, 5, nullptr, nullptr));
+		/* The worker does not lower the hint, main's sweep recomputes it */
+		CHECK(rspamd_hang_state_has_entries(bl));
+		CHECK(rspamd_hang_state_sweep(bl, 1000, 100.0) == 0);
+		CHECK(rspamd_hang_state_has_entries(bl) == false);
+
+		rspamd_hang_strikes_record(bl, 6, 1000.0, 3, 100.0, &n);
+		CHECK(rspamd_hang_state_has_entries(bl));
+		CHECK(rspamd_hang_state_clear(bl, 6, nullptr, nullptr));
+		CHECK(rspamd_hang_state_has_entries(bl));
+		CHECK(rspamd_hang_state_sweep(bl, 1000, 100.0) == 0);
+		CHECK(rspamd_hang_state_has_entries(bl) == false);
+
+		/* Expired entries and out of the window strikes are swept, live ones stay */
+		rspamd_hang_blacklist_add(bl, 1, 2000, 1000, RSPAMD_HANG_NO_PROBE);
+		rspamd_hang_blacklist_add(bl, 2, 9000, 1000, RSPAMD_HANG_NO_PROBE);
+		rspamd_hang_strikes_record(bl, 3, 1000.0, 3, 100.0, &n);
+		rspamd_hang_strikes_record(bl, 4, 1850.0, 3, 100.0, &n);
+		CHECK(rspamd_hang_state_sweep(bl, 1500, 100.0) == 1); /* strike 3 only: 500 s old */
+		CHECK(rspamd_hang_state_sweep(bl, 2000, 100.0) == 2); /* entry 1 and strike 4 */
+		CHECK(rspamd_hang_blacklist_contains(bl, 2, 2000));
+		CHECK(bl->live_entries == 1);
+		CHECK(bl->live_strikes == 0);
+		CHECK(rspamd_hang_state_has_entries(bl));
+		CHECK(rspamd_hang_state_sweep(bl, 9000, 100.0) == 1);
+		CHECK(rspamd_hang_state_has_entries(bl) == false);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang state: main and worker threads on the same fingerprints")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		const int nworkers = 4;
+		const int npool = 24; /* more than fits in a lucky slot, less than the table */
+		const uint64_t now = 1000;
+		std::atomic<bool> stop{false};
+		std::atomic<int> ready{0};
+		std::atomic<unsigned long> probes{0}, blocked{0}, cleared{0};
+		std::vector<std::thread> workers;
+
+		for (int w = 0; w < nworkers; w++) {
+			workers.emplace_back([&, w]() {
+				ready++;
+				while (ready.load() < nworkers + 1) {
+				}
+				uint64_t i = w;
+				while (!stop.load(std::memory_order_relaxed)) {
+					uint64_t fp = 0x7000 + (i++ % npool);
+					unsigned int pr = 0;
+					auto r = rspamd_hang_blacklist_check(bl, fp, now, 1, &pr);
+					if (r == RSPAMD_HANG_CHECK_PROBE) {
+						probes++;
+					}
+					else if (r == RSPAMD_HANG_CHECK_BLOCKED) {
+						blocked++;
+					}
+					(void) rspamd_hang_blacklist_contains(bl, fp, now);
+					if (i % 3 == 0 && rspamd_hang_state_clear(bl, fp, nullptr, nullptr)) {
+						cleared++;
+					}
+				}
+			});
+		}
+
+		/* "main": the only writer */
+		ready++;
+		while (ready.load() < nworkers + 1) {
+		}
+		unsigned int n = 0;
+		for (int it = 0; it < 30000; it++) {
+			uint64_t fp = 0x7000 + (it % npool);
+
+			rspamd_hang_blacklist_add(bl, fp, 1000000 + it, now, now);
+			rspamd_hang_strikes_record(bl, 0x9000 + (it % (npool * 4)), (double) it * 0.01, 1000, 50.0, &n);
+
+			if (it % 5 == 0) {
+				rspamd_hang_blacklist_refresh(bl, fp, 2000000 + it, now, nullptr, nullptr);
+			}
+			if (it % 50 == 0) {
+				rspamd_hang_state_sweep(bl, now, 50.0);
+			}
+			if (it % 4000 == 3999) {
+				rspamd_hang_blacklist_flush(bl);
+				rspamd_hang_strikes_flush(bl);
+			}
+			/* Never too low while something is visible */
+			if (hang_real_entries(bl) > 0) {
+				CHECK(bl->live_entries > 0);
+			}
+		}
+
+		stop = true;
+		for (auto &t: workers) {
+			t.join();
+		}
+
+		/* The last word of main, nobody clears it any more */
+		const uint64_t last_fp = 0xabcdef12ULL;
+		rspamd_hang_blacklist_add(bl, last_fp, 5000000, now, RSPAMD_HANG_NO_PROBE);
+		CHECK(rspamd_hang_blacklist_contains(bl, last_fp, now));
+		CHECK(rspamd_hang_blacklist_check(bl, last_fp, now, 1, nullptr) == RSPAMD_HANG_CHECK_BLOCKED);
+
+		/* After the threads stopped a final sweep makes the hints exact */
+		rspamd_hang_state_sweep(bl, now, 50.0);
+		CHECK(bl->live_entries == hang_real_entries(bl));
+		CHECK(bl->live_strikes == hang_real_strikes(bl));
+		CHECK(hang_real_entries(bl) >= 1);
+		CHECK(rspamd_hang_blacklist_contains(bl, last_fp, now));
+
+		MESSAGE("probes " << probes.load() << ", blocked " << blocked.load() << ", cleared " << cleared.load());
 		rspamd_hang_blacklist_free(bl);
 	}
 

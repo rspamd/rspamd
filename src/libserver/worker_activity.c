@@ -486,6 +486,63 @@ uint64_t rspamd_message_fingerprint(const char *msg, size_t len, bool is_mime)
 
 struct rspamd_hang_blacklist *rspamd_hang_blacklist_shared = NULL;
 
+#define HANG_LOAD(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+#define HANG_LOAD_ACQ(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define HANG_STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
+/*
+ * Frees a slot by CAS fingerprint -> 0 (main and workers may race): exactly
+ * one caller wins. The live hint has a single writer, main: only main passes
+ * `live` and lowers it when it wins; a worker passes NULL and never touches
+ * it, so a worker that dies at any point cannot corrupt it. The hint is then
+ * only an upper bound that a worker removal does not lower; main's sweep
+ * recomputes it from the table.
+ */
+static bool
+hang_slot_release(uint64_t *fingerprint, uint32_t *live, uint64_t expected)
+{
+	if (expected != 0 &&
+		__atomic_compare_exchange_n(fingerprint, &expected, 0, false,
+									__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		if (live != NULL) {
+			uint32_t v = HANG_LOAD(live);
+
+			if (v > 0) {
+				__atomic_store_n(live, v - 1, __ATOMIC_RELAXED);
+			}
+		}
+
+		return true;
+	}
+
+	return false;
+}
+
+/* Main only: raise the hint before a fingerprint is published */
+static void
+hang_hint_raise(uint32_t *live)
+{
+	__atomic_store_n(live, HANG_LOAD(live) + 1, __ATOMIC_RELAXED);
+}
+
+/* Main only: the hint becomes the real number of non-empty slots */
+static void
+hang_hint_recount(struct rspamd_hang_blacklist *bl)
+{
+	uint32_t ne = 0, ns = 0;
+
+	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+		ne += HANG_LOAD_ACQ(&bl->entries[i].fingerprint) != 0;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+		ns += HANG_LOAD_ACQ(&bl->strikes[i].fingerprint) != 0;
+	}
+
+	__atomic_store_n(&bl->live_entries, ne, __ATOMIC_RELAXED);
+	__atomic_store_n(&bl->live_strikes, ns, __ATOMIC_RELAXED);
+}
+
 struct rspamd_hang_blacklist *
 rspamd_hang_blacklist_alloc(void)
 {
@@ -510,9 +567,9 @@ void rspamd_hang_blacklist_free(struct rspamd_hang_blacklist *bl)
 }
 
 void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
-							   uint64_t expiry, uint64_t now)
+							   uint64_t expiry, uint64_t now, uint64_t next_probe)
 {
-	int same = -1, expired = -1, soonest = 0;
+	int same = -1, freeslot = -1, expired = -1, soonest = 0;
 	uint64_t soonest_expiry = UINT64_MAX;
 
 	if (bl == NULL || fingerprint == 0 || expiry == 0) {
@@ -520,15 +577,20 @@ void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t finger
 	}
 
 	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
-		uint64_t fp = __atomic_load_n(&bl->entries[i].fingerprint, __ATOMIC_RELAXED);
-		uint64_t ex = __atomic_load_n(&bl->entries[i].expiry, __ATOMIC_RELAXED);
+		uint64_t fp = HANG_LOAD(&bl->entries[i].fingerprint);
+		uint64_t ex = HANG_LOAD(&bl->entries[i].expiry);
 
-		if (ex > now && fp == fingerprint) {
+		if (fp == fingerprint) {
 			same = i;
 			break;
 		}
 
-		if (ex <= now) {
+		if (fp == 0) {
+			if (freeslot == -1) {
+				freeslot = i;
+			}
+		}
+		else if (ex <= now) {
 			if (expired == -1) {
 				expired = i;
 			}
@@ -539,13 +601,70 @@ void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t finger
 		}
 	}
 
-	/* The same fingerprint is refreshed in place, then an expired entry, then the soonest to expire */
-	int victim = same != -1 ? same : (expired != -1 ? expired : soonest);
+	if (same != -1) {
+		struct rspamd_hang_blacklist_entry *e = &bl->entries[same];
 
-	/* Writer order: expiry = 0, then fingerprint, then expiry */
-	__atomic_store_n(&bl->entries[victim].expiry, 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&bl->entries[victim].fingerprint, fingerprint, __ATOMIC_RELEASE);
-	__atomic_store_n(&bl->entries[victim].expiry, expiry, __ATOMIC_RELEASE);
+		if (HANG_LOAD(&e->expiry) > now) {
+			/* A refresh keeps the probe schedule so that the backoff keeps growing */
+			HANG_STORE_REL(&e->expiry, expiry);
+		}
+		else {
+			/* The expired entry of the same message starts afresh in place */
+			HANG_STORE_REL(&e->expiry, 0);
+			HANG_STORE_REL(&e->next_probe, next_probe);
+			HANG_STORE_REL(&e->probes, 0);
+			HANG_STORE_REL(&e->expiry, expiry);
+		}
+
+		return;
+	}
+
+	/* A free slot, then an expired entry, then the soonest to expire */
+	int victim = freeslot != -1 ? freeslot : (expired != -1 ? expired : soonest);
+	struct rspamd_hang_blacklist_entry *e = &bl->entries[victim];
+
+	/* If a worker frees it first the slot is free as well */
+	hang_slot_release(&e->fingerprint, &bl->live_entries, HANG_LOAD(&e->fingerprint));
+
+	/*
+	 * Writer order: expiry = 0, the other fields, the live counter, then the
+	 * fingerprint, then the expiry (the entry matches only after the last store)
+	 */
+	HANG_STORE_REL(&e->expiry, 0);
+	HANG_STORE_REL(&e->next_probe, next_probe);
+	HANG_STORE_REL(&e->probes, 0);
+	hang_hint_raise(&bl->live_entries);
+	HANG_STORE_REL(&e->fingerprint, fingerprint);
+	HANG_STORE_REL(&e->expiry, expiry);
+}
+
+bool rspamd_hang_blacklist_refresh(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+								   uint64_t expiry, uint64_t now,
+								   uint64_t *next_probe, unsigned int *probes)
+{
+	if (bl == NULL || fingerprint == 0 || expiry == 0) {
+		return false;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+		struct rspamd_hang_blacklist_entry *e = &bl->entries[i];
+
+		if (HANG_LOAD(&e->fingerprint) == fingerprint && HANG_LOAD(&e->expiry) > now) {
+			HANG_STORE_REL(&e->expiry, expiry);
+
+			if (next_probe) {
+				*next_probe = HANG_LOAD(&e->next_probe);
+			}
+
+			if (probes) {
+				*probes = HANG_LOAD(&e->probes);
+			}
+
+			return true;
+		}
+	}
+
+	return false;
 }
 
 bool rspamd_hang_blacklist_contains(const struct rspamd_hang_blacklist *bl,
@@ -556,11 +675,11 @@ bool rspamd_hang_blacklist_contains(const struct rspamd_hang_blacklist *bl,
 	}
 
 	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
-		uint64_t ex = __atomic_load_n(&bl->entries[i].expiry, __ATOMIC_ACQUIRE);
+		uint64_t ex = HANG_LOAD_ACQ(&bl->entries[i].expiry);
 
-		if (ex > now && __atomic_load_n(&bl->entries[i].fingerprint, __ATOMIC_RELAXED) == fingerprint) {
+		if (ex > now && HANG_LOAD_ACQ(&bl->entries[i].fingerprint) == fingerprint) {
 			/* Re-check: an entry being rewritten drops its expiry first */
-			if (__atomic_load_n(&bl->entries[i].expiry, __ATOMIC_ACQUIRE) > now) {
+			if (HANG_LOAD_ACQ(&bl->entries[i].expiry) > now) {
 				return true;
 			}
 		}
@@ -574,13 +693,141 @@ bool rspamd_hang_blacklist_is_blacklisted(uint64_t fingerprint, uint64_t now)
 	return rspamd_hang_blacklist_contains(rspamd_hang_blacklist_shared, fingerprint, now);
 }
 
+enum rspamd_hang_check
+rspamd_hang_blacklist_check(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+							uint64_t now, uint64_t probe_interval, unsigned int *probes)
+{
+	if (probes) {
+		*probes = 0;
+	}
+
+	/* Fast path: nothing is blacklisted */
+	if (bl == NULL || fingerprint == 0 || HANG_LOAD(&bl->live_entries) == 0) {
+		return RSPAMD_HANG_CHECK_CLEAN;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+		struct rspamd_hang_blacklist_entry *e = &bl->entries[i];
+		uint64_t ex = HANG_LOAD_ACQ(&e->expiry);
+
+		if (ex <= now || HANG_LOAD_ACQ(&e->fingerprint) != fingerprint ||
+			HANG_LOAD_ACQ(&e->expiry) <= now) {
+			continue;
+		}
+
+		uint64_t np = HANG_LOAD(&e->next_probe);
+
+		if (probe_interval == 0 || np == RSPAMD_HANG_NO_PROBE || now < np) {
+			return RSPAMD_HANG_CHECK_BLOCKED;
+		}
+
+		/* The wait doubles after each probe: interval * 2^(probes + 1) */
+		unsigned int shift = HANG_LOAD(&e->probes) + 1;
+		uint64_t wait, newnp;
+
+		if (shift > 30) {
+			shift = 30;
+		}
+
+		wait = probe_interval > (UINT64_MAX >> shift) ? UINT64_MAX : probe_interval << shift;
+		newnp = wait > UINT64_MAX - now ? UINT64_MAX : now + wait;
+
+		if (__atomic_compare_exchange_n(&e->next_probe, &np, newnp, false,
+										__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			if (HANG_LOAD(&e->fingerprint) != fingerprint) {
+				/* The slot was reused meanwhile: not a probe of this message */
+				return RSPAMD_HANG_CHECK_BLOCKED;
+			}
+
+			unsigned int n = __atomic_add_fetch(&e->probes, 1, __ATOMIC_RELAXED);
+
+			if (probes) {
+				*probes = n;
+			}
+
+			return RSPAMD_HANG_CHECK_PROBE;
+		}
+
+		return RSPAMD_HANG_CHECK_BLOCKED;
+	}
+
+	return RSPAMD_HANG_CHECK_CLEAN;
+}
+
+uint64_t rspamd_hang_probe_interval(double seconds)
+{
+	if (!(seconds > 0.0)) {
+		return 0; /* also NaN */
+	}
+
+	if (seconds < 1.0) {
+		return 1;
+	}
+
+	/* ~35000 years: keeps the shift and the addition away from overflow */
+	return seconds > 1e12 ? (uint64_t) 1e12 : (uint64_t) seconds;
+}
+
+bool rspamd_hang_state_has_entries(const struct rspamd_hang_blacklist *bl)
+{
+	return bl != NULL &&
+		   (HANG_LOAD(&bl->live_entries) | HANG_LOAD(&bl->live_strikes)) != 0;
+}
+
+bool rspamd_hang_state_clear(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+							 unsigned int *bl_removed, unsigned int *strikes_removed)
+{
+	unsigned int nb = 0, ns = 0;
+
+	if (bl != NULL && fingerprint != 0) {
+		if (HANG_LOAD(&bl->live_entries) != 0) {
+			for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+				if (HANG_LOAD_ACQ(&bl->entries[i].fingerprint) == fingerprint &&
+					hang_slot_release(&bl->entries[i].fingerprint, NULL, fingerprint)) {
+					nb++;
+				}
+			}
+		}
+
+		if (HANG_LOAD(&bl->live_strikes) != 0) {
+			for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+				if (HANG_LOAD_ACQ(&bl->strikes[i].fingerprint) == fingerprint &&
+					hang_slot_release(&bl->strikes[i].fingerprint, NULL, fingerprint)) {
+					ns++;
+				}
+			}
+		}
+	}
+
+	if (bl_removed) {
+		*bl_removed = nb;
+	}
+
+	if (strikes_removed) {
+		*strikes_removed = ns;
+	}
+
+	return nb + ns != 0;
+}
+
 /* ---- Strike accounting ---- */
 
-unsigned int rspamd_hang_strikes_flush(struct rspamd_hang_strikes *s)
+unsigned int rspamd_hang_strikes_flush(struct rspamd_hang_blacklist *bl)
 {
-	unsigned int n = s->n;
+	unsigned int n = 0;
 
-	s->n = 0;
+	if (bl == NULL) {
+		return 0;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+		if (hang_slot_release(&bl->strikes[i].fingerprint, &bl->live_strikes,
+							  HANG_LOAD(&bl->strikes[i].fingerprint))) {
+			n++;
+		}
+	}
+
+	hang_hint_recount(bl);
 
 	return n;
 }
@@ -594,12 +841,46 @@ unsigned int rspamd_hang_blacklist_flush(struct rspamd_hang_blacklist *bl)
 	}
 
 	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
-		if (__atomic_load_n(&bl->entries[i].expiry, __ATOMIC_RELAXED) != 0) {
+		if (hang_slot_release(&bl->entries[i].fingerprint, &bl->live_entries,
+							  HANG_LOAD(&bl->entries[i].fingerprint))) {
 			n++;
 		}
 
-		__atomic_store_n(&bl->entries[i].expiry, 0, __ATOMIC_RELEASE);
+		HANG_STORE_REL(&bl->entries[i].expiry, 0);
 	}
+
+	hang_hint_recount(bl);
+
+	return n;
+}
+
+unsigned int rspamd_hang_state_sweep(struct rspamd_hang_blacklist *bl, uint64_t now, double window)
+{
+	unsigned int n = 0;
+
+	if (bl == NULL || !rspamd_hang_state_has_entries(bl)) {
+		return 0;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+		uint64_t fp = HANG_LOAD(&bl->entries[i].fingerprint);
+
+		if (fp != 0 && HANG_LOAD(&bl->entries[i].expiry) <= now &&
+			hang_slot_release(&bl->entries[i].fingerprint, &bl->live_entries, fp)) {
+			n++;
+		}
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+		uint64_t fp = HANG_LOAD(&bl->strikes[i].fingerprint);
+
+		if (fp != 0 && (double) now - bl->strikes[i].first > window &&
+			hang_slot_release(&bl->strikes[i].fingerprint, &bl->live_strikes, fp)) {
+			n++;
+		}
+	}
+
+	hang_hint_recount(bl);
 
 	return n;
 }
@@ -624,7 +905,7 @@ bool rspamd_hang_stall_is_environmental(uint64_t fingerprint,
 	return false;
 }
 
-bool rspamd_hang_strikes_record(struct rspamd_hang_strikes *s, uint64_t fingerprint,
+bool rspamd_hang_strikes_record(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
 								double now, int max_strikes, double window,
 								unsigned int *strikes)
 {
@@ -634,66 +915,81 @@ bool rspamd_hang_strikes_record(struct rspamd_hang_strikes *s, uint64_t fingerpr
 		*strikes = 0;
 	}
 
-	if (max_strikes <= 0 || fingerprint == 0) {
+	if (bl == NULL || max_strikes <= 0 || fingerprint == 0) {
 		return false;
 	}
 
-	for (unsigned int i = 0; i < s->n; i++) {
-		if (s->entries[i].fingerprint == fingerprint) {
-			e = &s->entries[i];
+	for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+		if (HANG_LOAD(&bl->strikes[i].fingerprint) == fingerprint) {
+			e = &bl->strikes[i];
 			break;
 		}
 	}
 
 	if (e == NULL) {
-		if (s->n == RSPAMD_HANG_STRIKES_MAX) {
-			/* Drop what is older than the window, then the oldest if nothing is */
-			unsigned int j = 0;
-			unsigned int oldest = 0;
+		int slot = -1;
 
-			for (unsigned int i = 1; i < s->n; i++) {
-				if (s->entries[i].last < s->entries[oldest].last) {
+		for (int pass = 0; pass < 2 && slot == -1; pass++) {
+			if (pass == 1) {
+				/* Full: drop what is older than the window */
+				for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+					uint64_t fp = HANG_LOAD(&bl->strikes[i].fingerprint);
+
+					if (fp != 0 && now - bl->strikes[i].first > window) {
+						hang_slot_release(&bl->strikes[i].fingerprint, &bl->live_strikes, fp);
+					}
+				}
+			}
+
+			for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+				if (HANG_LOAD(&bl->strikes[i].fingerprint) == 0) {
+					slot = i;
+					break;
+				}
+			}
+		}
+
+		if (slot == -1) {
+			/* Everything is fresh: forget the one with the oldest last strike */
+			int oldest = 0;
+
+			for (int i = 1; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+				if (bl->strikes[i].last < bl->strikes[oldest].last) {
 					oldest = i;
 				}
 			}
 
-			for (unsigned int i = 0; i < s->n; i++) {
-				if (now - s->entries[i].first <= window) {
-					s->entries[j++] = s->entries[i];
-				}
-			}
-
-			if (j == s->n) {
-				/* Everything is fresh: forget the oldest */
-				s->entries[oldest] = s->entries[--s->n];
-			}
-			else {
-				s->n = j;
-			}
+			hang_slot_release(&bl->strikes[oldest].fingerprint, &bl->live_strikes,
+							  HANG_LOAD(&bl->strikes[oldest].fingerprint));
+			slot = oldest;
 		}
 
-		e = &s->entries[s->n++];
-		e->fingerprint = fingerprint;
-		e->strikes = 0;
+		e = &bl->strikes[slot];
 		e->first = now;
+		e->last = now;
+		e->strikes = 1;
+		/* Counter first, then publish the fingerprint: the counter is never too low */
+		hang_hint_raise(&bl->live_strikes);
+		HANG_STORE_REL(&e->fingerprint, fingerprint);
 	}
-	else if (now - e->first > window) {
-		/* The series is older than the window: start a new one */
-		e->strikes = 0;
-		e->first = now;
-	}
+	else {
+		if (now - e->first > window) {
+			/* The series is older than the window: start a new one */
+			e->strikes = 0;
+			e->first = now;
+		}
 
-	e->strikes++;
-	e->last = now;
+		e->strikes++;
+		e->last = now;
+	}
 
 	if (strikes) {
 		*strikes = e->strikes;
 	}
 
 	if (e->strikes >= (unsigned int) max_strikes) {
-		*e = s->entries[--s->n];
-
-		return true;
+		/* Lost to a worker that cleared the record: the scan completed, no verdict */
+		return hang_slot_release(&e->fingerprint, &bl->live_strikes, fingerprint);
 	}
 
 	return false;

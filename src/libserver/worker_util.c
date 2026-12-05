@@ -1045,13 +1045,15 @@ rspamd_worker_heartbeat_start(struct rspamd_worker *wrk, struct ev_loop *event_l
 	ev_timer_start(event_loop, &wrk->hb.heartbeat_ev);
 }
 
-/* Strikes of messages that got workers killed: private to the main process */
-static struct rspamd_hang_strikes main_hang_strikes;
-
+/*
+ * Strikes of messages that got workers killed live in the shared state next
+ * to the blacklist (main writes them, a worker may remove the record of a
+ * message whose scan completed)
+ */
 void rspamd_main_hang_reset(struct rspamd_main *rspamd_main)
 {
 	unsigned int nbl = rspamd_hang_blacklist_flush(rspamd_hang_blacklist_shared);
-	unsigned int nstrikes = rspamd_hang_strikes_flush(&main_hang_strikes);
+	unsigned int nstrikes = rspamd_hang_strikes_flush(rspamd_hang_blacklist_shared);
 
 	msg_info_main("hang blacklist reset on config reload: dropped %ud blacklisted "
 				  "messages and %ud strike records%s",
@@ -1099,6 +1101,7 @@ rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_wor
 	struct rspamd_config *cfg = rspamd_main->cfg;
 	unsigned int strikes = 0;
 	double now = ev_time();
+	uint64_t probe_interval = rspamd_hang_probe_interval(cfg->hang_blacklist_probe_interval);
 
 	if (cfg->hang_blacklist_strikes <= 0 || !consistent || snap->fingerprint == 0 ||
 		!rspamd_worker_phase_is_task_bound(snap->phase)) {
@@ -1112,12 +1115,43 @@ rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_wor
 		return;
 	}
 
-	if (rspamd_hang_strikes_record(&main_hang_strikes, snap->fingerprint, now,
+	if (rspamd_hang_blacklist_shared != NULL) {
+		uint64_t next_probe = 0;
+		unsigned int probes = 0;
+
+		/*
+		 * A message that is already blacklisted hung again (a probe, a scan
+		 * that was in flight, or a bypass): no new strike series, just keep it
+		 * blacklisted for another ttl. The probe schedule stays, so the
+		 * backoff keeps growing.
+		 */
+		if (rspamd_hang_blacklist_refresh(rspamd_hang_blacklist_shared, snap->fingerprint,
+										  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
+										  &next_probe, &probes)) {
+			if (next_probe == RSPAMD_HANG_NO_PROBE || probe_interval == 0) {
+				msg_warn_main("blacklisted message with fingerprint %xL hung worker %P again (%s): "
+							  "blacklisted for another %.0f seconds, probing is disabled",
+							  snap->fingerprint, wrk->pid, act_desc, cfg->hang_blacklist_ttl);
+			}
+			else {
+				msg_warn_main("blacklisted message with fingerprint %xL hung worker %P again (%s): "
+							  "blacklisted for another %.0f seconds, probes so far: %ud, "
+							  "next probe allowed in %L seconds",
+							  snap->fingerprint, wrk->pid, act_desc, cfg->hang_blacklist_ttl, probes,
+							  next_probe > (uint64_t) now ? (int64_t) (next_probe - (uint64_t) now) : (int64_t) 0);
+			}
+
+			return;
+		}
+	}
+
+	if (rspamd_hang_strikes_record(rspamd_hang_blacklist_shared, snap->fingerprint, now,
 								   cfg->hang_blacklist_strikes, cfg->hang_blacklist_window,
 								   &strikes)) {
 		if (rspamd_hang_blacklist_shared != NULL) {
 			rspamd_hang_blacklist_add(rspamd_hang_blacklist_shared, snap->fingerprint,
-									  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now);
+									  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
+									  probe_interval > 0 ? (uint64_t) now + probe_interval : RSPAMD_HANG_NO_PROBE);
 			msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
 						  "blacklisted for %.0f seconds",
 						  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc,
@@ -1156,6 +1190,10 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 	if (wrk->hb.is_busy || rspamd_main->wanna_die) {
 		return;
 	}
+
+	/* Expired blacklist entries and old strikes go away, so the empty state hint of workers recovers */
+	rspamd_hang_state_sweep(rspamd_hang_blacklist_shared, (uint64_t) ev_time(),
+							rspamd_main->cfg->hang_blacklist_window);
 
 	if (wrk->hb.last_event > 0 &&
 		time_from_last > 0 &&
@@ -2408,9 +2446,7 @@ rspamd_worker_regexp_map_ready(struct rspamd_main *rspamd_main,
 	struct rspamd_control_reply rep;
 	struct rspamd_regexp_map_helper *re_map;
 	const char *name = cmd->cmd.re_map_loaded.name;
-	const char *cache_dir = worker->srv->cfg->hs_cache_dir ?
-								worker->srv->cfg->hs_cache_dir :
-								RSPAMD_DBDIR;
+	const char *cache_dir = worker->srv->cfg->hs_cache_dir ? worker->srv->cfg->hs_cache_dir : RSPAMD_DBDIR;
 
 	memset(&rep, 0, sizeof(rep));
 	rep.type = RSPAMD_CONTROL_REGEXP_MAP_LOADED;

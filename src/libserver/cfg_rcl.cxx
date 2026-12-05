@@ -2471,6 +2471,14 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
 									   RSPAMD_CL_FLAG_TIME_FLOAT,
 									   "How long a message that hung workers is soft rejected (default: 1d)");
 		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_probe_interval",
+									   rspamd_rcl_parse_struct_time,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_probe_interval),
+									   RSPAMD_CL_FLAG_TIME_FLOAT,
+									   "Wait this long before one scan of a blacklisted message is let through as a probe; "
+									   "the wait doubles after each probe that hangs again (default: 10min, "
+									   "0 - never probe, a positive value below 1s counts as 1s)");
+		rspamd_rcl_add_default_handler(sub,
 									   "max_lua_urls",
 									   rspamd_rcl_parse_struct_integer,
 									   G_STRUCT_OFFSET(struct rspamd_config, max_lua_urls),

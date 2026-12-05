@@ -220,18 +220,78 @@ uint64_t rspamd_message_fingerprint_seeded(const char *msg, size_t len, uint64_t
  */
 uint64_t rspamd_message_fingerprint(const char *msg, size_t len, bool is_mime);
 
-/* ---- Hang blacklist: shared state, main writes, workers read ---- */
+/* ---- Hang blacklist and strikes: shared state ---- */
+
+/*
+ * One anonymous shared mapping created by main before fork. Main is the only
+ * process that adds or modifies entries. Workers read lock free and may
+ * remove entries (a scan of a message completed), and claim probes, using
+ * compare-and-swap on single fields only:
+ *
+ *  - fingerprint  fp -> 0   removes an entry or a strike record; 0 is never a
+ *                           valid fingerprint, so a removed entry never matches
+ *                           and main treats it as a free slot whatever the rest
+ *                           of its fields contain
+ *  - next_probe   old -> new  claims a probe
+ *
+ * Races of worker side removal against main (the writer order is below):
+ *
+ *  - main installs into a slot only when its fingerprint is 0 (after its own
+ *    CAS fp -> 0 if it evicts); a worker CAS compares the fingerprint it saw,
+ *    so it cannot hit a slot main has already reused for another message. If
+ *    both race to free the same slot exactly one CAS wins.
+ *  - main writes the other fields of a slot first and publishes the
+ *    fingerprint last (release store); readers load the fingerprint with
+ *    acquire, so a reader that sees a newly installed fingerprint sees its
+ *    complete fields. A refresh of a live entry changes only `expiry`. An
+ *    expired entry of the same fingerprint is reinstalled in place with the
+ *    fingerprint unchanged: there main stores expiry = 0, the other fields,
+ *    then expiry (release), and readers load expiry with acquire before they
+ *    look at the fields.
+ *  - a worker removal followed by main re-adding the SAME fingerprint into
+ *    the same slot between the worker's load and its CAS removes the fresh
+ *    entry (ABA). It is benign: the scan of that message completed, the
+ *    message starts from zero strikes again.
+ *  - a worker removes a record while main is updating it in place (a strike
+ *    increment, a refresh of the expiry): main's update lands in a free slot
+ *    that nothing reads and the strike or refresh is lost. Benign as well.
+ *  - the live counters (hints) have ONE writer, main: it raises them before
+ *    it publishes a fingerprint, lowers them when its own CAS frees a slot,
+ *    and rspamd_hang_state_sweep/flush recompute them from the tables.
+ *    Workers never modify them, so a worker that dies mid removal cannot
+ *    corrupt them. A removal by a worker leaves the hint too high until the
+ *    next sweep (a harmless slow path); it is never too low while an entry is
+ *    visible.
+ */
 
 #define RSPAMD_HANG_BLACKLIST_SIZE 64
+#define RSPAMD_HANG_STRIKES_MAX 256
+
+/** next_probe value of an entry that is never probed */
+#define RSPAMD_HANG_NO_PROBE UINT64_MAX
 
 struct rspamd_hang_blacklist_entry {
-	uint64_t fingerprint;
-	uint64_t expiry; /**< unix seconds, 0 for an empty entry */
+	uint64_t fingerprint; /**< 0 for a free slot */
+	uint64_t expiry;      /**< unix seconds, 0 while the slot is being filled */
+	uint64_t next_probe;  /**< unix seconds, RSPAMD_HANG_NO_PROBE if never */
+	uint32_t probes;      /**< probes claimed so far */
+	uint32_t reserved;
+};
+
+/** Strike record, main writes everything except a worker clearing fingerprint */
+struct rspamd_hang_strike {
+	uint64_t fingerprint; /**< 0 for a free slot */
+	double first;         /**< time of the first strike of the current series */
+	double last;
+	unsigned int strikes;
 };
 
 struct rspamd_hang_blacklist {
 	uint64_t seed;
+	uint32_t live_entries; /**< upper bound of non empty blacklist slots, main writes (see above) */
+	uint32_t live_strikes; /**< upper bound of non empty strike slots, main writes (see above) */
 	struct rspamd_hang_blacklist_entry entries[RSPAMD_HANG_BLACKLIST_SIZE];
+	struct rspamd_hang_strike strikes[RSPAMD_HANG_STRIKES_MAX];
 };
 
 /** Shared state of this process, NULL if none (rspamadm, tests) */
@@ -245,12 +305,31 @@ struct rspamd_hang_blacklist *rspamd_hang_blacklist_alloc(void);
 void rspamd_hang_blacklist_free(struct rspamd_hang_blacklist *bl);
 
 /**
- * Main only. Adds a fingerprint until expiry (unix seconds). An existing entry
- * of the fingerprint is refreshed; when the table is full an expired entry is
- * replaced first, otherwise the one that expires soonest.
+ * Main only. Adds a fingerprint until expiry (unix seconds) with the first
+ * probe due at next_probe (RSPAMD_HANG_NO_PROBE for none). A live entry of the
+ * fingerprint is only refreshed: its expiry changes, next_probe and the probe
+ * counter are kept (use rspamd_hang_blacklist_refresh if the caller needs to
+ * know). Otherwise the slot of an expired entry of the same fingerprint, a
+ * free slot, an expired entry, or the one that expires soonest is used.
  */
 void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
-							   uint64_t expiry, uint64_t now);
+							   uint64_t expiry, uint64_t now, uint64_t next_probe);
+
+/**
+ * Main only. If the fingerprint is live in the blacklist, sets its expiry,
+ * keeps next_probe and the probe counter, stores them in *next_probe /
+ * *probes (either may be NULL) and returns true; otherwise false.
+ */
+bool rspamd_hang_blacklist_refresh(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+								   uint64_t expiry, uint64_t now,
+								   uint64_t *next_probe, unsigned int *probes);
+
+/**
+ * Whole seconds of the probe interval option for the shared code of main and
+ * workers: 0 (probing disabled) for 0, a negative value or NaN; any positive
+ * value below one second is rounded up to 1; a huge value is capped.
+ */
+uint64_t rspamd_hang_probe_interval(double seconds);
 
 /** Lock free scan, no syscalls. NULL bl or zero fingerprint: false */
 bool rspamd_hang_blacklist_contains(const struct rspamd_hang_blacklist *bl,
@@ -259,38 +338,66 @@ bool rspamd_hang_blacklist_contains(const struct rspamd_hang_blacklist *bl,
 /** Check against the process shared state */
 bool rspamd_hang_blacklist_is_blacklisted(uint64_t fingerprint, uint64_t now);
 
-/* ---- Strike accounting (private to main) ---- */
-
-#define RSPAMD_HANG_STRIKES_MAX 256
-
-struct rspamd_hang_strike {
-	uint64_t fingerprint;
-	double first; /**< time of the first strike of the current series */
-	double last;
-	unsigned int strikes;
-};
-
-struct rspamd_hang_strikes {
-	struct rspamd_hang_strike entries[RSPAMD_HANG_STRIKES_MAX];
-	unsigned int n;
+enum rspamd_hang_check {
+	RSPAMD_HANG_CHECK_CLEAN = 0, /**< not blacklisted */
+	RSPAMD_HANG_CHECK_BLOCKED,   /**< blacklisted: soft reject */
+	RSPAMD_HANG_CHECK_PROBE      /**< blacklisted, but this scan won the probe */
 };
 
 /**
- * Records a strike. The window is measured from the first strike of the
- * current series: if the series is older than window the count restarts at 1. Returns true when the count reached max_strikes (the entry is
- * then forgotten); *strikes receives the count. max_strikes <= 0 disables it
- * (nothing is recorded, false). When the table is full, entries older than the
- * window are dropped, then the oldest one.
+ * Worker side check: one atomic load when the blacklist is empty. For a
+ * blacklisted fingerprint with probing enabled (probe_interval > 0, seconds)
+ * and now >= next_probe, one caller wins a CAS of next_probe from the value it
+ * observed to now + (probe_interval << (probes + 1)): the wait doubles after
+ * every claimed probe. Only the winner gets RSPAMD_HANG_CHECK_PROBE and
+ * *probes receives its (1 based) number; everybody else is BLOCKED. A probe is
+ * allowed whenever the entry is live and now >= next_probe; the new next_probe
+ * may be at or after the expiry (then it is simply the last probe: if it hangs,
+ * main refreshes the expiry). The claim moves next_probe itself, so there is nothing to undo if the
+ * winner dies.
  */
-bool rspamd_hang_strikes_record(struct rspamd_hang_strikes *s, uint64_t fingerprint,
+enum rspamd_hang_check rspamd_hang_blacklist_check(struct rspamd_hang_blacklist *bl,
+												   uint64_t fingerprint, uint64_t now,
+												   uint64_t probe_interval,
+												   unsigned int *probes);
+
+/**
+ * Worker side: removes the blacklist entry and the strike record of a
+ * fingerprint (the scan of the message completed). One atomic load per table
+ * when they are empty. *bl_removed / *strikes_removed (either may be NULL)
+ * receive what was actually removed by this call. Returns true if anything was.
+ */
+bool rspamd_hang_state_clear(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+							 unsigned int *bl_removed, unsigned int *strikes_removed);
+
+/** True if either table may hold something: the cheap per task hint */
+bool rspamd_hang_state_has_entries(const struct rspamd_hang_blacklist *bl);
+
+/**
+ * Records a strike (main only). The window is measured from the first strike
+ * of the current series: if the series is older than window the count
+ * restarts at 1. Returns true when the count reached max_strikes (the record
+ * is then removed); *strikes receives the count. max_strikes <= 0 disables it
+ * (nothing is recorded, false). When the table is full, records older than the
+ * window are dropped, then the one with the oldest last strike. If a worker
+ * removed the record concurrently the strike is lost (false).
+ */
+bool rspamd_hang_strikes_record(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
 								double now, int max_strikes, double window,
 								unsigned int *strikes);
 
-/** Forgets all strikes, returns how many entries were dropped */
-unsigned int rspamd_hang_strikes_flush(struct rspamd_hang_strikes *s);
+/** Main only: removes all strike records, returns how many were dropped */
+unsigned int rspamd_hang_strikes_flush(struct rspamd_hang_blacklist *bl);
 
-/** Main only: empties the blacklist table, returns how many live entries were dropped */
+/** Main only: empties the blacklist table, returns how many entries were dropped */
 unsigned int rspamd_hang_blacklist_flush(struct rspamd_hang_blacklist *bl);
+
+/**
+ * Main only: drops blacklist entries that expired and strike records whose
+ * window elapsed, so that the empty table hint comes back to zero. Returns
+ * how many records were dropped.
+ */
+unsigned int rspamd_hang_state_sweep(struct rspamd_hang_blacklist *bl, uint64_t now, double window);
 
 /** What main knows about another worker that lost its heartbeats */
 struct rspamd_hang_peer {

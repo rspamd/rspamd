@@ -720,6 +720,12 @@ gboolean rspamd_symcache_has_profile(struct rspamd_task *task);
  */
 GString *rspamd_symcache_describe_inflight_symbols(struct rspamd_task *task);
 
+/**
+ * True if any symcache item of the task was not run because of a passthrough
+ * result or the score limit. False if there is no runtime.
+ */
+bool rspamd_symcache_skipped_by_result(struct rspamd_task *task);
+
 struct rspamd_symcache_timeout_item {
 	double timeout;
 	const struct rspamd_symcache_item *item;

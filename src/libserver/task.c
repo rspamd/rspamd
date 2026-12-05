@@ -17,6 +17,7 @@
 #include "rspamd.h"
 #include "worker_activity.h"
 #include "scan_result.h"
+#include "rspamd_symcache.h"
 #include "libserver/protocol.h"
 #include "libserver/protocol_internal.h"
 #include "message.h"
@@ -1143,6 +1144,15 @@ rspamd_task_select_processing_stage(struct rspamd_task *task, unsigned int stage
 	return RSPAMD_TASK_STAGE_DONE;
 }
 
+/* Only scan commands are subject to the hang blacklist, never learning or other commands */
+static bool
+rspamd_task_is_hang_scan(const struct rspamd_task *task)
+{
+	return (task->cmd == CMD_CHECK || task->cmd == CMD_CHECK_V2 || task->cmd == CMD_CHECK_V3 ||
+			task->cmd == CMD_CHECK_RSPAMC || task->cmd == CMD_CHECK_SPAMC) &&
+		   !(task->flags & (RSPAMD_TASK_FLAG_LEARN_SPAM | RSPAMD_TASK_FLAG_LEARN_HAM | RSPAMD_TASK_FLAG_LEARN_CLASS));
+}
+
 /*
  * Fingerprints the raw message and soft rejects it if it is blacklisted for
  * hanging workers. Runs once per task on the first rspamd_task_process() call
@@ -1169,14 +1179,37 @@ rspamd_task_check_hang_blacklist(struct rspamd_task *task)
 													   RSPAMD_TASK_IS_MIME(task));
 
 	/* Only scan commands are blocked, never learning or other commands */
-	if (RSPAMD_TASK_IS_SKIPPED(task) ||
-		(task->cmd != CMD_CHECK && task->cmd != CMD_CHECK_V2 && task->cmd != CMD_CHECK_V3 &&
-		 task->cmd != CMD_CHECK_RSPAMC && task->cmd != CMD_CHECK_SPAMC) ||
-		(task->flags & (RSPAMD_TASK_FLAG_LEARN_SPAM | RSPAMD_TASK_FLAG_LEARN_HAM | RSPAMD_TASK_FLAG_LEARN_CLASS))) {
+	if (RSPAMD_TASK_IS_SKIPPED(task) || !rspamd_task_is_hang_scan(task)) {
 		return;
 	}
 
-	if (rspamd_hang_blacklist_is_blacklisted(task->msg_fingerprint, (uint64_t) task->task_timestamp)) {
+	uint64_t now = (uint64_t) task->task_timestamp;
+
+	if (task->hang_bypass) {
+		/* A test scan: the fingerprint is stamped as usual, a completion clears the entry */
+		if (rspamd_hang_blacklist_is_blacklisted(task->msg_fingerprint, now)) {
+			msg_info_task("message with fingerprint %xL is blacklisted, but the client asked "
+						  "to ignore the hang blacklist: scanning it",
+						  task->msg_fingerprint);
+		}
+
+		return;
+	}
+
+	unsigned int probe_no = 0;
+	enum rspamd_hang_check hc = rspamd_hang_blacklist_check(rspamd_hang_blacklist_shared,
+															task->msg_fingerprint, now,
+															rspamd_hang_probe_interval(task->cfg->hang_blacklist_probe_interval),
+															&probe_no);
+
+	if (hc == RSPAMD_HANG_CHECK_PROBE) {
+		/* The claim already moved the next probe time, nothing to undo if this scan dies */
+		task->hang_probe = TRUE;
+		msg_info_task("message with fingerprint %xL is blacklisted: this scan is probe %ud, "
+					  "scanning it to see if the cause of the hang is gone",
+					  task->msg_fingerprint, probe_no);
+	}
+	else if (hc == RSPAMD_HANG_CHECK_BLOCKED) {
 		struct rspamd_action *soft_reject = rspamd_config_get_action_by_type(task->cfg,
 																			 METRIC_ACTION_SOFT_REJECT);
 
@@ -1195,6 +1228,88 @@ rspamd_task_check_hang_blacklist(struct rspamd_task *task)
 		else {
 			msg_warn_task("message with fingerprint %xL is blacklisted (it hung a worker earlier) "
 						  "but soft reject is not available: scanning it normally",
+						  task->msg_fingerprint);
+		}
+	}
+}
+
+/*
+ * The scan of a message ran through every stage: it did not hang, so its hang
+ * blacklist entry and strikes are removed. Called when the DONE stage is
+ * selected, that is after the idempotent stage (the reply is written after
+ * that, by rspamd_task_fin). Does nothing, with a single atomic load, when
+ * the shared tables are empty.
+ */
+static void
+rspamd_task_hang_completed(struct rspamd_task *task)
+{
+	unsigned int nbl = 0, nstrikes = 0;
+
+	if (task->msg_fingerprint == 0 || !rspamd_hang_state_has_entries(rspamd_hang_blacklist_shared)) {
+		return;
+	}
+
+	if (!rspamd_task_is_hang_scan(task)) {
+		return;
+	}
+
+	/*
+	 * A completion proves the message is fine only if it was really scanned in
+	 * full: the code that hung must have had the chance to run. Not so for a
+	 * task that was skipped (this includes the soft reject by the blacklist
+	 * itself), timed out or failed, one with a passthrough result (a
+	 * prefilter pre-result makes the symcache skip filters), one with settings
+	 * (they may restrict symbols), one that skipped MIME processing or
+	 * statistics (the hang may be there), or one where the symcache skipped
+	 * items because of a passthrough result or the score limit.
+	 */
+	const char *why = NULL;
+
+	if (RSPAMD_TASK_IS_SKIPPED(task)) {
+		why = "the task was skipped";
+	}
+	else if (task->hang_timed_out) {
+		why = "the task timed out";
+	}
+	else if (task->err != NULL) {
+		why = "the task failed";
+	}
+	else if (rspamd_scan_result_has_passthrough(task->result)) {
+		why = "the task has a passthrough result";
+	}
+	else if (task->settings != NULL || task->settings_elt != NULL) {
+		why = "settings are applied to the task";
+	}
+	else if (task->flags & (RSPAMD_TASK_FLAG_SKIP_PROCESS | RSPAMD_TASK_FLAG_EMPTY)) {
+		why = "message processing was skipped";
+	}
+	else if (task->flags & RSPAMD_TASK_FLAG_NO_STAT) {
+		why = "statistics were disabled for the task";
+	}
+	else if (rspamd_symcache_skipped_by_result(task)) {
+		why = "symbols were skipped because of a passthrough result or the score limit";
+	}
+
+	if (why != NULL) {
+		if (task->hang_probe || task->hang_bypass) {
+			msg_info_task("hang blacklist entry kept for fingerprint %xL: the %s scan completed "
+						  "but did not qualify as a full scan: %s",
+						  task->msg_fingerprint, task->hang_probe ? "probe" : "bypass", why);
+		}
+
+		return;
+	}
+
+	if (rspamd_hang_state_clear(rspamd_hang_blacklist_shared, task->msg_fingerprint,
+								&nbl, &nstrikes)) {
+		if (nbl > 0) {
+			msg_info_task("hang blacklist entry removed for fingerprint %xL: the scan completed%s",
+						  task->msg_fingerprint,
+						  task->hang_probe ? " (it was a probe)" : (task->hang_bypass ? " (it was a bypass scan)" : ""));
+		}
+
+		if (nstrikes > 0) {
+			msg_info_task("hang strikes removed for fingerprint %xL: the scan completed",
 						  task->msg_fingerprint);
 		}
 	}
@@ -1375,6 +1490,7 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 		break;
 
 	case RSPAMD_TASK_STAGE_DONE:
+		rspamd_task_hang_completed(task);
 		task->processed_stages |= RSPAMD_TASK_STAGE_DONE;
 		break;
 
@@ -2478,6 +2594,7 @@ void rspamd_task_timeout(EV_P_ ev_timer *w, int revents)
 
 	if (!(task->processed_stages & RSPAMD_TASK_STAGE_FILTERS)) {
 		ev_now_update_if_cheap(task->event_loop);
+		task->hang_timed_out = TRUE;
 		msg_info_task("processing of task time out: %.1fs spent; %.1fs limit; "
 					  "forced processing",
 					  ev_now(task->event_loop) - task->task_timestamp,
@@ -2510,6 +2627,7 @@ void rspamd_task_timeout(EV_P_ ev_timer *w, int revents)
 	}
 	else {
 		/* Postprocessing timeout */
+		task->hang_timed_out = TRUE;
 		msg_info_task("post-processing of task time out: %.1f second spent; forced processing",
 					  ev_now(task->event_loop) - task->task_timestamp);
 		rspamd_task_timeout_log_state(task);

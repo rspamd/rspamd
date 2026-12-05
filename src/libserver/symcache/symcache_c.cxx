@@ -370,6 +370,15 @@ rspamd_symcache_item_stat(struct rspamd_symcache_item *item)
 	return real_item->st;
 }
 
+bool rspamd_symcache_skipped_by_result(struct rspamd_task *task)
+{
+	if (task == nullptr || task->symcache_runtime == nullptr) {
+		return false;
+	}
+
+	return C_API_SYMCACHE_RUNTIME(task->symcache_runtime)->skipped_by_result();
+}
+
 GString *
 rspamd_symcache_describe_inflight_symbols(struct rspamd_task *task)
 {

@@ -369,6 +369,7 @@ rspamd_config_new(enum rspamd_config_init_flags flags)
 	cfg->hang_blacklist_strikes = 2;
 	cfg->hang_blacklist_window = 3600.0;
 	cfg->hang_blacklist_ttl = 86400.0;
+	cfg->hang_blacklist_probe_interval = 600.0;
 
 	cfg->enable_css_parser = true;
 	cfg->enable_mime_utf = false;
