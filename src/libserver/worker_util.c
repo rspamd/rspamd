@@ -1185,6 +1185,13 @@ static void
 rspamd_main_heartbeat_start(struct rspamd_worker *wrk, struct ev_loop *event_loop)
 {
 	wrk->hb.heartbeat_ev.data = (void *) wrk;
+	/*
+	 * Count a worker that never beats from its start: the callback ignores
+	 * workers with last_event == 0, so one that hangs before its first
+	 * heartbeat (e.g. on a message accepted right after a respawn) would
+	 * otherwise never be detected
+	 */
+	wrk->hb.last_event = ev_time();
 	ev_timer_init(&wrk->hb.heartbeat_ev, rspamd_main_heartbeat_cb,
 				  0.0, wrk->srv->cfg->heartbeat_interval * 2);
 	ev_timer_start(event_loop, &wrk->hb.heartbeat_ev);
