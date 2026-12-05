@@ -234,6 +234,49 @@ context("Content handlers limits", function()
     pool:destroy()
   end)
 
+  -- What the parser remembers about a font, a cmap or a stream is not a key
+  -- of a dictionary that the file writes
+  local function two_pages(font, xobject, content)
+    local res = pdf.process(build({
+      catalog, '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+      '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 ' .. font .. ' >> ' ..
+          (xobject or '') .. ' >> /Contents 4 0 R >>',
+      stream('q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (first page) Tj ET ' .. (content or '')),
+      '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 ' ..
+          '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> ' ..
+          '/Contents 6 0 R >>',
+      stream('q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (second page) Tj ET'),
+    }), nil, {})
+    local texts = {}
+
+    for _, obj in ipairs(res.objects or {}) do
+      if obj.text then
+        texts[#texts + 1] = tostring(obj.text)
+      end
+    end
+
+    return table.concat(texts, '|')
+  end
+
+  local font_base = '/Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding'
+  local clean_text = two_pages('<< ' .. font_base .. ' >>')
+
+  for _, key in ipairs({ '/rspamd_decoder << /encoding (x) /cmap (y) >>', '/rspamd_decoder << /cmap (y) >>',
+                         '/rspamd_decoder 1' }) do
+    test("A font cannot supply what is cached about it: " .. key, function()
+      assert_true(clean_text:find('first page', 1, true) ~= nil, clean_text)
+      assert_true(clean_text:find('second page', 1, true) ~= nil, clean_text)
+      assert_equal(clean_text, two_pages('<< ' .. font_base .. ' ' .. key .. ' >>'))
+    end)
+  end
+
+  test("A form cannot supply the instructions that are cached for it", function()
+    local form = '/XObject << /Fm1 << /stream true /dict << /Subtype /Form >> ' ..
+        '/rspamd_ops [(injected) 1 (text)] >> >>'
+
+    assert_equal(clean_text, two_pages('<< ' .. font_base .. ' >>', form, '/Fm1 Do'))
+  end)
+
   test("A calendar keeps a bounded number of properties", function()
     local ical = require "lua_content/ical"
     local pool = require("rspamd_mempool").create()

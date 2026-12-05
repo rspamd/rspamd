@@ -1848,19 +1848,23 @@ end
 -- StandardEncoding.
 --
 -- Returns an encoding and a cmap, both only for a simple font that has a
--- cmap, and whether the font is a simple one; caches the answer on the font.
+-- cmap, and whether the font is a simple one. The answer is cached by the font
+-- in the pdf object: an inline font is a dictionary of the file, and a key
+-- in it is what the file can write as well.
 local function font_decoder_of(font, pdf, task)
   if type(font) ~= 'table' then
     return nil, nil
   end
 
-  if font.rspamd_decoder ~= nil then
+  local decoder = pdf.font_decoders[font]
+
+  if decoder ~= nil then
     -- false stands for "resolved to nothing", so it is not retried
-    if font.rspamd_decoder == false then
+    if decoder == false then
       return nil, nil
     end
 
-    return font.rspamd_decoder.encoding, font.rspamd_decoder.cmap, font.rspamd_decoder.simple
+    return decoder.encoding, decoder.cmap, decoder.simple
   end
 
   local dict = font.dict or font
@@ -1870,8 +1874,8 @@ local function font_decoder_of(font, pdf, task)
 
   if type(tounicode) == 'table' then
     -- Fonts of one document routinely share a /ToUnicode stream, so the parsed
-    -- cmap lives on the stream object rather than on each font that wants it
-    local cached = tounicode.rspamd_cmap
+    -- cmap is kept by the stream rather than by each font that wants it
+    local cached = pdf.tounicode_cmaps[tounicode]
 
     if cached ~= nil then
       if type(cached) == 'userdata' then
@@ -1908,7 +1912,7 @@ local function font_decoder_of(font, pdf, task)
       end
 
       -- false stands for "resolved to nothing", so it is not retried
-      tounicode.rspamd_cmap = cmap or false
+      pdf.tounicode_cmaps[tounicode] = cmap or false
     end
   end
 
@@ -1954,9 +1958,9 @@ local function font_decoder_of(font, pdf, task)
   end
 
   if enc or cmap then
-    font.rspamd_decoder = { encoding = enc, cmap = cmap, simple = simple }
+    pdf.font_decoders[font] = { encoding = enc, cmap = cmap, simple = simple }
   else
-    font.rspamd_decoder = false
+    pdf.font_decoders[font] = false
   end
 
   return enc, cmap, simple
@@ -1976,14 +1980,16 @@ end
 -- Reads a content stream into instructions, once per stream: pages share
 -- streams, and so do the forms that pages draw
 local function content_stream_ops(task, pdf, tobj)
-  if tobj.rspamd_ops ~= nil then
-    return tobj.rspamd_ops or nil
+  local cached = pdf.stream_ops[tobj]
+
+  if cached ~= nil then
+    return cached or nil
   end
 
   -- Not known yet, or not to be known: a stream that is skipped for the lack
   -- of time or budget is not marked, and a later page does not retry it
   -- either, as both conditions only get worse
-  tobj.rspamd_ops = false
+  pdf.stream_ops[tobj] = false
 
   if pdf.text_size >= config.max_extracted_text_size then
     pdf.flags.text_truncated = true
@@ -2043,7 +2049,7 @@ local function content_stream_ops(task, pdf, tobj)
     pdf.flags.text_truncated = true
   end
 
-  tobj.rspamd_ops = ops
+  pdf.stream_ops[tobj] = ops
 
   return ops
 end
@@ -2190,6 +2196,12 @@ local function collect_pages(task, pdf)
 end
 
 local function search_text(task, pdf, mpart)
+  -- What is worked out once per font, cmap or stream is kept here and not in
+  -- the tables of the document: a dictionary that is written inline is parsed
+  -- from the file, so a key in it is what the file can supply as well
+  pdf.font_decoders = {}
+  pdf.tounicode_cmaps = {}
+  pdf.stream_ops = {}
   -- Bytes of content read out of streams so far, each stream counted once
   pdf.text_size = 0
   -- Bytes of text that the pages have produced. A cmap can turn two bytes of
