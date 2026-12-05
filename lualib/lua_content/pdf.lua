@@ -646,14 +646,29 @@ local function maybe_apply_filter(dict, data, pdf, task)
     end
 
     if dict.DecodeParms then
-      local decode_params = maybe_dereference_object(dict.DecodeParms, pdf, task)
+      -- The parameters are a dictionary, or an array with a dictionary per
+      -- filter, and any of these can be an object of its own
+      local decode_params = dict_of(maybe_dereference_object(dict.DecodeParms, pdf, task))
 
       if type(decode_params) == 'table' then
-        if decode_params.Predictor then
-          local predictor = tonumber(decode_params.Predictor) or 1
-          if predictor > 1 then
-            pdf.flags.undecoded_streams = (pdf.flags.undecoded_streams or 0) + 1
-            return nil, 'predictor exists: ' .. tostring(predictor)
+        local all_params = decode_params
+
+        if decode_params[1] == nil then
+          -- One dictionary for the only filter
+          all_params = { decode_params }
+        end
+
+        for i = 1, math.min(#all_params, config.max_stream_filters) do
+          local params = dict_of(maybe_dereference_object(all_params[i], pdf, task))
+
+          if type(params) == 'table' and params.Predictor then
+            local predictor = maybe_dereference_object(params.Predictor, pdf, task)
+            predictor = type(predictor) ~= 'table' and tonumber(predictor) or 1
+
+            if predictor > 1 then
+              pdf.flags.undecoded_streams = (pdf.flags.undecoded_streams or 0) + 1
+              return nil, 'predictor exists: ' .. tostring(predictor)
+            end
           end
         end
       end

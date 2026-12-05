@@ -247,6 +247,33 @@ context("PDF structure parsing", function()
     assert_equal(1, res.flags.undecoded_streams)
   end)
 
+  -- A stream that needs a predictor is not decoded, wherever the parameters
+  -- of its filter are written
+  local js_hex = js:gsub('.', function(c)
+    return string.format('%02x', c:byte())
+  end) .. '>'
+
+  for _, parms in ipairs({ '<< /Predictor 12 /Columns 4 >>', '5 0 R', '[<< /Predictor 12 >>]', '[5 0 R]',
+                           '[null 5 0 R]', '<< /Predictor 6 0 R >>', '7 0 R' }) do
+    test("A predictor is seen in /DecodeParms " .. parms, function()
+      local res = process(build({ catalog, pages, '<< /Type /Action /S /JavaScript /JS 4 0 R >>',
+                                  stream(js_hex, '/Filter /ASCIIHexDecode /DecodeParms ' .. parms),
+                                  '<< /Predictor 12 /Columns 4 >>', '12', '[5 0 R]' }))
+      assert_equal(1, res.flags.undecoded_streams)
+      assert_nil(res.scripts)
+    end)
+  end
+
+  for _, parms in ipairs({ '<< /Columns 4 >>', '<< /Predictor 1 >>', '[null]', '8 0 R', '[5 0 R]' }) do
+    test("A stream is decoded with no predictor in /DecodeParms " .. parms, function()
+      local res = process(build({ catalog, pages, '<< /Type /Action /S /JavaScript /JS 4 0 R >>',
+                                  stream(js_hex, '/Filter /ASCIIHexDecode /DecodeParms ' .. parms),
+                                  '<< /Predictor 1 /Columns 4 >>' }))
+      assert_nil(res.flags.undecoded_streams)
+      assert_true(res.scripts)
+    end)
+  end
+
   test("Inflate tells what is wrong", function()
     local res, err = require("rspamd_util").inflate('not deflate at all', 1024)
     assert_nil(res)
