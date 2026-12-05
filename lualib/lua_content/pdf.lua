@@ -2524,13 +2524,17 @@ local function search_urls(task, pdf, mpart)
       return
     end
 
-    -- A table reached by two paths is walked once: shared tables would make
-    -- the walk exponential in the depth
-    if seen[dict] then
+    -- A table reached by two paths is not walked again, or shared tables
+    -- would make the walk exponential in the depth. It is walked again only
+    -- when it is reached closer to the top than before: what was beyond the
+    -- depth limit the first time can be within it now
+    local seen_at = seen[dict]
+
+    if seen_at and seen_at <= rec then
       return
     end
 
-    seen[dict] = true
+    seen[dict] = rec
 
     for k, v in pairs(dict) do
       if type(v) == 'table' then
