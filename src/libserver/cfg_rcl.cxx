@@ -2450,7 +2450,7 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
 									   G_STRUCT_OFFSET(struct rspamd_config, heartbeats_loss_max),
 									   RSPAMD_CL_FLAG_INT_32,
 									   "Maximum count of heartbeats to be lost before trying to "
-									   "terminate a worker (default: 0 - disabled)");
+									   "terminate a worker (default: 12, 0 - disabled)");
 		rspamd_rcl_add_default_handler(sub,
 									   "max_lua_urls",
 									   rspamd_rcl_parse_struct_integer,
