@@ -856,6 +856,8 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 		/* Tell the main process what this worker runs now (restored on exit) */
 		bool call_res = [&]() {
 			worker_activity_guard act_guard(RSPAMD_WORKER_PHASE_SYMBOL, item->id,
+											/* connection level work does not depend on the message */
+											item->stage == exec_stage::connfilters ? 0 : task->msg_fingerprint,
 											task->task_pool->tag.uid, item->symbol.c_str());
 			return item->call(task, dyn_item);
 		}();

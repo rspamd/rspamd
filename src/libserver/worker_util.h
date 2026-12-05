@@ -200,6 +200,11 @@ void rspamd_worker_unblock_signals(void);
 void rspamd_hard_terminate(struct rspamd_main *rspamd_main) G_GNUC_NORETURN;
 
 /**
+ * Forgets all hang blacklisting (shared table and main's strikes), e.g. on a config reload
+ */
+void rspamd_main_hang_reset(struct rspamd_main *rspamd_main);
+
+/**
  * Returns TRUE if a specific worker is a scanner worker
  * @param w
  * @return

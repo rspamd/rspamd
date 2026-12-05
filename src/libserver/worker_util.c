@@ -1045,6 +1045,96 @@ rspamd_worker_heartbeat_start(struct rspamd_worker *wrk, struct ev_loop *event_l
 	ev_timer_start(event_loop, &wrk->hb.heartbeat_ev);
 }
 
+/* Strikes of messages that got workers killed: private to the main process */
+static struct rspamd_hang_strikes main_hang_strikes;
+
+void rspamd_main_hang_reset(struct rspamd_main *rspamd_main)
+{
+	unsigned int nbl = rspamd_hang_blacklist_flush(rspamd_hang_blacklist_shared);
+	unsigned int nstrikes = rspamd_hang_strikes_flush(&main_hang_strikes);
+
+	msg_info_main("hang blacklist reset on config reload: dropped %ud blacklisted "
+				  "messages and %ud strike records%s",
+				  nbl, nstrikes,
+				  rspamd_main->cfg->hang_blacklist_strikes <= 0 ? " (disabled by the config)" : "");
+}
+
+/*
+ * Other workers that lost their heartbeats and are not busy: if they are
+ * stalled in some other state, the stall is probably not caused by a message
+ */
+static bool
+rspamd_main_hang_stall_is_environmental(struct rspamd_main *rspamd_main,
+										const struct rspamd_worker *self, uint64_t fingerprint)
+{
+	struct rspamd_hang_peer peers[64];
+	size_t npeers = 0;
+	GHashTableIter it;
+	gpointer k, v;
+
+	g_hash_table_iter_init(&it, rspamd_main->workers);
+
+	while (g_hash_table_iter_next(&it, &k, &v) && npeers < G_N_ELEMENTS(peers)) {
+		struct rspamd_worker *peer = (struct rspamd_worker *) v;
+		struct rspamd_worker_activity_copy snap;
+
+		if (peer == self || peer->hb.nbeats >= 0 || peer->hb.is_busy || peer->activity == NULL) {
+			continue;
+		}
+
+		peers[npeers].consistent = rspamd_worker_activity_read(peer->activity, &snap);
+		peers[npeers].phase = snap.phase;
+		peers[npeers].fingerprint = snap.fingerprint;
+		npeers++;
+	}
+
+	return rspamd_hang_stall_is_environmental(fingerprint, peers, npeers);
+}
+
+static void
+rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_worker *wrk,
+						const struct rspamd_worker_activity_copy *snap,
+						bool consistent, const char *act_desc)
+{
+	struct rspamd_config *cfg = rspamd_main->cfg;
+	unsigned int strikes = 0;
+	double now = ev_time();
+
+	if (cfg->hang_blacklist_strikes <= 0 || !consistent || snap->fingerprint == 0 ||
+		!rspamd_worker_phase_is_task_bound(snap->phase)) {
+		return;
+	}
+
+	if (rspamd_main_hang_stall_is_environmental(rspamd_main, wrk, snap->fingerprint)) {
+		msg_info_main("no strike for message fingerprint %xL of worker %P: other workers "
+					  "lost heartbeats in a different state, the stall looks environmental (%s)",
+					  snap->fingerprint, wrk->pid, act_desc);
+		return;
+	}
+
+	if (rspamd_hang_strikes_record(&main_hang_strikes, snap->fingerprint, now,
+								   cfg->hang_blacklist_strikes, cfg->hang_blacklist_window,
+								   &strikes)) {
+		if (rspamd_hang_blacklist_shared != NULL) {
+			rspamd_hang_blacklist_add(rspamd_hang_blacklist_shared, snap->fingerprint,
+									  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now);
+			msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
+						  "blacklisted for %.0f seconds",
+						  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc,
+						  cfg->hang_blacklist_ttl);
+		}
+		else {
+			msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
+						  "cannot blacklist it, the shared blacklist state is not available",
+						  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc);
+		}
+	}
+	else {
+		msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s)",
+					  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc);
+	}
+}
+
 static void
 rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 {
@@ -1056,6 +1146,8 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 	char timebuf[64];
 	char usec_buf[16];
 	char act_buf[160];
+	struct rspamd_worker_activity_copy act_snap;
+	bool act_consistent = false;
 	int r;
 
 	time_from_last -= wrk->hb.last_event;
@@ -1078,7 +1170,8 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 
 		/* What the worker is doing now, at check time (untrusted bytes) */
 		if (wrk->activity != NULL) {
-			rspamd_worker_activity_read_describe(wrk->activity, act_buf, sizeof(act_buf));
+			act_consistent = rspamd_worker_activity_read_describe(wrk->activity, act_buf,
+																  sizeof(act_buf), &act_snap);
 		}
 		else {
 			rspamd_strlcpy(act_buf, "unknown (no activity slot)", sizeof(act_buf));
@@ -1113,7 +1206,6 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 			if (rspamd_main->cfg->heartbeats_loss_max > 0 &&
 				-(wrk->hb.nbeats) >= rspamd_main->cfg->heartbeats_loss_max) {
 
-
 				if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 1) {
 					/*
 					 * SIGTERM has not helped: the event loop is not alive.
@@ -1141,6 +1233,12 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 									 timebuf,
 									 -(wrk->hb.nbeats),
 									 act_buf);
+						if (!wrk->hb.abort_strike_done) {
+							/* Once per killed worker: not on the earlier ticks nor on the SIGKILL one */
+							wrk->hb.abort_strike_done = TRUE;
+							rspamd_main_hang_strike(rspamd_main, wrk, &act_snap, act_consistent, act_buf);
+						}
+
 						rspamd_worker_activity_request_abort(wrk->activity);
 						kill(wrk->pid, SIGABRT);
 					}
@@ -1910,7 +2008,7 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 		/* Our own slot: the faulting code is the one stamped last */
 		char act_buf[160];
 
-		rspamd_worker_activity_read_describe(rspamd_worker_activity_slot, act_buf, sizeof(act_buf));
+		rspamd_worker_activity_read_describe(rspamd_worker_activity_slot, act_buf, sizeof(act_buf), NULL);
 		msg_err("worker activity at the time of the signal: %s", act_buf);
 	}
 #ifdef BACKWARD_ENABLE

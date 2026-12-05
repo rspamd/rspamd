@@ -402,6 +402,9 @@ struct rspamd_config {
 	int url_rewrite_fold_limit;  /**< line fold limit for URL rewrite MIME encoding (default 76) */
 	int32_t heartbeats_loss_max; /**< number of heartbeats lost to consider worker's termination */
 	double heartbeat_interval;   /**< interval for heartbeats for workers				*/
+	int32_t hang_blacklist_strikes; /**< worker kills blamed on one message before it is blacklisted (0 - disabled) */
+	double hang_blacklist_window;   /**< strikes older than this do not add up				*/
+	double hang_blacklist_ttl;      /**< how long a blacklisted message is soft rejected		*/
 
 	enum rspamd_log_type log_type;                      /**< log type											*/
 	int log_facility;                                   /**< log facility in case of syslog						*/

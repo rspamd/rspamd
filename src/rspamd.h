@@ -88,6 +88,7 @@ struct rspamd_worker_heartbeat {
 	ev_tstamp last_event;  /**< last heartbeat received timestamp */
 	int64_t nbeats;        /**< positive for beats received, negative for beats missed */
 	gboolean is_busy;
+	gboolean abort_strike_done; /**< the strike for this worker's kill has been recorded (main only) */
 	char busy_reason[32];
 };
 

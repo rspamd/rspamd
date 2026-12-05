@@ -362,6 +362,8 @@ reread_config(struct rspamd_main *rspamd_main)
 	else {
 		rspamd_log_close(old_logger);
 		msg_info_main("replacing config");
+		/* The operator's way to undo hang blacklisting: a reload forgets all of it */
+		rspamd_main_hang_reset(rspamd_main);
 #ifdef WITH_HYPERSCAN
 		/* Clear pending multipatterns and regexp maps before releasing old config to avoid use-after-free */
 		rspamd_multipattern_clear_pending();
@@ -1518,6 +1520,18 @@ int main(int argc, char **argv, char **env)
 #endif
 
 	rspamd_main->cfg->libs_ctx = rspamd_init_libs();
+
+	/*
+	 * Hang blacklist state shared with the workers: allocated once (it needs the
+	 * random generator initialised by rspamd_init_libs), before any worker is
+	 * forked, and kept across config reloads
+	 */
+	rspamd_hang_blacklist_shared = rspamd_hang_blacklist_alloc();
+
+	if (rspamd_hang_blacklist_shared == NULL) {
+		g_printerr("cannot allocate shared memory for the hang blacklist: %s\n", strerror(errno));
+	}
+
 	memset(&signals, 0, sizeof(struct sigaction));
 
 	read_cmd_line(&argc, &argv, rspamd_main->cfg);

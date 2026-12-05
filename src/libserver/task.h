@@ -236,6 +236,8 @@ struct rspamd_task {
 	rspamd_mempool_t *task_pool; /**< memory pool for task							*/
 	double time_real_finish;
 	ev_tstamp task_timestamp;
+	uint64_t msg_fingerprint; /**< fingerprint of the raw message (see worker_activity.h), 0 if not computed */
+	gboolean hang_checked;    /**< the message was fingerprinted and checked against the hang blacklist */
 	char task_uuid[37]; /**< UUID v7 for cross-system correlation */
 
 	gboolean (*fin_callback)(struct rspamd_task *task, void *arg);

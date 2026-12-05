@@ -2452,6 +2452,25 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
 									   "Maximum count of heartbeats to be lost before trying to "
 									   "terminate a worker (default: 12, 0 - disabled)");
 		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_strikes",
+									   rspamd_rcl_parse_struct_integer,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_strikes),
+									   RSPAMD_CL_FLAG_INT_32,
+									   "Number of worker kills (lost heartbeats) caused by the same message "
+									   "after which it is soft rejected without scanning (default: 2, 0 - disabled)");
+		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_window",
+									   rspamd_rcl_parse_struct_time,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_window),
+									   RSPAMD_CL_FLAG_TIME_FLOAT,
+									   "Worker kills caused by a message further apart than this do not add up (default: 1h)");
+		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_ttl",
+									   rspamd_rcl_parse_struct_time,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_ttl),
+									   RSPAMD_CL_FLAG_TIME_FLOAT,
+									   "How long a message that hung workers is soft rejected (default: 1d)");
+		rspamd_rcl_add_default_handler(sub,
 									   "max_lua_urls",
 									   rspamd_rcl_parse_struct_integer,
 									   G_STRUCT_OFFSET(struct rspamd_config, max_lua_urls),

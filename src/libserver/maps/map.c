@@ -69,7 +69,7 @@ rspamd_map_call_read(struct rspamd_map *map, char *chunk, int len,
 	rspamd_worker_activity_scope_init(&act_scope);
 	char *ret;
 
-	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, NULL, map->name);
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, 0, NULL, map->name);
 	ret = map->read_callback(chunk, len, data, final);
 	rspamd_worker_activity_leave(&act_scope);
 
@@ -82,7 +82,7 @@ rspamd_map_call_fin(struct rspamd_map *map, struct map_cb_data *data)
 	struct rspamd_worker_activity_scope act_scope;
 	rspamd_worker_activity_scope_init(&act_scope);
 
-	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, NULL, map->name);
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, 0, NULL, map->name);
 	map->fin_callback(data, map->user_data);
 	rspamd_worker_activity_leave(&act_scope);
 }

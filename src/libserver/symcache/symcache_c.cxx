@@ -837,6 +837,7 @@ rspamd_symcache_set_cur_item_scoped(struct rspamd_task *task, struct rspamd_symc
 
 		if (static_item) {
 			rspamd_worker_activity_enter(scope, RSPAMD_WORKER_PHASE_SYMBOL_ASYNC, static_item->id,
+										 static_item->stage == rspamd::symcache::exec_stage::connfilters ? 0 : task->msg_fingerprint,
 										 task->task_pool->tag.uid, static_item->symbol.c_str());
 		}
 	}

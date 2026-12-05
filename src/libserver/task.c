@@ -1143,6 +1143,63 @@ rspamd_task_select_processing_stage(struct rspamd_task *task, unsigned int stage
 	return RSPAMD_TASK_STAGE_DONE;
 }
 
+/*
+ * Fingerprints the raw message and soft rejects it if it is blacklisted for
+ * hanging workers. Runs once per task on the first rspamd_task_process() call
+ * that has the message: every input path (inline, file, shm, zstd, v3) has
+ * loaded and decompressed it by then, and neither a stage nor the MIME parser
+ * has run yet (the first stage is CONNFILTERS, READ_MESSAGE comes after it).
+ */
+static void
+rspamd_task_check_hang_blacklist(struct rspamd_task *task)
+{
+	if (task->hang_checked || task->msg.begin == NULL ||
+		(task->processed_stages & RSPAMD_TASK_STAGE_READ_MESSAGE)) {
+		return;
+	}
+
+	task->hang_checked = TRUE;
+
+	if (task->cfg == NULL || task->cfg->hang_blacklist_strikes <= 0 ||
+		task->msg.len == 0) {
+		return;
+	}
+
+	task->msg_fingerprint = rspamd_message_fingerprint(task->msg.begin, task->msg.len,
+													   RSPAMD_TASK_IS_MIME(task));
+
+	/* Only scan commands are blocked, never learning or other commands */
+	if (RSPAMD_TASK_IS_SKIPPED(task) ||
+		(task->cmd != CMD_CHECK && task->cmd != CMD_CHECK_V2 && task->cmd != CMD_CHECK_V3 &&
+		 task->cmd != CMD_CHECK_RSPAMC && task->cmd != CMD_CHECK_SPAMC) ||
+		(task->flags & (RSPAMD_TASK_FLAG_LEARN_SPAM | RSPAMD_TASK_FLAG_LEARN_HAM | RSPAMD_TASK_FLAG_LEARN_CLASS))) {
+		return;
+	}
+
+	if (rspamd_hang_blacklist_is_blacklisted(task->msg_fingerprint, (uint64_t) task->task_timestamp)) {
+		struct rspamd_action *soft_reject = rspamd_config_get_action_by_type(task->cfg,
+																			 METRIC_ACTION_SOFT_REJECT);
+
+		/* The SMTP text does not reveal the cause to the sender, the log line does */
+		if (soft_reject != NULL &&
+			rspamd_add_passthrough_result(task, soft_reject, RSPAMD_PASSTHROUGH_CRITICAL,
+										  NAN,
+										  "Temporary scan failure, try again later",
+										  "hang_blacklist", 0, NULL)) {
+			msg_warn_task("message with fingerprint %xL is blacklisted: it hung a worker "
+						  "earlier, soft reject it without scanning",
+						  task->msg_fingerprint);
+			/* Nothing else runs; the reply is built from the result as for a whitelisted task */
+			task->flags |= RSPAMD_TASK_FLAG_SKIP;
+		}
+		else {
+			msg_warn_task("message with fingerprint %xL is blacklisted (it hung a worker earlier) "
+						  "but soft reject is not available: scanning it normally",
+						  task->msg_fingerprint);
+		}
+	}
+}
+
 gboolean
 rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 {
@@ -1161,6 +1218,8 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 
 	task->flags |= RSPAMD_TASK_FLAG_PROCESSING;
 
+	rspamd_task_check_hang_blacklist(task);
+
 	/* Lazy dynamic configuration probe: a single compare unless it is armed */
 	if (task->cfg) {
 		rspamd_dynconf_maybe_check(task->cfg, task->event_loop, task->task_timestamp);
@@ -1174,7 +1233,10 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 
 	rspamd_worker_activity_enter(&act_scope,
 								 st == RSPAMD_TASK_STAGE_READ_MESSAGE ? RSPAMD_WORKER_PHASE_TASK_PARSE : RSPAMD_WORKER_PHASE_TASK_STAGE,
-								 -1, task->task_pool->tag.uid,
+								 -1,
+								 /* a hang in connection level checks depends on the connection, not the message */
+								 st == RSPAMD_TASK_STAGE_CONNFILTERS ? 0 : task->msg_fingerprint,
+								 task->task_pool->tag.uid,
 								 rspamd_task_stage_name(st));
 
 	switch (st) {
