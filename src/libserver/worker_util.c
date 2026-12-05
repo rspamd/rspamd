@@ -1206,7 +1206,17 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 			if (rspamd_main->cfg->heartbeats_loss_max > 0 &&
 				-(wrk->hb.nbeats) >= rspamd_main->cfg->heartbeats_loss_max) {
 
-				if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 1) {
+				if (!wrk->hb.received_heartbeat &&
+					(wrk->activity == NULL || act_snap.phase == RSPAMD_WORKER_PHASE_IDLE)) {
+					/*
+					 * A worker that has never beaten and is idle per its slot
+					 * is probably still starting: keep logging, but do not
+					 * signal it, and hold the count at the threshold so that
+					 * the escalation starts from SIGTERM once it is stuck
+					 */
+					wrk->hb.nbeats = -(rspamd_main->cfg->heartbeats_loss_max - 1);
+				}
+				else if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 1) {
 					/*
 					 * SIGTERM has not helped: the event loop is not alive.
 					 * SIGABRT first: the crash handler prints a backtrace and

@@ -1397,6 +1397,7 @@ rspamd_srv_handler(EV_P_ ev_io *w, int revents)
 				break;
 			case RSPAMD_SRV_HEARTBEAT:
 				worker->hb.last_event = ev_time();
+				worker->hb.received_heartbeat = TRUE;
 				rdata->rep.reply.heartbeat.status = 0;
 				break;
 			case RSPAMD_SRV_BUSY:
