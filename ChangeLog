@@ -1,3 +1,55 @@
+4.3.2: 05 Dec 2026
+
+  ** Incompatible changes **
+  * [Feature] Terminate a worker that lost heartbeats by default (heartbeats_loss_max is 12, SIGTERM after about 4 minutes with the default interval; 0 turns it off)
+  * [CritFix] http_parser: Refuse ambiguous framing: repeated (even equal), empty, split or continued Content-Length, Transfer-Encoding with Content-Length, a request coding list not ending in chunked and a second Transfer-Encoding after chunked (map and lua_http fetches fail on such replies)
+  * [Fix] http_parser: Accept only HTTP/1.x with one-digit versions and three-digit status codes; refuse control bytes in header values and reason phrases, malformed chunk sizes and URLs over 64K
+  * [Fix] lua_http: Raise an error on an unknown, legacy or non-string method instead of sending POST or GET
+  * [Fix] Answer 405 with an Allow field to methods the check commands (GET and POST) and the controller do not take
+  * [Fix] proxy: Forward the method of the client to backends and refuse request URLs that do not parse
+
+  ** Features **
+  * [Conf] rbl: Add the disabled BSNREP From domain reputation rule for dnsbl.bsnsoft-hostings.de (good classes score only through composites with DMARC_POLICY_ALLOW)
+
+  ** Bug fixes **
+  * [CritFix] http: Ignore bytes after a completed message (two requests in one segment made rspamd read freed memory)
+  * [CritFix] http_parser: Read the body of a message with an Upgrade header (scans ran on an empty body, map and lua_http fetches returned nothing)
+  * [Fix] http_parser: Match methods by exact position and fail URLs with a scheme and no host (out-of-bounds reads before authentication)
+  * [Fix] http_parser: Read the body of a CONNECT request and complete 1xx and 304 replies at the end of the headers
+  * [Fix] http_parser: Apply Content-Length and Transfer-Encoding values that start on a continuation line and keep folds as whitespace
+  * [Fix] http: Send Host first and Content-Length only with a body or for POST, PUT, PATCH and QUERY (RFC 9110); support the QUERY method
+  * [Fix] http: Replace control bytes with spaces in the headers and reason phrases rspamd sends
+  * [Fix] proxy: Copy query arguments verbatim when stripping Shm and File and cut decoded keys at NUL (an encoded value became a real Shm argument or a line break at the backend)
+  * [Fix] proxy: Do not forward hop-by-hop Upgrade, HTTP2-Settings, Proxy-Connection, TE and Trailer headers, nor relay Transfer-Encoding from backends
+  * [Fix] rspamc: Do not crash on a reply without a reason phrase and report only the final reason after 100 Continue
+  * [Fix] lua: Keep the state of a coroutine symbol per call (two tasks suspended in one symbol crashed the worker)
+  * [Fix] lua: Raise an error for sync DNS, HTTP, TCP and Redis calls outside a suspendable coroutine (NULL dereferences, aborts, yields of another coroutine)
+  * [Fix] lua: Run callbacks of maps, pool destructors, expressions, upstream watchers, spawned processes, spf, dkim, udp, fuzzy requests, control handlers and plain symbols on pool threads (a collected or suspended coroutine crashed the worker)
+  * [Fix] lua: Give back the symbol of a TCP, UDP, HTTP or Redis request or coroutine symbol cancelled by a task timeout (dependent symbols were skipped)
+  * [Fix] lua: Wake coroutines waiting in sync HTTP, TCP, Redis and sleep calls when their task ends or the connection is closed, and hold the task for each sync operation (coroutines resumed on a freed task, results were lost)
+  * [Fix] lua_redis: Take one reply per sync command (SUBSCRIBE made exec() hang) and release a command on its reply (add_cmd without exec held the task to its timeout)
+  * [Fix] lua_http: Return a copy of opaque_body in sync requests, call the callback once on a failed send and report the real error of a failed start
+  * [Fix] lua: Use a numeric symbol result as its weight (0.5 inserted nothing, 2.7 became 2) and skip results of wrong types instead of killing the worker
+  * [Fix] lua: Plan a periodic again after a Lua error and never start it while its previous run is suspended
+  * [Fix] lua: Refuse task:add_timer on a finishing task (the timer fired after the task was freed)
+  * [Fix] dns: Run a request callback before removing its session event (the session could finish under the callback)
+  * [Fix] Release the config of a task after its pool and hold a reference in task:set_cfg (the live config could be freed)
+  * [Fix] lua_util: Return the config from load_rspamd_config on success and keep the caller's rspamd_config global
+  * [Fix] lua_config: Raise an error for add_periodic on a config without a thread pool and run coro symbols there as plain ones (both crashed)
+  * [Fix] lua_worker: Give each control command its own session and id (overlapping commands got the wrong id, a failed handler was used after free) and release a replaced handler
+  * [Fix] rspamadm: Read Lua results while the thread is held, fail code suspended without a session, check Redis replies in statconvert and fix fuzzyconvert
+  * [Fix] stat: Refuse a Redis backend or learn cache whose Lua init fails (every message failed) and let learning go on when the cache check fails
+  * [Fix] lua: Release references, errors and objects of refused arguments (add_map without a url aborted rspamd) and fix leaks in dns, http, kann, map and udp calls
+  * [Fix] pdf: Keep font, cmap and content stream caches out of parsed dictionaries (a file with 150 fonts held a worker until it was killed; an inline font could stop text extraction)
+  * [Fix] pdf: Tell objects from inline dictionaries with dict, major or stream keys (JavaScript and launch actions were missed, text extraction failed)
+  * [Fix] pdf: Find a /Predictor in referenced and per-filter /DecodeParms
+  * [Fix] pdf: Count only escaped letters and digits in names as obfuscation (font names such as /Identity#2DH gave PDF_SUSPICIOUS)
+  * [Fix] dkim: Add the final CRLF to the relaxed body hash of a body that ends in spaces without a line break
+  * [Fix] reputation: Apply exclusion_map to all selectors and check generic exclusions before the backend lookup (the map was ignored or broke the ip, dkim and url rules)
+  * [Fix] rbl: Do not register a return code named as the rule twice with symbols_prefixes
+  * [Fix] ratelimit: Pass the bucket expire to Redis as an integer (with Lua 5.3+ `expire = 2d` failed every check and update)
+  * [Fix] forged_recipients: Trim Delivered-To in linear time (a run of spaces took seconds of CPU)
+
 4.3.1: 22 Nov 2026
 
   ** Incompatible changes **
