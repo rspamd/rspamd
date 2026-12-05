@@ -365,6 +365,7 @@ rspamd_config_new(enum rspamd_config_init_flags flags)
 	cfg->maps_cache_dir = rspamd_mempool_strdup(cfg->cfg_pool, RSPAMD_DBDIR);
 	cfg->c_modules = g_ptr_array_new();
 	cfg->heartbeat_interval = 10.0;
+	cfg->heartbeats_loss_max = 12;
 
 	cfg->enable_css_parser = true;
 	cfg->enable_mime_utf = false;
