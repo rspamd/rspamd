@@ -22,6 +22,7 @@
 #include "libmime/scan_result.h"
 #include "utlist.h"
 #include "libserver/worker_util.h"
+#include "libserver/worker_activity.h"
 #include <limits>
 #include <cmath>
 
@@ -852,7 +853,14 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 		/* Callback now must finalize itself */
 
 
-		if (item->call(task, dyn_item)) {
+		/* Tell the main process what this worker runs now (restored on exit) */
+		bool call_res = [&]() {
+			worker_activity_guard act_guard(RSPAMD_WORKER_PHASE_SYMBOL, item->id,
+											task->task_pool->tag.uid, item->symbol.c_str());
+			return item->call(task, dyn_item);
+		}();
+
+		if (call_res) {
 			cur_item = saved_cur_item;
 
 			if (timing && !(timing->flags & cache_item_timing::finished)) {

@@ -15,6 +15,7 @@
  */
 #include "task.h"
 #include "rspamd.h"
+#include "worker_activity.h"
 #include "scan_result.h"
 #include "libserver/protocol.h"
 #include "libserver/protocol_internal.h"
@@ -1167,6 +1168,15 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 
 	st = rspamd_task_select_processing_stage(task, stages);
 
+	/* Work outside of symbols (symbols stamp themselves, nesting is restored) */
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+
+	rspamd_worker_activity_enter(&act_scope,
+								 st == RSPAMD_TASK_STAGE_READ_MESSAGE ? RSPAMD_WORKER_PHASE_TASK_PARSE : RSPAMD_WORKER_PHASE_TASK_STAGE,
+								 -1, task->task_pool->tag.uid,
+								 rspamd_task_stage_name(st));
+
 	switch (st) {
 	case RSPAMD_TASK_STAGE_CONNFILTERS:
 		all_done = rspamd_symcache_process_symbols(task, task->cfg->cache, st);
@@ -1310,6 +1320,8 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 		/* TODO: not implemented stage */
 		break;
 	}
+
+	rspamd_worker_activity_leave(&act_scope);
 
 	if (RSPAMD_TASK_IS_SKIPPED(task)) {
 		/* Set all bits except idempotent filters */

@@ -31,6 +31,7 @@
 #include "libserver/async_session.h"
 #include "libserver/roll_history.h"
 #include "libserver/task.h"
+#include "libserver/worker_activity.h"
 
 #include <openssl/ssl.h>
 
@@ -129,6 +130,7 @@ struct rspamd_worker {
 	ev_child cld_ev;                                  /**< to allow reaping								*/
 	rspamd_worker_term_cb term_handler;               /**< custom term handler						*/
 	void *control_events_pending;                     /**< khash of pending control requests by id	*/
+	struct rspamd_worker_activity *activity;          /**< shared "current activity" slot (see worker_activity.h) */
 };
 
 struct rspamd_abstract_worker_ctx {

@@ -1055,6 +1055,7 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 	struct tm tm;
 	char timebuf[64];
 	char usec_buf[16];
+	char act_buf[160];
 	int r;
 
 	time_from_last -= wrk->hb.last_event;
@@ -1075,6 +1076,14 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 		rspamd_snprintf(timebuf + r, sizeof(timebuf) - r,
 						"%s", usec_buf + 1);
 
+		/* What the worker is doing now, at check time (untrusted bytes) */
+		if (wrk->activity != NULL) {
+			rspamd_worker_activity_read_describe(wrk->activity, act_buf, sizeof(act_buf));
+		}
+		else {
+			rspamd_strlcpy(act_buf, "unknown (no activity slot)", sizeof(act_buf));
+		}
+
 		if (wrk->hb.nbeats > 0) {
 			/* First time lost event */
 			cmd.type = RSPAMD_CONTROL_CHILD_CHANGE;
@@ -1082,42 +1091,69 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 			cmd.cmd.child_change.pid = wrk->pid;
 			rspamd_control_broadcast_srv_cmd(rspamd_main, &cmd, wrk->pid);
 			msg_warn_main("lost heartbeat from worker type %s with pid %P, "
-						  "last beat on: %s (%L beats received previously)",
+						  "last beat on: %s (%L beats received previously); "
+						  "worker is in: %s",
 						  g_quark_to_string(wrk->type), wrk->pid,
 						  timebuf,
-						  wrk->hb.nbeats);
+						  wrk->hb.nbeats,
+						  act_buf);
 			wrk->hb.nbeats = -1;
 			/* TODO: send notify about worker problem */
 		}
 		else {
 			wrk->hb.nbeats--;
 			msg_warn_main("lost %L heartbeat from worker type %s with pid %P, "
-						  "last beat on: %s",
+						  "last beat on: %s; worker is in: %s",
 						  -(wrk->hb.nbeats),
 						  g_quark_to_string(wrk->type),
 						  wrk->pid,
-						  timebuf);
+						  timebuf,
+						  act_buf);
 
 			if (rspamd_main->cfg->heartbeats_loss_max > 0 &&
 				-(wrk->hb.nbeats) >= rspamd_main->cfg->heartbeats_loss_max) {
 
 
 				if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 1) {
-					msg_err_main("force kill worker type %s with pid %P, "
-								 "last beat on: %s; %L heartbeat lost",
-								 g_quark_to_string(wrk->type),
-								 wrk->pid,
-								 timebuf,
-								 -(wrk->hb.nbeats));
-					kill(wrk->pid, SIGKILL);
+					/*
+					 * SIGTERM has not helped: the event loop is not alive.
+					 * SIGABRT first: the crash handler prints a backtrace and
+					 * the activity slot, then re-raises for a core. If the
+					 * worker is still here on the next tick, SIGKILL it.
+					 */
+					if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 2) {
+						msg_err_main("force kill worker type %s with pid %P, "
+									 "last beat on: %s; %L heartbeat lost; "
+									 "worker is in: %s",
+									 g_quark_to_string(wrk->type),
+									 wrk->pid,
+									 timebuf,
+									 -(wrk->hb.nbeats),
+									 act_buf);
+						kill(wrk->pid, SIGKILL);
+					}
+					else {
+						msg_err_main("abort worker type %s with pid %P to get a backtrace, "
+									 "last beat on: %s; %L heartbeat lost; "
+									 "worker is in: %s",
+									 g_quark_to_string(wrk->type),
+									 wrk->pid,
+									 timebuf,
+									 -(wrk->hb.nbeats),
+									 act_buf);
+						rspamd_worker_activity_request_abort(wrk->activity);
+						kill(wrk->pid, SIGABRT);
+					}
 				}
 				else {
 					msg_err_main("terminate worker type %s with pid %P, "
-								 "last beat on: %s; %L heartbeat lost",
+								 "last beat on: %s; %L heartbeat lost; "
+								 "worker is in: %s",
 								 g_quark_to_string(wrk->type),
 								 wrk->pid,
 								 timebuf,
-								 -(wrk->hb.nbeats));
+								 -(wrk->hb.nbeats),
+								 act_buf);
 					kill(wrk->pid, SIGTERM);
 				}
 			}
@@ -1485,6 +1521,13 @@ rspamd_fork_worker(struct rspamd_main *rspamd_main,
 					  index);
 	}
 
+	/* Shared slot must exist before fork: both sides see the same page */
+	wrk->activity = rspamd_worker_activity_alloc();
+
+	if (wrk->activity == NULL) {
+		msg_warn_main("cannot allocate worker activity slot: %s", strerror(errno));
+	}
+
 	wrk->srv = rspamd_main;
 	wrk->type = cf->type;
 	wrk->cf = cf;
@@ -1501,6 +1544,8 @@ rspamd_fork_worker(struct rspamd_main *rspamd_main,
 	switch (wrk->pid) {
 	case 0:
 		rspamd_current_worker = wrk;
+		/* The child stamps its own slot; no slot means stamps are no-ops */
+		rspamd_worker_activity_slot = wrk->activity;
 		rspamd_handle_child_fork(wrk, rspamd_main, cf, listen_sockets);
 		break;
 	case -1:
@@ -1837,15 +1882,37 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 	pid_t pid;
 
 	pid = getpid();
-	msg_err("caught fatal signal %d(%s), "
-			"pid: %P, trace: ",
-			sig, strsignal(sig), pid);
+	/* SIGABRT sent by the main process after lost heartbeats is not a crash */
+	/* siginfo is not reliable for kill() on every OS: main leaves a flag in our slot */
+	gboolean aborted_by_main = (sig == SIGABRT &&
+								rspamd_worker_activity_abort_requested(rspamd_worker_activity_slot));
+
+	if (aborted_by_main) {
+		msg_err("worker was aborted by the main process (SIGABRT) after lost heartbeats, "
+				"pid: %P; the trace below shows where it was stuck",
+				pid);
+	}
+	else {
+		msg_err("caught fatal signal %d(%s), "
+				"pid: %P, trace: ",
+				sig, strsignal(sig), pid);
+	}
 	(void) uap;
+
+	if (rspamd_worker_activity_slot != NULL) {
+		/* Our own slot: the faulting code is the one stamped last */
+		char act_buf[160];
+
+		rspamd_worker_activity_read_describe(rspamd_worker_activity_slot, act_buf, sizeof(act_buf));
+		msg_err("worker activity at the time of the signal: %s", act_buf);
+	}
 #ifdef BACKWARD_ENABLE
 	rspamd_print_crash();
 #endif
-	msg_err("please see Rspamd FAQ to learn how to dump core files and how to "
-			"fill a bug report");
+	if (!aborted_by_main) {
+		msg_err("please see Rspamd FAQ to learn how to dump core files and how to "
+				"fill a bug report");
+	}
 
 	if (saved_main) {
 		if (pid == saved_main->pid) {

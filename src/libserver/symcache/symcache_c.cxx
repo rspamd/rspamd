@@ -821,6 +821,29 @@ rspamd_symcache_set_cur_item(struct rspamd_task *task, struct rspamd_symcache_dy
 	return (struct rspamd_symcache_dynamic_item *) cache_runtime->set_cur_item(real_dyn_item);
 }
 
+struct rspamd_symcache_dynamic_item *
+rspamd_symcache_set_cur_item_scoped(struct rspamd_task *task, struct rspamd_symcache_dynamic_item *item,
+									struct rspamd_worker_activity_scope *scope)
+{
+	auto *cache_runtime = C_API_SYMCACHE_RUNTIME(task->symcache_runtime);
+	auto *real_dyn_item = C_API_SYMCACHE_DYN_ITEM(item);
+
+	if (!cache_runtime || !real_dyn_item) {
+		return nullptr;
+	}
+
+	if (rspamd_worker_activity_slot != nullptr) {
+		auto *static_item = cache_runtime->get_item_by_dynamic_item(real_dyn_item);
+
+		if (static_item) {
+			rspamd_worker_activity_enter(scope, RSPAMD_WORKER_PHASE_SYMBOL_ASYNC, static_item->id,
+										 task->task_pool->tag.uid, static_item->symbol.c_str());
+		}
+	}
+
+	return (struct rspamd_symcache_dynamic_item *) cache_runtime->set_cur_item(real_dyn_item);
+}
+
 void rspamd_symcache_add_profiled_symbol(struct rspamd_symcache *cache, const char *name)
 {
 	if (cache != nullptr && name != nullptr) {

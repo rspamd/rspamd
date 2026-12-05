@@ -1016,8 +1016,11 @@ lua_tcp_push_error(struct lua_tcp_cbdata *cbd, gboolean is_fatal,
 		lua_tcp_push_handle(L, cbd);
 		TCP_RETAIN(cbd);
 
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
 		if (cbd->item) {
-			rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+			rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 		}
 
 		cbd->cb_depth++;
@@ -1025,6 +1028,7 @@ lua_tcp_push_error(struct lua_tcp_cbdata *cbd, gboolean is_fatal,
 			msg_info("on_error callback call failed: %s", lua_tostring(L, -1));
 		}
 		cbd->cb_depth--;
+		rspamd_worker_activity_leave(&act_scope);
 
 		lua_settop(L, top);
 		TCP_RELEASE(cbd);
@@ -1081,8 +1085,11 @@ lua_tcp_push_error(struct lua_tcp_cbdata *cbd, gboolean is_fatal,
 				lua_tcp_push_handle(L, cbd);
 				TCP_RETAIN(cbd);
 
+				struct rspamd_worker_activity_scope act_scope;
+				rspamd_worker_activity_scope_init(&act_scope);
+
 				if (cbd->item) {
-					rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+					rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 				}
 
 				cbd->cb_depth++;
@@ -1090,6 +1097,7 @@ lua_tcp_push_error(struct lua_tcp_cbdata *cbd, gboolean is_fatal,
 					msg_info("callback call failed: %s", lua_tostring(L, -1));
 				}
 				cbd->cb_depth--;
+				rspamd_worker_activity_leave(&act_scope);
 
 				lua_settop(L, top);
 				TCP_RELEASE(cbd);
@@ -1128,8 +1136,11 @@ lua_tcp_push_error(struct lua_tcp_cbdata *cbd, gboolean is_fatal,
 				lua_tcp_push_handle(L, cbd);
 				TCP_RETAIN(cbd);
 
+				struct rspamd_worker_activity_scope act_scope;
+				rspamd_worker_activity_scope_init(&act_scope);
+
 				if (cbd->item) {
-					rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+					rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 				}
 
 				shifts = cbd->shift_gen;
@@ -1139,6 +1150,7 @@ lua_tcp_push_error(struct lua_tcp_cbdata *cbd, gboolean is_fatal,
 					msg_info("callback call failed: %s", lua_tostring(L, -1));
 				}
 				cbd->cb_depth--;
+				rspamd_worker_activity_leave(&act_scope);
 
 				lua_settop(L, top);
 				TCP_RELEASE(cbd);
@@ -1220,8 +1232,11 @@ lua_tcp_push_data(struct lua_tcp_cbdata *cbd, const uint8_t *str, gsize len)
 
 		TCP_RETAIN(cbd);
 
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
 		if (cbd->item) {
-			rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+			rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 		}
 
 		cbd->cb_depth++;
@@ -1229,6 +1244,7 @@ lua_tcp_push_data(struct lua_tcp_cbdata *cbd, const uint8_t *str, gsize len)
 			msg_info("callback call failed: %s", lua_tostring(L, -1));
 		}
 		cbd->cb_depth--;
+		rspamd_worker_activity_leave(&act_scope);
 
 		lua_settop(L, top);
 		TCP_RELEASE(cbd);
@@ -1907,8 +1923,11 @@ lua_tcp_handler(int fd, short what, gpointer ud)
 					lua_tcp_push_handle(L, cbd);
 					TCP_RETAIN(cbd);
 
+					struct rspamd_worker_activity_scope act_scope;
+					rspamd_worker_activity_scope_init(&act_scope);
+
 					if (cbd->item) {
-						rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+						rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 					}
 
 					cbd->cb_depth++;
@@ -1918,6 +1937,7 @@ lua_tcp_handler(int fd, short what, gpointer ud)
 					}
 
 					cbd->cb_depth--;
+					rspamd_worker_activity_leave(&act_scope);
 					lua_settop(L, top);
 					TCP_RELEASE(cbd);
 					lua_thread_pool_restore_callback(&cbs);

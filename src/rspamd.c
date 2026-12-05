@@ -1281,6 +1281,7 @@ rspamd_cld_handler(EV_P_ ev_child *w, struct rspamd_main *rspamd_main,
 
 	REF_RELEASE(wrk->cf);
 	rspamd_control_pending_destroy(wrk->control_events_pending);
+	rspamd_worker_activity_free(wrk->activity);
 	g_free(wrk);
 }
 
