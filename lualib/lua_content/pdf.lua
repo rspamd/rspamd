@@ -177,6 +177,27 @@ end
 -- of a file can produce: a string would be forged by an array of strings
 local pdf_ref_marker = {}
 
+-- Marks a table that is an object of the document, as opposed to a dictionary
+-- or an array that is written in place. What is known about an object is kept
+-- in its fields (`dict`, `stream`, `major`, ...), and a dictionary of the file
+-- can have keys of the same names: only the mark tells one from the other, as
+-- the keys of a parsed dictionary are strings
+local pdf_obj_marker = {}
+
+local function is_pdf_object(elt)
+  return type(elt) == 'table' and elt[pdf_obj_marker] == true
+end
+
+-- The dictionary (or the array) that a value stands for: the one of an
+-- object, or the value itself when it is written in place
+local function dict_of(elt)
+  if is_pdf_object(elt) then
+    return type(elt.dict) == 'table' and elt.dict or {}
+  end
+
+  return elt
+end
+
 local function generic_grammar_elts()
   local P = lpeg.P
   local R = lpeg.R
@@ -625,14 +646,29 @@ local function maybe_apply_filter(dict, data, pdf, task)
     end
 
     if dict.DecodeParms then
-      local decode_params = maybe_dereference_object(dict.DecodeParms, pdf, task)
+      -- The parameters are a dictionary, or an array with a dictionary per
+      -- filter, and any of these can be an object of its own
+      local decode_params = dict_of(maybe_dereference_object(dict.DecodeParms, pdf, task))
 
       if type(decode_params) == 'table' then
-        if decode_params.Predictor then
-          local predictor = tonumber(decode_params.Predictor) or 1
-          if predictor > 1 then
-            pdf.flags.undecoded_streams = (pdf.flags.undecoded_streams or 0) + 1
-            return nil, 'predictor exists: ' .. tostring(predictor)
+        local all_params = decode_params
+
+        if decode_params[1] == nil then
+          -- One dictionary for the only filter
+          all_params = { decode_params }
+        end
+
+        for i = 1, math.min(#all_params, config.max_stream_filters) do
+          local params = dict_of(maybe_dereference_object(all_params[i], pdf, task))
+
+          if type(params) == 'table' and params.Predictor then
+            local predictor = maybe_dereference_object(params.Predictor, pdf, task)
+            predictor = type(predictor) ~= 'table' and tonumber(predictor) or 1
+
+            if predictor > 1 then
+              pdf.flags.undecoded_streams = (pdf.flags.undecoded_streams or 0) + 1
+              return nil, 'predictor exists: ' .. tostring(predictor)
+            end
           end
         end
       end
@@ -666,7 +702,9 @@ local function maybe_extract_object_stream(obj, pdf, task)
     -- TODO add decryption some day
     return nil
   end
-  if not obj.stream then
+  -- Only an object has a stream: a dictionary written in place that has a
+  -- key of this name is not one
+  if not is_pdf_object(obj) or not obj.stream then
     return nil
   end
   -- One stream is commonly shared: pages reference the same content, fonts
@@ -909,7 +947,7 @@ local function process_action(task, pdf, obj)
 
       for _ = 1, 2 do
         if type(launch) == 'table' and launch[1] ~= pdf_ref_marker then
-          local spec = launch.dict or launch
+          local spec = dict_of(launch)
           launch = maybe_dereference_object(spec.F or spec.UF, pdf, task)
         end
       end
@@ -944,7 +982,7 @@ local function process_catalog(task, pdf, obj)
     if obj.dict.OpenAction then
       local action = maybe_dereference_object(obj.dict.OpenAction, pdf, task)
 
-      if action and type(action) == 'table' and not action.dict and not action.major then
+      if action and type(action) == 'table' and not is_pdf_object(action) then
         -- Written in place: a dictionary, or an array for a destination
         action = process_inline_action(task, pdf, obj, action, 1)
       end
@@ -1000,7 +1038,7 @@ process_inline_action = function(task, pdf, obj, value, depth)
     return nil
   end
 
-  if action.dict or action.major then
+  if is_pdf_object(action) then
     -- An object: the loop over the objects deals with it
     return action
   end
@@ -1011,6 +1049,7 @@ process_inline_action = function(task, pdf, obj, value, depth)
 
   -- Looks like an object for the code that processes actions
   local wrapper = {
+    [pdf_obj_marker] = true,
     major = obj.major,
     minor = obj.minor,
     dict = action,
@@ -1022,7 +1061,7 @@ process_inline_action = function(task, pdf, obj, value, depth)
     -- A chain of actions: one or an array of them
     local next_action = maybe_dereference_object(action.Next, pdf, task)
 
-    if type(next_action) == 'table' and not next_action.dict and not next_action.major then
+    if type(next_action) == 'table' and not is_pdf_object(next_action) then
       if next_action.S then
         process_inline_action(task, pdf, obj, next_action, depth + 1)
       else
@@ -1044,7 +1083,7 @@ local function process_inline_actions(task, pdf, obj, dict)
   local additional = dict.AA and maybe_dereference_object(dict.AA, pdf, task)
 
   if type(additional) == 'table' then
-    additional = additional.dict or additional
+    additional = dict_of(additional)
 
     local n = 0
 
@@ -1099,7 +1138,7 @@ process_dict = function(task, pdf, obj, dict)
 
       for _, c in ipairs(contents) do
         local cobj = maybe_dereference_object(c, pdf, task)
-        if cobj and type(cobj) == 'table' then
+        if is_pdf_object(cobj) then
           obj.contents[#obj.contents + 1] = cobj
           -- Only a stream without a type of its own is content and nothing
           -- else. A reader takes no content from an object that is not a
@@ -1125,11 +1164,9 @@ process_dict = function(task, pdf, obj, dict)
         lua_util.debugm(N, task, 'cannot parse resources from pdf: %s',
             resources)
         obj.resources = {}
-      elseif res_ref.dict then
-        obj.resources = res_ref.dict
       else
         -- An inline dictionary is the resources themselves, not an object
-        obj.resources = res_ref
+        obj.resources = dict_of(res_ref)
       end
     else
       -- Fucking pdf: we need to inherit from parent
@@ -1137,7 +1174,7 @@ process_dict = function(task, pdf, obj, dict)
       if dict.Parent then
         local parent = maybe_dereference_object(dict.Parent, pdf, task)
 
-        if parent and type(parent) == 'table' and parent.dict then
+        if is_pdf_object(parent) and parent.dict then
           if parent.resources then
             lua_util.debugm(N, task, 'propagated resources from %s:%s to %s:%s',
                 parent.major, parent.minor, obj.major, obj.minor)
@@ -1147,30 +1184,6 @@ process_dict = function(task, pdf, obj, dict)
       end
 
       obj.resources = resources
-    end
-
-
-
-    -- Fonts are needed to decode text: a character code means nothing without
-    -- the /Encoding of the font that drew it
-    if config.text_extraction and type(obj.resources) == 'table' then
-      local fonts = maybe_dereference_object(obj.resources.Font, pdf, task)
-
-      if type(fonts) == 'table' then
-        local fonts_dict = fonts.dict or fonts
-
-        obj.fonts = {}
-
-        for k, v in pairs(fonts_dict) do
-          local font = maybe_dereference_object(v, pdf, task)
-
-          if type(font) == 'table' then
-            obj.fonts[k] = font
-            lua_util.debugm(N, task, 'found font "%s" for object %s:%s',
-                k, obj.major, obj.minor)
-          end
-        end
-      end
     end
 
     lua_util.debugm(N, task, 'found resources for object %s:%s (%s): %s',
@@ -1309,6 +1322,7 @@ local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nob
               lua_util.debugm(N, task, 'cannot extract span for compound object %s', obj_number)
             else
               local obj = {
+                [pdf_obj_marker] = true,
                 major = obj_number,
                 minor = 0, -- Implicit
                 data = span_data,
@@ -1572,6 +1586,7 @@ local function extract_outer_objects(task, input, pdf)
         local header = matches[#matches]
         stored = stored + 1
         local nobj = {
+          [pdf_obj_marker] = true,
           start = first,
           len = len,
           data = input:span(first, len),
@@ -1848,30 +1863,34 @@ end
 -- StandardEncoding.
 --
 -- Returns an encoding and a cmap, both only for a simple font that has a
--- cmap, and whether the font is a simple one; caches the answer on the font.
+-- cmap, and whether the font is a simple one. The answer is cached by the font
+-- in the pdf object: an inline font is a dictionary of the file, and a key
+-- in it is what the file can write as well.
 local function font_decoder_of(font, pdf, task)
   if type(font) ~= 'table' then
     return nil, nil
   end
 
-  if font.rspamd_decoder ~= nil then
+  local decoder = pdf.font_decoders[font]
+
+  if decoder ~= nil then
     -- false stands for "resolved to nothing", so it is not retried
-    if font.rspamd_decoder == false then
+    if decoder == false then
       return nil, nil
     end
 
-    return font.rspamd_decoder.encoding, font.rspamd_decoder.cmap, font.rspamd_decoder.simple
+    return decoder.encoding, decoder.cmap, decoder.simple
   end
 
-  local dict = font.dict or font
+  local dict = dict_of(font)
   local enc, cmap
 
   local tounicode = maybe_dereference_object(dict.ToUnicode, pdf, task)
 
   if type(tounicode) == 'table' then
     -- Fonts of one document routinely share a /ToUnicode stream, so the parsed
-    -- cmap lives on the stream object rather than on each font that wants it
-    local cached = tounicode.rspamd_cmap
+    -- cmap is kept by the stream rather than by each font that wants it
+    local cached = pdf.tounicode_cmaps[tounicode]
 
     if cached ~= nil then
       if type(cached) == 'userdata' then
@@ -1883,11 +1902,11 @@ local function font_decoder_of(font, pdf, task)
       -- A CMap that inherits from another names it in the stream dictionary; the
       -- base is a resource that is not in the file, so the local overrides on
       -- their own would decode part of the text and silently lose the rest
-      local tu_dict = tounicode.dict or tounicode
+      local tu_dict = dict_of(tounicode)
 
       if type(tu_dict) == 'table' and tu_dict.UseCMap then
         lua_util.debugm(N, task, 'ignoring ToUnicode cmap that inherits via /UseCMap')
-      elseif type(tounicode.uncompressed) ~= 'userdata' then
+      elseif not is_pdf_object(tounicode) or type(tounicode.uncompressed) ~= 'userdata' then
         lua_util.debugm(N, task, 'ToUnicode is not a stream')
       elseif pdf.cmap_size + #tounicode.uncompressed > config.max_cmap_size then
         -- A parsed cmap is several times its source and lives outside of what
@@ -1908,7 +1927,7 @@ local function font_decoder_of(font, pdf, task)
       end
 
       -- false stands for "resolved to nothing", so it is not retried
-      tounicode.rspamd_cmap = cmap or false
+      pdf.tounicode_cmaps[tounicode] = cmap or false
     end
   end
 
@@ -1924,14 +1943,12 @@ local function font_decoder_of(font, pdf, task)
     if type(spec) == 'string' then
       base = spec
     elseif type(spec) == 'table' then
-      local enc_dict = spec.dict or spec
+      local enc_dict = dict_of(spec)
       base = enc_dict.BaseEncoding
       diffs = maybe_dereference_object(enc_dict.Differences, pdf, task)
 
-      if type(diffs) == 'table' and diffs.dict then
-        -- An array that is an object of its own
-        diffs = diffs.dict
-      end
+      -- It can be an array that is an object of its own
+      diffs = dict_of(diffs)
     end
 
     if type(base) == 'string' then
@@ -1954,9 +1971,9 @@ local function font_decoder_of(font, pdf, task)
   end
 
   if enc or cmap then
-    font.rspamd_decoder = { encoding = enc, cmap = cmap, simple = simple }
+    pdf.font_decoders[font] = { encoding = enc, cmap = cmap, simple = simple }
   else
-    font.rspamd_decoder = false
+    pdf.font_decoders[font] = false
   end
 
   return enc, cmap, simple
@@ -1976,14 +1993,16 @@ end
 -- Reads a content stream into instructions, once per stream: pages share
 -- streams, and so do the forms that pages draw
 local function content_stream_ops(task, pdf, tobj)
-  if tobj.rspamd_ops ~= nil then
-    return tobj.rspamd_ops or nil
+  local cached = pdf.stream_ops[tobj]
+
+  if cached ~= nil then
+    return cached or nil
   end
 
   -- Not known yet, or not to be known: a stream that is skipped for the lack
   -- of time or budget is not marked, and a later page does not retry it
   -- either, as both conditions only get worse
-  tobj.rspamd_ops = false
+  pdf.stream_ops[tobj] = false
 
   if pdf.text_size >= config.max_extracted_text_size then
     pdf.flags.text_truncated = true
@@ -2043,7 +2062,7 @@ local function content_stream_ops(task, pdf, tobj)
     pdf.flags.text_truncated = true
   end
 
-  tobj.rspamd_ops = ops
+  pdf.stream_ops[tobj] = ops
 
   return ops
 end
@@ -2060,13 +2079,20 @@ local function resources_fonts(task, pdf, resources)
     return nil
   end
 
-  if fonts.rspamd_fonts then
-    return fonts.rspamd_fonts
+  -- An inline /Font is the parsed dictionary itself: the cache stays out of
+  -- it, or the objects it leads to become a part of the dictionary
+  local cache = pdf.resources_fonts
+
+  if not cache then
+    cache = {}
+    pdf.resources_fonts = cache
+  elseif cache[fonts] then
+    return cache[fonts]
   end
 
   local res = {}
 
-  for k, v in pairs(fonts.dict or fonts) do
+  for k, v in pairs(dict_of(fonts)) do
     local font = maybe_dereference_object(v, pdf, task)
 
     if type(font) == 'table' then
@@ -2074,7 +2100,7 @@ local function resources_fonts(task, pdf, resources)
     end
   end
 
-  fonts.rspamd_fonts = res
+  cache[fonts] = res
 
   return res
 end
@@ -2083,7 +2109,7 @@ local function own_resources(task, pdf, dict)
   local resources = maybe_dereference_object(dict.Resources, pdf, task)
 
   if type(resources) == 'table' and resources[1] ~= pdf_ref_marker then
-    return resources.dict or resources
+    return dict_of(resources)
   end
 
   return nil
@@ -2102,7 +2128,7 @@ local function collect_pages(task, pdf)
   local nnodes = 0
 
   local function walk(node, resources, depth)
-    if type(node) ~= 'table' or seen[node] or depth > 32 or nnodes >= 100000 then
+    if not is_pdf_object(node) or seen[node] or depth > 32 or nnodes >= 100000 then
       return
     end
 
@@ -2119,7 +2145,7 @@ local function collect_pages(task, pdf)
     local kids = maybe_dereference_object(dict.Kids, pdf, task)
 
     if type(kids) == 'table' and dict.Type ~= 'Page' then
-      kids = kids.dict or kids
+      kids = dict_of(kids)
 
       for i = 1, #kids do
         walk(maybe_dereference_object(kids[i], pdf, task), resources, depth + 1)
@@ -2149,7 +2175,7 @@ local function collect_pages(task, pdf)
   for _, r in ipairs(roots) do
     local catalog = maybe_dereference_object(r[2], pdf, task)
 
-    if type(catalog) == 'table' and type(catalog.dict) == 'table' then
+    if is_pdf_object(catalog) and type(catalog.dict) == 'table' then
       walk(maybe_dereference_object(catalog.dict.Pages, pdf, task), nil, 1)
 
       if #pages > 0 then
@@ -2183,6 +2209,12 @@ local function collect_pages(task, pdf)
 end
 
 local function search_text(task, pdf, mpart)
+  -- What is worked out once per font, cmap or stream is kept here and not in
+  -- the tables of the document: a dictionary that is written inline is parsed
+  -- from the file, so a key in it is what the file can supply as well
+  pdf.font_decoders = {}
+  pdf.tounicode_cmaps = {}
+  pdf.stream_ops = {}
   -- Bytes of content read out of streams so far, each stream counted once
   pdf.text_size = 0
   -- Bytes of text that the pages have produced. A cmap can turn two bytes of
@@ -2364,9 +2396,9 @@ local function search_text(task, pdf, mpart)
                 maybe_dereference_object(resources.XObject, pdf, task)
 
             if type(xobjects) == 'table' then
-              local form = maybe_dereference_object((xobjects.dict or xobjects)[chunk[2]], pdf, task)
+              local form = maybe_dereference_object(dict_of(xobjects)[chunk[2]], pdf, task)
 
-              if type(form) == 'table' and form.stream and type(form.dict) == 'table' and
+              if is_pdf_object(form) and form.stream and type(form.dict) == 'table' and
                   form.dict.Subtype == 'Form' then
                 local form_ops = content_stream_ops(task, pdf, form)
 
@@ -2481,7 +2513,7 @@ end
 
 -- This function searches objects for `/URI` key and parses it's content
 local function search_urls(task, pdf, mpart)
-  local function recursive_object_traverse(obj, dict, rec)
+  local function recursive_object_traverse(obj, dict, rec, seen)
     if rec > 10 then
       lua_util.debugm(N, task, 'object %s:%s recurses too much',
           obj.major, obj.minor)
@@ -2492,9 +2524,21 @@ local function search_urls(task, pdf, mpart)
       return
     end
 
+    -- A table reached by two paths is not walked again, or shared tables
+    -- would make the walk exponential in the depth. It is walked again only
+    -- when it is reached closer to the top than before: what was beyond the
+    -- depth limit the first time can be within it now
+    local seen_at = seen[dict]
+
+    if seen_at and seen_at <= rec then
+      return
+    end
+
+    seen[dict] = rec
+
     for k, v in pairs(dict) do
       if type(v) == 'table' then
-        recursive_object_traverse(obj, v, rec + 1)
+        recursive_object_traverse(obj, v, rec + 1, seen)
       elseif k == 'URI' then
         v = maybe_dereference_object(v, pdf, task)
         if type(v) == 'string' then
@@ -2525,7 +2569,7 @@ local function search_urls(task, pdf, mpart)
   for _, obj in ipairs(pdf.objects) do
     if obj.dict and type(obj.dict) == 'table' then
       -- Wrap the traversal in pcall to handle any unexpected errors
-      local ok, err = pcall(recursive_object_traverse, obj, obj.dict, 0)
+      local ok, err = pcall(recursive_object_traverse, obj, obj.dict, 0, {})
       if not ok then
         lua_util.debugm(N, task, 'error traversing object %s:%s for URLs: %s',
             obj.major, obj.minor, err)

@@ -189,6 +189,136 @@ context("Content handlers limits", function()
     assert_true(res.flags.text_truncated)
   end)
 
+  test("Fonts that name each other in their resources are searched for urls in linear time", function()
+    local pool = require("rspamd_mempool").create()
+    local urls = 0
+    local task = {
+      get_mempool = function()
+        return pool
+      end,
+      inject_url = function()
+        urls = urls + 1
+      end,
+    }
+
+    -- A Type3 font has resources of its own, and a page draws with the fonts
+    -- of an inline /Font dictionary: every font is reachable from every other
+    local function timed(nfonts)
+      local names = {}
+
+      for i = 1, nfonts do
+        names[i] = string.format('/F%d %d 0 R', i, i + 4)
+      end
+
+      local resources = '<< /Font << ' .. table.concat(names, ' ') .. ' >> >>'
+      local objs = { catalog, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+                     '<< /Type /Page /Parent 2 0 R /Resources ' .. resources .. ' /Contents 4 0 R ' ..
+                         '/Annots [<< /Subtype /Link /A << /S /URI /URI (http://example.com/) >> >>] >>',
+                     stream('BT /F1 12 Tf (hello) Tj ET') }
+
+      for _ = 1, nfonts do
+        objs[#objs + 1] = '<< /Type /Font /Subtype /Type3 /Resources ' .. resources .. ' >>'
+      end
+
+      urls = 0
+      local t = os.clock()
+      pdf.process(build(objs), nil, task)
+
+      return os.clock() - t
+    end
+
+    local small = timed(4)
+    local large = timed(64)
+    assert_true(large < small * 256 + 0.5, string.format('%.3f s and %.3f s', small, large))
+    assert_equal(1, urls)
+    pool:destroy()
+  end)
+
+  -- What the parser remembers about a font, a cmap or a stream is not a key
+  -- of a dictionary that the file writes
+  local function two_pages(font, xobject, content)
+    local res = pdf.process(build({
+      catalog, '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+      '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 ' .. font .. ' >> ' ..
+          (xobject or '') .. ' >> /Contents 4 0 R >>',
+      stream('q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (first page) Tj ET ' .. (content or '')),
+      '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 ' ..
+          '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> ' ..
+          '/Contents 6 0 R >>',
+      stream('q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (second page) Tj ET'),
+    }), nil, {})
+    local texts = {}
+
+    for _, obj in ipairs(res.objects or {}) do
+      if obj.text then
+        texts[#texts + 1] = tostring(obj.text)
+      end
+    end
+
+    return table.concat(texts, '|')
+  end
+
+  local font_base = '/Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding'
+  local clean_text = two_pages('<< ' .. font_base .. ' >>')
+
+  for _, key in ipairs({ '/rspamd_decoder << /encoding (x) /cmap (y) >>', '/rspamd_decoder << /cmap (y) >>',
+                         '/rspamd_decoder 1' }) do
+    test("A font cannot supply what is cached about it: " .. key, function()
+      assert_true(clean_text:find('first page', 1, true) ~= nil, clean_text)
+      assert_true(clean_text:find('second page', 1, true) ~= nil, clean_text)
+      assert_equal(clean_text, two_pages('<< ' .. font_base .. ' ' .. key .. ' >>'))
+    end)
+  end
+
+  test("A form cannot supply the instructions that are cached for it", function()
+    local form = '/XObject << /Fm1 << /stream true /dict << /Subtype /Form >> ' ..
+        '/rspamd_ops [(injected) 1 (text)] >> >>'
+
+    assert_equal(clean_text, two_pages('<< ' .. font_base .. ' >>', form, '/Fm1 Do'))
+  end)
+
+  -- A dictionary that is written in place is not an object, whatever keys of
+  -- an object it has: it has no stream to read
+  for _, fake in ipairs({ '/stream 1', '/stream << /data 5 /len 10 >> /dict << /Subtype /Form /Length 9 >>',
+                          '/stream (x) /dict << /Subtype /Form >> ' ..
+                              '/uncompressed (q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (injected) Tj ET)' }) do
+    test("A dictionary in place is not a form with a stream: " .. fake, function()
+      local form = '/XObject << /Fm1 << /dict << /Subtype /Form >> ' .. fake .. ' >> >>'
+
+      assert_equal(clean_text, two_pages('<< ' .. font_base .. ' >>', form, '/Fm1 Do'))
+    end)
+  end
+
+  test("A dictionary in place is not a cmap with a stream", function()
+    assert_equal(clean_text, two_pages('<< ' .. font_base .. ' /ToUnicode << /stream 1 >> >>'))
+  end)
+
+  test("A dictionary in place is not a page or a content stream", function()
+    local function text_of(kid, contents)
+      local res = pdf.process(build({
+        catalog, '<< /Type /Pages /Kids [' .. kid .. ' 3 0 R 4 0 R] /Count 2 >>',
+        '<< /Type /Page /Parent 2 0 R /Contents ' .. contents .. ' >>',
+        '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << ' .. font_base .. ' >> >> >> ' ..
+            '/Contents 5 0 R >>',
+        stream('q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (real page) Tj ET'),
+      }), nil, {})
+      local texts = {}
+
+      for _, obj in ipairs(res.objects or {}) do
+        if obj.text then
+          texts[#texts + 1] = tostring(obj.text)
+        end
+      end
+
+      return table.concat(texts, '|')
+    end
+
+    local clean = text_of('', '[]')
+    assert_true(clean:find('real page', 1, true) ~= nil, clean)
+    assert_equal(clean, text_of('', '[<< /stream 1 >>]'))
+    assert_equal(clean, text_of('<< /dict << /Type /Page >> /contents [<< /stream 1 >>] >>', '[]'))
+  end)
+
   test("A calendar keeps a bounded number of properties", function()
     local ical = require "lua_content/ical"
     local pool = require("rspamd_mempool").create()

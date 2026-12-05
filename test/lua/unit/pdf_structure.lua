@@ -177,6 +177,27 @@ context("PDF structure parsing", function()
     assert_true(res.scripts)
   end)
 
+  -- An action that is written in place stays one with any keys in it: only
+  -- the parser tells what is an object of the document
+  for _, key in ipairs({ '/major 1', '/dict 1', '/dict << >>', '/major 1 /js 1' }) do
+    test("An action in place cannot pass for an object: " .. key, function()
+      local res = process(build({ '<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /JavaScript /JS (' ..
+                                      js .. ') ' .. key .. ' >> >>', pages }))
+      assert_true(res.scripts)
+      assert_true(res.openaction)
+      assert_equal(1, #res.fuzzy_hashes)
+
+      res = process(build({ catalog, pages, '<< /Type /Annot /A << /S /JavaScript /JS (' .. js .. ') ' ..
+          key .. ' >> >>' }))
+      assert_true(res.scripts)
+
+      res = process(build({ '<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /Launch /F (cmd.exe) ' ..
+                                key .. ' >> >>', pages }))
+      assert_true(res.launch)
+      assert_true(res.openaction)
+    end)
+  end
+
   test("A launch action in the catalog is reported", function()
     local res = process(build({ '<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /Launch /F (cmd.exe) >> >>',
                                 pages }))
@@ -225,6 +246,33 @@ context("PDF structure parsing", function()
                                 stream('not deflate at all, not at all', '/Filter /FlateDecode') }))
     assert_equal(1, res.flags.undecoded_streams)
   end)
+
+  -- A stream that needs a predictor is not decoded, wherever the parameters
+  -- of its filter are written
+  local js_hex = js:gsub('.', function(c)
+    return string.format('%02x', c:byte())
+  end) .. '>'
+
+  for _, parms in ipairs({ '<< /Predictor 12 /Columns 4 >>', '5 0 R', '[<< /Predictor 12 >>]', '[5 0 R]',
+                           '[null 5 0 R]', '<< /Predictor 6 0 R >>', '7 0 R' }) do
+    test("A predictor is seen in /DecodeParms " .. parms, function()
+      local res = process(build({ catalog, pages, '<< /Type /Action /S /JavaScript /JS 4 0 R >>',
+                                  stream(js_hex, '/Filter /ASCIIHexDecode /DecodeParms ' .. parms),
+                                  '<< /Predictor 12 /Columns 4 >>', '12', '[5 0 R]' }))
+      assert_equal(1, res.flags.undecoded_streams)
+      assert_nil(res.scripts)
+    end)
+  end
+
+  for _, parms in ipairs({ '<< /Columns 4 >>', '<< /Predictor 1 >>', '[null]', '8 0 R', '[5 0 R]' }) do
+    test("A stream is decoded with no predictor in /DecodeParms " .. parms, function()
+      local res = process(build({ catalog, pages, '<< /Type /Action /S /JavaScript /JS 4 0 R >>',
+                                  stream(js_hex, '/Filter /ASCIIHexDecode /DecodeParms ' .. parms),
+                                  '<< /Predictor 1 /Columns 4 >>' }))
+      assert_nil(res.flags.undecoded_streams)
+      assert_true(res.scripts)
+    end)
+  end
 
   test("Inflate tells what is wrong", function()
     local res, err = require("rspamd_util").inflate('not deflate at all', 1024)
