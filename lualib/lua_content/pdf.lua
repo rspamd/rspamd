@@ -177,6 +177,27 @@ end
 -- of a file can produce: a string would be forged by an array of strings
 local pdf_ref_marker = {}
 
+-- Marks a table that is an object of the document, as opposed to a dictionary
+-- or an array that is written in place. What is known about an object is kept
+-- in its fields (`dict`, `stream`, `major`, ...), and a dictionary of the file
+-- can have keys of the same names: only the mark tells one from the other, as
+-- the keys of a parsed dictionary are strings
+local pdf_obj_marker = {}
+
+local function is_pdf_object(elt)
+  return type(elt) == 'table' and elt[pdf_obj_marker] == true
+end
+
+-- The dictionary (or the array) that a value stands for: the one of an
+-- object, or the value itself when it is written in place
+local function dict_of(elt)
+  if is_pdf_object(elt) then
+    return type(elt.dict) == 'table' and elt.dict or {}
+  end
+
+  return elt
+end
+
 local function generic_grammar_elts()
   local P = lpeg.P
   local R = lpeg.R
@@ -666,7 +687,9 @@ local function maybe_extract_object_stream(obj, pdf, task)
     -- TODO add decryption some day
     return nil
   end
-  if not obj.stream then
+  -- Only an object has a stream: a dictionary written in place that has a
+  -- key of this name is not one
+  if not is_pdf_object(obj) or not obj.stream then
     return nil
   end
   -- One stream is commonly shared: pages reference the same content, fonts
@@ -909,7 +932,7 @@ local function process_action(task, pdf, obj)
 
       for _ = 1, 2 do
         if type(launch) == 'table' and launch[1] ~= pdf_ref_marker then
-          local spec = launch.dict or launch
+          local spec = dict_of(launch)
           launch = maybe_dereference_object(spec.F or spec.UF, pdf, task)
         end
       end
@@ -944,7 +967,7 @@ local function process_catalog(task, pdf, obj)
     if obj.dict.OpenAction then
       local action = maybe_dereference_object(obj.dict.OpenAction, pdf, task)
 
-      if action and type(action) == 'table' and not action.dict and not action.major then
+      if action and type(action) == 'table' and not is_pdf_object(action) then
         -- Written in place: a dictionary, or an array for a destination
         action = process_inline_action(task, pdf, obj, action, 1)
       end
@@ -1000,7 +1023,7 @@ process_inline_action = function(task, pdf, obj, value, depth)
     return nil
   end
 
-  if action.dict or action.major then
+  if is_pdf_object(action) then
     -- An object: the loop over the objects deals with it
     return action
   end
@@ -1011,6 +1034,7 @@ process_inline_action = function(task, pdf, obj, value, depth)
 
   -- Looks like an object for the code that processes actions
   local wrapper = {
+    [pdf_obj_marker] = true,
     major = obj.major,
     minor = obj.minor,
     dict = action,
@@ -1022,7 +1046,7 @@ process_inline_action = function(task, pdf, obj, value, depth)
     -- A chain of actions: one or an array of them
     local next_action = maybe_dereference_object(action.Next, pdf, task)
 
-    if type(next_action) == 'table' and not next_action.dict and not next_action.major then
+    if type(next_action) == 'table' and not is_pdf_object(next_action) then
       if next_action.S then
         process_inline_action(task, pdf, obj, next_action, depth + 1)
       else
@@ -1044,7 +1068,7 @@ local function process_inline_actions(task, pdf, obj, dict)
   local additional = dict.AA and maybe_dereference_object(dict.AA, pdf, task)
 
   if type(additional) == 'table' then
-    additional = additional.dict or additional
+    additional = dict_of(additional)
 
     local n = 0
 
@@ -1099,7 +1123,7 @@ process_dict = function(task, pdf, obj, dict)
 
       for _, c in ipairs(contents) do
         local cobj = maybe_dereference_object(c, pdf, task)
-        if cobj and type(cobj) == 'table' then
+        if is_pdf_object(cobj) then
           obj.contents[#obj.contents + 1] = cobj
           -- Only a stream without a type of its own is content and nothing
           -- else. A reader takes no content from an object that is not a
@@ -1125,11 +1149,9 @@ process_dict = function(task, pdf, obj, dict)
         lua_util.debugm(N, task, 'cannot parse resources from pdf: %s',
             resources)
         obj.resources = {}
-      elseif res_ref.dict then
-        obj.resources = res_ref.dict
       else
         -- An inline dictionary is the resources themselves, not an object
-        obj.resources = res_ref
+        obj.resources = dict_of(res_ref)
       end
     else
       -- Fucking pdf: we need to inherit from parent
@@ -1137,7 +1159,7 @@ process_dict = function(task, pdf, obj, dict)
       if dict.Parent then
         local parent = maybe_dereference_object(dict.Parent, pdf, task)
 
-        if parent and type(parent) == 'table' and parent.dict then
+        if is_pdf_object(parent) and parent.dict then
           if parent.resources then
             lua_util.debugm(N, task, 'propagated resources from %s:%s to %s:%s',
                 parent.major, parent.minor, obj.major, obj.minor)
@@ -1157,7 +1179,7 @@ process_dict = function(task, pdf, obj, dict)
       local fonts = maybe_dereference_object(obj.resources.Font, pdf, task)
 
       if type(fonts) == 'table' then
-        local fonts_dict = fonts.dict or fonts
+        local fonts_dict = dict_of(fonts)
 
         obj.fonts = {}
 
@@ -1309,6 +1331,7 @@ local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nob
               lua_util.debugm(N, task, 'cannot extract span for compound object %s', obj_number)
             else
               local obj = {
+                [pdf_obj_marker] = true,
                 major = obj_number,
                 minor = 0, -- Implicit
                 data = span_data,
@@ -1572,6 +1595,7 @@ local function extract_outer_objects(task, input, pdf)
         local header = matches[#matches]
         stored = stored + 1
         local nobj = {
+          [pdf_obj_marker] = true,
           start = first,
           len = len,
           data = input:span(first, len),
@@ -1867,7 +1891,7 @@ local function font_decoder_of(font, pdf, task)
     return decoder.encoding, decoder.cmap, decoder.simple
   end
 
-  local dict = font.dict or font
+  local dict = dict_of(font)
   local enc, cmap
 
   local tounicode = maybe_dereference_object(dict.ToUnicode, pdf, task)
@@ -1887,11 +1911,11 @@ local function font_decoder_of(font, pdf, task)
       -- A CMap that inherits from another names it in the stream dictionary; the
       -- base is a resource that is not in the file, so the local overrides on
       -- their own would decode part of the text and silently lose the rest
-      local tu_dict = tounicode.dict or tounicode
+      local tu_dict = dict_of(tounicode)
 
       if type(tu_dict) == 'table' and tu_dict.UseCMap then
         lua_util.debugm(N, task, 'ignoring ToUnicode cmap that inherits via /UseCMap')
-      elseif type(tounicode.uncompressed) ~= 'userdata' then
+      elseif not is_pdf_object(tounicode) or type(tounicode.uncompressed) ~= 'userdata' then
         lua_util.debugm(N, task, 'ToUnicode is not a stream')
       elseif pdf.cmap_size + #tounicode.uncompressed > config.max_cmap_size then
         -- A parsed cmap is several times its source and lives outside of what
@@ -1928,14 +1952,12 @@ local function font_decoder_of(font, pdf, task)
     if type(spec) == 'string' then
       base = spec
     elseif type(spec) == 'table' then
-      local enc_dict = spec.dict or spec
+      local enc_dict = dict_of(spec)
       base = enc_dict.BaseEncoding
       diffs = maybe_dereference_object(enc_dict.Differences, pdf, task)
 
-      if type(diffs) == 'table' and diffs.dict then
-        -- An array that is an object of its own
-        diffs = diffs.dict
-      end
+      -- It can be an array that is an object of its own
+      diffs = dict_of(diffs)
     end
 
     if type(base) == 'string' then
@@ -2079,7 +2101,7 @@ local function resources_fonts(task, pdf, resources)
 
   local res = {}
 
-  for k, v in pairs(fonts.dict or fonts) do
+  for k, v in pairs(dict_of(fonts)) do
     local font = maybe_dereference_object(v, pdf, task)
 
     if type(font) == 'table' then
@@ -2096,7 +2118,7 @@ local function own_resources(task, pdf, dict)
   local resources = maybe_dereference_object(dict.Resources, pdf, task)
 
   if type(resources) == 'table' and resources[1] ~= pdf_ref_marker then
-    return resources.dict or resources
+    return dict_of(resources)
   end
 
   return nil
@@ -2115,7 +2137,7 @@ local function collect_pages(task, pdf)
   local nnodes = 0
 
   local function walk(node, resources, depth)
-    if type(node) ~= 'table' or seen[node] or depth > 32 or nnodes >= 100000 then
+    if not is_pdf_object(node) or seen[node] or depth > 32 or nnodes >= 100000 then
       return
     end
 
@@ -2132,7 +2154,7 @@ local function collect_pages(task, pdf)
     local kids = maybe_dereference_object(dict.Kids, pdf, task)
 
     if type(kids) == 'table' and dict.Type ~= 'Page' then
-      kids = kids.dict or kids
+      kids = dict_of(kids)
 
       for i = 1, #kids do
         walk(maybe_dereference_object(kids[i], pdf, task), resources, depth + 1)
@@ -2162,7 +2184,7 @@ local function collect_pages(task, pdf)
   for _, r in ipairs(roots) do
     local catalog = maybe_dereference_object(r[2], pdf, task)
 
-    if type(catalog) == 'table' and type(catalog.dict) == 'table' then
+    if is_pdf_object(catalog) and type(catalog.dict) == 'table' then
       walk(maybe_dereference_object(catalog.dict.Pages, pdf, task), nil, 1)
 
       if #pages > 0 then
@@ -2383,9 +2405,9 @@ local function search_text(task, pdf, mpart)
                 maybe_dereference_object(resources.XObject, pdf, task)
 
             if type(xobjects) == 'table' then
-              local form = maybe_dereference_object((xobjects.dict or xobjects)[chunk[2]], pdf, task)
+              local form = maybe_dereference_object(dict_of(xobjects)[chunk[2]], pdf, task)
 
-              if type(form) == 'table' and form.stream and type(form.dict) == 'table' and
+              if is_pdf_object(form) and form.stream and type(form.dict) == 'table' and
                   form.dict.Subtype == 'Form' then
                 local form_ops = content_stream_ops(task, pdf, form)
 

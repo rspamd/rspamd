@@ -177,6 +177,27 @@ context("PDF structure parsing", function()
     assert_true(res.scripts)
   end)
 
+  -- An action that is written in place stays one with any keys in it: only
+  -- the parser tells what is an object of the document
+  for _, key in ipairs({ '/major 1', '/dict 1', '/dict << >>', '/major 1 /js 1' }) do
+    test("An action in place cannot pass for an object: " .. key, function()
+      local res = process(build({ '<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /JavaScript /JS (' ..
+                                      js .. ') ' .. key .. ' >> >>', pages }))
+      assert_true(res.scripts)
+      assert_true(res.openaction)
+      assert_equal(1, #res.fuzzy_hashes)
+
+      res = process(build({ catalog, pages, '<< /Type /Annot /A << /S /JavaScript /JS (' .. js .. ') ' ..
+          key .. ' >> >>' }))
+      assert_true(res.scripts)
+
+      res = process(build({ '<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /Launch /F (cmd.exe) ' ..
+                                key .. ' >> >>', pages }))
+      assert_true(res.launch)
+      assert_true(res.openaction)
+    end)
+  end
+
   test("A launch action in the catalog is reported", function()
     local res = process(build({ '<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /Launch /F (cmd.exe) >> >>',
                                 pages }))

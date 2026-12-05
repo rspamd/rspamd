@@ -277,6 +277,48 @@ context("Content handlers limits", function()
     assert_equal(clean_text, two_pages('<< ' .. font_base .. ' >>', form, '/Fm1 Do'))
   end)
 
+  -- A dictionary that is written in place is not an object, whatever keys of
+  -- an object it has: it has no stream to read
+  for _, fake in ipairs({ '/stream 1', '/stream << /data 5 /len 10 >> /dict << /Subtype /Form /Length 9 >>',
+                          '/stream (x) /dict << /Subtype /Form >> ' ..
+                              '/uncompressed (q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (injected) Tj ET)' }) do
+    test("A dictionary in place is not a form with a stream: " .. fake, function()
+      local form = '/XObject << /Fm1 << /dict << /Subtype /Form >> ' .. fake .. ' >> >>'
+
+      assert_equal(clean_text, two_pages('<< ' .. font_base .. ' >>', form, '/Fm1 Do'))
+    end)
+  end
+
+  test("A dictionary in place is not a cmap with a stream", function()
+    assert_equal(clean_text, two_pages('<< ' .. font_base .. ' /ToUnicode << /stream 1 >> >>'))
+  end)
+
+  test("A dictionary in place is not a page or a content stream", function()
+    local function text_of(kid, contents)
+      local res = pdf.process(build({
+        catalog, '<< /Type /Pages /Kids [' .. kid .. ' 3 0 R 4 0 R] /Count 2 >>',
+        '<< /Type /Page /Parent 2 0 R /Contents ' .. contents .. ' >>',
+        '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 << ' .. font_base .. ' >> >> >> ' ..
+            '/Contents 5 0 R >>',
+        stream('q 1 0 0 1 0 0 cm\nBT /F1 12 Tf (real page) Tj ET'),
+      }), nil, {})
+      local texts = {}
+
+      for _, obj in ipairs(res.objects or {}) do
+        if obj.text then
+          texts[#texts + 1] = tostring(obj.text)
+        end
+      end
+
+      return table.concat(texts, '|')
+    end
+
+    local clean = text_of('', '[]')
+    assert_true(clean:find('real page', 1, true) ~= nil, clean)
+    assert_equal(clean, text_of('', '[<< /stream 1 >>]'))
+    assert_equal(clean, text_of('<< /dict << /Type /Page >> /contents [<< /stream 1 >>] >>', '[]'))
+  end)
+
   test("A calendar keeps a bounded number of properties", function()
     local ical = require "lua_content/ical"
     local pool = require("rspamd_mempool").create()
