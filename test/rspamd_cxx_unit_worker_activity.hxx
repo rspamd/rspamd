@@ -422,8 +422,8 @@ TEST_SUITE("worker_activity")
 			body[i] = (char) ('a' + (i * 7) % 23);
 		}
 
-		auto fp = [&](const std::string &m, bool mime = true, uint64_t sd = seed) {
-			return rspamd_message_fingerprint_seeded(m.data(), m.size(), sd, mime);
+		auto fp = [&](const std::string &m, bool mime = true) {
+			return rspamd_message_fingerprint_seeded(m.data(), m.size(), seed, mime);
 		};
 		const std::string ids = "Message-ID: <abc@example.com>\r\nDate: Mon, 1 Jan 2026 10:00:00 +0000\r\nFrom: a@example.com\r\n";
 		const std::string base = ids + "Subject: hi\r\n\r\n" + body;
@@ -442,7 +442,7 @@ TEST_SUITE("worker_activity")
 		CHECK(fp(ids + "A: 1\r\n\r\nshort") == fp(ids + "B: 2\r\n\r\nshort"));
 		CHECK(fp(ids + "A: 1\r\n\r\nshort") != fp(ids + "A: 1\r\n\r\nshorT"));
 		/* A different seed gives a different value */
-		CHECK(fp(base) != fp(base, true, seed + 1));
+		CHECK(fp(base) != rspamd_message_fingerprint_seeded(base.data(), base.size(), seed + 1, true));
 		/* A folded Message-ID is part of the identity, a changed fold changes it */
 		const std::string folded = "Message-ID:\r\n <abc@example.com>\r\nDate: d\r\nFrom: f\r\n\r\n" + body;
 		const std::string folded2 = "Message-ID:\r\n <abc@example.org>\r\nDate: d\r\nFrom: f\r\n\r\n" + body;
