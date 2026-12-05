@@ -1186,30 +1186,6 @@ process_dict = function(task, pdf, obj, dict)
       obj.resources = resources
     end
 
-
-
-    -- Fonts are needed to decode text: a character code means nothing without
-    -- the /Encoding of the font that drew it
-    if config.text_extraction and type(obj.resources) == 'table' then
-      local fonts = maybe_dereference_object(obj.resources.Font, pdf, task)
-
-      if type(fonts) == 'table' then
-        local fonts_dict = dict_of(fonts)
-
-        obj.fonts = {}
-
-        for k, v in pairs(fonts_dict) do
-          local font = maybe_dereference_object(v, pdf, task)
-
-          if type(font) == 'table' then
-            obj.fonts[k] = font
-            lua_util.debugm(N, task, 'found font "%s" for object %s:%s',
-                k, obj.major, obj.minor)
-          end
-        end
-      end
-    end
-
     lua_util.debugm(N, task, 'found resources for object %s:%s (%s): %s',
         obj.major, obj.minor, obj.type, obj.resources)
 
