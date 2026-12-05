@@ -1,0 +1,16 @@
+Return-Path: <boss@acme.example>
+Received: from mail.acme.example (mail.acme.example [192.0.2.1])
+	by mx.nowhere.example with ESMTP id 4F5XyZ1q2Wz9s1r
+	for <boss@acme.example>; Mon, 30 Nov 2026 10:00:00 +0000 (UTC)
+From: Boss <boss@acme.example>
+Sender: boss@acme.example
+Reply-To: boss@acme.example
+To: Boss <boss@acme.example>
+Cc: other@acme.example
+Subject: Every header of this message names a mailbox of a tenant
+Date: Mon, 30 Nov 2026 10:00:00 +0000
+Message-ID: <identity-headers@acme.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+The envelope decides whose mail this is, never the headers.

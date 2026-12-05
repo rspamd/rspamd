@@ -1,0 +1,10 @@
+From: Sender <sender@origin.example>
+To: first-hop@forwarder.example
+Subject: A message that cPanel has passed on
+Date: Thu, 03 Dec 2026 10:00:00 +0000
+Message-ID: <fwd-cpanel-1@origin.example>
+From-Rewrite: unmodified, forwarded message
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+The From-Rewrite header is what cPanel leaves behind.

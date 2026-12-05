@@ -89,6 +89,7 @@
 #define PATH_PLUGINS "/plugins"
 #define PATH_PING "/ping"
 #define PATH_BAYES_CLASSIFIERS "/bayes/classifiers"
+#define PATH_IDENTITY_RESOLVE "/identity/resolve"
 
 #define msg_err_session(...) rspamd_default_log_function(G_LOG_LEVEL_CRITICAL,                               \
 														 session->pool->tag.tagname, session->pool->tag.uid, \
@@ -618,6 +619,9 @@ rspamd_controller_task_set_transport(struct rspamd_controller_session *session,
 	if (task->client_addr == NULL && session->from_addr != NULL) {
 		task->client_addr = rspamd_inet_address_copy(session->from_addr, NULL);
 	}
+
+	/* Identity: the connectors of the socket peer and the password level */
+	rspamd_controller_task_set_identity(session, task);
 }
 
 /*
@@ -758,6 +762,7 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 
 	/* Fail-safety */
 	session->is_read_only = TRUE;
+	session->enable_password_passed = FALSE;
 
 	/* Access list logic */
 	if (rspamd_inet_address_get_af(session->from_addr) == AF_UNIX) {
@@ -982,6 +987,17 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 end:
 	if (query_args != NULL) {
 		g_hash_table_unref(query_args);
+	}
+
+	/*
+	 * A password was presented and it has given the privileged rights: this
+	 * is the enable password (or the only one configured, which then plays
+	 * its role). The password-less ways in (a unix socket, secure_ip, no
+	 * password configured at all) prove nothing about the client and are
+	 * deliberately not counted.
+	 */
+	if (ret && password != NULL && !session->is_read_only) {
+		session->enable_password_passed = TRUE;
 	}
 
 	if (!ret) {
@@ -2661,6 +2677,192 @@ end:
 	return 0;
 }
 
+/*
+ * The answer of /identity/resolve: `lua_identity.describe` tells the sealed
+ * identity of the task and the reasons that its resolver has left
+ */
+static void
+rspamd_controller_identity_reply(struct rspamd_task *task)
+{
+	struct rspamd_http_connection_entry *conn_ent = task->fin_arg;
+	lua_State *L = RSPAMD_LUA_CFG_STATE(task->cfg);
+	ucl_object_t *obj;
+	int top = lua_gettop(L), err_idx;
+
+	lua_pushcfunction(L, &rspamd_lua_traceback);
+	err_idx = lua_gettop(L);
+
+	if (!rspamd_lua_require_function(L, "lua_identity", "describe")) {
+		msg_err_task("cannot load lua_identity.describe");
+		rspamd_controller_send_error(conn_ent, 500, "cannot describe the identity");
+		lua_settop(L, top);
+
+		return;
+	}
+
+	rspamd_lua_task_push(L, task);
+
+	if (lua_pcall(L, 1, 1, err_idx) != 0) {
+		msg_err_task("cannot describe the identity: %s", lua_tostring(L, -1));
+		rspamd_controller_send_error(conn_ent, 500, "cannot describe the identity");
+		lua_settop(L, top);
+
+		return;
+	}
+
+	obj = ucl_object_lua_import(L, -1);
+	lua_settop(L, top);
+
+	if (obj == NULL) {
+		rspamd_controller_send_error(conn_ent, 500, "cannot describe the identity");
+
+		return;
+	}
+
+	rspamd_controller_send_ucl(conn_ent, obj);
+	ucl_object_unref(obj);
+}
+
+/*
+ * The fin callback of a request that only asks who a scan would be for. It
+ * enters the stage machine with RSPAMD_TASK_PROCESS_IDENTITY and with nothing
+ * else: the callback of the scan command goes on with RSPAMD_TASK_PROCESS_ALL
+ * and would scan, the one of the learn commands would learn. It is called
+ * when the resolver has let go of its session event (a directory that had to
+ * be waited for), and then finds the identity sealed.
+ */
+static gboolean
+rspamd_controller_identity_fin_task(void *ud)
+{
+	struct rspamd_task *task = ud;
+	struct rspamd_http_connection_entry *conn_ent = task->fin_arg;
+
+	if (task->err != NULL) {
+		rspamd_controller_send_error(conn_ent, task->err->code, "%s",
+									 task->err->message);
+
+		return TRUE;
+	}
+
+	if (!RSPAMD_TASK_IS_PROCESSED(task)) {
+		rspamd_task_process(task, RSPAMD_TASK_PROCESS_IDENTITY);
+	}
+
+	if (RSPAMD_TASK_IS_PROCESSED(task)) {
+		rspamd_controller_identity_reply(task);
+
+		return TRUE;
+	}
+
+	/* One more iteration */
+	return FALSE;
+}
+
+/*
+ * Identity resolve command handler:
+ * request: /identity/resolve
+ * headers: Password (the enable one), and everything that a scan request
+ *   tells about itself, as headers or as query arguments: From, Rcpt, IP,
+ *   Helo, User, Deliver-To, MTA-Tag, MTA-Name, TLS-Cert-Subject, Settings-ID,
+ *   Identity-Tenant, Identity-Account, Identity-Lane
+ * arguments: connector=<name> (a query argument or a `Connector` header):
+ *   the connector that the request is judged as a client of
+ * input: none, a body is not read
+ * reply: json {identity: {...}, trust: {...}, inputs: {...}, evidence: {...}},
+ *   see lua_identity.describe
+ *
+ * Tells who such a scan would be for, and why. Only the connect stage runs:
+ * no message is read, no symbol runs, nothing is learned, and no statistics
+ * or history row is written.
+ *
+ * The caller has passed the enable password, and that is all its own trust
+ * is used for. The request is judged by the trust gate as a request of the
+ * client that `connector` names, so the answer shows what that connector is
+ * allowed to tell rspamd: an input that it is not trusted for is dropped as
+ * it is dropped in a scan. Without the argument the request is judged as one
+ * of a client that no connector lists, which is what an unknown host gets.
+ * `connector=(unix)` stands for a unix socket client that no connector has
+ * taken. The address that the caller has connected from plays no part.
+ */
+static int
+rspamd_controller_handle_identity_resolve(struct rspamd_http_connection_entry *conn_ent,
+										  struct rspamd_http_message *msg)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	struct rspamd_controller_worker_ctx *ctx = session->ctx;
+	struct rspamd_task *task;
+	static const char *const own_args[] = {"password", "connector", NULL};
+	const rspamd_ftok_t *connector;
+	GHashTable *query_args;
+	rspamd_ftok_t lookup;
+	char *conn_name = NULL;
+
+	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+		return 0;
+	}
+
+	connector = rspamd_http_message_find_header(msg, "Connector");
+	query_args = rspamd_http_message_parse_query(msg);
+
+	if (connector == NULL && query_args != NULL) {
+		RSPAMD_FTOK_ASSIGN(&lookup, "connector");
+		connector = g_hash_table_lookup(query_args, &lookup);
+	}
+
+	if (connector != NULL && connector->len > 0) {
+		conn_name = rspamd_mempool_ftokdup(session->pool, connector);
+	}
+
+	if (query_args != NULL) {
+		g_hash_table_unref(query_args);
+	}
+
+	task = rspamd_task_new(session->ctx->worker, session->cfg, session->pool,
+						   ctx->lang_det, ctx->event_loop, FALSE);
+
+	task->resolver = ctx->resolver;
+	task->s = rspamd_task_create_session(task, session->pool,
+										 rspamd_controller_identity_fin_task,
+										 NULL,
+										 (event_finalizer_t) rspamd_task_free);
+	task->fin_arg = conn_ent;
+	task->http_conn = rspamd_http_connection_ref(conn_ent->conn);
+	task->sock = -1;
+	/* Nothing of this request is a scan */
+	task->flags |= RSPAMD_TASK_FLAG_NO_LOG | RSPAMD_TASK_FLAG_NO_STAT;
+	session->task = task;
+	rspamd_controller_task_set_transport(session, task);
+
+	/* From here on the caller is not the client any more */
+	if (!rspamd_task_simulate_identity_peer(task, conn_name,
+											conn_name != NULL ? strlen(conn_name) : 0)) {
+		g_set_error(&task->err, g_quark_from_static_string("identity"), 404,
+					"no connector is named `%s'", conn_name);
+		goto end;
+	}
+
+	/* What belongs to the command is no input of the scan that is asked about */
+	rspamd_http_message_remove_header(msg, "Password");
+	rspamd_http_message_remove_header(msg, "Connector");
+	rspamd_protocol_query_to_headers(task, msg, own_args);
+
+	if (!rspamd_protocol_handle_headers(task, msg)) {
+		if (task->err == NULL) {
+			g_set_error(&task->err, g_quark_from_static_string("identity"), 400,
+						"bad request");
+		}
+
+		goto end;
+	}
+
+	rspamd_task_process(task, RSPAMD_TASK_PROCESS_IDENTITY);
+
+end:
+	rspamd_session_pending(task->s);
+
+	return 0;
+}
+
 static int rspamd_controller_handle_plugin_alias(struct rspamd_http_connection_entry *conn_ent,
 												 struct rspamd_http_message *msg,
 												 const char *path);
@@ -3985,6 +4187,8 @@ rspamd_controller_accept_socket(EV_P_ ev_io *w, int revents)
 	/* Decided once, from the transport, so that handlers in other modules
 	 * (e.g. fuzzy_check) can honour it without seeing our private context */
 	session->allow_file_shm_input = rspamd_controller_allow_file_shm(session);
+	/* The same for the identity connectors: the socket peer and nothing else */
+	rspamd_identity_match_peer(ctx->cfg, addr, &session->identity_peer);
 	worker->nconns++;
 
 	rspamd_http_router_handle_socket_ssl(ctx->http, nfd, session,
@@ -4687,6 +4891,9 @@ start_controller_worker(struct rspamd_worker *worker)
 	rspamd_http_router_add_path(ctx->http,
 								PATH_BAYES_CLASSIFIERS,
 								rspamd_controller_handle_bayes_classifiers);
+	rspamd_http_router_add_path(ctx->http,
+								PATH_IDENTITY_RESOLVE,
+								rspamd_controller_handle_identity_resolve);
 	rspamd_controller_register_plugins_paths(ctx);
 
 #if 0

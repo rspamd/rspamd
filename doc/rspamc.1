@@ -96,6 +96,27 @@ Emulate that message was received from specified authenticated user
 Emulate that message was delivered to specified user (for
 LDA/statistics)
 .TP
+\-\-identity\-tenant=\f[I]tenant\f[R]
+Assert the tenant that the message is scanned for (sent as the
+\f[CR]Identity\-Tenant\f[R] request header, or in the metadata with
+\-\-protocol\-v3).
+A tenant id is 1 to 64 characters of a\-z, 0\-9, \f[CR]_\f[R] and
+\f[CR]\-\f[R], and starts with a letter or a digit.
+Rspamd honours identity assertions only from a source that is trusted
+for them: a unix socket, or a client of a connector that has the
+\f[CR]identity\f[R] trust bit.
+From any other client they are silently dropped.
+.TP
+\-\-identity\-account=\f[I]user\[at]domain\f[R]
+Assert the account (a mailbox or a login) that the message is scanned
+for (\f[CR]Identity\-Account\f[R]).
+Subject to the same trust rule as \-\-identity\-tenant.
+.TP
+\-\-identity\-lane=\f[I]lane\f[R]
+Assert the lane of the message: \f[CR]inbound\f[R] or
+\f[CR]outbound\f[R] (\f[CR]Identity\-Lane\f[R]).
+Subject to the same trust rule as \-\-identity\-tenant.
+.TP
 \-F \f[I]user\[at]domain\f[R], \-\-from=\f[I]user\[at]domain\f[R]
 Emulate that message has specified SMTP FROM address
 .TP

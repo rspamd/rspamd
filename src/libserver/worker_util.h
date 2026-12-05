@@ -20,6 +20,7 @@
 #include "util.h"
 #include "libserver/http/http_connection.h"
 #include "libserver/http_content_negotiation.h"
+#include "libserver/scan_identity.h"
 #include "rspamd.h"
 
 #ifdef __cplusplus
@@ -119,6 +120,17 @@ struct rspamd_controller_session {
 	 * this before creating a task that can reach rspamd_task_load_message.
 	 */
 	gboolean allow_file_shm_input;
+	/*
+	 * The identity connectors that list the socket peer, found once at accept
+	 * time (see scan_identity.h). Handlers outside controller.c pass it to the
+	 * tasks they create with rspamd_task_set_identity_peer().
+	 */
+	struct rspamd_identity_peer identity_peer;
+	/*
+	 * The current request has presented a password that was verified as the
+	 * enable one. Reset by every password check.
+	 */
+	gboolean enable_password_passed;
 };
 
 /**
@@ -137,6 +149,18 @@ void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
  */
 void rspamd_controller_send_openmetrics(struct rspamd_http_connection_entry *entry,
 										rspamd_fstring_t *str);
+
+/**
+ * Gives a task created for a controller session what is known about its
+ * client for the scan identity: the connectors of the socket peer, and the
+ * trust bits `identity`, `user` and `deliver_to` when the current request has
+ * passed the enable password. Must be called after the password check and
+ * before the request is loaded into the task.
+ * @param session controller session
+ * @param task task created for the current request of this session
+ */
+void rspamd_controller_task_set_identity(struct rspamd_controller_session *session,
+										 struct rspamd_task *task);
 
 /**
  * Send a custom string using HTTP

@@ -572,6 +572,14 @@ void rspamd_symcache_process_settings_elt(struct rspamd_symcache *cache,
 	real_cache->process_settings_elt(elt);
 }
 
+void rspamd_symcache_forget_settings_elt(struct rspamd_symcache *cache,
+										 const struct rspamd_config_settings_elt *elt)
+{
+	auto *real_cache = C_API_SYMCACHE(cache);
+
+	real_cache->forget_settings_elt(elt);
+}
+
 bool rspamd_symcache_set_allowed_settings_ids(struct rspamd_symcache *cache,
 											  const char *symbol,
 											  const uint32_t *ids,

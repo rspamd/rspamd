@@ -276,97 +276,171 @@ exports.jinja_template_file = function(filename, env, skip_global_env, is_orig, 
   return result
 end
 
+--[[[
+-- @function lua_util.mailbox_key(addr)
+-- The form of a mailbox to compare mailboxes by and to key stored data on:
+-- its canonical form as `rspamd_util.mailbox_identity` makes it with the
+-- options of the `identity` section (lowercased, tags stripped, the dots of
+-- `dotless_domains` dropped, `equivalent_domains` folded). `User+tag@Example.com`
+-- and `user@example.com` give one key. Use it on both sides: where a mailbox
+-- is stored and where it is looked up. It is not an address, never write it
+-- back to a task.
+-- A mailbox with no domain gives its local part; what has no canonical form
+-- (no local part) is lowercased.
+-- @param {string|table} addr address string or an address table of a task (`user`, `domain`)
+-- @return {string} the key, nil when there is no address
+--]]
+exports.mailbox_key = function(addr)
+  if not addr then
+    return nil
+  end
+
+  local canon, _, user, domain = rspamd_util.mailbox_identity(addr, rspamd_config)
+
+  if not canon then
+    if type(addr) == 'table' then
+      addr = addr.addr
+    end
+
+    if not addr then
+      return nil
+    end
+
+    return tostring(addr):lower()
+  end
+
+  if domain == '' then
+    return user
+  end
+
+  return canon
+end
+
+--[[[
+-- @function lua_util.get_recipient_address(task)
+-- The recipient that a scan is for as an address, for whoever tells it to
+-- somebody else or looks it up in data that is written with addresses: the
+-- `Deliver-To` of the request (`task:get_deliver_to()`), else what the first
+-- `Delivered-To` header of the message says, else the first envelope
+-- recipient, else the first recipient of the To, Cc and Bcc headers, in
+-- lowercase. The addresses are taken as the task shows them now, so after an
+-- alias rewrite it is the rewritten one.
+-- The sources and their order are those of the principal recipient, so the
+-- `X-Rcpt-To` of the icap scanner and `reporting.exclude_recipients` of the
+-- dmarc module get what they always got. The header is read as a header: it
+-- is no `Deliver-To` of the request, and nothing that a request has to be
+-- trusted for looks at it.
+-- This is not `task:get_principal_recipient()`, which is a canonical form
+-- (tags stripped, domains folded): a key to compare and to store by, and
+-- never an address. Two more things differ: the principal recipient is
+-- fixed once and is made of the addresses as they were received, and it
+-- skips a `Delivered-To` header whose value has no canonical form, which is
+-- returned here as it is.
+-- @param {rspamd_task} task
+-- @return {string} the address, nil when the scan has no recipient
+--]]
+exports.get_recipient_address = function(task)
+  local deliver_to = task:get_deliver_to()
+
+  if deliver_to and #deliver_to > 0 then
+    return deliver_to:lower()
+  end
+
+  -- The first header of that name that says something, as it came. Whoever
+  -- has written the message has written the header, so it is trimmed in one
+  -- pass: `^%s*(.-)%s*$` takes a time that is the square of the length of a
+  -- run of spaces inside of the value
+  for _, hdr in ipairs(task:get_header_full('Delivered-To') or {}) do
+    local delivered_to = rspamd_str_trim(hdr.decoded or '')
+
+    if #delivered_to > 0 then
+      return delivered_to:lower()
+    end
+  end
+
+  for _, kind in ipairs({ 'smtp', 'mime' }) do
+    for _, rcpt in ipairs(task:get_recipients(kind) or {}) do
+      if rcpt.addr and #rcpt.addr > 0 then
+        return rcpt.addr:lower()
+      end
+    end
+  end
+
+  return nil
+end
+
+-- Options of the canonicaliser (rspamd_util.mailbox_identity) for
+-- remove_email_aliases: the case is kept, as the result is written back to
+-- the address, and googlemail.com is the only domain that is replaced
+local remove_aliases_opts = {
+  lowercase = false,
+  equivalent_domains = {
+    ['googlemail.com'] = 'gmail.com',
+  },
+}
+
+--[[[
+-- @function lua_util.remove_email_aliases(email_addr)
+-- Removes service specific aliases from an address in place: `+tags` of the
+-- user part, dots of the user part for gmail.com and googlemail.com, and
+-- googlemail.com itself becomes gmail.com. The `addr` and `raw` fields are
+-- rebuilt when something changes.
+-- This is a wrapper over the canonicaliser in the core
+-- (`rspamd_util.mailbox_identity`) that keeps the historic shape of the result.
+-- @param {table} email_addr address table with `user`, `domain` and optional `name` fields
+-- @return {string} new user part if it has changed, or nil
+-- @return {table} tags removed from the user part: a list that starts with an empty element
+--]]
 exports.remove_email_aliases = function(email_addr)
-  local function check_gmail_user(addr)
-    -- Remove all points
-    local no_dots_user = string.gsub(addr.user, '%.', '')
-    local cap, pluses = string.match(no_dots_user, '^([^%+][^%+]*)(%+.*)$')
-    if cap then
-      return cap, rspamd_str_split(pluses, '+'), nil
-    elseif no_dots_user ~= addr.user then
-      return no_dots_user, {}, nil
-    end
-
+  if type(email_addr) ~= 'table' then
     return nil
   end
 
-  local function check_address(addr)
-    if addr.user then
-      local cap, pluses = string.match(addr.user, '^([^%+][^%+]*)(%+.*)$')
-      if cap then
-        return cap, rspamd_str_split(pluses, '+'), nil
-      end
-    end
+  local user, domain = email_addr.user, email_addr.domain
+  local _, tags, nu, nd = rspamd_util.mailbox_identity(email_addr, remove_aliases_opts)
 
+  if not nu and user == '' and type(domain) == 'string' then
+    -- An empty user part has no canonical form, but its domain still has one
+    nd = rspamd_util.mailbox_canonical_domain(domain, remove_aliases_opts)
+  end
+
+  local new_user = nu ~= user and nu or nil
+  local new_domain = domain and nd ~= domain and nd or nil
+
+  if not new_user and not new_domain then
     return nil
   end
 
-  local function set_addr(addr, new_user, new_domain)
-    if new_user then
-      addr.user = new_user
-    end
-    if new_domain then
-      addr.domain = new_domain
-    end
-
-    if addr.domain then
-      addr.addr = string.format('%s@%s', addr.user, addr.domain)
-    else
-      addr.addr = string.format('%s@', addr.user)
-    end
-
-    if addr.name and #addr.name > 0 then
-      addr.raw = string.format('"%s" <%s>', addr.name, addr.addr)
-    else
-      addr.raw = string.format('<%s>', addr.addr)
-    end
+  if new_user then
+    email_addr.user = new_user
+  end
+  if new_domain then
+    email_addr.domain = new_domain
   end
 
-  local function check_gmail(addr)
-    local nu, tags, nd = check_gmail_user(addr)
+  if email_addr.domain then
+    email_addr.addr = string.format('%s@%s', email_addr.user, email_addr.domain)
+  else
+    email_addr.addr = string.format('%s@', email_addr.user)
+  end
 
-    if nu then
-      return nu, tags, nd
-    end
+  if email_addr.name and #email_addr.name > 0 then
+    email_addr.raw = string.format('"%s" <%s>', email_addr.name, email_addr.addr)
+  else
+    email_addr.raw = string.format('<%s>', email_addr.addr)
+  end
 
+  if not new_user then
     return nil
   end
 
-  local function check_googlemail(addr)
-    local nd = 'gmail.com'
-    local nu, tags = check_gmail_user(addr)
-
-    if nu then
-      return nu, tags, nd
-    end
-
-    return nil, nil, nd
+  if tags then
+    table.insert(tags, 1, '')
+  else
+    tags = {}
   end
 
-  local specific_domains = {
-    ['gmail.com'] = check_gmail,
-    ['googlemail.com'] = check_googlemail,
-  }
-
-  if email_addr then
-    if email_addr.domain and specific_domains[email_addr.domain] then
-      local nu, tags, nd = specific_domains[email_addr.domain](email_addr)
-      if nu or nd then
-        set_addr(email_addr, nu, nd)
-
-        return nu, tags
-      end
-    else
-      local nu, tags, nd = check_address(email_addr)
-      if nu or nd then
-        set_addr(email_addr, nu, nd)
-
-        return nu, tags
-      end
-    end
-
-    return nil
-  end
+  return new_user, tags
 end
 
 exports.is_rspamc_or_controller = function(task)

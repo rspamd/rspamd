@@ -19,6 +19,8 @@
 #include "src/libserver/composites/composites.h"
 #include "libserver/cfg_file_private.h"
 #include "libserver/cfg_dynamic.h"
+#include "libserver/scan_identity.h"
+#include "libserver/maps/map.h"
 #include "libmime/lang_detection.h"
 #include "libserver/re_cache.h"
 #include "lua/lua_map.h"
@@ -178,7 +180,10 @@ end
  *   + `callback`: map processed by lua callback
  * - `url`: url to load map from
  * - `description`: map's description
- * - `callback`: lua callback for the map
+ * - `callback`: lua callback for the map. It gets the content of the map
+ *   each time the map is read; for a map that has nothing in it, it is called
+ *   (with an empty string) only when an earlier read has given it some
+ *   content
  *
  * @return {map} `true` if map has been added
  * @example
@@ -1012,6 +1017,65 @@ end)
  */
 LUA_FUNCTION_DEF(config, set_peak_cb);
 /***
+ * @method rspamd_config:set_identity_resolver(func)
+ * Sets the function that resolves the scan identity (the tenant, the account
+ * and the lane of a scan). It is called in the connect stage of every scan and
+ * learn request, before any rule, as `func(task, ctx, done)`:
+ *
+ * - `ctx.lane`, `ctx.account` - what the core would decide on its own
+ * - `ctx.login`, `ctx.deliver_to`, `ctx.cert_subject` - the authenticated user, the Deliver-To value and the subject of the client certificate, present only when the source of the request is trusted for them
+ * - `ctx.asserted` - `nil` or a table of the `tenant`, `account` and `lane` that the request asserts (`Identity-Tenant`, `Identity-Account`, `Identity-Lane`), present only when the source is trusted for `identity`
+ * - `ctx.trust` - table of booleans (`identity`, `user`, `ip`, `deliver_to`, `settings`): what the source of the request is trusted for
+ * - `ctx.connector` - `nil` or a table: `name`, `lane`, `tenant`, `profile`, `trust`, `auth_domain`, `per_recipient`, `auth_canon`, `implicit`
+ * - `ctx.ip` - the address of the SMTP client (`rspamd{ip}`), present only when the request has carried it and its source is trusted for `ip`; an address that is read from a Received header later on never gets here
+ * - `ctx.timeout` - seconds the function may take
+ * - `ctx.max_rcpts`, `ctx.verify_tenant` - these options of the `identity` section
+ * - `ctx.sync` - `true` when the caller cannot wait: only an answer that is given before the function returns counts
+ *
+ * The function returns a table with `status` (required) and optionally `tenant`, `account`,
+ * `lane`, `source`, `flags`, `n_tenants`, `n_unowned`, or returns nothing and calls
+ * `done(result)`, at once or later. The result is validated and sealed by the core: a bad result,
+ * a Lua error and a timeout all give the status `error`. `done` returns `true` when its
+ * result became the identity, otherwise `false` and a reason. A `tenant` goes with the status
+ * `resolved` and with no other one; an `account` cannot go with `cross`, `ambiguous` or `error`.
+ *
+ * When the configuration has an identity directory and no resolver was set while the
+ * plugins and the `lua` files were loaded, the core sets `lua_identity.resolve`. A
+ * resolver that is set later replaces it.
+ * @param {function} func resolver or nil to remove the current one
+ * @example
+rspamd_config:set_identity_resolver(function(task, ctx, done)
+  return { status = 'implicit', lane = ctx.lane, account = ctx.account }
+end)
+ */
+LUA_FUNCTION_DEF(config, set_identity_resolver);
+/***
+ * @method rspamd_config:get_identity_options()
+ * Returns the options of the `identity` section that tell what to do with
+ * identities, as the core has read them (the defaults when there is no
+ * section):
+ *
+ * - `timeout` - seconds a resolver may take
+ * - `max_rcpts` - recipients above which only domains are looked at
+ * - `on_error` - table of `inbound`, `outbound` and `unknown`: `neutral` or `defer`, what to do with a scan whose identity is an error
+ * - `learn_on_error`, `verify_tenant` - booleans
+ * - `connectors` - number of connectors
+ * - `directory` - `true` if a directory is configured
+ * - `resolver` - `true` if a resolver is set
+ * @return {table} options
+ */
+LUA_FUNCTION_DEF(config, get_identity_options);
+/***
+ * @method rspamd_config:get_identity_directory()
+ * Returns the `directory` object of the `identity` section as it is written
+ * in the configuration: what `lua_identity.setup` takes. The server builds
+ * the directory by itself when it loads its configuration; this is for a
+ * tool that loads a configuration without the symbols (`rspamadm`) and has
+ * to build the directory on its own.
+ * @return {table} the object, or nil when no directory is configured
+ */
+LUA_FUNCTION_DEF(config, get_identity_directory);
+/***
  *  @method rspamd_config:get_cpu_flags()
  * Returns architecture dependent flags supported by the CPU
  * Currently, only x86 flags are supported:
@@ -1074,6 +1138,7 @@ LUA_FUNCTION_DEF(config, init_modules);
  * - `modules` - init modules
  * - `langdet` - language detector
  * - `dns` - DNS resolver
+ * - `maps` - read the maps that need no event loop (files and inline lists) right now
  * - TODO: add more
  */
 LUA_FUNCTION_DEF(config, init_subsystem);
@@ -1207,6 +1272,9 @@ static const struct luaL_reg configlib_m[] = {
 	LUA_INTERFACE_DEF(config, add_doc),
 	LUA_INTERFACE_DEF(config, add_example),
 	LUA_INTERFACE_DEF(config, set_peak_cb),
+	LUA_INTERFACE_DEF(config, set_identity_resolver),
+	LUA_INTERFACE_DEF(config, get_identity_options),
+	LUA_INTERFACE_DEF(config, get_identity_directory),
 	LUA_INTERFACE_DEF(config, get_cpu_flags),
 	LUA_INTERFACE_DEF(config, has_torch),
 	LUA_INTERFACE_DEF(config, is_mime_utf8),
@@ -3759,6 +3827,97 @@ lua_config_set_peak_cb(lua_State *L)
 }
 
 static int
+lua_config_set_identity_resolver(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (lua_isnoneornil(L, 2)) {
+		rspamd_identity_set_resolver(cfg, -1);
+	}
+	else if (lua_type(L, 2) == LUA_TFUNCTION) {
+		lua_pushvalue(L, 2);
+		rspamd_identity_set_resolver(cfg, luaL_ref(L, LUA_REGISTRYINDEX));
+	}
+	else {
+		return luaL_error(L, "invalid arguments: a function or nil is expected");
+	}
+
+	return 0;
+}
+
+static int
+lua_config_get_identity_directory(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (rspamd_identity_has_directory(cfg)) {
+		/* The same form as the core gives to lua_identity.setup */
+		ucl_object_push_lua(L, rspamd_identity_get_directory(cfg), true);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	return 1;
+}
+
+static int
+lua_config_get_identity_options(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+	static const enum rspamd_identity_lane lanes[] = {
+		RSPAMD_IDENTITY_LANE_UNKNOWN,
+		RSPAMD_IDENTITY_LANE_INBOUND,
+		RSPAMD_IDENTITY_LANE_OUTBOUND,
+	};
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_createtable(L, 0, 8);
+	lua_pushnumber(L, rspamd_identity_get_timeout(cfg));
+	lua_setfield(L, -2, "timeout");
+	lua_pushinteger(L, rspamd_identity_get_max_rcpts(cfg));
+	lua_setfield(L, -2, "max_rcpts");
+
+	lua_createtable(L, 0, G_N_ELEMENTS(lanes));
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(lanes); i++) {
+		lua_pushstring(L, rspamd_identity_get_on_error(cfg, lanes[i]) ==
+								  RSPAMD_IDENTITY_ON_ERROR_DEFER
+							  ? "defer"
+							  : "neutral");
+		lua_setfield(L, -2, rspamd_identity_lane_to_string(lanes[i]));
+	}
+
+	lua_setfield(L, -2, "on_error");
+	lua_pushboolean(L, rspamd_identity_get_learn_on_error(cfg));
+	lua_setfield(L, -2, "learn_on_error");
+	lua_pushboolean(L, rspamd_identity_get_verify_tenant(cfg));
+	lua_setfield(L, -2, "verify_tenant");
+	lua_pushinteger(L, rspamd_identity_connectors_count(cfg));
+	lua_setfield(L, -2, "connectors");
+	lua_pushboolean(L, rspamd_identity_has_directory(cfg));
+	lua_setfield(L, -2, "directory");
+	lua_pushboolean(L, rspamd_identity_has_resolver(cfg));
+	lua_setfield(L, -2, "resolver");
+
+	return 1;
+}
+
+static int
 lua_config_enable_symbol(lua_State *L)
 {
 	struct rspamd_config *cfg = lua_check_config(L, 1);
@@ -5632,6 +5791,10 @@ lua_config_init_subsystem(lua_State *L)
 			}
 			else if (strcmp(str, "symcache") == 0) {
 				rspamd_symcache_init(cfg->cache);
+			}
+			else if (strcmp(str, "maps") == 0) {
+				/* Reads what can be read with no event loop: files and lists */
+				rspamd_map_preload(cfg);
 			}
 			else if (strcmp(str, "tokenizers") == 0 || strcmp(str, "custom_tokenizers") == 0) {
 				GError *err = NULL;

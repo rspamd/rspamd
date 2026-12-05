@@ -660,6 +660,12 @@ local function get_general_metadata(task)
   else
     r.direction = 'Inbound'
   end
+  -- Who the scan is for (the scan identity). `direction` above is kept as it
+  -- was: it says whether there is a login. A scan with no tenant or no
+  -- account has no such field, not a placeholder.
+  r.tenant = task:get_tenant()
+  r.account = task:get_account()
+  r.lane = task:get_lane()
   r.qid = task:get_queue_id() or empty
   r.helo = task:get_helo() or empty
   r.hostname = task:get_hostname() or empty
@@ -1613,6 +1619,9 @@ local function configure_index_template(cfg, ev_base)
               symbols = symbols_obj,
               user = t_keyword,
               direction = t_keyword,
+              tenant = t_keyword,
+              account = t_keyword,
+              lane = t_keyword,
               qid = t_keyword,
               helo = t_text_with_keyword,
               hostname = t_text_with_keyword,

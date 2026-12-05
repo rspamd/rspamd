@@ -261,6 +261,9 @@ enum rspamd_log_format_type {
 	RSPAMD_LOG_PUBLIC_GROUPS,
 	RSPAMD_LOG_MEMPOOL_SIZE,
 	RSPAMD_LOG_MEMPOOL_WASTE,
+	RSPAMD_LOG_TENANT,
+	RSPAMD_LOG_ACCOUNT,
+	RSPAMD_LOG_LANE,
 };
 
 enum rspamd_log_format_flags {
@@ -531,6 +534,8 @@ struct rspamd_config {
 	void *dynconf_ctx;       /**< dynamic configuration state (see cfg_dynamic.h)		*/
 	double dyn_next_check;   /**< dynconf: absolute time of the next check, 0 if disarmed	*/
 	uint64_t dyn_generation; /**< dynconf: bumped on every applied dynamic change		*/
+
+	void *identity_ctx; /**< scan identity configuration (see scan_identity.h), NULL if not configured	*/
 
 	ref_entry_t ref; /**< reference counter									*/
 };

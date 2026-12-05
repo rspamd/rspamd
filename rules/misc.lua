@@ -560,10 +560,7 @@ rspamd_config.URL_IN_SUBJECT = {
 }
 
 -- EMAIL_PLUS_ALIASES, TAGGED_FROM, TAGGED_RCPT symbols moved to:
--- src/plugins/lua/aliases.lua
---
--- To use this functionality, enable the aliases plugin in local.d/aliases.conf:
---   aliases { enabled = true; local_domains = ["your-domain.com"]; }
+-- src/plugins/lua/aliases.lua (enabled by default)
 
 local check_from_display_name = rspamd_config:register_symbol {
   type = 'callback,mime',

@@ -28,6 +28,7 @@
 #include "libserver/cfg_file_private.h"
 #include "libmime/scan_result.h"
 #include "libserver/worker_util.h"
+#include "libserver/scan_identity.h"
 #include "utlist.h"
 
 #define msg_err_milter(...) rspamd_default_log_function(G_LOG_LEVEL_CRITICAL,          \
@@ -79,14 +80,55 @@ rspamd_milter_obuf_free(struct rspamd_milter_outbuf *obuf)
 #define RSPAMD_MILTER_RESET_IO (1 << 1)
 #define RSPAMD_MILTER_RESET_ADDR (1 << 2)
 #define RSPAMD_MILTER_RESET_MACRO (1 << 3)
+#define RSPAMD_MILTER_RESET_TXN_MACRO (1 << 4)
 #define RSPAMD_MILTER_RESET_ALL (RSPAMD_MILTER_RESET_COMMON | \
 								 RSPAMD_MILTER_RESET_IO |     \
 								 RSPAMD_MILTER_RESET_ADDR |   \
-								 RSPAMD_MILTER_RESET_MACRO)
+								 RSPAMD_MILTER_RESET_MACRO |  \
+								 RSPAMD_MILTER_RESET_TXN_MACRO)
 #define RSPAMD_MILTER_RESET_QUIT_NC (RSPAMD_MILTER_RESET_COMMON | \
 									 RSPAMD_MILTER_RESET_ADDR |   \
-									 RSPAMD_MILTER_RESET_MACRO)
-#define RSPAMD_MILTER_RESET_ABORT (RSPAMD_MILTER_RESET_COMMON)
+									 RSPAMD_MILTER_RESET_MACRO |  \
+									 RSPAMD_MILTER_RESET_TXN_MACRO)
+#define RSPAMD_MILTER_RESET_ABORT (RSPAMD_MILTER_RESET_COMMON | \
+								   RSPAMD_MILTER_RESET_TXN_MACRO)
+
+/*
+ * A macro lives as long as the stage that it came with. What the MTA sends
+ * with CONNECT and HELO belongs to the connection. What it sends with
+ * MAIL FROM and with every stage after it belongs to one transaction, and
+ * the MTA sends only the macros that have a value: a login or a queue id of
+ * one transaction must not be there for the next one, which has none.
+ * Anything that is not known to belong to the connection goes with the
+ * transaction.
+ */
+static gboolean
+rspamd_milter_macro_stage_is_txn(unsigned char stage)
+{
+	switch (stage) {
+	case RSPAMD_MILTER_CMD_CONNECT:
+	case RSPAMD_MILTER_CMD_HELO:
+		return FALSE;
+	default:
+		break;
+	}
+
+	return TRUE;
+}
+
+/* Forgets the macros of a transaction, the ones of the connection stay */
+static void
+rspamd_milter_session_reset_txn_macros(struct rspamd_milter_session *session)
+{
+	struct rspamd_milter_private *priv = session->priv;
+
+	if (session->txn_macros) {
+		msg_debug_milter("cleanup %d macros of the transaction",
+						 (int) g_hash_table_size(session->txn_macros));
+		g_hash_table_unref(session->txn_macros);
+		session->txn_macros = NULL;
+	}
+}
 
 static void
 rspamd_milter_session_reset(struct rspamd_milter_session *session,
@@ -194,6 +236,11 @@ rspamd_milter_session_reset(struct rspamd_milter_session *session,
 			g_hash_table_unref(session->macros);
 			session->macros = NULL;
 		}
+	}
+
+	if (how & RSPAMD_MILTER_RESET_TXN_MACRO) {
+		rspamd_milter_session_reset_txn_macros(session);
+		priv->txn_mail_seen = FALSE;
 	}
 }
 
@@ -425,6 +472,7 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 	const unsigned char *pos, *end, *zero;
 	unsigned int cmdlen;
 	uint32_t version, actions, protocol, protocol_offered;
+	GHashTable **macros;
 
 	buf = priv->parser.buf;
 	pos = buf->str + priv->parser.cmd_start;
@@ -599,19 +647,35 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 		msg_debug_milter("got macro command");
 		/*
 		 * Format is
-		 * 1 byte - command associated (we don't care about it)
+		 * 1 byte - command associated: it tells how long the macros live
 		 * 0-terminated name
 		 * 0-terminated value
 		 * ...
 		 */
-		if (session->macros == NULL) {
-			session->macros = g_hash_table_new_full(rspamd_ftok_icase_hash,
-													rspamd_ftok_icase_equal,
-													rspamd_fstring_mapped_ftok_free,
-													rspamd_fstring_mapped_ftok_free);
+		if (pos < end && rspamd_milter_macro_stage_is_txn(*pos)) {
+			if (*pos == RSPAMD_MILTER_CMD_MAIL && priv->txn_mail_seen) {
+				/*
+				 * The macros of the next MAIL FROM: the transaction that the
+				 * current ones belong to is over, with or without ABORT
+				 */
+				rspamd_milter_session_reset_txn_macros(session);
+				priv->txn_mail_seen = FALSE;
+			}
+
+			macros = &session->txn_macros;
+		}
+		else {
+			macros = &session->macros;
 		}
 
-		/* Ignore one byte */
+		if (*macros == NULL) {
+			*macros = g_hash_table_new_full(rspamd_ftok_icase_hash,
+											rspamd_ftok_icase_equal,
+											rspamd_fstring_mapped_ftok_free,
+											rspamd_fstring_mapped_ftok_free);
+		}
+
+		/* Skip the command byte */
 		pos++;
 
 		while (pos < end) {
@@ -638,9 +702,10 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 					name_tok = rspamd_ftok_map(name);
 					value_tok = rspamd_ftok_map(value);
 
-					g_hash_table_replace(session->macros, name_tok, value_tok);
-					msg_debug_milter("got macro: %T -> %T",
-									 name_tok, value_tok);
+					g_hash_table_replace(*macros, name_tok, value_tok);
+					msg_debug_milter("got macro: %T -> %T (%s)",
+									 name_tok, value_tok,
+									 macros == &session->txn_macros ? "transaction" : "connection");
 
 					pos = zero_val + 1;
 				}
@@ -786,11 +851,22 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 			/*
 			 * MAIL without ABORT after an unfinished transaction: abort it
 			 * first, as libmilter does, so nothing of it is mixed into or
-			 * leaked by the new one
+			 * leaked by the new one. Its macros are dealt with below: the
+			 * ones of this very command have come already.
 			 */
 			msg_debug_milter("mail command inside a transaction, abort it");
-			rspamd_milter_session_reset(session, RSPAMD_MILTER_RESET_ABORT);
+			rspamd_milter_session_reset(session, RSPAMD_MILTER_RESET_COMMON);
 		}
+
+		if (priv->txn_mail_seen) {
+			/*
+			 * No macros have come for this MAIL FROM, so the ones that are
+			 * left belong to the transaction before it
+			 */
+			rspamd_milter_session_reset_txn_macros(session);
+		}
+
+		priv->txn_mail_seen = TRUE;
 
 		while (pos < end) {
 			struct rspamd_email_address *addr;
@@ -1724,16 +1800,35 @@ rspamd_milter_session_ref(struct rspamd_milter_session *session)
 	return session;
 }
 
-#define IF_MACRO(lit)                                    \
-	RSPAMD_FTOK_ASSIGN(&srch, (lit));                    \
-	found = g_hash_table_lookup(session->macros, &srch); \
+/* A macro of the current transaction hides the one of the connection */
+static const rspamd_ftok_t *
+rspamd_milter_find_macro(struct rspamd_milter_session *session,
+						 const rspamd_ftok_t *name)
+{
+	const rspamd_ftok_t *found = NULL;
+
+	if (session->txn_macros) {
+		found = g_hash_table_lookup(session->txn_macros, name);
+	}
+
+	if (found == NULL && session->macros) {
+		found = g_hash_table_lookup(session->macros, name);
+	}
+
+	return found;
+}
+
+#define IF_MACRO(lit)                                 \
+	RSPAMD_FTOK_ASSIGN(&srch, (lit));                 \
+	found = rspamd_milter_find_macro(session, &srch); \
 	if (found)
 
 static void
 rspamd_milter_macro_http(struct rspamd_milter_session *session,
 						 struct rspamd_http_message *msg)
 {
-	rspamd_ftok_t *found, srch;
+	const rspamd_ftok_t *found;
+	rspamd_ftok_t srch;
 	struct rspamd_milter_private *priv = session->priv;
 
 	/*
@@ -1741,7 +1836,7 @@ rspamd_milter_macro_http(struct rspamd_milter_session *session,
 	 * different
 	 */
 
-	if (!session->macros) {
+	if (!session->macros && !session->txn_macros) {
 		return;
 	}
 
@@ -1813,6 +1908,14 @@ rspamd_milter_macro_http(struct rspamd_milter_session *session,
 				msg_debug_milter("process certificate issued by %T", found);
 				IF_MACRO("{cert_subject}")
 				{
+					/*
+					 * A certificate of our CA is a credential of its own
+					 * kind: it gets its own header, so that it is not taken
+					 * for a login. The login header is still written, as it
+					 * always was, for the rules that know nothing else.
+					 */
+					rspamd_http_message_add_header_len(msg, CERT_SUBJECT_HEADER,
+													   found->begin, found->len);
 					rspamd_http_message_add_header_len(msg, USER_HEADER,
 													   found->begin, found->len);
 				}
@@ -1868,6 +1971,212 @@ rspamd_milter_macro_http(struct rspamd_milter_session *session,
 			}
 		}
 	}
+
+	/*
+	 * What the operator has added to the table above. These are request
+	 * headers as any other: the proxy gates them by the connector of the
+	 * milter peer before the request is scanned or passed on.
+	 */
+	if (milter_ctx->macro_headers) {
+		const struct rspamd_milter_macro_header *mh;
+		unsigned int i;
+
+		PTR_ARRAY_FOREACH(milter_ctx->macro_headers, i, mh)
+		{
+			srch.begin = mh->macro;
+			srch.len = strlen(mh->macro);
+			found = rspamd_milter_find_macro(session, &srch);
+
+			if (found == NULL && mh->alt_macro) {
+				srch.begin = mh->alt_macro;
+				srch.len = strlen(mh->alt_macro);
+				found = rspamd_milter_find_macro(session, &srch);
+			}
+
+			if (found && found->len > 0) {
+				msg_debug_milter("pass macro %s as header %s: %T",
+								 mh->macro, mh->header, found);
+				rspamd_http_message_add_header_len(msg, mh->header,
+												   found->begin, found->len);
+			}
+		}
+	}
+}
+
+/*
+ * Request headers that no macro of `milter_macros` may be mapped to
+ */
+static const struct rspamd_milter_reserved_header {
+	const char *name;
+	const char *why;
+} milter_reserved_headers[] = {
+#define MILTER_OWN "a milter session sets it itself"
+	/* The fixed table of macros */
+	{QUEUE_ID_HEADER, MILTER_OWN},
+	{USER_AGENT_HEADER, MILTER_OWN},
+	{TLS_CIPHER_HEADER, MILTER_OWN},
+	{TLS_VERSION_HEADER, MILTER_OWN},
+	{USER_HEADER, MILTER_OWN},
+	{MAILER_HEADER, MILTER_OWN},
+	{CERT_ISSUER_HEADER, MILTER_OWN},
+	{CERT_SUBJECT_HEADER, MILTER_OWN},
+	{HOSTNAME_HEADER, MILTER_OWN},
+	{MTA_NAME_HEADER, MILTER_OWN},
+	/* The envelope and the connection */
+	{HELO_HEADER, MILTER_OWN},
+	{FROM_HEADER, MILTER_OWN},
+	{RCPT_HEADER, MILTER_OWN},
+	{IP_ADDR_HEADER, MILTER_OWN},
+	{FLAGS_HEADER, MILTER_OWN},
+	{"X-Rspamd-Mail-Esmtp-Args", MILTER_OWN},
+	{"X-Rspamd-Rcpt-Esmtp-Args", MILTER_OWN},
+#undef MILTER_OWN
+#define MILTER_TRANSPORT "it belongs to the HTTP transport"
+	{"Host", MILTER_TRANSPORT},
+	{"Connection", MILTER_TRANSPORT},
+	{"Keep-Alive", MILTER_TRANSPORT},
+	{"Content-Length", MILTER_TRANSPORT},
+	{"Content-Type", MILTER_TRANSPORT},
+	{"Transfer-Encoding", MILTER_TRANSPORT},
+	{"Accept-Encoding", MILTER_TRANSPORT},
+	{"Key", MILTER_TRANSPORT},
+	{"Dictionary", MILTER_TRANSPORT},
+	{CONTENT_ENCODING_HEADER, MILTER_TRANSPORT},
+	{COMPRESSION_HEADER, MILTER_TRANSPORT},
+	{MESSAGE_OFFSET_HEADER, MILTER_TRANSPORT},
+#undef MILTER_TRANSPORT
+#define MILTER_SOURCE "it names another source of the message"
+	{FILE_HEADER, MILTER_SOURCE},
+	{PATH_HEADER, MILTER_SOURCE},
+	{SHM_HEADER, MILTER_SOURCE},
+	{SHM_OFFSET_HEADER, MILTER_SOURCE},
+	{SHM_LENGTH_HEADER, MILTER_SOURCE},
+#undef MILTER_SOURCE
+	{RSPAMD_IDENTITY_CONNECTOR_HEADER, "a proxy writes it itself"},
+};
+
+#define RSPAMD_MILTER_MACRO_NAME_MAX 64
+
+static gboolean
+rspamd_milter_macro_name_char(char c)
+{
+	return g_ascii_isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+gboolean
+rspamd_milter_macro_map_add(GPtrArray *map, rspamd_mempool_t *pool,
+							const char *macro, const char *header,
+							GError **err)
+{
+	struct rspamd_milter_macro_header *mh;
+	gsize mlen, hlen, i;
+	char *alt = NULL;
+
+	g_assert(map != NULL && pool != NULL);
+
+	if (macro == NULL || header == NULL) {
+		g_set_error(err, rspamd_milter_quark(), EINVAL,
+					"milter_macros: a macro and a header name are required");
+
+		return FALSE;
+	}
+
+	mlen = strlen(macro);
+	hlen = strlen(header);
+
+	if (mlen == 1) {
+		/* A one character macro, such as `i` or `_` */
+		if (!(g_ascii_isalnum(macro[0]) || macro[0] == '_')) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid macro `%s': a one character "
+						"macro is a letter, a digit or `_'",
+						macro);
+
+			return FALSE;
+		}
+
+		alt = rspamd_mempool_alloc(pool, 4);
+		rspamd_snprintf(alt, 4, "{%c}", macro[0]);
+	}
+	else {
+		if (mlen < 3 || macro[0] != '{' || macro[mlen - 1] != '}') {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid macro `%s': write it as the MTA "
+						"sends it, `{name}' or one character",
+						macro);
+
+			return FALSE;
+		}
+
+		if (mlen - 2 > RSPAMD_MILTER_MACRO_NAME_MAX) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid macro `%s': the name is longer "
+						"than %d characters",
+						macro, RSPAMD_MILTER_MACRO_NAME_MAX);
+
+			return FALSE;
+		}
+
+		for (i = 1; i < mlen - 1; i++) {
+			if (!rspamd_milter_macro_name_char(macro[i])) {
+				g_set_error(err, rspamd_milter_quark(), EINVAL,
+							"milter_macros: invalid macro `%s': a name is made "
+							"of letters, digits, `_', `-' and `.'",
+							macro);
+
+				return FALSE;
+			}
+		}
+
+		if (mlen == 3) {
+			/* `{i}` is also sent as `i` */
+			alt = rspamd_mempool_alloc(pool, 2);
+			alt[0] = macro[1];
+			alt[1] = '\0';
+		}
+	}
+
+	if (hlen == 0 || hlen > RSPAMD_MILTER_MACRO_NAME_MAX ||
+		!g_ascii_isalnum(header[0])) {
+		g_set_error(err, rspamd_milter_quark(), EINVAL,
+					"milter_macros: invalid header name `%s' for the macro %s: "
+					"it must have 1 to %d characters and start with a letter "
+					"or a digit",
+					header, macro, RSPAMD_MILTER_MACRO_NAME_MAX);
+
+		return FALSE;
+	}
+
+	for (i = 0; i < hlen; i++) {
+		if (!(g_ascii_isalnum(header[i]) || header[i] == '-' || header[i] == '_')) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: invalid header name `%s' for the macro "
+						"%s: a name is made of letters, digits, `-' and `_'",
+						header, macro);
+
+			return FALSE;
+		}
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(milter_reserved_headers); i++) {
+		if (g_ascii_strcasecmp(header, milter_reserved_headers[i].name) == 0) {
+			g_set_error(err, rspamd_milter_quark(), EINVAL,
+						"milter_macros: the macro %s cannot be passed as the "
+						"header %s: %s",
+						macro, milter_reserved_headers[i].name,
+						milter_reserved_headers[i].why);
+
+			return FALSE;
+		}
+	}
+
+	mh = rspamd_mempool_alloc0(pool, sizeof(*mh));
+	mh->macro = rspamd_mempool_strdup(pool, macro);
+	mh->alt_macro = alt;
+	mh->header = rspamd_mempool_strdup(pool, header);
+	g_ptr_array_add(map, mh);
+
+	return TRUE;
 }
 
 struct rspamd_http_message *

@@ -369,11 +369,26 @@ def rspamc(addr, port, filename):
 
 
 def Scan_File(filename, **headers):
+    _scan_file_v2("/checkv2", filename, headers)
+
+
+def Scan_File_With_Query(filename, query, **headers):
+    """Like Scan_File, with `query` (already encoded, no leading '?') as the
+    query string of /checkv2. Name the argument: a bare `Name=value` would
+    become a header.
+
+    Example:
+    | Scan File With Query | ${MESSAGE} | query=Settings-ID=x&Pass=all | IP=192.0.2.1 |
+    """
+    _scan_file_v2("/checkv2?" + query, filename, headers)
+
+
+def _scan_file_v2(path, filename, headers):
     addr = BuiltIn().get_variable_value("${RSPAMD_LOCAL_ADDR}")
     port = BuiltIn().get_variable_value("${RSPAMD_PORT_NORMAL}")
     headers["Queue-Id"] = BuiltIn().get_variable_value("${TEST_NAME}")
     c = http.client.HTTPConnection("%s:%s" % (addr, port))
-    c.request("POST", "/checkv2", open(filename, "rb"), headers)
+    c.request("POST", path, open(filename, "rb"), headers)
     r = c.getresponse()
     assert r.status == 200
     d = json.JSONDecoder(strict=True).decode(r.read().decode('utf-8'))
@@ -531,6 +546,80 @@ def Scan_File_Over_Unix_Socket(socket_path, filename, **headers):
         c.close()
     assert status == 200, "Expected HTTP 200 but got %d: %s" % (status, body)
     d = json.JSONDecoder(strict=True).decode(body)
+    BuiltIn().set_test_variable("${SCAN_RESULT}", d)
+    return
+
+
+def Scan_File_Via(filename, port=None, socket_path=None, query=None,
+                  metadata=None, repeat=None, **headers):
+    """One scan request with every carrier under the caller's control; sets
+    ${SCAN_RESULT}.
+
+    - `port` or `socket_path`: where to connect (a TCP port of
+      ${RSPAMD_LOCAL_ADDR}, or a unix socket);
+    - `query`: the query string, already encoded, no leading '?';
+    - `metadata`: makes it a /checkv3 request; a dictionary, or a string that
+      is sent as it is (for what JSON allows and a dictionary does not, such
+      as a repeated key);
+    - `repeat`: a list of "Name: value" lines that are sent after the other
+      headers, so one name can come several times;
+    - everything else is a request header.
+
+    Example:
+    | Scan File Via | ${MESSAGE} | port=${RSPAMD_PORT_PROXY} | query=User=x | Rcpt=a@b.c |
+    """
+    addr = BuiltIn().get_variable_value("${RSPAMD_LOCAL_ADDR}")
+    path = "/checkv2"
+    body = open(filename, "rb").read()
+
+    if "Queue-Id" not in headers:
+        headers["Queue-Id"] = BuiltIn().get_variable_value("${TEST_NAME}")
+
+    if metadata is not None:
+        path = "/checkv3"
+        meta_json = metadata if isinstance(metadata, str) else json.dumps(dict(metadata))
+        boundary = "----rspamd-test-%016x" % random.getrandbits(64)
+        body = _build_multipart(boundary, meta_json, body)
+        headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+
+    if query:
+        path += "?" + query
+
+    if socket_path:
+        c = _UnixHTTPConnection(socket_path)
+    else:
+        c = http.client.HTTPConnection("%s:%s" % (addr, port))
+
+    try:
+        # A Host header of the caller chooses the upstream of a proxy
+        c.putrequest("POST", path,
+                     skip_host=any(name.lower() == "host" for name in headers))
+
+        for name, value in headers.items():
+            c.putheader(name, value)
+
+        for line in (repeat or []):
+            name, value = line.split(":", 1)
+            c.putheader(name.strip(), value.strip())
+
+        c.putheader("Content-Length", str(len(body)))
+        c.endheaders(body)
+        r = c.getresponse()
+        status = r.status
+        resp_body = r.read()
+        resp_ct = r.getheader("Content-Type", "")
+    finally:
+        c.close()
+
+    assert status == 200, "Expected HTTP 200 but got %d: %s" % (
+        status, resp_body.decode('utf-8', errors='replace'))
+
+    if metadata is not None:
+        resp_body = _parse_multipart_response(resp_body, resp_ct)
+    else:
+        resp_body = resp_body.decode('utf-8')
+
+    d = json.JSONDecoder(strict=True).decode(resp_body)
     BuiltIn().set_test_variable("${SCAN_RESULT}", d)
     return
 
@@ -1459,6 +1548,63 @@ def redis_stream_read_msgpack(host, port, stream_key):
         return obj
 
     return convert_keys(decoded)
+
+
+def redis_stream_find_msgpack(host, port, stream_key, field, value):
+    """The newest entry of a Redis stream whose msgpack `data` has
+    `field` equal to `value`, decoded as Redis Stream Read Msgpack decodes
+    one. Fails if there is none (yet): wrap it in Wait Until Keyword Succeeds.
+
+    Example:
+    | ${data} = | Redis Stream Find Msgpack | ${RSPAMD_REDIS_ADDR} | ${RSPAMD_REDIS_PORT} | test:structured | qid | ${TEST_NAME} |
+    """
+    import redis
+    import msgpack
+
+    def convert(obj):
+        if isinstance(obj, dict):
+            return {convert(k): convert(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [convert(item) for item in obj]
+        elif isinstance(obj, bytes):
+            try:
+                return obj.decode('utf-8')
+            except UnicodeDecodeError:
+                return obj
+        return obj
+
+    r = redis.Redis(host=host, port=int(port), decode_responses=False)
+
+    # Tests write a handful of entries: the bound is far above that
+    for _, fields in r.xrevrange(stream_key, count=1000):
+        if b'data' in fields:
+            decoded = convert(msgpack.unpackb(fields[b'data'], raw=True))
+            if isinstance(decoded, dict) and decoded.get(field) == value:
+                return decoded
+
+    raise Exception("no entry with %s=%s in stream %s" % (field, value, stream_key))
+
+
+def redis_list_find_json(host, port, list_key, field, value):
+    """The newest element of a Redis list that is a JSON object with `field`
+    equal to `value`. Fails if there is none (yet).
+
+    Example:
+    | ${data} = | Redis List Find JSON | ${RSPAMD_REDIS_ADDR} | ${RSPAMD_REDIS_PORT} | exports | qid | ${TEST_NAME} |
+    """
+    import redis
+
+    r = redis.Redis(host=host, port=int(port), decode_responses=False)
+
+    for raw in reversed(r.lrange(list_key, -1000, -1)):
+        try:
+            decoded = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(decoded, dict) and decoded.get(field) == value:
+            return decoded
+
+    raise Exception("no element with %s=%s in list %s" % (field, value, list_key))
 
 
 def validate_structured_metadata(data, expected_fields=None):

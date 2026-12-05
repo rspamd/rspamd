@@ -68,6 +68,20 @@ struct id_list {
 		}
 	}
 
+	/**
+	 * Removes one occurrence of id: add_id() keeps duplicates, so this undoes
+	 * one add_id() call. Erasing keeps a sorted list sorted
+	 * @param id
+	 */
+	auto remove_id(std::uint32_t id) -> void
+	{
+		auto it = std::find(data.begin(), data.end(), id);
+
+		if (it != data.end()) {
+			data.erase(it);
+		}
+	}
+
 	auto set_ids(const std::uint32_t *ids, std::size_t nids) -> void
 	{
 		data.resize(nids);

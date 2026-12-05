@@ -27,6 +27,7 @@
 #include "maps/map_helpers.h"
 #include "maps/map_private.h"
 #include "cfg_dynamic.h"
+#include "scan_identity.h"
 #include "utlist.h"
 #include "stat_api.h"
 #include "unix-std.h"
@@ -425,6 +426,8 @@ void rspamd_config_free(struct rspamd_config *cfg)
 	}
 
 	rspamd_map_remove_all(cfg);
+	/* After the maps: the equivalent domains maps write into this state */
+	rspamd_identity_config_free(cfg);
 	rspamd_mempool_destructors_enforce(cfg->cfg_pool);
 
 	g_list_free(cfg->classifiers);
@@ -591,6 +594,9 @@ constexpr const auto config_vars = frozen::make_unordered_map<frozen::string, st
 	{"groups", {RSPAMD_LOG_GROUPS, 0}},
 	{"public_groups", {RSPAMD_LOG_PUBLIC_GROUPS, 0}},
 	{"is_spam", {RSPAMD_LOG_ISSPAM, 0}},
+	{"tenant", {RSPAMD_LOG_TENANT, 0}},
+	{"account", {RSPAMD_LOG_ACCOUNT, 0}},
+	{"lane", {RSPAMD_LOG_LANE, 0}},
 });
 
 static gboolean
@@ -1117,8 +1123,27 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 		}
 	}
 
+	/*
+	 * The identity directory is built when the plugins are in: they may have
+	 * registered backends for it. Whoever initialises the symbols cache has
+	 * loaded the plugins before.
+	 */
+	if (opts & RSPAMD_CONFIG_INIT_SYMCACHE) {
+		GError *identity_err = nullptr;
+
+		if (!rspamd_identity_config_post_load(cfg, &identity_err)) {
+			ret = tl::make_unexpected(std::string{identity_err->message});
+			g_error_free(identity_err);
+		}
+	}
+
 	if (opts & RSPAMD_CONFIG_INIT_POST_LOAD_LUA) {
 		rspamd_lua_run_config_post_init(RSPAMD_LUA_CFG_STATE(cfg), cfg);
+		/*
+		 * The settings ids are registered by these scripts: only now can the
+		 * profiles of the identity section be told from typing errors
+		 */
+		rspamd_identity_config_check_profiles(cfg);
 	}
 
 	if (opts & RSPAMD_CONFIG_INIT_PRELOAD_MAPS) {
@@ -2689,7 +2714,14 @@ void rspamd_config_register_settings_id(struct rspamd_config *cfg,
 
 		REF_INIT_RETAIN(nelt, rspamd_config_settings_elt_dtor);
 		msg_warn_config("replace settings id %ud (%s)", id, name);
-		rspamd_symcache_process_settings_elt(cfg->cache, elt);
+		/*
+		 * The old element must leave nothing behind: its id goes away from the
+		 * symbols it lists, and its pending operations would apply those lists
+		 * to symbols registered later and read it after the release below
+		 */
+		rspamd_symcache_forget_settings_elt(cfg->cache, elt);
+		/* The lists of the replacing element must reach the symbols */
+		rspamd_symcache_process_settings_elt(cfg->cache, nelt);
 		DL_APPEND(cfg->setting_ids, nelt);
 
 		/*

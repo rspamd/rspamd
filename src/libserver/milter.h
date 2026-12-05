@@ -53,9 +53,26 @@ struct rspamd_config;
 /* Forward declaration to avoid heavy includes */
 struct rspamd_task;
 
+/**
+ * One entry of the `milter_macros` option of a proxy: a macro of the MTA
+ * whose value is passed on as a request header
+ */
+struct rspamd_milter_macro_header {
+	/* The macro as an MTA sends it: `{name}`, or one character */
+	const char *macro;
+	/* The other spelling of a one character macro (`i` and `{i}`) or NULL */
+	const char *alt_macro;
+	/* The request header that gets the value */
+	const char *header;
+};
+
 struct rspamd_milter_context {
 	const char *spam_header;
 	const char *client_ca_name;
+	/* `milter_macros`: array of struct rspamd_milter_macro_header, applied
+	 * after the fixed table of macros in the order of the array; NULL if
+	 * nothing is configured */
+	GPtrArray *macro_headers;
 	const char *reject_message;
 	const char *quarantine_message;
 	const char *tempfail_message;
@@ -66,7 +83,10 @@ struct rspamd_milter_context {
 };
 
 struct rspamd_milter_session {
+	/* Macros of the connection: the ones that came with CONNECT and HELO */
 	GHashTable *macros;
+	/* Macros of the current transaction; they hide the ones above */
+	GHashTable *txn_macros;
 	rspamd_inet_addr_t *addr;
 	struct rspamd_email_address *from;
 	GPtrArray *rcpts;
@@ -188,6 +208,27 @@ void rspamd_milter_send_task_results(struct rspamd_milter_session *session,
 									 const ucl_object_t *results,
 									 const char *new_body,
 									 gsize bodylen);
+
+/**
+ * Checks one entry of the `milter_macros` option and adds it to the map.
+ *
+ * A macro is written as an MTA sends it: `{name}` (1 to 64 characters of
+ * letters, digits, `_`, `-` and `.`) or one letter, digit or `_`. A header
+ * name is 1 to 64 characters of letters, digits, `-` and `_` and starts with
+ * a letter or a digit. Refused are the headers that a milter session sets
+ * itself (a macro must not stand in for the envelope, the client address or
+ * the fixed table of macros), the ones of the HTTP transport, the ones that
+ * name another source of the message, and the hop header of a proxy.
+ * `Identity-*` and other guarded headers are allowed: the operator writes
+ * the option, and the proxy gates what the session ends up with by the
+ * connector of the milter peer, as it gates any request.
+ * @param map array of struct rspamd_milter_macro_header
+ * @param pool the entry and its strings are allocated here
+ * @return FALSE with `err` set if the entry is not valid
+ */
+gboolean rspamd_milter_macro_map_add(GPtrArray *map, rspamd_mempool_t *pool,
+									 const char *macro, const char *header,
+									 GError **err);
 
 /**
  * Init internal milter context

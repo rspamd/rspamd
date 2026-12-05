@@ -74,6 +74,14 @@ extern "C" {
 #define RCPT_HEADER "Rcpt"
 #define SUBJECT_HEADER "Subject"
 #define SETTINGS_ID_HEADER "Settings-ID"
+/*
+ * Sent as "yes" by the proxy next to a Settings-ID that its upstream
+ * configuration sets: on /checkv3 such a Settings-ID replaces the metadata
+ * settings_id, as on v2 it replaces the client's Settings-ID header. A proxy
+ * that does not set the Settings-ID passes the mark on with it, so a
+ * proxy earlier in a chain keeps its precedence
+ */
+#define SETTINGS_ID_OVERRIDE_HEADER "Settings-ID-Override"
 #define SETTINGS_HEADER "Settings"
 #define QUEUE_ID_HEADER "Queue-ID"
 #define USER_HEADER "User"
@@ -93,6 +101,7 @@ extern "C" {
 #define FILENAME_HEADER "Filename"
 #define FLAGS_HEADER "Flags"
 #define CERT_ISSUER_HEADER "TLS-Cert-Issuer"
+#define CERT_SUBJECT_HEADER "TLS-Cert-Subject"
 #define MAILER_HEADER "Mailer"
 #define RAW_DATA_HEADER "Raw"
 #define COMPRESSION_HEADER "Compression"

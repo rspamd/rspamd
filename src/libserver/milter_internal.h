@@ -81,6 +81,7 @@ struct rspamd_milter_private {
 	gboolean no_action;
 	gboolean hdr_leadspc; /* SMFIP_HDR_LEADSPC has been negotiated */
 	gboolean eob_pending; /* end of body is being processed, no reply yet */
+	gboolean txn_mail_seen; /* the macros of the transaction have had their MAIL FROM */
 };
 
 enum rspamd_milter_io_cmd {

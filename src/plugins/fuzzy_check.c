@@ -6862,6 +6862,8 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 	if (!session->allow_file_shm_input) {
 		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT;
 	}
+	/* The same for the scan identity: this is a task of a network client */
+	rspamd_controller_task_set_identity(session, task);
 	saved = rspamd_mempool_alloc0(session->pool, sizeof(int));
 	fuzzy_module_ctx = fuzzy_get_context(ctx->cfg);
 

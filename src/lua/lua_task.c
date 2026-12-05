@@ -573,15 +573,141 @@ LUA_FUNCTION_DEF(task, get_recipients);
 
 /***
  * @method task:get_principal_recipient()
- * Returns a single string with so called `principal recipient` for a message. The order
- * of check is the following:
+ * Returns a single string with so called `principal recipient` for a message:
+ * the recipient that per-user statistics and limits are kept for. It is the
+ * canonical form (lowercased, tags stripped, the rules of the `identity`
+ * section applied, see `rspamd_util.mailbox_identity`) of
  *
- * - deliver-to request header
- * - the first recipient (envelope)
- * - the first recipient (mime)
- * @return {string} principal recipient
+ * - the deliver-to request header, when the source of the request is trusted for it
+ * - else what the first `Delivered-To` header of the message names
+ * - else the first envelope recipient as it was received
+ * - else, when the request names no recipient at all, the first recipient of
+ *   the message headers (To, Cc, Bcc) as it was received
+ *
+ * So a `Delivered-To` header of the message goes before the envelope
+ * recipient, as it always did; one whose value has no canonical form is
+ * skipped. The headers count only once the message is parsed and the
+ * identity is resolved. Before that (in a connection filter, in an identity
+ * resolver, whenever the message of the task was parsed) the answer is what
+ * the request alone names: the deliver-to, else the envelope recipient, else
+ * nothing. Unless the request has a trusted deliver-to, that early answer
+ * is not final: after the parsing a `Delivered-To` header replaces it. From
+ * then on the value is fixed, and a later rewrite of the recipients or of
+ * the headers does not change it.
+ *
+ * The headers are written by whoever has written or relayed the message.
+ * The scan identity is never made of them: `task:get_account()` of an
+ * inbound scan is the deliver-to of the request, else the envelope
+ * recipient, so it may name another mailbox than the principal recipient.
+ * @return {string} principal recipient or `nil`
  */
 LUA_FUNCTION_DEF(task, get_principal_recipient);
+/***
+ * @method task:get_deliver_to()
+ * Returns the `Deliver-To` of the request (the header, or `deliver_to` of the
+ * metadata) as the client has sent it, without the angle brackets. The
+ * request has none when the client has sent none or is not trusted for it.
+ *
+ * This is never a header of the message: a `Delivered-To` header is read
+ * with `task:get_header('Delivered-To')`, and a parsed message changes
+ * nothing in what this method returns.
+ * @return {string} the address or `nil`
+ */
+LUA_FUNCTION_DEF(task, get_deliver_to);
+/***
+ * @method task:get_identity()
+ * Returns the scan identity of a task: who the scan is for. The identity is
+ * resolved once, before any rule runs, and never changes afterwards. A task
+ * that did not pass the connect stage (e.g. one built from Lua) gets its
+ * identity resolved by this call.
+ *
+ * The fields are:
+ *
+ * - `tenant` - tenant id (string) or `nil` if the scan has no single tenant
+ * - `account` - canonical mailbox or login the scan is for or `nil`; this is a lookup key, not an address
+ * - `lane` - `inbound`, `outbound` or `unknown`
+ * - `status` - `implicit`, `resolved`, `unresolved`, `cross`, `ambiguous` or `error`
+ * - `source` - what decided the identity: `implicit`, `asserted`, `connector`, `cert`, `auth`, `auth_domain`, `ip_sender`, `deliver_to`, `rcpt_addr`, `rcpt_domain` or `none`
+ * - `connector` - name of the matched connector or `nil`
+ * - `profile` - name of the settings id that was bound to the scan with its identity (the `profile` of the connector or of the lane, see the `identity` section), or `nil` when none was: there is no profile, or the request has named a settings id itself. It tells where the settings id came from, not what `task:get_settings_id()` is now
+ * - `flags` - table of booleans: `authoritative`, `multi_account`, `disabled`, `sender_mismatch`, `sealed`
+ * - `n_tenants`, `n_unowned` - how many tenants and unowned recipients a cross tenant scan has (numbers, 0 for any other scan)
+ *
+ * `lane`, `status`, `source`, `flags`, `n_tenants` and `n_unowned` are always
+ * there. The table is a copy: changing it changes nothing, and there is no
+ * way to set the identity of a task from Lua.
+ * @return {table} identity of the task
+ * @example
+ * local id = task:get_identity()
+ * if id.status == 'resolved' and not id.flags.disabled then
+ *   -- id.tenant is a string here, id.account may still be nil
+ * end
+ */
+LUA_FUNCTION_DEF(task, get_identity);
+/***
+ * @method task:get_tenant()
+ * Returns the tenant of the scan identity (see `task:get_identity()`). There
+ * is a tenant only when the identity is `resolved`: any other scan gets `nil`,
+ * never a placeholder such as `default` or an empty string.
+ * @return {string} tenant id or `nil`
+ */
+LUA_FUNCTION_DEF(task, get_tenant);
+/***
+ * @method task:get_account()
+ * Returns the account of the scan identity (see `task:get_identity()`): the
+ * canonical mailbox or the login that the scan is for. It is a key to look
+ * things up and to compare with, not an address. A scan with no single owner
+ * gets `nil`.
+ * @return {string} account or `nil`
+ */
+LUA_FUNCTION_DEF(task, get_account);
+/***
+ * @method task:get_identity_trust()
+ * Returns what the source of the request is trusted for, as the trust gate
+ * of the scan identity sees it: a table of `identity`, `user`, `ip`,
+ * `deliver_to` and `settings`, each `true` or `false`. A bit is `true` when a
+ * request input that it guards is honoured from this client: the connector
+ * of the client has it, or (for all but `identity`) no connectors are
+ * configured at all, or the task has no network client behind it.
+ * @return {table} trust bits by name
+ */
+LUA_FUNCTION_DEF(task, get_identity_trust);
+/***
+ * @method task:simulate_identity_peer([connector])
+ * Makes the task a request of a made-up network client, to see who such a
+ * request would be for: with no argument a client that no connector lists,
+ * with a name a client of that connector of `identity.connectors`, with
+ * `(unix)` a unix socket client that no connector has taken. From then on
+ * the task is judged by the trust gate exactly as a request of that client.
+ *
+ * This is for tasks that Lua code has made itself (`rspamd_task.create`): a
+ * task of a real network client is refused, and so is a task whose identity
+ * is resolved already. Call it before `task:load_request_headers`.
+ * @param {string} connector name of a configured connector
+ * @return {boolean} true, or nil and an error text
+ */
+LUA_FUNCTION_DEF(task, simulate_identity_peer);
+/***
+ * @method task:load_request_headers(headers)
+ * Reads request headers into the task the way the scan protocol does:
+ * `From`, `Rcpt`, `IP`, `Helo`, `User`, `Deliver-To`, `MTA-Tag`, `MTA-Name`,
+ * `Settings-ID`, `Identity-Tenant` and the rest. Every header goes through
+ * the trust gate of the scan identity, so what the client of the task (see
+ * `task:simulate_identity_peer`) is not trusted for is dropped, as it is for
+ * a request from the network. Call it once, before the identity of the task
+ * is asked for.
+ * @param {table} headers `name = value`, or `name = { value, ... }` for a header that comes several times (`Rcpt`)
+ * @return {boolean} true, or nil and an error text
+ */
+LUA_FUNCTION_DEF(task, load_request_headers);
+/***
+ * @method task:get_lane()
+ * Returns the lane of the scan identity (see `task:get_identity()`). It is
+ * decided from the transport or from a trusted credential, never from the
+ * addresses of the message.
+ * @return {string} `inbound`, `outbound` or `unknown`
+ */
+LUA_FUNCTION_DEF(task, get_lane);
 /***
  * @method task:get_reply_sender()
  * Returns a single string with address that should be used to reply on a message
@@ -1085,6 +1211,10 @@ LUA_FUNCTION_DEF(task, learn);
  * @method task:set_settings(obj)
  * Set users settings object for a task. The format of this object is described
  * [here](https://rspamd.com/doc/configuration/settings.html).
+ * String values of its `variables` become task mempool variables, except the
+ * reserved names `principal_recipient`, `stat_user` and anything starting
+ * with `identity_`, which are refused with a warning (the same holds for
+ * `task:merge_and_apply_settings`).
  * @param {any} obj any lua object that corresponds to the settings format
  */
 LUA_FUNCTION_DEF(task, set_settings);
@@ -1101,11 +1231,98 @@ LUA_FUNCTION_DEF(task, set_settings_id);
 /***
  * @method task:merge_and_apply_settings(layers)
  * Merge multiple settings layers and apply the result.
- * Each layer is a table: {level=N, name="str", settings_id=N, apply={...}}
- * Layers are merged according to the settings merge rules.
+ * Each layer is a table: {level=N, rank=N, name="str", settings_id=N, apply={...}}
+ * Layers are merged according to the settings merge rules, in the order of
+ * (level, rank) and then of their position in `layers`; `rank` is 0 when it is
+ * omitted and `level` can be a level name, see `task:add_settings_layer`.
+ * Unlike `task:apply_settings_layers`, this method works on the layers that it
+ * is given and not on the layers collected in the task, it does not validate
+ * them, and it leaves the settings id of the task alone.
  * @param {table} layers array of layer tables
+ * @return {boolean} true if there was at least one layer to apply
  */
 LUA_FUNCTION_DEF(task, merge_and_apply_settings);
+
+/***
+ * @method task:add_settings_layer(layer)
+ * Collects a settings layer for the task. Nothing is applied by this call:
+ * the collected layers are merged and applied together by
+ * `task:apply_settings_layers`. They are kept in the task itself and not in
+ * its Lua cache, so a layer collected before the message is parsed (for
+ * instance in a connection filter) is still there afterwards.
+ *
+ * `layer` is a table with the following fields (mandatory fields are marked
+ * with `*`); any other field is an error:
+ *
+ * - `level`*: the level of the layer, a number or a name: `config` (0),
+ *   `profile` (1), `rule` (2), `per_user` (3) or `http` (4)
+ * - `rank`: an integer that orders the layers of one level, 0 by default; it
+ *   can be negative
+ * - `name`: a name for logs and for the `_merge_info` of the merged settings,
+ *   `unknown` by default
+ * - `settings_id`: numeric id of a registered settings id that this layer
+ *   stands for (0 or nil for none)
+ * - `apply`*: the settings of the layer, a table in the format described
+ *   [here](https://rspamd.com/doc/configuration/settings.html); a `default`
+ *   wrapper is taken off as `task:set_settings` does
+ *
+ * Layers are merged in the order of the tuple (level, rank) and, when both are
+ * equal, in the order of collection. A higher layer overrides the keys of
+ * `actions`, `scores`, `variables`, `add_headers`, `messages` and `symbols`,
+ * `subject` and any custom key of a lower layer. A layer may give `symbols` as
+ * a list of names: a merge of several layers turns it into `name = 1.0`
+ * entries. For a symbol, an enable needs a strictly higher layer than a
+ * disable to win, and a disable wins among layers of equal level and rank; an
+ * entry for a symbol always wins over an entry for its group. `flags` are
+ * united, and so are the header names of
+ * `remove_headers` and the positions that the layers give for one name;
+ * `whitelist` is set if any layer sets it. A layer of a higher rank relates to
+ * a layer of a lower rank of the same level exactly as a layer of a higher
+ * level relates to a layer of a lower level.
+ * @param {table} layer layer description
+ * @return {boolean,string} true if the layer has been collected; nil and an
+ * error message if `layer` is invalid (nothing is collected then)
+ * @example
+local ok, err = task:add_settings_layer({
+  level = 'per_user',
+  rank = 10,
+  name = 'domain defaults',
+  apply = { actions = { reject = 20 } },
+})
+if not ok then
+  rspamd_logger.errx(task, 'cannot collect settings: %s', err)
+end
+ */
+LUA_FUNCTION_DEF(task, add_settings_layer);
+
+/***
+ * @method task:has_settings_layers()
+ * Checks whether any settings layer has been collected for the task with
+ * `task:add_settings_layer`.
+ * @return {boolean} true if there is at least one collected layer
+ */
+LUA_FUNCTION_DEF(task, has_settings_layers);
+
+/***
+ * @method task:apply_settings_layers()
+ * Merges the settings layers collected with `task:add_settings_layer` and
+ * makes the result the settings of the task, replacing the settings that the
+ * task has, as `task:set_settings` does: actions and `variables` are applied
+ * and the symbols are enabled or disabled. A single collected layer is applied
+ * as it is. The settings id of the task becomes the id of the highest
+ * (level, rank) layer that has one, the layer collected later winning among
+ * equal ones; if no layer has an id, the settings id is not changed.
+ *
+ * The layers stay collected: if more layers are added later, the next call
+ * merges all of them again. Lua side effects of the result (headers, flags,
+ * symbols to insert, subject, messages) are left to the caller, which reads
+ * the result with `task:get_settings`; a merged result of several layers has
+ * the `_merge_info` array that lists `layer` (level), `rank`, `name` and
+ * `settings_id` of the layers in the merge order.
+ * @return {boolean,number} true and the number of merged layers; false if no
+ * layer has been collected (the task is not changed then)
+ */
+LUA_FUNCTION_DEF(task, apply_settings_layers);
 
 /***
  * @method task:get_settings()
@@ -1538,6 +1755,14 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_recipients),
 	LUA_INTERFACE_DEF(task, set_recipients),
 	LUA_INTERFACE_DEF(task, get_principal_recipient),
+	LUA_INTERFACE_DEF(task, get_deliver_to),
+	LUA_INTERFACE_DEF(task, get_identity),
+	LUA_INTERFACE_DEF(task, get_tenant),
+	LUA_INTERFACE_DEF(task, get_account),
+	LUA_INTERFACE_DEF(task, get_lane),
+	LUA_INTERFACE_DEF(task, get_identity_trust),
+	LUA_INTERFACE_DEF(task, simulate_identity_peer),
+	LUA_INTERFACE_DEF(task, load_request_headers),
 	LUA_INTERFACE_DEF(task, get_reply_sender),
 	LUA_INTERFACE_DEF(task, has_from),
 	LUA_INTERFACE_DEF(task, get_from),
@@ -1596,6 +1821,9 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_settings_id),
 	LUA_INTERFACE_DEF(task, set_settings_id),
 	LUA_INTERFACE_DEF(task, merge_and_apply_settings),
+	LUA_INTERFACE_DEF(task, add_settings_layer),
+	LUA_INTERFACE_DEF(task, has_settings_layers),
+	LUA_INTERFACE_DEF(task, apply_settings_layers),
 	LUA_INTERFACE_DEF(task, cache_get),
 	LUA_INTERFACE_DEF(task, cache_set),
 	LUA_INTERFACE_DEF(task, process_regexp),
@@ -4780,6 +5008,270 @@ lua_task_set_from(lua_State *L)
 }
 
 static int
+lua_task_get_identity(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const struct rspamd_scan_identity *id;
+	const char *profile;
+	static const enum rspamd_identity_flags all_flags[] = {
+		RSPAMD_IDENTITY_FLAG_AUTHORITATIVE,
+		RSPAMD_IDENTITY_FLAG_MULTI_ACCOUNT,
+		RSPAMD_IDENTITY_FLAG_DISABLED,
+		RSPAMD_IDENTITY_FLAG_SENDER_MISMATCH,
+		RSPAMD_IDENTITY_FLAG_SEALED,
+	};
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	id = rspamd_task_get_identity(task);
+	lua_createtable(L, 0, 10);
+
+	profile = rspamd_task_get_identity_profile(task);
+
+	if (profile != NULL) {
+		lua_pushstring(L, profile);
+		lua_setfield(L, -2, "profile");
+	}
+
+	if (id->tenant != NULL) {
+		lua_pushstring(L, id->tenant);
+		lua_setfield(L, -2, "tenant");
+	}
+
+	if (id->account != NULL) {
+		lua_pushstring(L, id->account);
+		lua_setfield(L, -2, "account");
+	}
+
+	if (id->connector != NULL) {
+		lua_pushstring(L, id->connector);
+		lua_setfield(L, -2, "connector");
+	}
+
+	lua_pushstring(L, rspamd_identity_lane_to_string(id->lane));
+	lua_setfield(L, -2, "lane");
+	lua_pushstring(L, rspamd_identity_status_to_string(id->status));
+	lua_setfield(L, -2, "status");
+	lua_pushstring(L, rspamd_identity_source_to_string(id->source));
+	lua_setfield(L, -2, "source");
+	lua_pushinteger(L, id->n_tenants);
+	lua_setfield(L, -2, "n_tenants");
+	lua_pushinteger(L, id->n_unowned);
+	lua_setfield(L, -2, "n_unowned");
+
+	lua_createtable(L, 0, G_N_ELEMENTS(all_flags));
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(all_flags); i++) {
+		lua_pushboolean(L, (id->flags & all_flags[i]) != 0);
+		lua_setfield(L, -2, rspamd_identity_flag_to_string(all_flags[i]));
+	}
+
+	lua_setfield(L, -2, "flags");
+
+	return 1;
+}
+
+static int
+lua_task_get_identity_trust(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	static const enum rspamd_identity_trust all_bits[] = {
+		RSPAMD_IDENTITY_TRUST_IDENTITY,
+		RSPAMD_IDENTITY_TRUST_USER,
+		RSPAMD_IDENTITY_TRUST_IP,
+		RSPAMD_IDENTITY_TRUST_DELIVER_TO,
+		RSPAMD_IDENTITY_TRUST_SETTINGS,
+	};
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_createtable(L, 0, G_N_ELEMENTS(all_bits));
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(all_bits); i++) {
+		lua_pushboolean(L, rspamd_task_identity_trusts(task, all_bits[i]));
+		lua_setfield(L, -2, rspamd_identity_trust_to_string(all_bits[i]));
+	}
+
+	return 1;
+}
+
+static int
+lua_task_simulate_identity_peer(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const char *name = NULL;
+	gsize len = 0;
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (lua_type(L, 2) == LUA_TSTRING) {
+		name = lua_tolstring(L, 2, &len);
+	}
+	else if (!lua_isnoneornil(L, 2)) {
+		return luaL_error(L, "invalid arguments: a connector name is a string");
+	}
+
+	lua_pushnil(L);
+
+	if ((task->identity_peer.flags & RSPAMD_IDENTITY_PEER_SET) &&
+		!(task->identity_peer.flags & RSPAMD_IDENTITY_PEER_SIMULATED)) {
+		/* Whoever has connected is who it is: no plugin changes that */
+		lua_pushstring(L, "the task has a network client");
+
+		return 2;
+	}
+
+	if (task->identity != NULL) {
+		lua_pushstring(L, "the identity of the task is resolved already");
+
+		return 2;
+	}
+
+	if (!rspamd_task_simulate_identity_peer(task, name, len)) {
+		lua_pushfstring(L, "no connector is named `%s`", name);
+
+		return 2;
+	}
+
+	lua_pop(L, 1);
+	lua_pushboolean(L, TRUE);
+
+	return 1;
+}
+
+static int
+lua_task_load_request_headers(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	struct rspamd_http_message *msg;
+	gboolean ok;
+
+	if (task == NULL || lua_type(L, 2) != LUA_TTABLE) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	msg = rspamd_http_new_message(HTTP_REQUEST);
+
+	for (lua_pushnil(L); lua_next(L, 2) != 0; lua_pop(L, 1)) {
+		const char *name, *value;
+		gsize vlen;
+
+		if (lua_type(L, -2) != LUA_TSTRING) {
+			continue;
+		}
+
+		name = lua_tostring(L, -2);
+
+		if (lua_type(L, -1) == LUA_TTABLE) {
+			/* A header that is sent several times */
+			int tidx = lua_gettop(L);
+			unsigned int n = rspamd_lua_table_size(L, tidx);
+
+			for (unsigned int i = 1; i <= n; i++) {
+				lua_rawgeti(L, tidx, i);
+
+				if (lua_type(L, -1) == LUA_TSTRING) {
+					value = lua_tolstring(L, -1, &vlen);
+					rspamd_http_message_add_header_len(msg, name, value, vlen);
+				}
+
+				lua_pop(L, 1);
+			}
+		}
+		else if (lua_type(L, -1) == LUA_TSTRING) {
+			value = lua_tolstring(L, -1, &vlen);
+			rspamd_http_message_add_header_len(msg, name, value, vlen);
+		}
+	}
+
+	/* Everything that the parser keeps is copied into the pool of the task */
+	ok = rspamd_protocol_handle_headers(task, msg);
+	rspamd_http_message_unref(msg);
+
+	if (!ok) {
+		lua_pushnil(L);
+		lua_pushstring(L, task->err != NULL ? task->err->message : "bad request headers");
+
+		return 2;
+	}
+
+	lua_pushboolean(L, TRUE);
+
+	return 1;
+}
+
+static int
+lua_task_get_tenant(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const struct rspamd_scan_identity *id;
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	id = rspamd_task_get_identity(task);
+
+	if (id->tenant != NULL) {
+		lua_pushstring(L, id->tenant);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	return 1;
+}
+
+static int
+lua_task_get_account(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const struct rspamd_scan_identity *id;
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	id = rspamd_task_get_identity(task);
+
+	if (id->account != NULL) {
+		lua_pushstring(L, id->account);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	return 1;
+}
+
+static int
+lua_task_get_lane(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_pushstring(L, rspamd_identity_lane_to_string(rspamd_task_get_identity(task)->lane));
+
+	return 1;
+}
+
+static int
 lua_task_get_principal_recipient(lua_State *L)
 {
 	LUA_TRACE_POINT;
@@ -4790,6 +5282,27 @@ lua_task_get_principal_recipient(lua_State *L)
 		r = rspamd_task_get_principal_recipient(task);
 		if (r != NULL) {
 			lua_pushstring(L, r);
+		}
+		else {
+			lua_pushnil(L);
+		}
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
+lua_task_get_deliver_to(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task) {
+		if (task->deliver_to != NULL) {
+			lua_pushstring(L, task->deliver_to);
 		}
 		else {
 			lua_pushnil(L);
@@ -6922,14 +7435,58 @@ lua_task_settings_apply_actions(struct rspamd_task *task, const ucl_object_t *ac
 	}
 }
 
+/*
+ * Mempool variables that the core owns: they attribute the scan (principal
+ * recipient, per user statistics, scan identity), so settings must not be
+ * able to set them
+ */
+static gboolean
+lua_task_settings_variable_reserved(const char *name)
+{
+	return strcmp(name, RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT) == 0 ||
+		   strcmp(name, RSPAMD_MEMPOOL_STAT_USER) == 0 ||
+		   g_str_has_prefix(name, RSPAMD_MEMPOOL_IDENTITY_PREFIX);
+}
+
+/* Turns the string values of settings `variables` into mempool variables */
+static void
+lua_task_settings_apply_variables(struct rspamd_task *task,
+								  const ucl_object_t *vars)
+{
+	ucl_object_iter_t it = NULL;
+	const ucl_object_t *cur;
+
+	if (vars == NULL || ucl_object_type(vars) != UCL_OBJECT) {
+		return;
+	}
+
+	while ((cur = ucl_object_iterate(vars, &it, true)) != NULL) {
+		const char *name = ucl_object_key(cur);
+
+		if (name == NULL || ucl_object_type(cur) != UCL_STRING) {
+			continue;
+		}
+
+		if (lua_task_settings_variable_reserved(name)) {
+			msg_warn_task("settings: refuse to set reserved variable %s", name);
+			continue;
+		}
+
+		rspamd_mempool_set_variable(task->task_pool,
+									name,
+									rspamd_mempool_strdup(task->task_pool,
+														  ucl_object_tostring(cur)),
+									NULL);
+	}
+}
+
 static int
 lua_task_set_settings(lua_State *L)
 {
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
 	ucl_object_t *settings;
-	const ucl_object_t *act, *metric_elt, *vars, *cur;
-	ucl_object_iter_t it = NULL;
+	const ucl_object_t *act, *metric_elt;
 
 	settings = ucl_object_lua_import(L, 2);
 
@@ -6954,19 +7511,8 @@ lua_task_set_settings(lua_State *L)
 
 		act = ucl_object_lookup(task->settings, "actions");
 		lua_task_settings_apply_actions(task, act);
-
-		vars = ucl_object_lookup(task->settings, "variables");
-		if (vars && ucl_object_type(vars) == UCL_OBJECT) {
-			/* Set memory pool variables */
-			it = NULL;
-
-			while ((cur = ucl_object_iterate(vars, &it, true)) != NULL) {
-				if (ucl_object_type(cur) == UCL_STRING) {
-					rspamd_mempool_set_variable(task->task_pool,
-												ucl_object_key(cur), rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(cur)), NULL);
-				}
-			}
-		}
+		lua_task_settings_apply_variables(task,
+										  ucl_object_lookup(task->settings, "variables"));
 
 		rspamd_symcache_process_settings(task, task->cfg->cache);
 	}
@@ -6975,6 +7521,27 @@ lua_task_set_settings(lua_State *L)
 	}
 
 	return 0;
+}
+
+/*
+ * Makes a merged settings object (the reference is taken over) the settings of
+ * the task and applies it exactly as the single layer path does
+ */
+static void
+lua_task_settings_apply_merged(struct rspamd_task *task, ucl_object_t *merged)
+{
+	if (task->settings) {
+		ucl_object_unref(task->settings);
+	}
+	task->settings = merged;
+
+	lua_task_settings_apply_actions(task,
+									ucl_object_lookup(task->settings, "actions"));
+
+	lua_task_settings_apply_variables(task,
+									  ucl_object_lookup(task->settings, "variables"));
+
+	rspamd_symcache_process_settings(task, task->cfg->cache);
 }
 
 static int
@@ -6996,8 +7563,18 @@ lua_task_merge_and_apply_settings(lua_State *L)
 			continue;
 		}
 
+		/* A level name, or whatever number it is (this method never refused one) */
+		enum rspamd_settings_layer level;
+
 		lua_getfield(L, -1, "level");
-		int level = lua_tointeger(L, -1);
+		if (lua_type(L, -1) != LUA_TSTRING ||
+			!rspamd_settings_layer_from_string(lua_tostring(L, -1), &level)) {
+			level = (enum rspamd_settings_layer) lua_tointeger(L, -1);
+		}
+		lua_pop(L, 1);
+
+		lua_getfield(L, -1, "rank");
+		int rank = lua_tointeger(L, -1);
 		lua_pop(L, 1);
 
 		lua_getfield(L, -1, "name");
@@ -7012,11 +7589,12 @@ lua_task_merge_and_apply_settings(lua_State *L)
 		if (lua_istable(L, -1)) {
 			ucl_object_t *apply_obj = ucl_object_lua_import(L, lua_gettop(L));
 			if (apply_obj) {
-				rspamd_settings_merge_add_layer(ctx,
-												(enum rspamd_settings_layer) level,
-												name ? name : "unknown",
-												settings_id,
-												apply_obj);
+				rspamd_settings_merge_add_layer_ranked(ctx,
+													   level,
+													   rank,
+													   name ? name : "unknown",
+													   settings_id,
+													   apply_obj);
 				ucl_object_unref(apply_obj);
 			}
 		}
@@ -7026,34 +7604,7 @@ lua_task_merge_and_apply_settings(lua_State *L)
 	ucl_object_t *merged = rspamd_settings_merge_finalize(ctx);
 
 	if (merged) {
-		/* Apply via set_settings path */
-		if (task->settings) {
-			ucl_object_unref(task->settings);
-		}
-		task->settings = merged;
-
-		/* Apply actions overrides, exactly as the single layer path does */
-		lua_task_settings_apply_actions(task,
-										ucl_object_lookup(task->settings, "actions"));
-
-		/* Apply variables */
-		const ucl_object_t *vars = ucl_object_lookup(task->settings, "variables");
-		if (vars && ucl_object_type(vars) == UCL_OBJECT) {
-			ucl_object_iter_t it = NULL;
-			const ucl_object_t *cur;
-
-			while ((cur = ucl_object_iterate(vars, &it, true)) != NULL) {
-				if (ucl_object_type(cur) == UCL_STRING) {
-					rspamd_mempool_set_variable(task->task_pool,
-												ucl_object_key(cur),
-												rspamd_mempool_strdup(task->task_pool,
-																	  ucl_object_tostring(cur)),
-												NULL);
-				}
-			}
-		}
-
-		rspamd_symcache_process_settings(task, task->cfg->cache);
+		lua_task_settings_apply_merged(task, merged);
 		lua_pushboolean(L, 1);
 	}
 	else {
@@ -7061,6 +7612,307 @@ lua_task_merge_and_apply_settings(lua_State *L)
 	}
 
 	return 1;
+}
+
+/* Pushes `nil, "add_settings_layer: <message>"` */
+static int
+lua_task_settings_layer_error(lua_State *L, const char *fmt, ...)
+{
+	va_list ap;
+
+	lua_pushnil(L);
+	lua_pushliteral(L, "add_settings_layer: ");
+	va_start(ap, fmt);
+	lua_pushvfstring(L, fmt, ap);
+	va_end(ap);
+	lua_concat(L, 2);
+
+	return 2;
+}
+
+/*
+ * Reads an optional integer field of a layer: TRUE if it is absent (`*out` is
+ * untouched) or an integer in [min, max]
+ */
+static gboolean
+lua_task_settings_layer_integer(lua_State *L, int idx, const char *field,
+								double min, double max, double *out)
+{
+	gboolean ret = TRUE;
+
+	lua_getfield(L, idx, field);
+
+	if (!lua_isnil(L, -1)) {
+		/* A number or a string that looks like one (values that come from UCL) */
+		if (lua_isnumber(L, -1)) {
+			double n = lua_tonumber(L, -1);
+
+			/* Refuses NaN and the infinities as well */
+			if (n == floor(n) && n >= min && n <= max) {
+				*out = n;
+			}
+			else {
+				ret = FALSE;
+			}
+		}
+		else {
+			ret = FALSE;
+		}
+	}
+
+	lua_pop(L, 1);
+
+	return ret;
+}
+
+static int
+lua_task_add_settings_layer(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	static const char *const known_fields[] = {
+		"level", "rank", "name", "settings_id", "apply"};
+	struct rspamd_task *task = lua_check_task(L, 1);
+	enum rspamd_settings_layer level = RSPAMD_SETTINGS_LAYER_CONFIG;
+	double num;
+	int rank = 0;
+	uint32_t settings_id = 0;
+	const char *name = "unknown";
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (!lua_istable(L, 2)) {
+		return lua_task_settings_layer_error(L, "a table is expected, got %s",
+											 luaL_typename(L, 2));
+	}
+
+	if (task->cfg == NULL) {
+		return lua_task_settings_layer_error(L, "the task has no config");
+	}
+
+	/* A misspelled field must not silently become a different layer */
+	for (lua_pushnil(L); lua_next(L, 2); lua_pop(L, 1)) {
+		gboolean known = FALSE;
+
+		if (lua_type(L, -2) == LUA_TSTRING) {
+			const char *field = lua_tostring(L, -2);
+
+			for (unsigned int i = 0; i < G_N_ELEMENTS(known_fields); i++) {
+				if (strcmp(field, known_fields[i]) == 0) {
+					known = TRUE;
+					break;
+				}
+			}
+
+			if (!known) {
+				return lua_task_settings_layer_error(L, "unknown field '%s'", field);
+			}
+		}
+		else {
+			return lua_task_settings_layer_error(L, "unexpected %s key",
+												 luaL_typename(L, -2));
+		}
+	}
+
+	/* The values stay on the stack until the layer is added: `name` points there */
+	lua_getfield(L, 2, "level");
+
+	if (lua_isnil(L, -1)) {
+		return lua_task_settings_layer_error(L, "'level' is required");
+	}
+	else if (lua_type(L, -1) == LUA_TSTRING &&
+			 rspamd_settings_layer_from_string(lua_tostring(L, -1), &level)) {
+		/* A level name */
+	}
+	else if (lua_isnumber(L, -1)) {
+		num = lua_tonumber(L, -1);
+
+		if (num != floor(num) || num < RSPAMD_SETTINGS_LAYER_CONFIG ||
+			num > RSPAMD_SETTINGS_LAYER_HTTP) {
+			/*
+			 * Not `%f` of lua_pushvfstring: the Lua versions do not agree on
+			 * how it prints a number that has no fraction
+			 */
+			char numbuf[64];
+
+			rspamd_snprintf(numbuf, sizeof(numbuf), "%g", num);
+
+			return lua_task_settings_layer_error(L,
+												 "'level' %s is not a level: use %d (%s) to %d (%s)",
+												 numbuf,
+												 (int) RSPAMD_SETTINGS_LAYER_CONFIG,
+												 rspamd_settings_layer_to_string(RSPAMD_SETTINGS_LAYER_CONFIG),
+												 (int) RSPAMD_SETTINGS_LAYER_HTTP,
+												 rspamd_settings_layer_to_string(RSPAMD_SETTINGS_LAYER_HTTP));
+		}
+
+		level = (enum rspamd_settings_layer)(int) num;
+	}
+	else if (lua_type(L, -1) == LUA_TSTRING) {
+		return lua_task_settings_layer_error(L,
+											 "unknown 'level' name '%s': use config, profile, "
+											 "rule, per_user or http",
+											 lua_tostring(L, -1));
+	}
+	else {
+		return lua_task_settings_layer_error(L,
+											 "'level' must be a number or a name, got %s",
+											 luaL_typename(L, -1));
+	}
+
+	num = 0;
+	if (!lua_task_settings_layer_integer(L, 2, "rank", INT_MIN, INT_MAX, &num)) {
+		return lua_task_settings_layer_error(L, "'rank' must be an integer");
+	}
+	rank = (int) num;
+
+	num = 0;
+	if (!lua_task_settings_layer_integer(L, 2, "settings_id", 0, UINT32_MAX, &num)) {
+		return lua_task_settings_layer_error(L,
+											 "'settings_id' must be a numeric settings id");
+	}
+	settings_id = (uint32_t) num;
+
+	if (settings_id != 0) {
+		/* The id is set on the task when the layers are applied: fail here instead */
+		struct rspamd_config_settings_elt *selt =
+			rspamd_config_find_settings_id_ref(task->cfg, settings_id);
+
+		if (selt == NULL) {
+			char idbuf[32];
+
+			rspamd_snprintf(idbuf, sizeof(idbuf), "%ud", settings_id);
+
+			return lua_task_settings_layer_error(L,
+												 "'settings_id' %s is not registered",
+												 idbuf);
+		}
+
+		REF_RELEASE(selt);
+	}
+
+	lua_getfield(L, 2, "name");
+
+	if (lua_type(L, -1) == LUA_TSTRING) {
+		name = lua_tostring(L, -1);
+	}
+	else if (!lua_isnil(L, -1)) {
+		return lua_task_settings_layer_error(L, "'name' must be a string, got %s",
+											 luaL_typename(L, -1));
+	}
+
+	lua_getfield(L, 2, "apply");
+
+	if (!lua_istable(L, -1)) {
+		return lua_task_settings_layer_error(L, "'apply' must be a table, got %s",
+											 luaL_typename(L, -1));
+	}
+
+	ucl_object_t *apply = ucl_object_lua_import(L, lua_gettop(L));
+
+	if (apply != NULL && ucl_object_type(apply) == UCL_ARRAY &&
+		ucl_array_size(apply) == 0) {
+		/* An empty Lua table is imported as an empty array */
+		ucl_object_unref(apply);
+		apply = ucl_object_typed_new(UCL_OBJECT);
+	}
+
+	if (apply == NULL || ucl_object_type(apply) != UCL_OBJECT) {
+		if (apply != NULL) {
+			ucl_object_unref(apply);
+		}
+
+		return lua_task_settings_layer_error(L,
+											 "'apply' must be a table of settings, not an array");
+	}
+
+	/* The legacy `default` wrapper is taken off, as task:set_settings does */
+	const ucl_object_t *settings = apply,
+					   *metric_elt = ucl_object_lookup(apply, DEFAULT_METRIC);
+
+	if (metric_elt != NULL && ucl_object_type(metric_elt) == UCL_OBJECT) {
+		settings = metric_elt;
+	}
+
+	rspamd_settings_merge_add_layer_ranked(rspamd_task_get_settings_layers(task, TRUE),
+										   level, rank, name, settings_id, settings);
+	msg_debug_task("collected settings layer %s: level=%s, rank=%d, id=%ud",
+				   name, rspamd_settings_layer_to_string(level), rank, settings_id);
+	/* The layer holds its own reference */
+	ucl_object_unref(apply);
+
+	lua_pushboolean(L, TRUE);
+
+	return 1;
+}
+
+static int
+lua_task_has_settings_layers(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	lua_pushboolean(L,
+					rspamd_settings_merge_layers_count(
+						rspamd_task_get_settings_layers(task, FALSE)) > 0);
+
+	return 1;
+}
+
+static int
+lua_task_apply_settings_layers(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	struct rspamd_settings_merge_ctx *ctx = rspamd_task_get_settings_layers(task, FALSE);
+	ucl_object_t *merged = rspamd_settings_merge_finalize(ctx);
+
+	if (merged == NULL) {
+		/* Nothing has been collected: the task is left as it is */
+		lua_pushboolean(L, FALSE);
+
+		return 1;
+	}
+
+	lua_task_settings_apply_merged(task, merged);
+
+	/* The id of the highest layer that has one; with none the id is left alone */
+	uint32_t settings_id = rspamd_settings_merge_get_settings_id(ctx);
+
+	if (settings_id != 0 &&
+		(task->settings_elt == NULL || task->settings_elt->id != settings_id)) {
+		struct rspamd_config_settings_elt *selt =
+			rspamd_config_find_settings_id_ref(task->cfg, settings_id);
+
+		if (selt != NULL) {
+			if (task->settings_elt) {
+				REF_RELEASE(task->settings_elt);
+			}
+
+			task->settings_elt = selt;
+		}
+		else {
+			/* Ids are checked when a layer is collected, so that is a C caller */
+			msg_warn_task("settings: merged layers name the unknown settings id %ud, "
+						  "the settings id of the task is not changed",
+						  settings_id);
+		}
+	}
+
+	lua_pushboolean(L, TRUE);
+	lua_pushinteger(L, rspamd_settings_merge_layers_count(ctx));
+
+	return 2;
 }
 
 static int

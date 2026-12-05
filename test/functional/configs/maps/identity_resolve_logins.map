@@ -1,0 +1,4 @@
+# Logins of the map backend of 194_identity_resolve
+bob@acme.example {"tenant":"acme","account":"robert@acme.example"}
+svc acme
+eve@other.example other

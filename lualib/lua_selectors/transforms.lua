@@ -483,6 +483,38 @@ Empty string comes the first argument or 'true', non-empty string comes nil]],
         'given as second argument or `?`',
     ['args_schema'] = { T.string():optional() }
   },
+  -- Canonical form of a mailbox
+  ['mailbox_identity'] = {
+    ['types'] = {
+      ['string'] = true,
+      ['table'] = true,
+    },
+    ['map_type'] = 'string',
+    ['process'] = function(inp, _, _)
+      if type(inp) == 'table' and not inp.user then
+        -- Not an address of a task: take what a string conversion would
+        inp = inp.addr or inp.value
+        if not inp then
+          return nil
+        end
+      end
+      local canon, _, user, domain = rspamd_util.mailbox_identity(inp, rspamd_config)
+      if not canon then
+        return nil
+      end
+      if domain == '' then
+        -- No domain: the key is the local part alone, as for an account
+        return user, 'string'
+      end
+      return canon, 'string'
+    end,
+    ['description'] = [[Returns the canonical form of a mailbox: lowercased, the tag removed
+(`user+tag`), dots dropped for the domains where they mean nothing, the domain replaced by its
+equivalent, all according to the `identity` section of the configuration. This is the form the
+`account` of the scan identity has: a key to look up and to compare, never an address to use.
+An input with no local part yields nothing.]],
+    ['args_schema'] = {}
+  },
   -- Extracts tld from a hostname
   ['get_tld'] = {
     ['types'] = {

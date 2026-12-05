@@ -25,6 +25,7 @@
 #include "re_cache.h"
 #include "khash.h"
 #include "libserver/word.h"
+#include "libserver/scan_identity.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -89,6 +90,15 @@ enum rspamd_task_stage {
 								   RSPAMD_TASK_STAGE_LEARN |            \
 								   RSPAMD_TASK_STAGE_LEARN_POST |       \
 								   RSPAMD_TASK_STAGE_DONE)
+/*
+ * A request that only asks who a scan would be for: the identity is resolved
+ * and nothing else is done. No message is read, no symbol runs, nothing is
+ * classified or learned. Whoever runs such a task needs a fin callback of
+ * its own that enters rspamd_task_process again with this very mask: the
+ * callbacks of the scan and learn commands would go on with their stages.
+ */
+#define RSPAMD_TASK_PROCESS_IDENTITY (RSPAMD_TASK_STAGE_CONNECT | \
+									  RSPAMD_TASK_STAGE_DONE)
 
 #define RSPAMD_TASK_FLAG_MIME (1u << 0u)
 #define RSPAMD_TASK_FLAG_SKIP_PROCESS (1u << 1u)
@@ -174,6 +184,7 @@ struct rspamd_email_address;
 struct rspamd_lang_detector;
 enum rspamd_newlines_type;
 struct rspamd_message;
+struct rspamd_settings_merge_ctx;
 
 struct rspamd_task_data_storage {
 	const char *begin;
@@ -211,7 +222,7 @@ struct rspamd_task {
 	char *queue_id;                                     /**< queue id if specified							*/
 	rspamd_inet_addr_t *from_addr;                      /**< from addr for a task							*/
 	rspamd_inet_addr_t *client_addr;                    /**< address of connected socket					*/
-	char *deliver_to;                                   /**< address to deliver								*/
+	char *deliver_to;                                   /**< Deliver-To of the request, never a header		*/
 	char *auth_user;                                    /**< SMTP authenticated user								*/
 	const char *hostname;                               /**< hostname reported by MTA						*/
 	khash_t(rspamd_req_headers_hash) * request_headers; /**< HTTP headers in a request						*/
@@ -247,9 +258,14 @@ struct rspamd_task {
 	struct ev_timer timeout_ev;           /**< Global task timeout							*/
 	struct ev_io guard_ev;                /**< Event for input sanity guard 					*/
 
-	gpointer symcache_runtime;                       /**< Opaque checkpoint data							*/
-	ucl_object_t *settings;                          /**< Settings applied to task						*/
-	struct rspamd_config_settings_elt *settings_elt; /**< preprocessed settings id elt				*/
+	gpointer symcache_runtime;                         /**< Opaque checkpoint data							*/
+	ucl_object_t *settings;                            /**< Settings applied to task						*/
+	struct rspamd_config_settings_elt *settings_elt;   /**< preprocessed settings id elt				*/
+	struct rspamd_settings_merge_ctx *settings_layers; /**< collected settings layers (or NULL)		*/
+
+	struct rspamd_identity_peer identity_peer; /**< what the accepted socket says about the client	*/
+	struct rspamd_scan_identity *identity;     /**< who the scan is for; use rspamd_task_get_identity()	*/
+	struct rspamd_identity_claims *identity_claims; /**< honoured identity assertions and credentials	*/
 
 	const char *classifier;                /**< Classifier to learn (if needed)				*/
 	struct rspamd_lang_detector *lang_det; /**< Languages detector								*/
@@ -382,12 +398,37 @@ struct rspamd_email_address *rspamd_task_get_sender(struct rspamd_task *task);
 struct rspamd_email_address *rspamd_task_get_original_sender(struct rspamd_task *task);
 
 /**
- * Return addresses in the following precedence:
- * - deliver to
- * - the first smtp recipient
- * - the first mime recipient
+ * The principal recipient of a task: the recipient that per-user statistics
+ * and limits are kept for. It is the canonical form (the canonicaliser of
+ * mailbox_canon.h with the options of the `identity` section) of
+ * - the `Deliver-To` of the request, when its source is trusted for it,
+ * - else what the first `Delivered-To` header of the message names,
+ * - else the first envelope recipient as it was received,
+ * - else, for a request that names no recipient at all, the first recipient
+ *   of the message headers (To, Cc, Bcc) as it was received.
+ * So a `Delivered-To` header goes before the envelope recipient, as it
+ * always did. A header whose value has no canonical form is skipped.
+ *
+ * The identity step owns the value (see scan_identity.h). What the request
+ * names is fixed when the identity of the task is resolved, in the CONNECT
+ * stage of a scan and of a learn request alike, and a trusted `Deliver-To`
+ * is final at once. Without one the headers are read once, when the message
+ * is parsed and the identity is sealed: right after the parsing for a task
+ * that goes through the stages and at the first call for any other. Until
+ * then the answer is what the request alone names, the envelope recipient
+ * or nobody, and it is not kept: after the parsing a `Delivered-To` header
+ * replaces it. From then on the value is fixed, and a later rewrite of the
+ * recipients or of the headers changes nothing. The final answer does not
+ * depend on whether the message was parsed before the identity was resolved
+ * or after it, and an identity resolver at work gets no header in either
+ * order.
+ *
+ * The scan identity (tenant, account, lane) is never made of a header: the
+ * account of an inbound scan is the `Deliver-To` of the request, else the
+ * envelope recipient. So for a message with a `Delivered-To` header the
+ * principal recipient and the account may name different mailboxes.
  * @param task
- * @return
+ * @return a string in the task pool or NULL if the task has no such recipient
  */
 const char *rspamd_task_get_principal_recipient(struct rspamd_task *task);
 

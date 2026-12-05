@@ -24,6 +24,7 @@
 #include "lua/lua_common.h"
 #include "lua/lua_classnames.h"
 #include "libserver/mempool_vars_internal.h"
+#include "libserver/scan_identity.h"
 #include "utlist.h"
 #include <math.h>
 
@@ -560,6 +561,7 @@ rspamd_stat_preprocess(struct rspamd_stat_ctx *st_ctx,
 	unsigned int i;
 	struct rspamd_statfile *st;
 	gpointer bk_run;
+	const char *no_key = NULL;
 
 	if (task->tokens == NULL) {
 		rspamd_stat_process_tokenize(st_ctx, task);
@@ -664,14 +666,48 @@ rspamd_stat_preprocess(struct rspamd_stat_ctx *st_ctx,
 			continue;
 		}
 
+		/* Whether this very call leaves it is what counts */
+		rspamd_mempool_remove_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_UNSET);
 		bk_run = st->backend->runtime(task, st->stcf, is_learn, st->bkcf, i);
 
 		if (bk_run == NULL) {
-			msg_err_task("cannot init backend %s for statfile %s",
-						 st->backend->name, st->stcf->symbol);
+			const char *why = rspamd_mempool_get_variable(task->task_pool,
+														  RSPAMD_MEMPOOL_STAT_UNSET);
+
+			if (why != NULL) {
+				/*
+				 * The backend has no key for this task (its key is made of
+				 * the scan identity) and has said so: the statfile is left
+				 * out, which is no failure
+				 */
+				if (no_key == NULL) {
+					/* Once for a task: the statfiles of a classifier share a pattern */
+					msg_info_task("no statistics key for %s %s: the scan has no %s "
+								  "(identity status %s), the statfile is skipped",
+								  is_learn ? "learning" : "classifying",
+								  st->stcf->symbol, why,
+								  rspamd_identity_status_to_string(
+									  rspamd_task_get_identity(task)->status));
+				}
+
+				no_key = why;
+			}
+			else {
+				msg_err_task("cannot init backend %s for statfile %s",
+							 st->backend->name, st->stcf->symbol);
+			}
 		}
 
 		g_ptr_array_index(task->stat_runtimes, i) = bk_run;
+	}
+
+	/* Kept for the learn stage, which tells the client why nothing is learned */
+	if (no_key != NULL) {
+		rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_UNSET,
+									(gpointer) no_key, NULL);
+	}
+	else {
+		rspamd_mempool_remove_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_UNSET);
 	}
 }
 
@@ -1223,6 +1259,22 @@ end:
 			}
 
 			return FALSE;
+		}
+		else if (!backend_found &&
+				 rspamd_mempool_get_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_UNSET) != NULL) {
+			/*
+			 * The statistics are kept per tenant or per account and this
+			 * task has none. A learn request is told that it has failed;
+			 * for autolearn it is one more scan that learns nothing.
+			 */
+			g_set_error(err, rspamd_stat_quark(),
+						(task->flags & RSPAMD_TASK_FLAG_LEARN_AUTO) ? 204 : 400,
+						"cannot learn %s in %s: the statistics are kept for "
+						"each %s and the request has none",
+						spam ? "spam" : "ham",
+						classifier ? classifier : "default classifier",
+						(const char *) rspamd_mempool_get_variable(task->task_pool,
+																   RSPAMD_MEMPOOL_STAT_UNSET));
 		}
 		else if (!backend_found) {
 			g_set_error(err, rspamd_stat_quark(), 204, "all learn conditions "

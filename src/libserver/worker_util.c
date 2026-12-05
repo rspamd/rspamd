@@ -735,6 +735,24 @@ void rspamd_controller_send_openmetrics(struct rspamd_http_connection_entry *ent
 	entry->is_reply = TRUE;
 }
 
+void rspamd_controller_task_set_identity(struct rspamd_controller_session *session,
+										 struct rspamd_task *task)
+{
+	struct rspamd_identity_peer peer = session->identity_peer;
+
+	/*
+	 * A request that has passed the enable password is trusted to tell who
+	 * the scan or the learn is for, whatever host it comes from
+	 */
+	if (session->enable_password_passed) {
+		peer.trust |= RSPAMD_IDENTITY_TRUST_IDENTITY |
+					  RSPAMD_IDENTITY_TRUST_USER |
+					  RSPAMD_IDENTITY_TRUST_DELIVER_TO;
+	}
+
+	rspamd_task_set_identity_peer(task, &peer);
+}
+
 void rspamd_controller_send_string(struct rspamd_http_connection_entry *entry,
 								   const char *str)
 {

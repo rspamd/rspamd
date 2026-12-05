@@ -64,6 +64,17 @@ local function make_key(goop, sz, prefix)
   return key
 end
 
+-- Mailboxes are stored and compared in their canonical form (the options of
+-- the `identity` section): a reply to `user@` answers what `user+tag@` has
+-- sent, and the other way round
+local mailbox_key = lua_util.mailbox_key
+
+-- The key of the replies set of a sender; known_senders makes the same one
+local function make_sender_key(sender)
+  local sender_string = lua_util.maybe_obfuscate_string(mailbox_key(sender), settings, 'reply_sender')
+  return make_key(sender_string:lower(), 8)
+end
+
 local global_replies_set_script
 local local_replies_set_script
 
@@ -114,19 +125,19 @@ local function replies_check(task)
     lua_util.debugm(N, task, 'recipients: %s', rcpts)
     if rcpts then
       local filter_predicate = function(input_rcpt)
-        local real_rcpt_h = make_key(input_rcpt:lower(), 8)
+        local real_rcpt_h = make_key(input_rcpt, 8)
 
         return real_rcpt_h == stored_rcpt
       end
 
       if fun.all(filter_predicate, fun.map(function(rcpt)
-        return rcpt.addr or ''
+        return mailbox_key(rcpt) or ''
       end, rcpts)) then
         lua_util.debugm(N, task, 'reply to %s validated', in_reply_to)
 
-        --storing only addr of rcpt
+        -- storing only the canonical form of each rcpt
         for i = 1, #rcpts do
-          rcpts[i] = rcpts[i].addr
+          rcpts[i] = mailbox_key(rcpts[i]) or ''
         end
         return rcpts
       end
@@ -163,13 +174,17 @@ local function replies_check(task)
   local function add_to_replies_set(recipients)
     local sender = task:get_reply_sender()
 
+    if not sender then
+      lua_util.debugm(N, task, 'no sender of the reply, its recipients are not stored')
+      return
+    end
+
     local task_time = task:get_timeval(true)
 
     -- making params out of recipients list for replies set
     local task_time_str = tostring(task_time)
 
-    local sender_string = lua_util.maybe_obfuscate_string(tostring(sender), settings, 'reply_sender')
-    local sender_key = make_key(sender_string:lower(), 8)
+    local sender_key = make_sender_key(sender)
 
     local params = recipients
     lua_util.debugm(N, task,
@@ -267,7 +282,7 @@ local function replies_set(task)
   local sender = task:get_reply_sender()
 
   if sender then
-    local sender_hash = make_key(sender:lower(), 8)
+    local sender_hash = make_key(mailbox_key(sender), 8)
     lua_util.debugm(N, task, 'storing id: %s (%s), reply-to: %s (%s) for replies check',
         msg_id, key, sender, sender_hash)
     local ret = lua_redis.redis_make_request(task,

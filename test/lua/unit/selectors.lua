@@ -134,10 +134,6 @@ context("Selectors test", function()
       expect = {{"nobody@example.com", "no-one@example.com"}}
     },
 
-    ["to"] = {
-      selector = "to",
-      expect = {"nobody@example.com"}},
-
     ["attachments"] = {
       selector = "attachments",
       expect = {{"ce112d07c52ae649f9646f3d0b5aaab5d4834836d771c032d1a75059d31fed84f38e00c0b205918f6d354934c2055d33d19d045f783a62561f467728ebcf0160",
@@ -406,6 +402,34 @@ context("Selectors test", function()
       assert_rspamd_table_eq_sorted({actual = elts, expect = case.expect})
     end)
   end
+
+  -- The principal recipient: the envelope recipient in its canonical form,
+  -- and a recipient of the message headers only when the request names none
+  test("plain case to: the envelope recipient", function()
+    local res, t = rspamd_task.load_from_string(msg, cfg)
+    assert_true(res, "failed to load message")
+    t:set_recipients('smtp', {
+      { user = 'Some.Body+tag', domain = 'Example.COM' },
+      { user = 'second', domain = 'example.net' },
+    })
+    t:process_message()
+
+    local sels = lua_selectors.create_selector_closure_fn(nil, cfg, 'to', nil,
+        function(_, r, _) return r end)
+    assert_rspamd_table_eq({ actual = sels(t), expect = { 'some.body@example.com' } })
+    -- Fixed once: a rewrite of the recipients does not move it
+    t:set_recipients('smtp', { { user = 'target', domain = 'example.org' } }, 'alias')
+    assert_rspamd_table_eq({ actual = sels(t), expect = { 'some.body@example.com' } })
+    assert_equal('some.body@example.com', t:get_principal_recipient())
+    t:destroy()
+  end)
+
+  test("plain case to: the To header is the last resort", function()
+    -- The message of this suite has `To: <nobody@example.com>` and the task
+    -- has no envelope recipient and no Deliver-To
+    assert_equal('nobody@example.com', task:get_principal_recipient())
+    assert_rspamd_table_eq({ actual = check_selector_plain('to'), expect = { 'nobody@example.com' } })
+  end)
 
   local cases_kv = {
     ["ip"] = {

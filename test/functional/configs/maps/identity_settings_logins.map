@@ -1,0 +1,4 @@
+# Logins of the map backend of 195_identity_settings
+boss@acme.example {"tenant":"acme","apply":{"who":"login","l_tenant":"login"}}
+clerk@acme.example acme
+eve@other.example other

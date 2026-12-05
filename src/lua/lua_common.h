@@ -501,6 +501,7 @@ void luaopen_shingle(lua_State *L);
 void luaopen_fasttext(lua_State *L);
 
 void luaopen_static_embed(lua_State *L);
+void luaopen_lru(lua_State *L);
 void luaopen_pdf_text(lua_State *L);
 void luaopen_ooxml(lua_State *L);
 void luaopen_svg(lua_State *L);

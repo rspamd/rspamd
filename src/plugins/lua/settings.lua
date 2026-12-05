@@ -27,14 +27,18 @@ local lua_maps = require "lua_maps"
 local lua_util = require "lua_util"
 local rspamd_ip = require "rspamd_ip"
 local rspamd_regexp = require "rspamd_regexp"
+local rspamd_util = require "rspamd_util"
+local lua_redis = require "lua_redis"
 local lua_selectors = require "lua_selectors"
 local lua_settings = require "lua_settings"
+local settings_lib = require "plugins/settings"
 local ucl = require "ucl"
 local fun = require "fun"
 local rspamd_mempool = require "rspamd_mempool"
 
 local redis_params
 local redis_sym_names -- populated if redis settings are configured
+local redis_layers_symbol = 'REDIS_SETTINGS_LAYERS'
 
 local settings = {}
 local N = "settings"
@@ -42,32 +46,95 @@ local settings_initialized = false
 local max_pri = 0
 local module_sym_id -- Main module symbol
 
--- Settings layer levels (must match enum rspamd_settings_layer in C)
-local SETTINGS_LAYER = {
-  CONFIG = 0,
-  PROFILE = 1,
-  RULE = 2,
-  PER_USER = 3,
-  HTTP = 4,
-}
-
--- Collect a settings layer for later merging
+-- Collects a settings layer. Nothing is applied here: SETTINGS_APPLY merges
+-- whatever has been collected for the task and applies the result once.
+-- `level` is the name of a layer level, see lua_settings.collect_layer
 local function collect_settings_layer(task, level, name, settings_id, to_apply)
-  local layers = task:cache_get('settings_layers')
-  if not layers then
-    layers = {}
+  name = name or 'unknown'
+
+  local ok, err = lua_settings.collect_layer(task, {
+    level = level,
+    name = name,
+    settings_id = settings_id,
+    apply = to_apply,
+  })
+
+  if not ok then
+    rspamd_logger.errx(task, 'cannot collect settings layer %s: %s', name, err)
+
+    return false
   end
 
-  layers[#layers + 1] = {
-    level = level,
-    name = name or 'unknown',
-    settings_id = settings_id or 0,
-    apply = to_apply,
-  }
-
-  task:cache_set('settings_layers', layers)
+  -- The name of the last collected layer, as it has always been
+  task:cache_set('settings_name', name)
   lua_util.debugm(N, task, "collected settings layer %s (level=%s, id=%s)",
       name, level, settings_id)
+
+  return true
+end
+
+-- Before lua_settings.collect_layer existed, a plugin could only add a layer
+-- of its own by appending `{level=, name=, settings_id=, apply=}` to the
+-- `settings_layers` task cache key. The key is still read for one release:
+-- what is found there is moved to the collected layers, and the worker says
+-- once that this way is going away
+local legacy_layers_warned = false
+
+local function fold_legacy_layers(task)
+  local legacy = task:cache_get('settings_layers')
+
+  if type(legacy) ~= 'table' then
+    return
+  end
+
+  -- Called more than once for a task: take what has been appended since
+  local folded = task:cache_get('settings_layers_folded') or 0
+
+  if #legacy <= folded then
+    return
+  end
+
+  if not legacy_layers_warned then
+    legacy_layers_warned = true
+    rspamd_logger.warnx(task, "a plugin collects settings layers in the 'settings_layers' " ..
+        "task cache key: this is deprecated and will stop working in the next release, " ..
+        "use lua_settings.collect_layer instead (logged once per worker)")
+  end
+
+  for i = folded + 1, #legacy do
+    local layer = legacy[i]
+
+    if type(layer) == 'table' then
+      local name = layer.name and tostring(layer.name) or 'unknown'
+      local ok, err = lua_settings.collect_layer(task, {
+        level = layer.level,
+        rank = layer.rank,
+        name = name,
+        settings_id = layer.settings_id,
+        apply = layer.apply,
+      })
+
+      if not ok then
+        rspamd_logger.errx(task, "ignore settings layer %s from the 'settings_layers' " ..
+            "task cache key: %s", name, err)
+      end
+    end
+  end
+
+  task:cache_set('settings_layers_folded', #legacy)
+end
+
+-- Symbols that a matched rule asks to insert (its own `symbols`, not the ones
+-- of its `apply`) are inserted by SETTINGS_APPLY as well: under the settings
+-- and the settings id that the scan ends up with
+local function defer_rule_symbols(task, symbols)
+  local pending = task:cache_get('settings_rule_symbols') or {}
+
+  fun.each(function(val)
+    pending[#pending + 1] = val
+  end, symbols)
+
+  task:cache_set('settings_rule_symbols', pending)
 end
 
 -- Apply Lua-side effects from merged settings (headers, flags, symbols, etc.)
@@ -118,35 +185,46 @@ local function apply_settings_side_effects(task, to_apply)
   end
 end
 
--- Apply settings immediately AND collect for potential merge
-local function apply_settings(task, to_apply, id, name)
-  -- Collect for potential multi-layer merge
-  collect_settings_layer(task, SETTINGS_LAYER.RULE, name, id, to_apply)
-
-  -- Also apply immediately for backward compatibility
-  -- (SETTINGS_APPLY will re-apply merged result if multiple layers exist)
-  task:set_settings(to_apply)
-  task:cache_set('settings', to_apply)
-  task:cache_set('settings_name', name or 'unknown')
-
-  if id then
-    task:set_settings_id(id)
+-- The settings id of a scan is either what its request has asked for (a
+-- `Settings-ID`) or what the identity step has bound to it: the profile of
+-- its connector or of its lane (see the `identity` section). The second is
+-- the configuration speaking, not the request. Returns the settings element
+-- when the settings id of the task is such a profile
+local function bound_profile(task, settings_id)
+  if not settings_id or not settings_initialized then
+    return nil
   end
 
-  apply_settings_side_effects(task, to_apply)
+  local name = task:get_identity().profile
 
-  return true
+  if not name then
+    return nil
+  end
+
+  local cached = lua_settings.settings_by_id(settings_id)
+
+  if cached and cached.name == name then
+    return cached
+  end
+
+  return nil
 end
 
--- Checks for overridden settings within query params and returns 3 values:
+-- Checks for overridden settings within query params and returns 4 values:
 -- * Apply element
 -- * Settings ID element if found
 -- * Priority of the settings according to the place where it is found
+-- * The profile of the lane or of the connector (a settings element), when
+--   the scan has one and the request has changed nothing in it: with a
+--   settings ID element it is that element, and what is returned is no
+--   choice of the request at all; without one it is still to be collected
+--   under the settings of the request
 --
 -- If no override has been found, it returns `false`
 local function check_query_settings(task)
   -- Try 'settings' attribute
   local settings_id = task:get_settings_id()
+  local profile = bound_profile(task, settings_id)
   local query_set = task:get_request_header('settings')
   if query_set then
 
@@ -154,14 +232,14 @@ local function check_query_settings(task)
     local parser = ucl.untrusted_parser()
     local res, err = parser:parse_text(tostring(query_set))
     if res then
-      if settings_id then
+      if settings_id and not profile then
         rspamd_logger.warnx(task, "both settings-id '%s' and settings headers are presented, ignore settings-id; ",
             tostring(settings_id))
       end
       local settings_obj = parser:get_object()
 
       -- Treat as low priority
-      return settings_obj, nil, 1
+      return settings_obj, nil, 1, profile
     else
       rspamd_logger.errx(task, 'Parse error: %s', err)
     end
@@ -204,17 +282,20 @@ local function check_query_settings(task)
     lua_util.debugm(N, task, "check settings id for %s", settings_id)
 
     if cached then
+      -- The registered element is shared by every request with this id:
+      -- build what this request applies without writing into it
       local elt = cached.settings
+      local apply = elt.apply
       if elt['whitelist'] then
-        elt['apply'] = { whitelist = true }
+        apply = { whitelist = true }
       end
 
-      if elt.apply then
-        if nset then
-          elt.apply = lua_util.override_defaults(nset, elt.apply)
-        end
+      if apply and nset then
+        apply = lua_util.override_defaults(nset, apply)
       end
-      return elt.apply, cached, cached.priority or 1
+      -- With the score limits of the request merged in, the profile of a
+      -- lane is what a Settings-ID with these limits has always been
+      return apply, cached, cached.priority or 1, (not nset) and profile or nil
     else
       rspamd_logger.warnx(task, 'no settings id "%s" has been found', settings_id)
       if nset then
@@ -324,12 +405,16 @@ end
 
 -- Check limit for a task
 local function check_settings(task)
+  -- What the rules of this scan have looked at already: the addresses of a
+  -- scan are made ready once, however many rules look at them
+  local seen = {}
+
   local function check_specific_setting(rule, matched)
     local function process_atom(atom)
       local elt = rule.checks[atom]
 
       if elt then
-        local input = elt.extract(task)
+        local input = elt.extract(task, seen)
         if not input then
           return false
         end
@@ -345,6 +430,12 @@ local function check_settings(task)
       return 0
     end
 
+    if rule.needs_tenant and not task:get_tenant() then
+      -- Whatever its expression says (`inverse` and `!tenant` included), a
+      -- rule that looks at the tenant is not for a scan that has none
+      return nil
+    end
+
     local res = rule.expression and rule.expression:process(process_atom) or rule.implicit
 
     if res and res > 0 then
@@ -358,40 +449,82 @@ local function check_settings(task)
     return nil
   end
 
-  -- Check if we have override as query argument
-  local query_apply, id_elt, priority = check_query_settings(task)
+  -- Layers of the plugins that ran before, so that they keep their place in
+  -- the order of collection
+  fold_legacy_layers(task)
 
-  local function maybe_apply_query_settings()
-    if query_apply then
-      if id_elt then
-        apply_settings(task, query_apply, id_elt.id, id_elt.name)
-        rspamd_logger.infox(task, "applied settings id %s(%s); priority %s",
-            id_elt.name, id_elt.id, priority_to_string(priority))
-      else
-        -- Collect at HTTP layer + apply immediately
-        collect_settings_layer(task, SETTINGS_LAYER.HTTP, 'HTTP query', 0, query_apply)
-        task:set_settings(query_apply)
-        task:cache_set('settings', query_apply)
-        task:cache_set('settings_name', 'HTTP query')
-        apply_settings_side_effects(task, query_apply)
-        rspamd_logger.infox(task, "applied settings from query; priority %s",
-            priority_to_string(priority))
-      end
+  -- Check if we have override as query argument
+  local query_apply, id_elt, priority, profile = check_query_settings(task)
+
+  -- The profile of a lane or of a connector is what the configuration says
+  -- about every scan of that lane: the lowest layer, with the rules of every
+  -- priority over it. A request that has chosen settings itself (a
+  -- Settings-ID, a `Settings` header, score limits) is not shown the rules
+  -- of the low priority, as it never was
+  local of_lane = profile ~= nil and id_elt ~= nil and id_elt.id == profile.id
+  local of_request = query_apply and not of_lane
+
+  if profile and not id_elt then
+    -- Settings of the request on a lane that has a profile: they are merged
+    -- over the profile (which gates the symbols of the scan all the same),
+    -- they do not take its place. A profile that only whitelists gives way
+    local elt = profile.settings
+
+    if type(elt) == 'table' and elt.apply and not elt.whitelist then
+      collect_settings_layer(task, 'profile', profile.name, profile.id, elt.apply)
+      rspamd_logger.infox(task, "apply settings id %s(%s) of the lane under the settings of the request",
+          profile.name, profile.id)
+    end
+  end
+
+  -- A whitelisting Settings-ID has no apply: all it says is that the scan is
+  -- skipped. The merge keeps a whitelist that any layer sets, so under a rule
+  -- it would switch the rule off instead of being merged with it
+  local id_whitelist = id_elt and type(id_elt.settings) == 'table'
+      and id_elt.settings.whitelist
+
+  local function collect_profile_layer()
+    collect_settings_layer(task, 'profile', id_elt.name, id_elt.id, query_apply)
+    rspamd_logger.infox(task, "apply settings id %s(%s); priority %s",
+        id_elt.name, id_elt.id, priority_to_string(priority))
+  end
+
+  if query_apply and id_elt and not id_whitelist then
+    -- The apply of a Settings-ID profile is a layer of its own, below the
+    -- rules: whatever rule matches later is merged over it
+    collect_profile_layer()
+  end
+
+  -- What gives way to a matching rule of a higher priority, as it always has:
+  -- the settings of the request itself and the whitelist of a Settings-ID
+  local function maybe_collect_query_settings()
+    if not query_apply then
+      return
+    end
+
+    if not id_elt then
+      collect_settings_layer(task, 'http', 'HTTP query', nil, query_apply)
+      rspamd_logger.infox(task, "apply settings from query; priority %s",
+          priority_to_string(priority))
+    elseif id_whitelist then
+      collect_profile_layer()
     end
   end
 
   local min_pri = 1
   if query_apply then
-    if priority >= min_pri then
-      -- Do not check lower or equal priorities
-      min_pri = priority + 1
-    end
+    if of_request then
+      if priority >= min_pri then
+        -- Do not check lower or equal priorities
+        min_pri = priority + 1
+      end
 
-    if priority > max_pri then
-      -- Our internal priorities are lower then a priority from query, so no need to check
-      maybe_apply_query_settings()
+      if priority > max_pri then
+        -- Our internal priorities are lower then a priority from query, so no need to check
+        maybe_collect_query_settings()
 
-      return
+        return
+      end
     end
   elseif id_elt and type(id_elt.settings) == 'table' and id_elt.settings.external_map then
     local external_map = id_elt.settings.external_map
@@ -408,7 +541,7 @@ local function check_settings(task)
 
   -- Do not waste resources
   if not settings_initialized then
-    maybe_apply_query_settings()
+    maybe_collect_query_settings()
     return
   end
 
@@ -438,20 +571,21 @@ local function check_settings(task)
                     cached.name, s.rule.id,
                     table.concat(matched, ','),
                     priority_to_string(pri))
-                apply_settings(task, cached.settings.apply, s.rule.id, s.name)
+                collect_settings_layer(task, 'rule', s.name, s.rule.id,
+                    cached.settings.apply)
               end
 
             else
               -- Dynamic settings
               rspamd_logger.infox(task, "<%s> apply settings according to rule %s (%s matched)",
                   task:get_message_id(), s.name, table.concat(matched, ','))
-              apply_settings(task, s.rule.apply, nil, s.name)
+              collect_settings_layer(task, 'rule', s.name, nil, s.rule.apply)
             end
 
             applied = true
           elseif s.rule.external_map then
             -- Skip external map query if settings were provided via header
-            if query_apply then
+            if of_request then
               lua_util.debugm(N, task, "skip external map %s: settings provided via header", s.name)
             else
               local external_map = s.rule.external_map
@@ -468,9 +602,7 @@ local function check_settings(task)
           end
           if s.rule['symbols'] then
             -- Add symbols, specified in the settings
-            fun.each(function(val)
-              task:insert_result(val, 1.0)
-            end, s.rule['symbols'])
+            defer_rule_symbols(task, s.rule['symbols'])
           end
         end
       end
@@ -478,7 +610,11 @@ local function check_settings(task)
   end
 
   if not applied then
-    maybe_apply_query_settings()
+    maybe_collect_query_settings()
+  elseif id_whitelist then
+    rspamd_logger.infox(task, "ignore whitelist of settings id %s(%s): " ..
+        "a rule %s has matched",
+        id_elt.name, id_elt.id, of_lane and "of the scan" or "of a higher priority")
   end
 
 end
@@ -504,12 +640,7 @@ local function gen_settings_external_cb(name)
         local obj = parser:get_object()
         rspamd_logger.infox(task, "<%s> apply settings from external map %s",
             name, task:get_message_id())
-        -- Collect for merge AND apply immediately
-        collect_settings_layer(task, SETTINGS_LAYER.RULE, 'external_map:' .. name, 0, obj)
-        task:set_settings(obj)
-        task:cache_set('settings', obj)
-        task:cache_set('settings_name', 'external_map:' .. name)
-        apply_settings_side_effects(task, obj)
+        collect_settings_layer(task, 'rule', 'external_map:' .. name, nil, obj)
       end
     else
       rspamd_logger.infox(task, "<%s> no settings returned from the external map %s: %s (code = %s)",
@@ -709,6 +840,59 @@ local function gen_check_closure(expected, check_func)
   end
 end
 
+-- The canonical form of an address of a scan, by the options of the
+-- `identity` section: a form to compare with, never an address
+local function canonical_address(addr)
+  local canonical, _, user, domain = rspamd_util.mailbox_identity(addr, rspamd_config)
+
+  return canonical, user, domain
+end
+
+-- Gives the addresses of one kind for a scan in the forms that the address
+-- conditions compare with; `seen` keeps them for the other rules of the scan
+local function gen_address_extract(what, getter)
+  return function(task, seen)
+    local groups = seen and seen[what]
+
+    if groups == nil then
+      groups = settings_lib.address_forms(getter(task), canonical_address) or false
+
+      if seen then
+        seen[what] = groups
+      end
+    end
+
+    return groups or nil
+  end
+end
+
+-- The addresses as they were received: the `orig` flavour is the wire view
+-- when something has rewritten them and the only view when nothing has
+local address_matchers = {
+  from = {
+    extract = gen_address_extract('from', function(task)
+      return task:get_from({ 'smtp', 'orig' })
+    end),
+  },
+  rcpt = {
+    rcpt = true,
+    extract = gen_address_extract('rcpt', function(task)
+      return task:get_recipients({ 'smtp', 'orig' })
+    end),
+  },
+  from_mime = {
+    extract = gen_address_extract('from_mime', function(task)
+      return task:get_from({ 'mime', 'orig' })
+    end),
+  },
+  rcpt_mime = {
+    rcpt = true,
+    extract = gen_address_extract('rcpt_mime', function(task)
+      return task:get_recipients({ 'mime', 'orig' })
+    end),
+  },
+}
+
 -- Process settings based on their priority
 local function process_settings_table(tbl, allow_ids, mempool, is_static)
 
@@ -794,65 +978,37 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
       end
     end
 
-    if elt.from then
-      local from_condition = process_email_condition(elt.from)
+    -- The addresses of a scan are compared as they were received, whether
+    -- or not something has rewritten them since, and each one in two forms:
+    -- as it came and as its canonical form (no tag, see the `identity`
+    -- section). A rule for `user@example.com` is so the rule of
+    -- `user+folder@example.com` too, with no rewrite of addresses.
+    -- `rcpt_match = "all"` asks every recipient to match, not just one.
+    local rcpt_match, rcpt_match_err = settings_lib.parse_rcpt_match(elt.rcpt_match)
 
-      if from_condition then
-        lua_util.debugm(N, rspamd_config, 'added from condition to "%s": %s',
-            name, from_condition)
-        checks.from = {
-          check = gen_check_closure(convert_to_table(elt.from, from_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_from(1)
-          end,
-        }
-      end
+    if not rcpt_match then
+      rspamd_logger.errx(rspamd_config, 'settings %s: bad `rcpt_match`: %s; the rule is ignored',
+          name, rcpt_match_err)
+      return nil
     end
 
-    if elt.rcpt then
-      local rcpt_condition = process_email_condition(elt.rcpt)
-      if rcpt_condition then
-        lua_util.debugm(N, rspamd_config, 'added rcpt condition to "%s": %s',
-            name, rcpt_condition)
-        checks.rcpt = {
-          check = gen_check_closure(convert_to_table(elt.rcpt, rcpt_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_recipients(1)
-          end,
-        }
-      end
-    end
+    for _, what in ipairs({ 'from', 'rcpt', 'from_mime', 'rcpt_mime' }) do
+      if elt[what] then
+        local condition = process_email_condition(elt[what])
 
-    if elt.from_mime then
-      local from_mime_condition = process_email_condition(elt.from_mime)
+        if condition then
+          local expected = convert_to_table(elt[what], condition)
+          local mode = address_matchers[what].rcpt and rcpt_match or 'any'
 
-      if from_mime_condition then
-        lua_util.debugm(N, rspamd_config, 'added from_mime condition to "%s": %s',
-            name, from_mime_condition)
-        checks.from_mime = {
-          check = gen_check_closure(convert_to_table(elt.from_mime, from_mime_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_from(2)
-          end,
-        }
-      end
-    end
-
-    if elt.rcpt_mime then
-      local rcpt_mime_condition = process_email_condition(elt.rcpt_mime)
-      if rcpt_mime_condition then
-        lua_util.debugm(N, rspamd_config, 'added rcpt mime condition to "%s": %s',
-            name, rcpt_mime_condition)
-        checks.rcpt_mime = {
-          check = gen_check_closure(convert_to_table(elt.rcpt_mime, rcpt_mime_condition),
-              check_addr_setting),
-          extract = function(task)
-            return task:get_recipients(2)
-          end,
-        }
+          lua_util.debugm(N, rspamd_config, 'added %s condition to "%s" (match %s): %s',
+              what, name, mode, condition)
+          checks[what] = {
+            check = function(groups)
+              return settings_lib.match_addresses(groups, expected, mode, check_addr_setting)
+            end,
+            extract = address_matchers[what].extract,
+          }
+        end
       end
     end
 
@@ -886,6 +1042,75 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
           end,
         }
       end
+    end
+
+    -- The identity of the scan (see the `identity` section): its tenant, its
+    -- lane and its account, each one value for the whole scan. The grammar
+    -- is the one of `rcpt` and `user`. A condition that cannot be used
+    -- drops the rule: without it the rule would match more scans than it
+    -- was written for.
+    local identity_getters = {
+      tenant = function(task)
+        return task:get_tenant()
+      end,
+      lane = function(task)
+        return task:get_lane()
+      end,
+      account = function(task)
+        return task:get_account()
+      end,
+    }
+
+    for _, what in ipairs({ 'tenant', 'lane', 'account' }) do
+      if elt[what] ~= nil then
+        local ok, err = settings_lib.check_identity_condition(what, elt[what])
+        -- An account is written here as an operator writes a mailbox
+        local spec = ok and settings_lib.fold_identity_condition(what, elt[what])
+        local condition = ok and process_email_condition(spec)
+
+        if not condition then
+          rspamd_logger.errx(rspamd_config, 'settings %s: bad `%s` condition: %s; the rule is ignored',
+              name, what, err or 'cannot be parsed')
+          return nil
+        end
+
+        local getter = identity_getters[what]
+
+        lua_util.debugm(N, rspamd_config, 'added %s condition to "%s": %s',
+            what, name, condition)
+        checks[what] = {
+          check = gen_check_closure(convert_to_table(spec, condition),
+              check_addr_setting),
+          extract = function(task)
+            return settings_lib.identity_value(getter(task))
+          end,
+        }
+      end
+    end
+
+    if elt.tenant ~= nil then
+      out.needs_tenant = true
+    end
+
+    if elt.identity_status ~= nil then
+      local statuses, err = settings_lib.parse_identity_statuses(elt.identity_status)
+
+      if not statuses then
+        rspamd_logger.errx(rspamd_config, 'settings %s: bad `identity_status` condition: %s; ' ..
+            'the rule is ignored', name, err)
+        return nil
+      end
+
+      lua_util.debugm(N, rspamd_config, 'added identity_status condition to "%s": %s',
+          name, statuses)
+      checks.identity_status = {
+        check = function(status)
+          return statuses[status] or false
+        end,
+        extract = function(task)
+          return task:get_identity().status
+        end,
+      }
     end
 
     if elt.hostname then
@@ -1336,12 +1561,7 @@ local function gen_redis_callback(handler, id)
               local obj = parser:get_object()
               rspamd_logger.infox(task, "<%s> apply settings from redis rule %s",
                   task:get_message_id(), id)
-              -- Collect for merge AND apply immediately
-              collect_settings_layer(task, SETTINGS_LAYER.PER_USER, 'redis:' .. tostring(id), 0, obj)
-              task:set_settings(obj)
-              task:cache_set('settings', obj)
-              task:cache_set('settings_name', 'redis:' .. tostring(id))
-              apply_settings_side_effects(task, obj)
+              collect_settings_layer(task, 'per_user', 'redis:' .. tostring(id), nil, obj)
               break
             end
           end
@@ -1364,7 +1584,7 @@ local function gen_redis_callback(handler, id)
     end
     key = keys[1]
 
-    local ret, _, _ = rspamd_redis_make_request(task,
+    local ret, _, _ = lua_redis.rspamd_redis_make_request(task,
         redis_params, -- connect params
         key, -- hash key
         false, -- is write
@@ -1378,13 +1598,143 @@ local function gen_redis_callback(handler, id)
   end
 end
 
+-- Settings that come from where identities do say whose they are with a
+-- `tenant` key, and are taken only for a scan of that tenant
+local function admit_identity_layer(task, name, apply)
+  local ok, why = settings_lib.check_layer_tenant(apply, task:get_tenant())
+
+  if not ok then
+    rspamd_logger.warnx(task, 'settings layer %s is dropped: %s', name, why)
+  end
+
+  return ok
+end
+
+-- Templated layers (`settings_redis { layers = [...] }`): the keys of all the
+-- layers are asked for with one MGET, and every key that is found is a layer
+-- of its own, with the level and the rank of its template
+local function gen_redis_layers_callback(layers)
+  -- The keys are expanded here and are data from then on: a `$` in the
+  -- account of a scan is no variable
+  local connection = redis_params
+
+  if redis_params.expand_keys then
+    connection = lua_util.shallowcopy(redis_params)
+    connection.expand_keys = false
+  end
+
+  return function(task)
+    local keys, used, skipped = settings_lib.expand_redis_layers(layers, function(key)
+      return lua_redis.expand_key(task, key)
+    end, task:get_identity().status)
+
+    for _, skip in ipairs(skipped) do
+      if skip.status then
+        lua_util.debugm(N, task, 'skip settings layer %s: the identity of the scan is %s',
+            skip.layer.name, skip.status)
+      else
+        lua_util.debugm(N, task, 'skip settings layer %s: no value for %s',
+            skip.layer.name, table.concat(skip.unset, ', '))
+      end
+    end
+
+    if not keys[1] then
+      return
+    end
+
+    local function redis_layers_cb(err, data)
+      if err then
+        rspamd_logger.errx(task, 'Redis error: %s', err)
+
+        return
+      elseif type(data) ~= 'table' then
+        return
+      end
+
+      for i, layer in ipairs(used) do
+        local value = data[i]
+
+        if type(value) == 'string' then
+          -- Data of users: neither macros nor includes
+          local parser = ucl.untrusted_parser()
+          local res, ucl_err = parser:parse_text(value)
+          local obj = res and parser:get_object()
+
+          if type(obj) ~= 'table' then
+            rspamd_logger.warnx(task, 'cannot parse settings layer %s (key %s) from redis: %s',
+                layer.name, keys[i], ucl_err or 'not an object')
+          elseif admit_identity_layer(task, layer.name, obj) then
+            local ok, layer_err = lua_settings.collect_layer(task, {
+              level = layer.level,
+              rank = layer.rank,
+              name = layer.name,
+              apply = obj,
+            })
+
+            if ok then
+              rspamd_logger.infox(task, "<%s> apply settings layer %s from redis (level %s, rank %s)",
+                  task:get_message_id(), layer.name, layer.level, layer.rank)
+            else
+              rspamd_logger.errx(task, 'cannot collect settings layer %s: %s',
+                  layer.name, layer_err)
+            end
+          end
+        end
+      end
+    end
+
+    local ret = lua_redis.rspamd_redis_make_request(task,
+        connection, -- connect params
+        keys[1], -- hash key
+        false, -- is write
+        redis_layers_cb, --callback
+        'MGET', -- command
+        keys -- arguments
+    )
+
+    if not ret then
+      rspamd_logger.errx(task, 'Redis MGET of the settings layers failed')
+    end
+  end
+end
+
 local redis_section = rspamd_config:get_all_opt("settings_redis")
 local redis_key_handlers = {}
+local redis_layers
 
 if redis_section then
-  redis_params = rspamd_parse_redis_server('settings_redis')
+  redis_params = lua_redis.rspamd_parse_redis_server('settings_redis')
+
+  if redis_section.layers ~= nil then
+    -- Checked whether or not there is a server to ask
+    local layers, err = settings_lib.parse_redis_layers(redis_section.layers,
+        lua_redis.key_variables)
+
+    if not layers then
+      -- None of them is used: half of a stack of layers is another policy
+      err = string.format('settings_redis: bad `layers`, no templated layer is used: %s', err)
+      rspamd_logger.errx(rspamd_config, '%s', err)
+      lua_util.config_utils.push_config_error(N, err)
+    elseif not redis_params then
+      -- The same: layers that are never asked for are no configuration
+      err = 'settings_redis: `layers` are set and no Redis server is, no templated layer is used'
+      rspamd_logger.errx(rspamd_config, '%s', err)
+      lua_util.config_utils.push_config_error(N, err)
+    else
+      redis_layers = layers
+    end
+  end
+
   if redis_params then
     local handlers = redis_section.handlers
+
+    if handlers == nil then
+      handlers = {}
+    elseif type(handlers) ~= 'table' then
+      rspamd_logger.errx(rspamd_config, 'settings_redis: `handlers` must be an object, got %s',
+          type(handlers))
+      handlers = {}
+    end
 
     for id, h in pairs(handlers) do
       local chunk, err = load(h)
@@ -1397,6 +1747,9 @@ if redis_section then
         if not res then
           rspamd_logger.errx(rspamd_config, 'Cannot add handler from string: %s',
               tostring(func))
+        elseif redis_layers and 'REDIS_SETTINGS' .. tostring(id) == redis_layers_symbol then
+          rspamd_logger.errx(rspamd_config, 'settings_redis: the handler `%s` is ignored: ' ..
+              'its symbol %s is the one of the templated layers', id, redis_layers_symbol)
         else
           redis_key_handlers[id] = func
         end
@@ -1412,11 +1765,56 @@ if redis_section then
       type = 'prefilter',
       callback = gen_redis_callback(h, id),
       priority = lua_util.symbols_priorities.top,
-      flags = 'empty,nostat',
+      -- A Settings-ID that lists its symbols must not skip per-user settings
+      flags = 'empty,nostat,explicit_disable',
       augmentations = { string.format("timeout=%f", redis_params.timeout or 0.0) },
     })
     redis_sym_names[#redis_sym_names + 1] = redis_sym_name
   end, redis_key_handlers)
+
+  if redis_layers then
+    rspamd_config:register_symbol({
+      name = redis_layers_symbol,
+      type = 'prefilter',
+      callback = gen_redis_layers_callback(redis_layers),
+      priority = lua_util.symbols_priorities.top,
+      -- The settings id of a lane must not switch the layers of its users off
+      flags = 'empty,nostat,explicit_disable',
+      augmentations = { string.format("timeout=%f", redis_params.timeout or 0.0) },
+    })
+    redis_sym_names[#redis_sym_names + 1] = redis_layers_symbol
+    rspamd_logger.infox(rspamd_config, 'settings_redis: %s templated layers', #redis_layers)
+  end
+end
+
+-- The settings that the entries of the identity directory carry (`apply`)
+-- are layers of the scan that these entries have decided. They are taken
+-- when the identity is sealed, in the connect stage, and SETTINGS_APPLY
+-- merges them with everything else: nothing is applied here. The entries
+-- are shared with the cache of the directory and are only read; the layer
+-- gets its own copy of the settings when it is collected.
+local identity_options = type(rspamd_config.get_identity_options) == 'function'
+    and rspamd_config:get_identity_options()
+
+if identity_options and identity_options.directory then
+  require("lua_identity").add_hook(function(task, _, evidence)
+    local layers, dropped = settings_lib.directory_layers(task:get_identity(), evidence.layers)
+
+    for _, drop in ipairs(dropped) do
+      rspamd_logger.warnx(task, 'settings layer %s is dropped: %s', drop.name, drop.reason)
+    end
+
+    for _, layer in ipairs(layers) do
+      local ok, err = lua_settings.collect_layer(task, layer)
+
+      if ok then
+        lua_util.debugm(N, task, 'collected settings layer %s (level=%s, rank=%s)',
+            layer.name, layer.level, layer.rank)
+      else
+        rspamd_logger.errx(task, 'cannot collect settings layer %s: %s', layer.name, err)
+      end
+    end
+  end)
 end
 
 module_sym_id = rspamd_config:register_symbol({
@@ -1427,56 +1825,55 @@ module_sym_id = rspamd_config:register_symbol({
   flags = 'empty,nostat,explicit_disable,ignore_passthrough',
 })
 
--- SETTINGS_APPLY runs after all settings collectors (SETTINGS_CHECK, REDIS_SETTINGS*)
--- via explicit dependencies. It merges multiple layers when present.
--- Each collector also applies immediately for backward compat (single-layer case).
--- SETTINGS_APPLY only re-applies when multiple layers need merging.
+-- SETTINGS_APPLY is the only place where the settings plugin applies settings.
+-- The collectors (SETTINGS_CHECK, REDIS_SETTINGS* and whatever other plugins
+-- collect with lua_settings.collect_layer, or still leave in the deprecated
+-- `settings_layers` task cache key) only collect layers; here they are
+-- merged in the order of (level, rank) and the result is applied once, a
+-- single layer included. The settings id of the task comes from the merge:
+-- the id of the highest layer that has one.
 rspamd_config:register_symbol({
   name = 'SETTINGS_APPLY',
   type = 'prefilter',
   callback = function(task)
-    local layers = task:cache_get('settings_layers')
-    if not layers or #layers <= 1 then
-      -- Single layer (or none): already applied immediately by the collector
-      return
+    fold_legacy_layers(task)
+
+    local applied, nlayers = task:apply_settings_layers()
+
+    if applied then
+      local merged = task:get_settings()
+
+      if nlayers > 1 then
+        rspamd_logger.infox(task, "merged %s settings layers", nlayers)
+      end
+
+      -- Other plugins read their part of the settings from here
+      task:cache_set('settings', merged)
+      -- Lua-side effects of the result: headers, flags, symbols, subject
+      apply_settings_side_effects(task, merged)
     end
 
-    -- Multiple layers: merge via C infrastructure and re-apply
-    rspamd_logger.infox(task, "merging %s settings layers", #layers)
+    local rule_symbols = task:cache_get('settings_rule_symbols')
 
-    -- Collect settings_id from the highest-priority layer that has one
-    local best_settings_id = nil
-    for _, layer in ipairs(layers) do
-      if layer.settings_id and layer.settings_id ~= 0 then
-        best_settings_id = layer.settings_id
+    if rule_symbols then
+      for _, sym in ipairs(rule_symbols) do
+        task:insert_result(sym, 1.0)
       end
-    end
-
-    local merged = task:merge_and_apply_settings(layers)
-    if merged then
-      if best_settings_id then
-        task:set_settings_id(best_settings_id)
-      end
-      -- Apply Lua-side effects from the merged result
-      local merged_settings = task:get_settings()
-      if merged_settings then
-        apply_settings_side_effects(task, merged_settings)
-      end
-    else
-      rspamd_logger.warnx(task, "settings merge returned no result")
     end
   end,
   priority = lua_util.symbols_priorities.top,
   flags = 'empty,nostat,explicit_disable,ignore_passthrough',
 })
 
--- Hard dep: SETTINGS_APPLY must wait for SETTINGS_CHECK to finish collecting
-rspamd_config:register_dependency('SETTINGS_APPLY', 'SETTINGS_CHECK', true)
+-- SETTINGS_APPLY waits for every collector of its priority. The dependencies
+-- are not hard ones: a collector that is disabled (task:disable_symbol) or
+-- skipped (a passthrough result) must not take SETTINGS_APPLY with it, as the
+-- layers of the other collectors still have to be applied
+rspamd_config:register_dependency('SETTINGS_APPLY', 'SETTINGS_CHECK')
 
--- Also hard-depend on REDIS_SETTINGS symbols if redis is configured
 if redis_sym_names then
   for _, sym_name in ipairs(redis_sym_names) do
-    rspamd_config:register_dependency('SETTINGS_APPLY', sym_name, true)
+    rspamd_config:register_dependency('SETTINGS_APPLY', sym_name)
   end
 end
 

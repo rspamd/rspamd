@@ -161,17 +161,67 @@ rspamd_protocol_escape_braces(struct rspamd_task *task, rspamd_ftok_t *in)
 /* Methods of the check commands, also the Allow field of a 405 reply */
 #define RSPAMD_PROTOCOL_CHECK_METHODS "GET, POST"
 
+void rspamd_protocol_query_to_headers(struct rspamd_task *task,
+									  struct rspamd_http_message *msg,
+									  const char *const *skip)
+{
+	GHashTable *query_args;
+	GHashTableIter it;
+	rspamd_ftok_t *key, *value;
+	gpointer k, v;
+
+	query_args = rspamd_http_message_parse_query(msg);
+
+	if (query_args == NULL) {
+		return;
+	}
+
+	/* Insert the query params as HTTP headers */
+	g_hash_table_iter_init(&it, query_args);
+
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		char *key_cpy;
+		gboolean skipped = FALSE;
+
+		key = k;
+		value = v;
+
+		if (memchr(key->begin, '\0', key->len) != NULL) {
+			/* The header name would be cut at the NUL byte */
+			msg_debug_protocol("skip query key with a NUL byte");
+			continue;
+		}
+
+		for (const char *const *cur = skip; cur != NULL && *cur != NULL; cur++) {
+			if (strlen(*cur) == key->len &&
+				rspamd_lc_cmp(*cur, key->begin, key->len) == 0) {
+				skipped = TRUE;
+				break;
+			}
+		}
+
+		if (skipped) {
+			continue;
+		}
+
+		key_cpy = rspamd_mempool_ftokdup(task->task_pool, key);
+
+		rspamd_http_message_add_header_len(msg, key_cpy,
+										   value->begin, value->len);
+		msg_debug_protocol("added header \"%T\" -> \"%T\" from HTTP query",
+						   key, value);
+	}
+
+	g_hash_table_unref(query_args);
+}
+
 static gboolean
 rspamd_protocol_handle_url(struct rspamd_task *task,
 						   struct rspamd_http_message *msg)
 {
-	GHashTable *query_args;
-	GHashTableIter it;
 	struct http_parser_url u;
 	const char *p;
 	gsize pathlen;
-	rspamd_ftok_t *key, *value;
-	gpointer k, v;
 
 	if (msg->url == NULL || msg->url->len == 0) {
 		g_set_error(&task->err, rspamd_protocol_quark(), 400, "missing command");
@@ -305,31 +355,7 @@ rspamd_protocol_handle_url(struct rspamd_task *task,
 
 	if (u.field_set & (1u << UF_QUERY)) {
 		/* In case if we have a query, we need to store it somewhere */
-		query_args = rspamd_http_message_parse_query(msg);
-
-		/* Insert the rest of query params as HTTP headers */
-		g_hash_table_iter_init(&it, query_args);
-
-		while (g_hash_table_iter_next(&it, &k, &v)) {
-			char *key_cpy;
-			key = k;
-			value = v;
-
-			if (memchr(key->begin, '\0', key->len) != NULL) {
-				/* The header name would be cut at the NUL byte */
-				msg_debug_protocol("skip query key with a NUL byte");
-				continue;
-			}
-
-			key_cpy = rspamd_mempool_ftokdup(task->task_pool, key);
-
-			rspamd_http_message_add_header_len(msg, key_cpy,
-											   value->begin, value->len);
-			msg_debug_protocol("added header \"%T\" -> \"%T\" from HTTP query",
-							   key, value);
-		}
-
-		g_hash_table_unref(query_args);
+		rspamd_protocol_query_to_headers(task, msg, NULL);
 	}
 
 	return TRUE;
@@ -831,6 +857,251 @@ rspamd_protocol_check_privileged_header(struct rspamd_task *task,
 	return FALSE;
 }
 
+/*
+ * The trust gate of the scan identity (see scan_identity.h).
+ *
+ * What a client says about who it is and what it wants is honoured only from
+ * a source that is trusted for it: the login, the client certificate, the IP
+ * of the SMTP client, Deliver-To, everything that chooses settings and the
+ * identity assertions. An input that is not honoured is dropped right here:
+ * it sets no task field and it is not recorded as a request header (or left
+ * in the /checkv3 metadata), so that neither task:get_request_header() nor a
+ * selector can read around the gate.
+ *
+ * The carriers that are guarded, with the bit of each:
+ * - `user`: the `User` and `TLS-Cert-Subject` headers, metadata `user`;
+ * - `ip`: the `IP` header, metadata `ip`;
+ * - `deliver_to`: the `Deliver-To` header, metadata `deliver_to`;
+ * - `settings`: the `Settings-ID`, `Settings-ID-Override`, `Settings`,
+ *   `Maxscore` and `Softscore` headers, metadata `settings_id` and `settings`;
+ * - `identity`: every `Identity-*` header, metadata `identity`.
+ * A query argument is a header by the time it gets here, and an entry of the
+ * metadata `headers` object is judged by its name as a header is.
+ */
+
+static void
+rspamd_protocol_log_dropped(struct rspamd_task *task, unsigned int bit,
+							enum rspamd_identity_carrier carrier,
+							const char *name, gsize name_len)
+{
+	const char *what = (carrier == RSPAMD_IDENTITY_CARRIER_METADATA) ? "metadata key" : "request header";
+	const char *bit_name = rspamd_identity_trust_to_string((enum rspamd_identity_trust) bit);
+	const char *conn = rspamd_identity_connector_name(task->identity_peer.connector);
+	const char *who = "the source";
+	unsigned int held = 0;
+
+	if (bit_name == NULL) {
+		bit_name = "?";
+	}
+
+	if ((task->identity_peer.flags & RSPAMD_IDENTITY_PEER_HOP) &&
+		!(task->identity_peer.hop_trust & bit)) {
+		/* Not the client: the connector of the proxy lacks the bit here */
+		who = "the proxy in front";
+	}
+
+	msg_debug_protocol("drop %s %*s: %s is not trusted for %s",
+					   what, (int) name_len, name, who, bit_name);
+
+	/* Any client can make us drop things, so this line is rare */
+	if (rspamd_identity_drop_log_allowed(bit, task->task_timestamp, &held)) {
+		msg_info_protocol("dropped %s %*s from %s (connector %s): %s is "
+						  "not trusted for `%s'; %ud more inputs of this kind "
+						  "were dropped since the last such message",
+						  what, (int) name_len, name,
+						  task->client_addr ? rspamd_inet_address_to_string_pretty(task->client_addr) : "unknown",
+						  conn ? conn : "none", who, bit_name, held);
+	}
+}
+
+/*
+ * The gate for one input. FALSE: the input is not honoured and must be
+ * dropped. An identity assertion that is honoured is recorded here.
+ */
+static gboolean
+rspamd_protocol_gate_input(struct rspamd_task *task,
+						   enum rspamd_identity_input input,
+						   enum rspamd_identity_carrier carrier,
+						   const char *name, gsize name_len,
+						   const char *value, gsize value_len)
+{
+	unsigned int bit = rspamd_identity_input_bit(input);
+	const char *why;
+
+	if (input == RSPAMD_IDENTITY_INPUT_NONE) {
+		return TRUE;
+	}
+
+	if (input == RSPAMD_IDENTITY_INPUT_CONNECTOR) {
+		/*
+		 * The hop header is taken by rspamd_protocol_bind_identity() or it
+		 * means nothing: it is never an input and never a request header
+		 */
+		msg_debug_protocol("drop the hop header %*s", (int) name_len, name);
+
+		return FALSE;
+	}
+
+	if (!rspamd_task_identity_honours(task, (enum rspamd_identity_trust) bit, carrier)) {
+		rspamd_protocol_log_dropped(task, bit, carrier, name, name_len);
+
+		return FALSE;
+	}
+
+	switch (input) {
+	case RSPAMD_IDENTITY_INPUT_TENANT:
+	case RSPAMD_IDENTITY_INPUT_ACCOUNT:
+	case RSPAMD_IDENTITY_INPUT_LANE:
+		why = rspamd_task_assert_identity(task, input, value, value_len);
+
+		if (why != NULL) {
+			msg_info_protocol("identity assertion %*s cannot be used: %s",
+							  (int) name_len, name, why);
+		}
+		break;
+	case RSPAMD_IDENTITY_INPUT_CERT_SUBJECT:
+		rspamd_task_set_cert_subject(task, value, value_len);
+		break;
+	default:
+		break;
+	}
+
+	return TRUE;
+}
+
+/* The gate for a request header (a query argument is one by now) */
+static gboolean
+rspamd_protocol_gate_http_header(struct rspamd_task *task,
+								 const struct rspamd_http_header *h)
+{
+	return rspamd_protocol_gate_input(task,
+									  rspamd_identity_classify_input(h->name.begin, h->name.len),
+									  RSPAMD_IDENTITY_CARRIER_HEADER,
+									  h->name.begin, h->name.len,
+									  h->value.begin, h->value.len);
+}
+
+/* The last value of a request header, which is the one the header loop keeps */
+static const rspamd_ftok_t *
+rspamd_protocol_last_header(struct rspamd_http_message *msg, const char *name)
+{
+	rspamd_ftok_t srch;
+	khiter_t k;
+
+	srch.begin = name;
+	srch.len = strlen(name);
+	k = kh_get(rspamd_http_headers_hash, msg->headers, &srch);
+
+	if (k == kh_end(msg->headers)) {
+		return NULL;
+	}
+
+	/* The head of a utlist list points back to its tail */
+	return &kh_value(msg->headers, k)->prev->value;
+}
+
+/*
+ * Chooses the connector of the request and takes the hop header that a proxy
+ * in front may have written. This goes before any header is looked at: every
+ * gated input is judged by what is decided here.
+ * @param tag value of MTA-Tag or NULL
+ * @param mta_name value of MTA-Name or NULL
+ */
+static void
+rspamd_protocol_bind_identity(struct rspamd_task *task,
+							  struct rspamd_http_message *msg,
+							  const char *tag, gsize tag_len,
+							  const char *mta_name, gsize mta_name_len)
+{
+	struct rspamd_identity_peer *peer = &task->identity_peer;
+	struct rspamd_http_header *chain, *cur;
+	const rspamd_ftok_t *stamp = NULL;
+	gboolean conflict = FALSE;
+	rspamd_ftok_t srch;
+	khiter_t k;
+	unsigned int held = 0;
+
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_BOUND)) {
+		rspamd_identity_peer_bind(peer, tag, tag_len, mta_name, mta_name_len);
+	}
+
+	if (!(peer->flags & RSPAMD_IDENTITY_PEER_SET) ||
+		(peer->flags & (RSPAMD_IDENTITY_PEER_GATED | RSPAMD_IDENTITY_PEER_HOP))) {
+		/*
+		 * No network client, or the proxy of this very process has chosen
+		 * and gated already: a hop header in the request is a forged one
+		 */
+		return;
+	}
+
+	RSPAMD_FTOK_ASSIGN(&srch, RSPAMD_IDENTITY_CONNECTOR_HEADER);
+	k = kh_get(rspamd_http_headers_hash, msg->headers, &srch);
+
+	if (k == kh_end(msg->headers)) {
+		return;
+	}
+
+	chain = kh_value(msg->headers, k);
+
+	DL_FOREACH(chain, cur)
+	{
+		if (stamp == NULL) {
+			stamp = &cur->value;
+		}
+		else if (rspamd_ftok_cmp(stamp, &cur->value) != 0) {
+			conflict = TRUE;
+		}
+	}
+
+	switch (rspamd_identity_peer_apply_hop(task->cfg, peer,
+										   conflict ? NULL : stamp->begin,
+										   conflict ? 0 : stamp->len)) {
+	case RSPAMD_IDENTITY_HOP_IGNORED:
+		msg_debug_protocol("ignore the hop header %T: the peer is not trusted "
+						   "for identity",
+						   stamp);
+
+		/* Every proxy writes the header, so this is worth a line only where
+		 * connectors are configured and the proxy is not among them */
+		if (rspamd_identity_has_connectors(task->cfg) &&
+			rspamd_identity_drop_log_allowed(0, task->task_timestamp, &held)) {
+			msg_info_protocol("ignored %s: %T from %s: the peer is no connector "
+							  "with the `identity' trust bit, the request is "
+							  "judged as its own; %ud more such headers were "
+							  "ignored since the last such message",
+							  RSPAMD_IDENTITY_CONNECTOR_HEADER, stamp,
+							  task->client_addr ? rspamd_inet_address_to_string_pretty(task->client_addr) : "unknown",
+							  held);
+		}
+		break;
+	case RSPAMD_IDENTITY_HOP_KNOWN:
+	case RSPAMD_IDENTITY_HOP_NO_CONNECTOR:
+		msg_debug_protocol("the hop in front has matched its client to the "
+						   "connector %T",
+						   stamp);
+		break;
+	case RSPAMD_IDENTITY_HOP_UNKNOWN:
+		msg_debug_protocol("the hop in front names the connector %T, which is "
+						   "not configured here",
+						   stamp);
+
+		/* A difference between two configurations: every request has it */
+		if (rspamd_identity_drop_log_allowed(0, task->task_timestamp, &held)) {
+			msg_warn_protocol("the hop in front names the connector %T, which "
+							  "is not configured here: its client gets no "
+							  "connector and no trust; %ud more such headers "
+							  "were seen since the last such message",
+							  stamp, held);
+		}
+		break;
+	case RSPAMD_IDENTITY_HOP_CONFLICT:
+		msg_warn_protocol("the request has several different %s headers: "
+						  "nothing of it is trusted",
+						  RSPAMD_IDENTITY_CONNECTOR_HEADER);
+		break;
+	}
+}
+
 #define IF_HEADER(name)          \
 	srch.begin = (name);         \
 	srch.len = sizeof(name) - 1; \
@@ -841,12 +1112,27 @@ rspamd_protocol_handle_headers(struct rspamd_task *task,
 							   struct rspamd_http_message *msg)
 {
 	rspamd_ftok_t *hn_tok, *hv_tok, srch;
+	const rspamd_ftok_t *mta_tag_tok, *mta_name_tok;
 	gboolean has_ip = FALSE, seen_settings_header = FALSE;
 	struct rspamd_http_header *header, *h;
 	char *ntok;
 
+	/* The connector first: the headers below are judged by its trust bits */
+	mta_tag_tok = rspamd_protocol_last_header(msg, MTA_TAG_HEADER);
+	mta_name_tok = rspamd_protocol_last_header(msg, MTA_NAME_HEADER);
+	rspamd_protocol_bind_identity(task, msg,
+								  mta_tag_tok ? mta_tag_tok->begin : NULL,
+								  mta_tag_tok ? mta_tag_tok->len : 0,
+								  mta_name_tok ? mta_name_tok->begin : NULL,
+								  mta_name_tok ? mta_name_tok->len : 0);
+
 	kh_foreach_value (msg->headers, header, {
 		DL_FOREACH (header, h) {
+			/* What the source is not trusted for is as good as not sent */
+			if (!rspamd_protocol_gate_http_header (task, h)) {
+				continue;
+}
+
 			ntok = rspamd_mempool_ftokdup (task->task_pool, &h->name);
 			hn_tok = rspamd_mempool_alloc (task->task_pool, sizeof (*hn_tok));
 			hn_tok->begin = ntok;
@@ -2225,6 +2511,23 @@ rspamd_protocol_get_rewritten_body(struct rspamd_task *task,
 	}
 }
 
+/*
+ * Who the scan was for, told to the clients that may hear it: see
+ * rspamd_task_identity_reply. The block goes into the reply of a request
+ * only, in whatever form it is written (JSON, msgpack, the result part of a
+ * /checkv3 reply), and never into rspamd_protocol_write_ucl: what the
+ * plugins read from there is the same for every client.
+ */
+static void
+rspamd_protocol_reply_add_identity(struct rspamd_task *task, ucl_object_t *top)
+{
+	ucl_object_t *identity = rspamd_task_identity_reply(task);
+
+	if (identity != NULL) {
+		ucl_object_insert_key(top, identity, "identity", 0, false);
+	}
+}
+
 void rspamd_protocol_http_reply(struct rspamd_http_message *msg,
 								struct rspamd_task *task, ucl_object_t **pobj, int how)
 {
@@ -2249,6 +2552,7 @@ void rspamd_protocol_http_reply(struct rspamd_http_message *msg,
 	flags |= RSPAMD_PROTOCOL_URLS;
 
 	top = rspamd_protocol_write_ucl(task, flags);
+	rspamd_protocol_reply_add_identity(task, top);
 
 	if (pobj) {
 		*pobj = top;
@@ -2640,6 +2944,199 @@ rspamd_protocol_metadata_add_header(struct rspamd_task *task,
 }
 
 /*
+ * Records one HTTP level header of a /checkv3 request as a request header
+ */
+static void
+rspamd_protocol_v3_add_http_header(struct rspamd_task *task,
+								   const struct rspamd_http_header *h)
+{
+	char *ntok;
+	rspamd_ftok_t *hn_tok, *hv_tok;
+
+	ntok = rspamd_mempool_ftokdup(task->task_pool, &h->name);
+	hn_tok = rspamd_mempool_alloc(task->task_pool, sizeof(*hn_tok));
+	hn_tok->begin = ntok;
+	hn_tok->len = h->name.len;
+
+	ntok = rspamd_mempool_ftokdup(task->task_pool, &h->value);
+	hv_tok = rspamd_mempool_alloc(task->task_pool, sizeof(*hv_tok));
+	hv_tok->begin = ntok;
+	hv_tok->len = h->value.len;
+
+	rspamd_task_add_request_header(task, hn_tok, hv_tok);
+}
+
+/*
+ * The trust gate of a /checkv3 request, run once its metadata is parsed and
+ * before anything of it is applied:
+ * - the connector is chosen (by `mta.tag` and `mta.name` of the metadata)
+ *   and the hop header of a proxy in front is taken;
+ * - the gated HTTP level headers, which were held back until now, are
+ *   recorded if their source is trusted for them;
+ * - the gated metadata keys that the source is not trusted for are removed
+ *   from the metadata, so that neither the code below nor task:get_metadata()
+ *   sees them. The metadata is the client's own text even when the request
+ *   came through a proxy, which cannot rewrite the body: it is always judged
+ *   by the bits of the client's connector.
+ */
+static void
+rspamd_protocol_v3_gate(struct rspamd_task *task,
+						struct rspamd_http_message *msg,
+						ucl_object_t *metadata)
+{
+	static const struct {
+		const char *key;
+		enum rspamd_identity_input input;
+	} gated_keys[] = {
+		{"user", RSPAMD_IDENTITY_INPUT_USER},
+		{"ip", RSPAMD_IDENTITY_INPUT_IP},
+		{"deliver_to", RSPAMD_IDENTITY_INPUT_DELIVER_TO},
+		{"settings_id", RSPAMD_IDENTITY_INPUT_SETTINGS_ID},
+		{"settings", RSPAMD_IDENTITY_INPUT_SETTINGS},
+		/* The whole object is guarded by the identity bit */
+		{"identity", RSPAMD_IDENTITY_INPUT_RESERVED},
+	};
+	const ucl_object_t *elt, *cur;
+	const char *tag = NULL, *mta_name = NULL;
+	gboolean is_object = (metadata != NULL && ucl_object_type(metadata) == UCL_OBJECT);
+
+	if (is_object) {
+		elt = ucl_object_lookup_path(metadata, "mta.tag");
+
+		if (elt && ucl_object_type(elt) == UCL_STRING) {
+			tag = ucl_object_tostring(elt);
+		}
+
+		elt = ucl_object_lookup_path(metadata, "mta.name");
+
+		if (elt && ucl_object_type(elt) == UCL_STRING) {
+			mta_name = ucl_object_tostring(elt);
+		}
+	}
+
+	rspamd_protocol_bind_identity(task, msg,
+								  tag, tag ? strlen(tag) : 0,
+								  mta_name, mta_name ? strlen(mta_name) : 0);
+
+	for (khiter_t kit = kh_begin(msg->headers); kit != kh_end(msg->headers); ++kit) {
+		struct rspamd_http_header *header, *h;
+		enum rspamd_identity_input input;
+
+		if (!kh_exist(msg->headers, kit)) {
+			continue;
+		}
+
+		header = kh_val(msg->headers, kit);
+		input = rspamd_identity_classify_input(header->name.begin, header->name.len);
+
+		if (input == RSPAMD_IDENTITY_INPUT_NONE) {
+			/* Recorded before the body was parsed */
+			continue;
+		}
+
+		DL_FOREACH(header, h)
+		{
+			if (rspamd_protocol_gate_http_header(task, h)) {
+				rspamd_protocol_v3_add_http_header(task, h);
+			}
+		}
+	}
+
+	if (!is_object) {
+		return;
+	}
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(gated_keys); i++) {
+		unsigned int bit = rspamd_identity_input_bit(gated_keys[i].input);
+
+		if (ucl_object_lookup(metadata, gated_keys[i].key) != NULL &&
+			!rspamd_task_identity_honours(task, (enum rspamd_identity_trust) bit,
+										  RSPAMD_IDENTITY_CARRIER_METADATA)) {
+			rspamd_protocol_log_dropped(task, bit, RSPAMD_IDENTITY_CARRIER_METADATA,
+										gated_keys[i].key, strlen(gated_keys[i].key));
+			ucl_object_delete_key(metadata, gated_keys[i].key);
+		}
+	}
+
+	/* The entries of `headers` become request headers: by their names */
+	elt = ucl_object_lookup(metadata, "headers");
+
+	if (elt && ucl_object_type(elt) == UCL_OBJECT) {
+		ucl_object_iter_t it = NULL;
+		GPtrArray *dropped = NULL;
+
+		while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
+			gsize klen;
+			const char *key = ucl_object_keyl(cur, &klen);
+			enum rspamd_identity_input input;
+			gboolean keep = TRUE;
+
+			if (key == NULL || klen == 0) {
+				continue;
+			}
+
+			input = rspamd_identity_classify_input(key, klen);
+
+			if (input == RSPAMD_IDENTITY_INPUT_NONE) {
+				continue;
+			}
+
+			if (ucl_object_type(cur) == UCL_STRING) {
+				gsize vlen;
+				const char *val = ucl_object_tolstring(cur, &vlen);
+
+				keep = rspamd_protocol_gate_input(task, input,
+												  RSPAMD_IDENTITY_CARRIER_METADATA,
+												  key, klen, val, vlen);
+			}
+			else if (ucl_object_type(cur) == UCL_ARRAY) {
+				ucl_object_iter_t ait = NULL;
+				const ucl_object_t *aval;
+
+				while (keep && (aval = ucl_object_iterate(cur, &ait, true)) != NULL) {
+					if (ucl_object_type(aval) == UCL_STRING) {
+						gsize vlen;
+						const char *val = ucl_object_tolstring(aval, &vlen);
+
+						keep = rspamd_protocol_gate_input(task, input,
+														  RSPAMD_IDENTITY_CARRIER_METADATA,
+														  key, klen, val, vlen);
+					}
+				}
+			}
+			else {
+				/* Nothing that could become a header, but a gated name */
+				unsigned int bit = rspamd_identity_input_bit(input);
+
+				keep = input != RSPAMD_IDENTITY_INPUT_CONNECTOR &&
+					   rspamd_task_identity_honours(task, (enum rspamd_identity_trust) bit,
+													RSPAMD_IDENTITY_CARRIER_METADATA);
+			}
+
+			if (!keep) {
+				if (dropped == NULL) {
+					dropped = g_ptr_array_new();
+				}
+
+				g_ptr_array_add(dropped, (gpointer) cur);
+			}
+		}
+
+		if (dropped != NULL) {
+			/* Not while the object is walked */
+			for (unsigned int i = 0; i < dropped->len; i++) {
+				gsize klen;
+				const char *key = ucl_object_keyl(g_ptr_array_index(dropped, i), &klen);
+
+				ucl_object_delete_keyl((ucl_object_t *) elt, key, klen);
+			}
+
+			g_ptr_array_free(dropped, TRUE);
+		}
+	}
+}
+
+/*
  * Handle metadata from a parsed UCL object for v3 protocol.
  * Maps structured metadata fields to task fields.
  */
@@ -2796,6 +3293,57 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 
 		if (json) {
 			free(json);
+		}
+	}
+
+	/*
+	 * identity (object: tenant, account, lane): what the client asserts about
+	 * the scan. The gate has left it there only for a source that is trusted
+	 * for it. A key that is repeated is a chain of values: every one of them
+	 * is taken, so that two different values are seen as a conflict.
+	 */
+	elt = ucl_object_lookup(metadata, "identity");
+
+	for (; elt != NULL; elt = elt->next) {
+		static const struct {
+			const char *key;
+			enum rspamd_identity_input input;
+		} identity_fields[] = {
+			{"tenant", RSPAMD_IDENTITY_INPUT_TENANT},
+			{"account", RSPAMD_IDENTITY_INPUT_ACCOUNT},
+			{"lane", RSPAMD_IDENTITY_INPUT_LANE},
+		};
+
+		if (ucl_object_type(elt) != UCL_OBJECT) {
+			msg_info_protocol("metadata identity is not an object, "
+							  "the identity is ambiguous");
+			rspamd_task_assert_identity_failed(task, "a metadata identity that is not an object");
+			continue;
+		}
+
+		for (unsigned int i = 0; i < G_N_ELEMENTS(identity_fields); i++) {
+			cur = ucl_object_lookup(elt, identity_fields[i].key);
+
+			for (; cur != NULL; cur = cur->next) {
+				if (ucl_object_type(cur) == UCL_STRING) {
+					gsize vlen;
+					const char *val = ucl_object_tolstring(cur, &vlen);
+					const char *why;
+
+					why = rspamd_task_assert_identity(task, identity_fields[i].input, val, vlen);
+
+					if (why != NULL) {
+						msg_info_protocol("metadata identity.%s cannot be used: %s",
+										  identity_fields[i].key, why);
+					}
+				}
+				else if (ucl_object_type(cur) != UCL_NULL) {
+					msg_info_protocol("metadata identity.%s is not a string, "
+									  "the identity is ambiguous",
+									  identity_fields[i].key);
+					rspamd_task_assert_identity_failed(task, "a metadata identity field that is not a string");
+				}
+			}
 		}
 	}
 
@@ -2968,6 +3516,98 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 }
 
 /*
+ * /checkv3 takes the scan facts from its metadata and only records the HTTP
+ * headers. Settings-ID and IP are applied from the headers as well, as these
+ * two are what the proxy sets for every request it passes on. A header does
+ * not replace a value that the metadata gives, unless it is a Settings-ID
+ * marked with Settings-ID-Override:
+ *
+ * - IP: the metadata `ip`, else the IP header. The proxy keeps an IP header
+ *   that its client sent and otherwise puts the address of the connection,
+ *   which is the MTA, not the SMTP client that the metadata names;
+ * - Settings-ID: a header marked with Settings-ID-Override, else the metadata
+ *   `settings_id`, else the header. A proxy marks the Settings-ID that its
+ *   upstream configures (on v2 that one replaces the client's header in the
+ *   same way) and passes on the mark of a Settings-ID that it does not set.
+ *
+ * Of a repeated header the first value counts, as for get_request_header():
+ * the proxy puts its own value before anything a query string appends.
+ *
+ * Both headers pass the trust gate first: an IP header needs a source that
+ * is trusted for `ip`, a Settings-ID header and its Settings-ID-Override
+ * mark need one that is trusted for `settings`. The metadata keys were gated
+ * before, so a key that was dropped does not hide a header that is honoured.
+ */
+static void
+rspamd_protocol_v3_apply_http_headers(struct rspamd_task *task,
+									  struct rspamd_http_message *msg,
+									  const ucl_object_t *metadata)
+{
+	const rspamd_ftok_t *hv, *override_hv;
+	const ucl_object_t *meta_elt;
+
+	hv = rspamd_http_message_find_header(msg, IP_ADDR_HEADER);
+
+	if (hv != NULL && hv->len > 0 &&
+		rspamd_task_identity_honours(task, RSPAMD_IDENTITY_TRUST_IP,
+									 RSPAMD_IDENTITY_CARRIER_HEADER)) {
+		meta_elt = ucl_object_lookup(metadata, "ip");
+
+		if (meta_elt == NULL || ucl_object_type(meta_elt) != UCL_STRING) {
+			gboolean has_ip = FALSE;
+
+			rspamd_protocol_set_ip(task, hv->begin, hv->len, &has_ip);
+
+			if (has_ip) {
+				task->flags &= ~RSPAMD_TASK_FLAG_NO_IP;
+			}
+		}
+		else {
+			msg_debug_protocol("ignore IP header %T: the metadata has an ip",
+							   hv);
+		}
+	}
+
+	hv = rspamd_http_message_find_header(msg, SETTINGS_ID_HEADER);
+
+	/* Settings-ID-Override is guarded by the same bit as the Settings-ID */
+	if (hv != NULL && hv->len > 0 &&
+		rspamd_task_identity_honours(task, RSPAMD_IDENTITY_TRUST_SETTINGS,
+									 RSPAMD_IDENTITY_CARRIER_HEADER)) {
+		gboolean forced = FALSE;
+
+		meta_elt = ucl_object_lookup(metadata, "settings_id");
+
+		if (meta_elt != NULL && ucl_object_type(meta_elt) != UCL_STRING) {
+			meta_elt = NULL;
+		}
+
+		override_hv = rspamd_http_message_find_header(msg,
+													  SETTINGS_ID_OVERRIDE_HEADER);
+
+		if (override_hv != NULL &&
+			rspamd_ftok_cstr_equal(override_hv, "yes", TRUE)) {
+			forced = TRUE;
+		}
+
+		if (meta_elt == NULL || forced) {
+			if (meta_elt != NULL) {
+				msg_info_protocol("settings id %T set by the proxy replaces "
+								  "the metadata settings_id %s",
+								  hv, ucl_object_tostring(meta_elt));
+			}
+
+			rspamd_protocol_set_settings_id(task, hv->begin, hv->len);
+		}
+		else {
+			msg_debug_protocol("ignore Settings-ID header %T: the metadata has "
+							   "a settings_id",
+							   hv);
+		}
+	}
+}
+
+/*
  * Handle v3 multipart/form-data request.
  */
 gboolean
@@ -2991,6 +3631,11 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 	 * proxy-to-upstream body transfer, but as task request headers they
 	 * would collide with the metadata-synthesized "shm" zero-copy message
 	 * pointer and make rspamd_task_load_message pick the wrong source.
+	 *
+	 * The headers that the trust gate guards are held back: the connector
+	 * that judges them is chosen with the metadata, which is not parsed
+	 * yet. rspamd_protocol_v3_gate() records the ones that are honoured; a
+	 * request that fails before that has none of them.
 	 */
 	for (khiter_t kit = kh_begin(msg->headers); kit != kh_end(msg->headers); ++kit) {
 		if (!kh_exist(msg->headers, kit)) {
@@ -3010,20 +3655,12 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 				continue;
 			}
 
-			char *ntok;
-			rspamd_ftok_t *hn_tok, *hv_tok;
+			if (rspamd_identity_classify_input(h->name.begin, h->name.len) !=
+				RSPAMD_IDENTITY_INPUT_NONE) {
+				continue;
+			}
 
-			ntok = rspamd_mempool_ftokdup(task->task_pool, &h->name);
-			hn_tok = rspamd_mempool_alloc(task->task_pool, sizeof(*hn_tok));
-			hn_tok->begin = ntok;
-			hn_tok->len = h->name.len;
-
-			ntok = rspamd_mempool_ftokdup(task->task_pool, &h->value);
-			hv_tok = rspamd_mempool_alloc(task->task_pool, sizeof(*hv_tok));
-			hv_tok->begin = ntok;
-			hv_tok->len = h->value.len;
-
-			rspamd_task_add_request_header(task, hn_tok, hv_tok);
+			rspamd_protocol_v3_add_http_header(task, h);
 		}
 	}
 
@@ -3200,10 +3837,15 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 	 */
 	task->meta = metadata_obj;
 
+	/* What the source is not trusted for goes before anything is applied */
+	rspamd_protocol_v3_gate(task, msg, metadata_obj);
+
 	/* Apply metadata to task */
 	if (!rspamd_protocol_handle_metadata(task, metadata_obj)) {
 		return FALSE;
 	}
+
+	rspamd_protocol_v3_apply_http_headers(task, msg, metadata_obj);
 
 	/* Check for file/shm in metadata (zero-copy paths) */
 	const ucl_object_t *file_elt = ucl_object_lookup(metadata_obj, "file");
@@ -3460,6 +4102,7 @@ rspamd_protocol_http_reply_v3(struct rspamd_http_message *msg,
 	/* Multipart representations: form-data (default) or mixed (message/rfc822) */
 	int flags = RSPAMD_PROTOCOL_DEFAULT | RSPAMD_PROTOCOL_URLS;
 	ucl_object_t *top = rspamd_protocol_write_ucl(task, flags);
+	rspamd_protocol_reply_add_identity(task, top);
 
 	rspamd_protocol_update_history_and_log(task);
 

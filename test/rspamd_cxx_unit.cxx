@@ -44,6 +44,7 @@
 #include "rspamd_cxx_unit_content_negotiation.hxx"
 #include "rspamd_cxx_unit_charset.hxx"
 #include "rspamd_cxx_unit_settings_merge.hxx"
+#include "rspamd_cxx_unit_settings_id.hxx"
 #include "rspamd_cxx_unit_fpconv.hxx"
 #include "rspamd_cxx_unit_symcache_timeout.hxx"
 #include "rspamd_cxx_unit_symcache_order.hxx"
@@ -62,11 +63,13 @@
 #include "rspamd_cxx_unit_http_pipelined.hxx"
 #include "rspamd_cxx_unit_http_parser.hxx"
 #include "rspamd_cxx_unit_milter_lifecycle.hxx"
+#include "rspamd_cxx_unit_milter_macros.hxx"
 #include "rspamd_cxx_unit_task_input.hxx"
 #include "rspamd_cxx_unit_esmtp_args.hxx"
 #include "rspamd_cxx_unit_ucl_limits.hxx"
 #include "rspamd_cxx_unit_tld_lookup.hxx"
 #include "rspamd_cxx_unit_lru_hash.hxx"
+#include "rspamd_cxx_unit_lua_lru.hxx"
 #include "rspamd_cxx_unit_dkim_cache.hxx"
 #include "rspamd_cxx_unit_mime_expressions.hxx"
 #include "rspamd_cxx_unit_fuzzy_key_ips.hxx"
@@ -81,6 +84,9 @@
 #include "rspamd_cxx_unit_monotonic_clock.hxx"
 #include "rspamd_cxx_unit_symcache_profile.hxx"
 #include "rspamd_cxx_unit_fast_random_fork.hxx"
+#include "rspamd_cxx_unit_mailbox_canon.hxx"
+#include "rspamd_cxx_unit_scan_identity.hxx"
+#include "rspamd_cxx_unit_identity_resolve.hxx"
 
 static gboolean verbose = false;
 static const GOptionEntry entries[] =

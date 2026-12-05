@@ -1142,6 +1142,40 @@ rspamd_task_select_processing_stage(struct rspamd_task *task, unsigned int stage
 	return RSPAMD_TASK_STAGE_DONE;
 }
 
+#define RSPAMD_TASK_LEARN_REQUEST_FLAGS (RSPAMD_TASK_FLAG_LEARN_SPAM | \
+										 RSPAMD_TASK_FLAG_LEARN_HAM |  \
+										 RSPAMD_TASK_FLAG_LEARN_CLASS)
+
+/*
+ * What is learned is kept under the identity of a message (its account, its
+ * tenant). With an identity that could not be resolved (the directory has
+ * failed or has not answered in time) there is neither, so the message would
+ * be learned under the key of nobody: it is not learned at all, unless
+ * `identity.learn_on_error` allows that.
+ * @param id identity of the task, NULL or not sealed if it is not known yet
+ * @return TRUE if the task may learn
+ */
+static gboolean
+rspamd_task_identity_allows_learn(struct rspamd_task *task,
+								  const struct rspamd_scan_identity *id)
+{
+	if (id == NULL || !(id->flags & RSPAMD_IDENTITY_FLAG_SEALED)) {
+		return TRUE;
+	}
+
+	return id->status != RSPAMD_IDENTITY_STATUS_ERROR ||
+		   rspamd_identity_get_learn_on_error(task->cfg);
+}
+
+static void
+rspamd_task_refuse_learn(struct rspamd_task *task, GError **err)
+{
+	/* A failure that passes: the client is to come again */
+	g_set_error(err, g_quark_from_static_string("identity"), 503,
+				"the identity of the request could not be resolved, "
+				"nothing is learned");
+}
+
 gboolean
 rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 {
@@ -1168,6 +1202,33 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 	st = rspamd_task_select_processing_stage(task, stages);
 
 	switch (st) {
+	case RSPAMD_TASK_STAGE_CONNECT:
+		/*
+		 * Who the scan is for. This is the first stage of scans and of learn
+		 * requests alike, so the identity is there before any symbol runs.
+		 * Skipped tasks (ping, metrics, a request that failed to load) get
+		 * their stages marked only after this switch and must resolve nothing.
+		 * The stage is entered again after an asynchronous resolver is done
+		 * (it holds a session event) and then finds the identity sealed.
+		 */
+		if (!RSPAMD_TASK_IS_SKIPPED(task)) {
+			rspamd_task_resolve_identity(task);
+
+			/*
+			 * A learn request is refused as soon as its identity is known to
+			 * be an error: there is no point in reading the message
+			 */
+			if ((task->flags & RSPAMD_TASK_LEARN_REQUEST_FLAGS) &&
+				!(task->flags & RSPAMD_TASK_FLAG_LEARN_AUTO) &&
+				task->err == NULL &&
+				!rspamd_task_identity_allows_learn(task, task->identity)) {
+				rspamd_task_refuse_learn(task, &task->err);
+				msg_err_task("learn error: %e", task->err);
+				task->processed_stages |= RSPAMD_TASK_STAGE_DONE;
+			}
+		}
+		break;
+
 	case RSPAMD_TASK_STAGE_CONNFILTERS:
 		all_done = rspamd_symcache_process_symbols(task, task->cfg->cache, st);
 		break;
@@ -1175,6 +1236,18 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 	case RSPAMD_TASK_STAGE_READ_MESSAGE:
 		if (!rspamd_message_parse(task)) {
 			ret = FALSE;
+		}
+		else {
+			/*
+			 * The headers are there. Unless the request has a `Deliver-To`
+			 * that its source is trusted for, the principal recipient is
+			 * fixed from them now, before any symbol can rewrite them: a
+			 * `Delivered-To` header goes before the envelope recipient, and
+			 * To, Cc and Bcc stand in for a request that has named nobody.
+			 * So this call matters for a scan with an envelope recipient as
+			 * well.
+			 */
+			(void) rspamd_task_get_principal_recipient(task);
 		}
 		break;
 
@@ -1229,7 +1302,23 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 	case RSPAMD_TASK_STAGE_LEARN_PRE:
 	case RSPAMD_TASK_STAGE_LEARN_POST:
 		if (task->flags & (RSPAMD_TASK_FLAG_LEARN_SPAM | RSPAMD_TASK_FLAG_LEARN_HAM | RSPAMD_TASK_FLAG_LEARN_CLASS)) {
-			if (task->err == NULL) {
+			if (task->err == NULL &&
+				!rspamd_task_identity_allows_learn(task, rspamd_task_get_identity(task))) {
+				if (task->flags & RSPAMD_TASK_FLAG_LEARN_AUTO) {
+					/* The scan itself goes on, as for any failed autolearn */
+					msg_notice_task("skip learning: the identity of the scan "
+									"could not be resolved");
+					task->processed_stages |= RSPAMD_TASK_STAGE_LEARN |
+											  RSPAMD_TASK_STAGE_LEARN_PRE |
+											  RSPAMD_TASK_STAGE_LEARN_POST;
+				}
+				else {
+					rspamd_task_refuse_learn(task, &task->err);
+					msg_err_task("learn error: %e", task->err);
+					task->processed_stages |= RSPAMD_TASK_STAGE_DONE;
+				}
+			}
+			else if (task->err == NULL) {
 				gboolean learn_result = FALSE;
 
 				if (task->flags & RSPAMD_TASK_FLAG_LEARN_CLASS) {
@@ -1368,69 +1457,6 @@ rspamd_task_get_original_sender(struct rspamd_task *task)
 	return task->from_envelope;
 }
 
-static const char *
-rspamd_task_cache_principal_recipient(struct rspamd_task *task,
-									  const char *rcpt, gsize len)
-{
-	char *rcpt_lc;
-
-	if (rcpt == NULL) {
-		return NULL;
-	}
-
-	rcpt_lc = rspamd_mempool_alloc(task->task_pool, len + 1);
-	rspamd_strlcpy(rcpt_lc, rcpt, len + 1);
-	rspamd_str_lc(rcpt_lc, len);
-
-	rspamd_mempool_set_variable(task->task_pool,
-								RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT, rcpt_lc, NULL);
-
-	return rcpt_lc;
-}
-
-const char *
-rspamd_task_get_principal_recipient(struct rspamd_task *task)
-{
-	const char *val;
-	struct rspamd_email_address *addr;
-	unsigned int i;
-
-	val = rspamd_mempool_get_variable(task->task_pool,
-									  RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT);
-
-	if (val) {
-		return val;
-	}
-
-	if (task->deliver_to) {
-		return rspamd_task_cache_principal_recipient(task, task->deliver_to,
-													 strlen(task->deliver_to));
-	}
-	if (task->rcpt_envelope != NULL) {
-
-		PTR_ARRAY_FOREACH(task->rcpt_envelope, i, addr)
-		{
-			if (addr->addr && !(addr->flags & RSPAMD_EMAIL_ADDR_ORIGINAL)) {
-				return rspamd_task_cache_principal_recipient(task, addr->addr,
-															 addr->addr_len);
-			}
-		}
-	}
-
-	GPtrArray *rcpt_mime = MESSAGE_FIELD_CHECK(task, rcpt_mime);
-	if (rcpt_mime != NULL && rcpt_mime->len > 0) {
-		PTR_ARRAY_FOREACH(rcpt_mime, i, addr)
-		{
-			if (addr->addr && !(addr->flags & RSPAMD_EMAIL_ADDR_ORIGINAL)) {
-				return rspamd_task_cache_principal_recipient(task, addr->addr,
-															 addr->addr_len);
-			}
-		}
-	}
-
-	return NULL;
-}
-
 gboolean
 rspamd_learn_task_spam(struct rspamd_task *task,
 					   gboolean is_spam,
@@ -1451,11 +1477,28 @@ rspamd_learn_task_spam(struct rspamd_task *task,
 	return TRUE;
 }
 
+/*
+ * The scan identity as the log line shows it: what the connect stage has
+ * sealed. A task that never got there (a ping, a request that failed to
+ * load) has none, and writing its log line must not resolve one.
+ */
+static const struct rspamd_scan_identity *
+rspamd_task_log_identity(struct rspamd_task *task)
+{
+	if (task->identity != NULL &&
+		(task->identity->flags & RSPAMD_IDENTITY_FLAG_SEALED)) {
+		return task->identity;
+	}
+
+	return NULL;
+}
+
 static gboolean
 rspamd_task_log_check_condition(struct rspamd_task *task,
 								struct rspamd_log_format *lf)
 {
 	gboolean ret = FALSE;
+	const struct rspamd_scan_identity *id;
 
 	switch (lf->type) {
 	case RSPAMD_LOG_MID:
@@ -1515,6 +1558,27 @@ rspamd_task_log_check_condition(struct rspamd_task *task,
 		break;
 	case RSPAMD_LOG_SETTINGS_ID:
 		if (task->settings_elt) {
+			ret = TRUE;
+		}
+		break;
+	case RSPAMD_LOG_TENANT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->tenant != NULL) {
+			ret = TRUE;
+		}
+		break;
+	case RSPAMD_LOG_ACCOUNT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->account != NULL) {
+			ret = TRUE;
+		}
+		break;
+	case RSPAMD_LOG_LANE:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->lane != RSPAMD_IDENTITY_LANE_UNKNOWN) {
 			ret = TRUE;
 		}
 		break;
@@ -1919,6 +1983,7 @@ rspamd_task_log_variable(struct rspamd_task *task,
 {
 	rspamd_fstring_t *res = logbuf;
 	rspamd_ftok_t var = {.begin = NULL, .len = 0};
+	const struct rspamd_scan_identity *id;
 	static char numbuf[128];
 	static const char undef[] = "undef";
 
@@ -2085,6 +2150,37 @@ rspamd_task_log_variable(struct rspamd_task *task,
 			var.begin = undef;
 			var.len = sizeof(undef) - 1;
 		}
+		break;
+	case RSPAMD_LOG_TENANT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->tenant != NULL) {
+			var.begin = id->tenant;
+			var.len = strlen(var.begin);
+		}
+		else {
+			var.begin = undef;
+			var.len = sizeof(undef) - 1;
+		}
+		break;
+	case RSPAMD_LOG_ACCOUNT:
+		id = rspamd_task_log_identity(task);
+
+		if (id != NULL && id->account != NULL) {
+			var.begin = id->account;
+			var.len = strlen(var.begin);
+		}
+		else {
+			var.begin = undef;
+			var.len = sizeof(undef) - 1;
+		}
+		break;
+	case RSPAMD_LOG_LANE:
+		/* A lane always has a name: `unknown` is the one of no lane */
+		id = rspamd_task_log_identity(task);
+		var.begin = rspamd_identity_lane_to_string(
+			id != NULL ? id->lane : RSPAMD_IDENTITY_LANE_UNKNOWN);
+		var.len = strlen(var.begin);
 		break;
 	case RSPAMD_LOG_MEMPOOL_SIZE:
 		var.len = rspamd_snprintf(numbuf, sizeof(numbuf),

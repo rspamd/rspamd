@@ -43,6 +43,16 @@ quarantine_on_reject = false; # Tell MTA to quarantine rejected messages
 spam_header = "X-Spam"; # Use the specific spam header
 reject_message = "Spam message rejected"; # Use custom rejection message
 
+# Accept certificate credentials only from this MTA-reported issuer.
+# client_ca_name = "Example Mail CA";
+
+# Configure the MTA to send these macros. The MTA connector must have the
+# trust bits required by the target headers (see identity.conf).
+# milter_macros {
+#   "{daemon_port}" = "MTA-Tag";
+#   "{rspamd_tenant}" = "Identity-Tenant";
+# }
+
 # Allow client-named message sources: the `File`/`Path`/`Shm`/`Shm-Offset`/
 # `Shm-Length` headers, the `File` query argument, and the v3
 # `file`/`shm`/`shm_offset`/`shm_length` metadata keys, which make rspamd read

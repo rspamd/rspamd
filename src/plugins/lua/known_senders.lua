@@ -101,9 +101,13 @@ known_senders {
   return
 end
 
+-- Mailboxes are stored and looked up in their canonical form (the options
+-- of the `identity` section): `User+tag@` and `user@` are one sender
+local mailbox_key = lua_util.mailbox_key
+
 local function make_key(input)
   local hash = rspamd_cryptobox_hash.create_specific('md5')
-  hash:update(input.addr)
+  hash:update(mailbox_key(input))
   return hash:hex()
 end
 
@@ -112,6 +116,12 @@ local function make_key_replies(goop, sz, prefix)
   h:update(goop)
   local key = (prefix or '') .. h:base32():sub(1, sz)
   return key
+end
+
+-- The key of the replies set of a sender, as the replies module makes it
+local function make_sender_key(sender)
+  local sender_string = lua_util.maybe_obfuscate_string(mailbox_key(sender), settings, 'reply_sender')
+  return make_key_replies(sender_string:lower(), 8)
 end
 
 local zscore_script_id
@@ -288,9 +298,7 @@ local function verify_local_replies_set(task)
     return nil
   end
 
-  local replies_sender_string = lua_util.maybe_obfuscate_string(tostring(replies_sender), settings,
-      'reply_sender')
-  local replies_sender_key = make_key_replies(replies_sender_string:lower(), 8)
+  local replies_sender_key = make_sender_key(replies_sender)
 
   local function redis_zscore_script_cb(err, data)
     if err ~= nil then
@@ -311,7 +319,11 @@ local function verify_local_replies_set(task)
   -- assigning addresses of recipients for params and limiting number of recipients to be checked
   local max_rcpts = math.min(settings.max_recipients, #replies_recipients)
   for i = 1, max_rcpts do
-    table.insert(replies_recipients_addrs, replies_recipients[i].addr)
+    -- The replies module stores the canonical form of a recipient
+    local rcpt_key = mailbox_key(replies_recipients[i])
+    if rcpt_key then
+      table.insert(replies_recipients_addrs, rcpt_key)
+    end
   end
 
   -- Only proceed if we have recipients to check
@@ -343,9 +355,7 @@ local function check_known_incoming_mail_callback(task)
 
   -- making sender key
   lua_util.debugm(N, task, 'Sender: %s', replies_sender)
-  local replies_sender_string = lua_util.maybe_obfuscate_string(tostring(replies_sender), settings,
-      'reply_sender')
-  local replies_sender_key = make_key_replies(replies_sender_string:lower(), 8)
+  local replies_sender_key = make_sender_key(replies_sender)
 
   lua_util.debugm(N, task, 'Sender key: %s', replies_sender_key)
 
@@ -376,7 +386,7 @@ local function check_known_incoming_mail_callback(task)
       false, -- is write
       redis_zscore_global_cb, --callback
       'ZSCORE', -- command
-      { replies_global_key, replies_sender } -- arguments
+      { replies_global_key, mailbox_key(replies_sender) } -- arguments
   )
 end
 

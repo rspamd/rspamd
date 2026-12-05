@@ -18,211 +18,30 @@ limitations under the License.
 
 --[[[
 -- @module aliases
--- Email aliases resolution and message classification plugin
+-- Tags of addresses, the lane of a scan and the opt-in rewrite of addresses
 --
 -- This plugin:
--- - Resolves email aliases (Unix, virtual, service-specific)
--- - Classifies message direction (inbound/outbound/internal)
--- - Applies plus-addressing and Gmail-specific rules
--- - Inserts classification symbols
+-- - Tells the tags of the sender and of the recipients (TAGGED_FROM,
+--   TAGGED_RCPT): what the canonical form of a mailbox leaves out
+-- - Tells the lane of a scan (LOCAL_INBOUND, LOCAL_OUTBOUND), which the
+--   scan identity has decided: see the `identity` section
+-- - When asked to (`apply_to_smtp`, `apply_to_mime`; off by default),
+--   rewrites the addresses of a message in place: plus-addressing and
+--   Gmail-specific rules, then alias tables (Unix, virtual, inline).
+--   The settings module and the scan identity do not need that rewrite:
+--   they compare canonical forms of the addresses as they were received
 --]]
 
 local rspamd_logger = require "rspamd_logger"
-local rspamd_util = require "rspamd_util"
 local lua_util = require "lua_util"
 local lua_aliases = require "lua_aliases"
-local fun = require "fun"
 local dynconf = require "lua_dynconf"
 
 local N = "aliases"
 
---[[ Forwarding detection functions (moved from rules/forwarding.lua) ]] --
-
---- Check for Google forwarding (VERP-based)
-local function check_fwd_google(task)
-  if not (task:has_from(1) and task:has_recipients(1)) then
-    return false
-  end
-  local envfrom = task:get_from { 'smtp', 'orig' }
-  local envrcpts = task:get_recipients(1)
-  if #envrcpts > 1 then
-    return false
-  end
-  local rcpt = envrcpts[1].addr:lower()
-  local verp = rcpt:gsub('@', '=')
-  local ef_user = envfrom[1].user:lower()
-  if ef_user:find('+caf_=' .. verp, 1, true) then
-    local _, _, user = ef_user:find('^(.+)+caf_=')
-    if user then
-      user = user .. '@' .. envfrom[1].domain
-      return true, 'google', user
-    end
-  end
-  return false
-end
-
---- Check for Yandex forwarding
-local function check_fwd_yandex(task)
-  if not (task:has_from(1) and task:has_recipients(1)) then
-    return false
-  end
-  local hostname = task:get_hostname()
-  if hostname and hostname:lower():find('%.yandex%.[a-z]+$') then
-    if task:has_header('X-Yandex-Forward') then
-      return true, 'yandex'
-    end
-  end
-  return false
-end
-
---- Check for Mail.ru forwarding
-local function check_fwd_mailru(task)
-  if not (task:has_from(1) and task:has_recipients(1)) then
-    return false
-  end
-  local hostname = task:get_hostname()
-  if hostname and hostname:lower():find('%.mail%.ru$') then
-    if task:has_header('X-MailRu-Forward') then
-      return true, 'mailru'
-    end
-  end
-  return false
-end
-
---- Check for SRS (Sender Rewriting Scheme) forwarding
-local function check_fwd_srs(task)
-  if not (task:has_from(1) and task:has_recipients(1)) then
-    return false
-  end
-  local envfrom = task:get_from(1)
-  local envrcpts = task:get_recipients(1)
-  if #envrcpts > 1 then
-    return false
-  end
-  local srs = '=' .. envrcpts[1].domain:lower() ..
-      '=' .. envrcpts[1].user:lower()
-  if envfrom[1].user:lower():find('^srs[01]=') and
-      envfrom[1].user:lower():find(srs, 1, false) then
-    return true, 'srs'
-  end
-  return false
-end
-
---- Check for Sieve forwarding
-local function check_fwd_sieve(task)
-  if not (task:has_from(1) and task:has_recipients(1)) then
-    return false
-  end
-  local envfrom = task:get_from(1)
-  local envrcpts = task:get_recipients(1)
-  if #envrcpts > 1 then
-    return false
-  end
-  if envfrom[1].user:lower():find('^srs[01]=') then
-    if task:has_header('X-Sieve-Redirected-From') then
-      return true, 'sieve'
-    end
-  end
-  return false
-end
-
---- Check for cPanel forwarding
-local function check_fwd_cpanel(task)
-  if not (task:has_from(1) and task:has_recipients(1)) then
-    return false
-  end
-  local envfrom = task:get_from(1)
-  local envrcpts = task:get_recipients(1)
-  if #envrcpts > 1 then
-    return false
-  end
-  if envfrom[1].user:lower():find('^srs[01]=') then
-    local rewrite_hdr = task:get_header('From-Rewrite')
-    if rewrite_hdr and rewrite_hdr:find('forwarded message') then
-      return true, 'cpanel'
-    end
-  end
-  return false
-end
-
---- Check for generic forwarding (Received headers analysis)
-local function check_fwd_generic(task)
-  local function normalize_addr(addr)
-    addr = string.match(addr, '^<?([^>]*)>?$') or addr
-    local cap, _, domain = string.match(addr, '^([^%+][^%+]*)(%+[^@]*)@(.*)$')
-    if cap then
-      addr = string.format('%s@%s', cap, domain)
-    end
-    return addr
-  end
-
-  if not task:has_recipients(1) or not task:has_recipients(2) then
-    return false
-  end
-  local envrcpts = task:get_recipients(1)
-  if #envrcpts > 1 then
-    return false
-  end
-  local has_list_unsub = task:has_header('List-Unsubscribe')
-  local to = task:get_recipients(2)
-  local matches = 0
-  local rcvds = task:get_received_headers()
-
-  if rcvds then
-    for _, rcvd in ipairs(rcvds) do
-      local addr = rcvd['for']
-      if addr then
-        addr = normalize_addr(addr)
-        matches = matches + 1
-        if not rspamd_util.strequal_caseless(addr, envrcpts[1].addr) then
-          if matches < 2 and has_list_unsub and to and rspamd_util.strequal_caseless(to[1].addr, addr) then
-            return false
-          else
-            return true, 'generic', addr
-          end
-        end
-        return false
-      end
-    end
-  end
-  return false
-end
-
---- Detect all forwarding types
--- @param task rspamd task
--- @return detected (boolean), forwarding_type (string), additional_info (string or nil)
-local function detect_forwarding(task)
-  -- Check specific forwarding types first (faster)
-  local detected, fwd_type, info
-
-  detected, fwd_type, info = check_fwd_google(task)
-  if detected then return detected, fwd_type, info end
-
-  detected, fwd_type, info = check_fwd_yandex(task)
-  if detected then return detected, fwd_type, info end
-
-  detected, fwd_type, info = check_fwd_mailru(task)
-  if detected then return detected, fwd_type, info end
-
-  detected, fwd_type, info = check_fwd_srs(task)
-  if detected then return detected, fwd_type, info end
-
-  detected, fwd_type, info = check_fwd_sieve(task)
-  if detected then return detected, fwd_type, info end
-
-  detected, fwd_type, info = check_fwd_cpanel(task)
-  if detected then return detected, fwd_type, info end
-
-  -- Generic check last (most expensive)
-  detected, fwd_type, info = check_fwd_generic(task)
-  if detected then return detected, fwd_type, info end
-
-  return false
-end
-
 if confighelp then
   rspamd_config:add_example(nil, N,
-    "Email aliases resolution and message classification",
+    "Tags of addresses, the lane of a scan and the opt-in rewrite of addresses",
     [[
 aliases {
 	enabled = true;
@@ -233,18 +52,32 @@ aliases {
 #Virtual aliases
 	virtual_aliases = "/etc/postfix/virtual";
 
-#Local domains
-	local_domains = ["example.com", "mail.example.com"];
+#Rewrite the addresses of the envelope and of the headers through the
+#service rules and the alias tables (off by default)
+	apply_to_smtp = true;
+	apply_to_mime = true;
 
 #Options
 	max_recursion_depth = 10;
-	expand_multiple = true;
 	enable_gmail_rules = true;
 	enable_plus_aliases = true;
 }
 ]])
   return
 end
+
+-- Options that are gone and what to tell whoever still sets them
+local no_internal_mail = 'there is no INTERNAL_MAIL symbol any more: a scan ' ..
+    'is either of the inbound or of the outbound lane'
+local expand_multiple_gone = 'an alias with several targets is resolved to ' ..
+    'the first one, as it always was'
+local removed_options = {
+  { 'local_domains', 'LOCAL_INBOUND and LOCAL_OUTBOUND tell the lane of the ' ..
+      'scan identity now (see the `identity` section), no list of domains is needed' },
+  { 'symbol_internal_mail', no_internal_mail },
+  { 'score_internal_mail', no_internal_mail },
+  { 'expand_multiple', expand_multiple_gone },
+}
 
 -- Configuration
 local settings = {
@@ -253,17 +86,15 @@ local settings = {
   --Backend configurations
   system_aliases = nil,
   virtual_aliases = nil,
-  local_domains = nil,
   rspamd_aliases = nil,
 
   --Resolution options
   max_recursion_depth = 10,
-  expand_multiple = true,
   track_chain = false,
 
-  --Application scope
-  apply_to_mime = true,
-  apply_to_smtp = true,
+  --Application scope: the rewrite of addresses is an opt-in
+  apply_to_mime = false,
+  apply_to_smtp = false,
 
   --Service - specific rules
   enable_gmail_rules = true,
@@ -272,7 +103,6 @@ local settings = {
   --Symbol names
   symbol_local_inbound = 'LOCAL_INBOUND',
   symbol_local_outbound = 'LOCAL_OUTBOUND',
-  symbol_internal_mail = 'INTERNAL_MAIL',
   symbol_alias_resolved = 'ALIAS_RESOLVED',
   symbol_tagged_from = 'TAGGED_FROM',
   symbol_tagged_rcpt = 'TAGGED_RCPT',
@@ -280,7 +110,6 @@ local settings = {
   --Symbol scores
   score_local_inbound = 0.0,
   score_local_outbound = 0.0,
-  score_internal_mail = 0.0,
   score_alias_resolved = 0.0,
   score_tagged_from = 0.0,
   score_tagged_rcpt = 0.0,
@@ -315,6 +144,42 @@ local function set_addr(addr, new_user, new_domain)
   end
 end
 
+-- The addresses as they were received
+local wire_flavours = {
+  { 'smtp', 'orig' },
+  { 'mime', 'orig' },
+}
+
+--- Collects the tags of the sender and of the recipients, envelope and
+-- headers alike. The tags are what the canonical form of a mailbox leaves
+-- out (see the `identity` section); the addresses are read as they were
+-- received, whether anything gets rewritten or not
+-- @param task rspamd task
+-- @param tagged_from list to add the tags of the sender to
+-- @param tagged_rcpt list to add the tags of the recipients to
+local function collect_tags(task, tagged_from, tagged_rcpt)
+  local function add(dst, addr)
+    local tags = lua_aliases.mailbox_tags(addr, rspamd_config)
+
+    if tags then
+      for _, t in ipairs(tags) do
+        dst[#dst + 1] = t
+      end
+    end
+  end
+
+  for _, flavour in ipairs(wire_flavours) do
+    local from = task:get_from(flavour)
+    if from and from[1] then
+      add(tagged_from, from[1])
+    end
+
+    for _, rcpt in ipairs(task:get_recipients(flavour) or {}) do
+      add(tagged_rcpt, rcpt)
+    end
+  end
+end
+
 --- Process aliases callback (prefilter)
 local function aliases_callback(task)
   local resolve_opts = {
@@ -327,18 +192,10 @@ local function aliases_callback(task)
   local tagged_from = {}
   local tagged_rcpt = {}
 
-  -- Detect forwarding BEFORE any modifications
-  local forwarding_detected, fwd_type, fwd_info = detect_forwarding(task)
-
-  -- Classify message BEFORE modifying addresses (important!)
-  local classification = lua_aliases.classify_message(task, {
-    max_depth = settings.max_recursion_depth,
-    track_chain = false,
-    expand_multiple = settings.expand_multiple,
-    forwarding_detected = forwarding_detected,
-    forwarding_type = fwd_type,
-    forwarding_info = fwd_info,
-  })
+  -- Before anything is rewritten
+  if settings.enable_gmail_rules or settings.enable_plus_aliases then
+    collect_tags(task, tagged_from, tagged_rcpt)
+  end
 
   --- Check and resolve From address
   -- The From address is the sender's identity: SPF, DKIM and DMARC all key on
@@ -361,7 +218,7 @@ local function aliases_callback(task)
 
     -- Apply service-specific rules (Gmail, plus-aliases)
     if settings.enable_gmail_rules or settings.enable_plus_aliases then
-      local nu, tags, nd = lua_aliases.apply_service_rules(addr)
+      local nu, _, nd = lua_aliases.apply_service_rules(addr)
 
       if nd and not same_domain(nd) then
         lua_util.debugm(N, task, 'refuse to rewrite %s from domain: %s -> %s',
@@ -371,15 +228,6 @@ local function aliases_callback(task)
 
       if nu or nd then
         set_addr(addr, nu, nd)
-
-        if tags and #tags > 0 then
-          fun.each(function(t)
-            if t and #t > 0 then
-              table.insert(tagged_from, t)
-            end
-          end, tags)
-        end
-
         modified = true
       end
     end
@@ -422,18 +270,9 @@ local function aliases_callback(task)
 
       -- Apply service-specific rules
       if settings.enable_gmail_rules or settings.enable_plus_aliases then
-        local nu, tags, nd = lua_aliases.apply_service_rules(addr)
+        local nu, _, nd = lua_aliases.apply_service_rules(addr)
         if nu or nd then
           set_addr(addr, nu, nd)
-
-          if tags and #tags > 0 then
-            fun.each(function(t)
-              if t and #t > 0 then
-                table.insert(tagged_rcpt, t)
-              end
-            end, tags)
-          end
-
           modified = true
           alias_resolved = true
         end
@@ -479,48 +318,19 @@ local function aliases_callback(task)
     task:insert_result(settings.symbol_tagged_rcpt, 1.0, tagged_rcpt)
   end
 
-  -- Insert forwarding symbols (for backward compatibility with rules/forwarding.lua)
-  if forwarding_detected then
-    if fwd_type == 'google' then
-      task:insert_result('FWD_GOOGLE', 1.0, fwd_info or '')
-    elseif fwd_type == 'yandex' then
-      task:insert_result('FWD_YANDEX', 1.0)
-    elseif fwd_type == 'mailru' then
-      task:insert_result('FWD_MAILRU', 1.0)
-    elseif fwd_type == 'srs' then
-      task:insert_result('FWD_SRS', 1.0)
-    elseif fwd_type == 'sieve' then
-      task:insert_result('FWD_SIEVE', 1.0)
-    elseif fwd_type == 'cpanel' then
-      task:insert_result('FWD_CPANEL', 1.0)
-    elseif fwd_type == 'generic' then
-      task:insert_result('FORWARDED', 1.0, fwd_info or '')
-    end
-
-    lua_util.debugm(N, task, 'detected forwarding: %s', fwd_type)
-  end
-
-  -- Insert classification symbols (classification was done at the beginning)
-  if classification.direction == 'inbound' then
+  -- The lane of the scan identity: the transport or a trusted credential has
+  -- decided it before any symbol, addresses take no part
+  local lane = task:get_lane()
+  if lane == 'inbound' then
     task:insert_result(settings.symbol_local_inbound, 1.0)
-  elseif classification.direction == 'outbound' then
+  elseif lane == 'outbound' then
     task:insert_result(settings.symbol_local_outbound, 1.0)
-  elseif classification.direction == 'internal' then
-    task:insert_result(settings.symbol_internal_mail, 1.0)
   end
 
   -- Insert alias resolution symbol
   if alias_resolved then
     task:insert_result(settings.symbol_alias_resolved, 1.0)
   end
-
-  -- Store classification in task cache for other plugins
-  task:cache_set('aliases_classification', classification)
-
-  lua_util.debugm(N, task, 'classification: %s, from_local: %s, to_local: %s',
-    classification.direction,
-    classification.from_local,
-    classification.to_local)
 end
 
 -- Module initialization
@@ -532,12 +342,23 @@ if opts then
     dynamic = {
       'max_recursion_depth',
       'track_chain',
-      'expand_multiple',
       'enable_gmail_rules',
       'enable_plus_aliases',
       'apply_to_smtp',
       'apply_to_mime',
+      -- Gone, but it was dynamic: an override that was stored for it is
+      -- taken and does nothing. Were the path refused, the whole stored
+      -- update of the module would be, with the options that still count
+      'expand_multiple',
     },
+    on_change = function(_, changed)
+      for _, path in ipairs(changed or {}) do
+        if path == 'expand_multiple' then
+          rspamd_logger.warnx(rspamd_config, 'dynamic option `expand_multiple` of ' ..
+              'the %s module is ignored: %s', N, expand_multiple_gone)
+        end
+      end
+    end,
   })
   if not dyn_settings then
     rspamd_logger.errx(rspamd_config, 'cannot configure %s: %s', N, dyn_err)
@@ -546,12 +367,18 @@ if opts then
   end
   settings = dyn_settings
 
+  for _, removed in ipairs(removed_options) do
+    if opts[removed[1]] ~= nil then
+      rspamd_logger.warnx(rspamd_config, 'option `%s` of the %s module is ' ..
+          'ignored: %s', removed[1], N, removed[2])
+    end
+  end
+
   if settings.enabled then
     -- Initialize lua_aliases library
     local init_opts = {
       system_aliases = settings.system_aliases,
       virtual_aliases = settings.virtual_aliases,
-      local_domains = settings.local_domains,
       rspamd_aliases = settings.rspamd_aliases,
     }
 
@@ -577,7 +404,7 @@ if opts then
       type = 'virtual',
       parent = id,
       score = settings.score_local_inbound,
-      description = 'Mail from external to local domain',
+      description = 'Scan of the inbound lane',
       group = 'aliases',
     })
 
@@ -586,16 +413,7 @@ if opts then
       type = 'virtual',
       parent = id,
       score = settings.score_local_outbound,
-      description = 'Mail from local to external domain',
-      group = 'aliases',
-    })
-
-    rspamd_config:register_symbol({
-      name = settings.symbol_internal_mail,
-      type = 'virtual',
-      parent = id,
-      score = settings.score_internal_mail,
-      description = 'Mail from local to local domain',
+      description = 'Scan of the outbound lane',
       group = 'aliases',
     })
 
@@ -626,71 +444,15 @@ if opts then
       group = 'aliases',
     })
 
-    -- Register forwarding detection symbols (moved from rules/forwarding.lua)
-    rspamd_config:register_symbol({
-      name = 'FWD_GOOGLE',
-      type = 'virtual',
-      parent = id,
-      score = 0.0,
-      description = 'Message was forwarded by Google',
-      group = 'forwarding',
-    })
+    if not (settings.apply_to_smtp or settings.apply_to_mime) and
+        (settings.system_aliases or settings.virtual_aliases or settings.rspamd_aliases) then
+      -- What an installation that relied on the old default has to hear
+      rspamd_logger.warnx(rspamd_config, 'alias tables are configured, but ' ..
+          'addresses are not rewritten unless `apply_to_smtp` or ' ..
+          '`apply_to_mime` is set: the rewrite is off by default now')
+    end
 
-    rspamd_config:register_symbol({
-      name = 'FWD_YANDEX',
-      type = 'virtual',
-      parent = id,
-      score = 0.0,
-      description = 'Message was forwarded by Yandex',
-      group = 'forwarding',
-    })
-
-    rspamd_config:register_symbol({
-      name = 'FWD_MAILRU',
-      type = 'virtual',
-      parent = id,
-      score = 0.0,
-      description = 'Message was forwarded by Mail.ru',
-      group = 'forwarding',
-    })
-
-    rspamd_config:register_symbol({
-      name = 'FWD_SRS',
-      type = 'virtual',
-      parent = id,
-      score = 0.0,
-      description = 'Message was forwarded using Sender Rewriting Scheme (SRS)',
-      group = 'forwarding',
-    })
-
-    rspamd_config:register_symbol({
-      name = 'FWD_SIEVE',
-      type = 'virtual',
-      parent = id,
-      score = 0.0,
-      description = 'Message was forwarded using Sieve',
-      group = 'forwarding',
-    })
-
-    rspamd_config:register_symbol({
-      name = 'FWD_CPANEL',
-      type = 'virtual',
-      parent = id,
-      score = 0.0,
-      description = 'Message was forwarded using cPanel',
-      group = 'forwarding',
-    })
-
-    rspamd_config:register_symbol({
-      name = 'FORWARDED',
-      type = 'virtual',
-      parent = id,
-      score = 0.0,
-      description = 'Message was forwarded',
-      group = 'forwarding',
-    })
-
-    rspamd_logger.infox(rspamd_config, 'aliases plugin enabled with forwarding detection')
+    rspamd_logger.infox(rspamd_config, 'aliases plugin enabled')
   else
     rspamd_logger.infox(rspamd_config, 'aliases plugin disabled')
   end

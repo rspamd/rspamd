@@ -44,7 +44,28 @@
  * hfilter or its hostname checks are disabled, or when there is no PTR name.
  */
 #define RSPAMD_MEMPOOL_HOSTNAME_GENERIC "hostname_generic"
+/*
+ * Was the memo of the principal recipient, which the scan identity keeps now
+ * (rspamd_task_get_principal_recipient). The name stays reserved: nothing
+ * reads the variable, and settings must not make it look like they set it.
+ */
 #define RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT "principal_recipient"
+/* The user that per user statistics are keyed on */
+#define RSPAMD_MEMPOOL_STAT_USER "stat_user"
+/* Every variable whose name starts with this belongs to the scan identity */
+#define RSPAMD_MEMPOOL_IDENTITY_PREFIX "identity_"
+/*
+ * The tenant and the account that a key of statistics was made of (`%t` and
+ * `%a` of a key pattern), as `tenant\naccount`: the cache of learned messages
+ * is kept apart for each such key, as it is for each user
+ */
+#define RSPAMD_MEMPOOL_STAT_IDENTITY "identity_stat_key"
+/*
+ * Set by a statistics backend that has no key for a task, to the name of
+ * what the key pattern needs and the scan identity does not have ("tenant"
+ * or "account"). Such a task is not classified and cannot be learned.
+ */
+#define RSPAMD_MEMPOOL_STAT_UNSET "identity_stat_unset"
 #define RSPAMD_MEMPOOL_MILTER_REPLY "milter_reply"
 #define RSPAMD_MEMPOOL_DKIM_SIGNATURE "dkim-signature"
 #define RSPAMD_MEMPOOL_DMARC_CHECKS "dmarc_checks"
