@@ -1275,6 +1275,7 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 									 timebuf,
 									 -(wrk->hb.nbeats),
 									 act_buf);
+						wrk->hb.term_requested = TRUE;
 						kill(wrk->pid, SIGKILL);
 					}
 					else {
@@ -1293,6 +1294,7 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 						}
 
 						rspamd_worker_activity_request_abort(wrk->activity);
+						wrk->hb.term_requested = TRUE;
 						kill(wrk->pid, SIGABRT);
 					}
 				}
@@ -1305,6 +1307,7 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 								 timebuf,
 								 -(wrk->hb.nbeats),
 								 act_buf);
+					wrk->hb.term_requested = TRUE;
 					kill(wrk->pid, SIGTERM);
 				}
 			}
@@ -2648,8 +2651,20 @@ rspamd_check_termination_clause(struct rspamd_main *rspamd_main,
 			need_refork = FALSE;
 		}
 		else {
-			if (wrk->hb.nbeats < 0 && rspamd_main->cfg->heartbeats_loss_max > 0 &&
-				-(wrk->hb.nbeats) >= rspamd_main->cfg->heartbeats_loss_max) {
+			if (wrk->hb.term_requested) {
+				/*
+				 * The worker recovered after main had told it to terminate:
+				 * it exits cleanly and its heartbeat counter may be positive
+				 * again by now, but nothing replaces it unless it is reforked
+				 */
+				msg_info_main("%s process %P terminated normally after it was told to "
+							  "terminate for lost heartbeats, refork it",
+							  g_quark_to_string(wrk->type),
+							  wrk->pid);
+				need_refork = TRUE;
+			}
+			else if (wrk->hb.nbeats < 0 && rspamd_main->cfg->heartbeats_loss_max > 0 &&
+					 -(wrk->hb.nbeats) >= rspamd_main->cfg->heartbeats_loss_max) {
 				msg_info_main("%s process %P terminated normally, but lost %L "
 							  "heartbeats, refork it",
 							  g_quark_to_string(wrk->type),

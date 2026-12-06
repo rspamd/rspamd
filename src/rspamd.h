@@ -90,6 +90,7 @@ struct rspamd_worker_heartbeat {
 	gboolean is_busy;
 	gboolean abort_strike_done;  /**< the strike for this worker's kill has been recorded (main only) */
 	gboolean received_heartbeat; /**< at least one heartbeat has been received from the worker (main only) */
+	gboolean term_requested;     /**< main has signalled the worker to terminate for lost heartbeats (main only) */
 	char busy_reason[32];
 };
 
