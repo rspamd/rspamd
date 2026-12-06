@@ -1108,6 +1108,14 @@ rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_wor
 		return;
 	}
 
+	if (rspamd_hang_blacklist_shared == NULL) {
+		/* Strikes live in the shared state as well: nothing can be counted */
+		msg_warn_main("no strike for message fingerprint %xL of worker %P: "
+					  "the shared hang blacklist state is not available (%s)",
+					  snap->fingerprint, wrk->pid, act_desc);
+		return;
+	}
+
 	if (rspamd_main_hang_stall_is_environmental(rspamd_main, wrk, snap->fingerprint)) {
 		msg_info_main("no strike for message fingerprint %xL of worker %P: other workers "
 					  "lost heartbeats in a different state, the stall looks environmental (%s)",
@@ -1148,20 +1156,13 @@ rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_wor
 	if (rspamd_hang_strikes_record(rspamd_hang_blacklist_shared, snap->fingerprint, now,
 								   cfg->hang_blacklist_strikes, cfg->hang_blacklist_window,
 								   &strikes)) {
-		if (rspamd_hang_blacklist_shared != NULL) {
-			rspamd_hang_blacklist_add(rspamd_hang_blacklist_shared, snap->fingerprint,
-									  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
-									  probe_interval > 0 ? (uint64_t) now + probe_interval : RSPAMD_HANG_NO_PROBE);
-			msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
-						  "blacklisted for %.0f seconds",
-						  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc,
-						  cfg->hang_blacklist_ttl);
-		}
-		else {
-			msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
-						  "cannot blacklist it, the shared blacklist state is not available",
-						  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc);
-		}
+		rspamd_hang_blacklist_add(rspamd_hang_blacklist_shared, snap->fingerprint,
+								  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
+								  probe_interval > 0 ? (uint64_t) now + probe_interval : RSPAMD_HANG_NO_PROBE);
+		msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
+					  "blacklisted for %.0f seconds",
+					  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc,
+					  cfg->hang_blacklist_ttl);
 	}
 	else {
 		msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s)",

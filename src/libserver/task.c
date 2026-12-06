@@ -1183,6 +1183,12 @@ rspamd_task_check_hang_blacklist(struct rspamd_task *task)
 		return;
 	}
 
+	/*
+	 * Decided once, here: autolearn sets the learn flags on an ordinary scan
+	 * task later on, and such a task still counts as a scan when it completes
+	 */
+	task->hang_scan = TRUE;
+
 	uint64_t now = (uint64_t) task->task_timestamp;
 
 	if (task->hang_bypass) {
@@ -1249,7 +1255,7 @@ rspamd_task_hang_completed(struct rspamd_task *task)
 		return;
 	}
 
-	if (!rspamd_task_is_hang_scan(task)) {
+	if (!task->hang_scan) {
 		return;
 	}
 

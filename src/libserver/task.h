@@ -238,6 +238,7 @@ struct rspamd_task {
 	ev_tstamp task_timestamp;
 	uint64_t msg_fingerprint; /**< fingerprint of the raw message (see worker_activity.h), 0 if not computed */
 	gboolean hang_checked;    /**< the message was fingerprinted and checked against the hang blacklist */
+	gboolean hang_scan;       /**< a scan command, as decided when the hang blacklist was checked */
 	gboolean hang_probe;      /**< blacklisted message let through as a probe of the hang blacklist */
 	gboolean hang_bypass;     /**< client asked to ignore the hang blacklist (`ignore_hang_blacklist` flag) */
 	gboolean hang_timed_out;  /**< the task timeout fired: a completion does not prove the message is fine */
