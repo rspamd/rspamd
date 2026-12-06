@@ -517,7 +517,7 @@ local function maybe_cleanup_pending(task)
         if bucket.skip_recipients then
           bincr = 1
         end
-        local now = task:get_timeval(true)
+        local now = rspamd_util.get_time()
         now = lua_util.round(now * 1000.0) -- Get milliseconds
         lua_redis.exec_redis_script(bucket_cleanup_id,
             { key = v.hash, task = task, is_write = true },
@@ -568,7 +568,7 @@ local function ratelimit_update_cb(task)
               data[1], data[2], data[3])
         end
       end
-      local now = task:get_timeval(true)
+      local now = rspamd_util.get_time()
       now = lua_util.round(now * 1000.0) -- Get milliseconds
       local mult_burst = 1.0
       local mult_rate = 1.0
