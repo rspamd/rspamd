@@ -1430,7 +1430,14 @@ TEST_SUITE("worker_activity")
 			if (use_coroutine) {
 				co = lua_newthread(L);
 				REQUIRE(luaL_loadbuffer(co, code, strlen(code), "=spinner") == 0);
+#if LUA_VERSION_NUM < 502
 				rc = lua_resume(co, 0);
+#elif LUA_VERSION_NUM >= 504
+				int nres = 0;
+				rc = lua_resume(co, NULL, 0, &nres);
+#else
+				rc = lua_resume(co, NULL, 0);
+#endif
 				CHECK(rc != 0);
 			}
 			else {
