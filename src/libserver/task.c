@@ -1190,13 +1190,15 @@ rspamd_task_check_hang_blacklist(struct rspamd_task *task)
 	task->hang_scan = TRUE;
 
 	uint64_t now = (uint64_t) task->task_timestamp;
+	char fp_hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
 
 	if (task->hang_bypass) {
 		/* A test scan: the fingerprint is stamped as usual, a completion clears the entry */
 		if (rspamd_hang_blacklist_is_blacklisted(task->msg_fingerprint, now)) {
-			msg_info_task("message with fingerprint %xL is blacklisted, but the client asked "
+			rspamd_message_fingerprint_hex(task->msg_fingerprint, fp_hex);
+			msg_info_task("message with fingerprint %s is blacklisted, but the client asked "
 						  "to ignore the hang blacklist: scanning it",
-						  task->msg_fingerprint);
+						  fp_hex);
 		}
 
 		return;
@@ -1211,9 +1213,10 @@ rspamd_task_check_hang_blacklist(struct rspamd_task *task)
 	if (hc == RSPAMD_HANG_CHECK_PROBE) {
 		/* The claim already moved the next probe time, nothing to undo if this scan dies */
 		task->hang_probe = TRUE;
-		msg_info_task("message with fingerprint %xL is blacklisted: this scan is probe %ud, "
+		rspamd_message_fingerprint_hex(task->msg_fingerprint, fp_hex);
+		msg_info_task("message with fingerprint %s is blacklisted: this scan is probe %ud, "
 					  "scanning it to see if the cause of the hang is gone",
-					  task->msg_fingerprint, probe_no);
+					  fp_hex, probe_no);
 	}
 	else if (hc == RSPAMD_HANG_CHECK_BLOCKED) {
 		struct rspamd_action *soft_reject = rspamd_config_get_action_by_type(task->cfg,
@@ -1225,16 +1228,36 @@ rspamd_task_check_hang_blacklist(struct rspamd_task *task)
 										  NAN,
 										  "Temporary scan failure, try again later",
 										  "hang_blacklist", 0, NULL)) {
-			msg_warn_task("message with fingerprint %xL is blacklisted: it hung a worker "
-						  "earlier, soft reject it without scanning",
-						  task->msg_fingerprint);
+			struct rspamd_hang_entry_info info;
+			struct rspamd_symbol_result *sr;
+			bool have_info = rspamd_hang_blacklist_get(rspamd_hang_blacklist_shared,
+													   task->msg_fingerprint, now, &info);
+
+			rspamd_message_fingerprint_hex(task->msg_fingerprint, fp_hex);
+			msg_warn_task("message with fingerprint %s is blacklisted: it hung a worker "
+						  "earlier%s%s, soft reject it without scanning",
+						  fp_hex, have_info && info.where[0] ? " in: " : "",
+						  have_info ? info.where : "");
+
+			/*
+			 * Visible to selectors and exporters: score 0, the options are the
+			 * fingerprint and the place of the last hang (raw text)
+			 */
+			sr = rspamd_task_insert_result(task, RSPAMD_HANG_BLACKLISTED_SYMBOL, 0.0, fp_hex);
+
+			if (sr != NULL && have_info && info.where[0] != '\0') {
+				rspamd_task_add_result_option(task, sr, info.where, strlen(info.where));
+			}
+
 			/* Nothing else runs; the reply is built from the result as for a whitelisted task */
 			task->flags |= RSPAMD_TASK_FLAG_SKIP;
+			task->hang_blocked = TRUE;
 		}
 		else {
-			msg_warn_task("message with fingerprint %xL is blacklisted (it hung a worker earlier) "
+			rspamd_message_fingerprint_hex(task->msg_fingerprint, fp_hex);
+			msg_warn_task("message with fingerprint %s is blacklisted (it hung a worker earlier) "
 						  "but soft reject is not available: scanning it normally",
-						  task->msg_fingerprint);
+						  fp_hex);
 		}
 	}
 }
@@ -1250,6 +1273,7 @@ static void
 rspamd_task_hang_completed(struct rspamd_task *task)
 {
 	unsigned int nbl = 0, nstrikes = 0;
+	char fp_hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
 
 	if (task->msg_fingerprint == 0 || !rspamd_hang_state_has_entries(rspamd_hang_blacklist_shared)) {
 		return;
@@ -1298,9 +1322,10 @@ rspamd_task_hang_completed(struct rspamd_task *task)
 
 	if (why != NULL) {
 		if (task->hang_probe || task->hang_bypass) {
-			msg_info_task("hang blacklist entry kept for fingerprint %xL: the %s scan completed "
+			rspamd_message_fingerprint_hex(task->msg_fingerprint, fp_hex);
+			msg_info_task("hang blacklist entry kept for fingerprint %s: the %s scan completed "
 						  "but did not qualify as a full scan: %s",
-						  task->msg_fingerprint, task->hang_probe ? "probe" : "bypass", why);
+						  fp_hex, task->hang_probe ? "probe" : "bypass", why);
 		}
 
 		return;
@@ -1308,15 +1333,17 @@ rspamd_task_hang_completed(struct rspamd_task *task)
 
 	if (rspamd_hang_state_clear(rspamd_hang_blacklist_shared, task->msg_fingerprint,
 								&nbl, &nstrikes)) {
+		rspamd_message_fingerprint_hex(task->msg_fingerprint, fp_hex);
+
 		if (nbl > 0) {
-			msg_info_task("hang blacklist entry removed for fingerprint %xL: the scan completed%s",
-						  task->msg_fingerprint,
+			msg_info_task("hang blacklist entry removed for fingerprint %s: the scan completed%s",
+						  fp_hex,
 						  task->hang_probe ? " (it was a probe)" : (task->hang_bypass ? " (it was a bypass scan)" : ""));
 		}
 
 		if (nstrikes > 0) {
-			msg_info_task("hang strikes removed for fingerprint %xL: the scan completed",
-						  task->msg_fingerprint);
+			msg_info_task("hang strikes removed for fingerprint %s: the scan completed",
+						  fp_hex);
 		}
 	}
 }

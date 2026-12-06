@@ -1106,28 +1106,54 @@ rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_wor
 	unsigned int strikes = 0;
 	double now = ev_time();
 	uint64_t probe_interval = rspamd_hang_probe_interval(cfg->hang_blacklist_probe_interval);
+	char fp_hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
 
 	if (cfg->hang_blacklist_strikes <= 0 || !consistent || snap->fingerprint == 0 ||
 		!rspamd_worker_phase_is_task_bound(snap->phase)) {
 		return;
 	}
 
+	rspamd_message_fingerprint_hex(snap->fingerprint, fp_hex);
+
 	if (rspamd_hang_blacklist_shared == NULL) {
 		/* Strikes live in the shared state as well: nothing can be counted */
-		msg_warn_main("no strike for message fingerprint %xL of worker %P: "
+		msg_warn_main("no strike for message fingerprint %s of worker %P: "
 					  "the shared hang blacklist state is not available (%s)",
-					  snap->fingerprint, wrk->pid, act_desc);
+					  fp_hex, wrk->pid, act_desc);
 		return;
 	}
 
 	if (rspamd_main_hang_stall_is_environmental(rspamd_main, wrk, snap->fingerprint)) {
-		msg_info_main("no strike for message fingerprint %xL of worker %P: other workers "
+		msg_info_main("no strike for message fingerprint %s of worker %P: other workers "
 					  "lost heartbeats in a different state, the stall looks environmental (%s)",
-					  snap->fingerprint, wrk->pid, act_desc);
+					  fp_hex, wrk->pid, act_desc);
 		return;
 	}
 
-	if (rspamd_hang_blacklist_shared != NULL) {
+	/*
+	 * One line per event for operators and tools: a fixed prefix, then
+	 * key=value pairs separated by "; ". They are errors on purpose: only the
+	 * error level reaches the error ring buffer served by the controller.
+	 */
+	char where[RSPAMD_HANG_WHERE_LEN];
+	char task_tag[sizeof(snap->tag) + 1];
+
+	rspamd_worker_activity_where(snap, where, sizeof(where));
+
+	/* The tag is untrusted and not NUL terminated */
+	memset(task_tag, 0, sizeof(task_tag));
+
+	for (size_t i = 0; i < sizeof(snap->tag) && snap->tag[i] != '\0'; i++) {
+		unsigned char c = (unsigned char) snap->tag[i];
+
+		task_tag[i] = (c > 0x20 && c < 0x7f && c != '"' && c != ';') ? (char) c : '?';
+	}
+
+	if (task_tag[0] == '\0') {
+		task_tag[0] = '-';
+	}
+
+	{
 		uint64_t next_probe = 0;
 		unsigned int probes = 0;
 
@@ -1137,40 +1163,41 @@ rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_wor
 		 * blacklisted for another ttl. The probe schedule stays, so the
 		 * backoff keeps growing.
 		 */
-		if (rspamd_hang_blacklist_refresh(rspamd_hang_blacklist_shared, snap->fingerprint,
-										  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
-										  &next_probe, &probes)) {
+		if (rspamd_hang_blacklist_refresh_where(rspamd_hang_blacklist_shared, snap->fingerprint,
+												(uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
+												&next_probe, &probes, where)) {
 			if (next_probe == RSPAMD_HANG_NO_PROBE || probe_interval == 0) {
-				msg_warn_main("blacklisted message with fingerprint %xL hung worker %P again (%s): "
-							  "blacklisted for another %.0f seconds, probing is disabled",
-							  snap->fingerprint, wrk->pid, act_desc, cfg->hang_blacklist_ttl);
+				msg_err_main("hang event: kind=hung_again; fingerprint=%s; pid=%P; task=%s; "
+							 "where=\"%s\"; probes=%ud; probing=off",
+							 fp_hex, wrk->pid, task_tag, where, probes);
 			}
 			else {
-				msg_warn_main("blacklisted message with fingerprint %xL hung worker %P again (%s): "
-							  "blacklisted for another %.0f seconds, probes so far: %ud, "
-							  "next probe allowed in %L seconds",
-							  snap->fingerprint, wrk->pid, act_desc, cfg->hang_blacklist_ttl, probes,
-							  next_probe > (uint64_t) now ? (int64_t) (next_probe - (uint64_t) now) : (int64_t) 0);
+				msg_err_main("hang event: kind=hung_again; fingerprint=%s; pid=%P; task=%s; "
+							 "where=\"%s\"; probes=%ud; next_probe_in=%L",
+							 fp_hex, wrk->pid, task_tag, where, probes,
+							 next_probe > (uint64_t) now ? (int64_t) (next_probe - (uint64_t) now) : (int64_t) 0);
 			}
 
 			return;
 		}
 	}
 
-	if (rspamd_hang_strikes_record(rspamd_hang_blacklist_shared, snap->fingerprint, now,
-								   cfg->hang_blacklist_strikes, cfg->hang_blacklist_window,
-								   &strikes)) {
-		rspamd_hang_blacklist_add(rspamd_hang_blacklist_shared, snap->fingerprint,
-								  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
-								  probe_interval > 0 ? (uint64_t) now + probe_interval : RSPAMD_HANG_NO_PROBE);
-		msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
-					  "blacklisted for %.0f seconds",
-					  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc,
-					  cfg->hang_blacklist_ttl);
+	if (rspamd_hang_strikes_record_where(rspamd_hang_blacklist_shared, snap->fingerprint, now,
+										 cfg->hang_blacklist_strikes, cfg->hang_blacklist_window,
+										 &strikes, where)) {
+		rspamd_hang_blacklist_add_where(rspamd_hang_blacklist_shared, snap->fingerprint,
+										(uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
+										probe_interval > 0 ? (uint64_t) now + probe_interval : RSPAMD_HANG_NO_PROBE,
+										where);
+		msg_err_main("hang event: kind=blacklisted; fingerprint=%s; strikes=%ud/%d; pid=%P; "
+					 "task=%s; where=\"%s\"; ttl=%.0f",
+					 fp_hex, strikes, cfg->hang_blacklist_strikes, wrk->pid, task_tag, where,
+					 cfg->hang_blacklist_ttl);
 	}
 	else {
-		msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s)",
-					  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc);
+		msg_err_main("hang event: kind=strike; fingerprint=%s; strikes=%ud/%d; pid=%P; "
+					 "task=%s; where=\"%s\"",
+					 fp_hex, strikes, cfg->hang_blacklist_strikes, wrk->pid, task_tag, where);
 	}
 }
 

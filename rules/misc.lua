@@ -938,3 +938,17 @@ rspamd_config:register_symbol {
   group = 'hfilter',
   parent = rnds_check_id,
 }
+
+-- Inserted by the scanner core (no callback and no symbol cache item, so that
+-- settings cannot filter it out) into
+-- the result of a message that was soft rejected without being scanned because
+-- it hung a worker earlier (the hang blacklist). Options: the 16 hex digit
+-- message fingerprint (see `task:get_hang_fingerprint()`) and the place where
+-- the message hung. Idempotent symbols registered with the `hang_blocked` flag
+-- still run for such a message, so exporters see it.
+rspamd_config:set_metric_symbol {
+  name = 'HANG_BLACKLISTED',
+  score = 0.0,
+  description = 'Message soft rejected without scanning: it hung a worker earlier',
+  group = 'policies',
+}

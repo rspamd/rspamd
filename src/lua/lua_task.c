@@ -26,6 +26,7 @@
 #include "libserver/mempool_vars_internal.h"
 #include "libserver/dkim.h"
 #include "libserver/task.h"
+#include "libserver/worker_activity.h"
 #include "libserver/cfg_file_private.h"
 #include "libserver/settings_merge.h"
 #include "libmime/scan_result_private.h"
@@ -511,6 +512,18 @@ LUA_FUNCTION_DEF(task, get_uid);
  * Returns UUID v7 of the task (time-ordered, suitable for cross-system correlation).
  */
 LUA_FUNCTION_DEF(task, get_uuid);
+/***
+ * @method task:get_hang_fingerprint()
+ * Returns the fingerprint of the raw message that the hang blacklist uses (and
+ * that worker hang events and the controller `/hangblacklist` endpoint show) as
+ * a string of 16 lower case hex digits. It is computed from the raw message
+ * before parsing when the hang blacklist is enabled (`hang_blacklist_strikes` > 0)
+ * and the task has a message; otherwise, or when called before the task started
+ * processing, it returns nil. A message blocked by the blacklist has the
+ * `HANG_BLACKLISTED` symbol (use `task:has_symbol`).
+ * @return {string} 16 hex digits or nil
+ */
+LUA_FUNCTION_DEF(task, get_hang_fingerprint);
 /***
  * @method task:get_resolver()
  * Returns ready to use rspamd_resolver object suitable for making asynchronous DNS requests.
@@ -1530,6 +1543,7 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_queue_id),
 	LUA_INTERFACE_DEF(task, get_uid),
 	LUA_INTERFACE_DEF(task, get_uuid),
+	LUA_INTERFACE_DEF(task, get_hang_fingerprint),
 	LUA_INTERFACE_DEF(task, get_resolver),
 	LUA_INTERFACE_DEF(task, set_resolver),
 	LUA_INTERFACE_DEF(task, inc_dns_req),
@@ -3909,6 +3923,30 @@ lua_task_get_uuid(lua_State *L)
 
 	if (task) {
 		lua_pushstring(L, task->task_uuid);
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
+lua_task_get_hang_fingerprint(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task) {
+		if (task->msg_fingerprint != 0) {
+			char hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
+
+			rspamd_message_fingerprint_hex(task->msg_fingerprint, hex);
+			lua_pushlstring(L, hex, RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN - 1);
+		}
+		else {
+			lua_pushnil(L);
+		}
 	}
 	else {
 		return luaL_error(L, "invalid arguments");
@@ -6626,6 +6664,12 @@ lua_task_has_flag(lua_State *L)
 						  RSPAMD_TASK_FLAG_MESSAGE_REWRITE);
 		LUA_TASK_GET_PROTOCOL_FLAG(flag, "milter",
 								   RSPAMD_TASK_PROTOCOL_FLAG_MILTER);
+
+		if (!found && strcmp(flag, "hang_blocked") == 0) {
+			/* Not a flag bit: soft rejected by the hang blacklist, not parsed */
+			lua_pushboolean(L, task->hang_blocked);
+			found = TRUE;
+		}
 
 		if (!found) {
 			msg_warn_task("unknown flag requested: %s", flag);

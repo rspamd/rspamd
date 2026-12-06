@@ -535,11 +535,19 @@ auto symcache_runtime::process_symbols(struct rspamd_task *task, symcache &cache
 {
 	msg_debug_cache_task("symbols processing stage at pass: %d", stage);
 
-	if (RSPAMD_TASK_IS_SKIPPED(task)) {
+	auto st = exec_stage_from_task_stage(stage);
+	/*
+	 * A skipped task runs nothing, except that a task soft rejected by the hang
+	 * blacklist still runs the idempotent symbols that opted in
+	 * (`hang_blocked`): exporters must see it. Skipping for any other reason
+	 * (e.g. a whitelist by settings) is unchanged.
+	 */
+	const auto hang_blocked_run = RSPAMD_TASK_IS_SKIPPED(task) && task->hang_blocked &&
+								  st == exec_stage::idempotent;
+
+	if (RSPAMD_TASK_IS_SKIPPED(task) && !hang_blocked_run) {
 		return true;
 	}
-
-	auto st = exec_stage_from_task_stage(stage);
 
 	if (st != cur_stage) {
 		/*
@@ -551,7 +559,32 @@ auto symcache_runtime::process_symbols(struct rspamd_task *task, symcache &cache
 		cur_stage = st;
 	}
 
+	if (hang_blocked_run) {
+		skip_unflagged_idempotent(task);
+	}
+
 	return process_stage(task, cache, st);
+}
+
+auto symcache_runtime::skip_unflagged_idempotent(struct rspamd_task *task) -> void
+{
+	const auto [first_bucket, last_bucket] = order->stage_buckets[static_cast<unsigned int>(exec_stage::idempotent)];
+
+	for (auto b = first_bucket; b < last_bucket; b++) {
+		const auto &bucket = order->buckets[b];
+
+		for (auto idx = bucket.first; idx < bucket.first + bucket.count; idx++) {
+			auto *dyn_item = &dynamic_items[idx];
+
+			if (dyn_item->status == cache_item_status::not_started &&
+				!(order->d[idx]->get_flags() & SYMBOL_TYPE_HANG_BLOCKED)) {
+				msg_debug_cache_task("skip %s(%d): the message is blocked by the hang blacklist and "
+									 "the symbol does not have the hang_blocked flag",
+									 order->d[idx]->symbol.c_str(), order->d[idx]->id);
+				set_status(dyn_item, cache_item_status::skipped);
+			}
+		}
+	}
 }
 
 auto symcache_runtime::sweep_earlier_stages(struct rspamd_task *task, exec_stage stage) -> void
@@ -650,6 +683,8 @@ auto symcache_runtime::process_stage(struct rspamd_task *task, symcache &cache, 
 	 * awaited by the task processing via the session events
 	 */
 	auto all_done = true;
+	/* Only the idempotent stage of a task blocked by the hang blacklist runs while the task is skipped */
+	const auto run_skipped = task->hang_blocked && stage == exec_stage::idempotent;
 
 	for (auto b = first_bucket; b < last_bucket; b++) {
 		const auto &bucket = order->buckets[b];
@@ -665,7 +700,7 @@ auto symcache_runtime::process_stage(struct rspamd_task *task, symcache &cache, 
 		}
 
 		for (auto idx = bucket.first; idx < bucket.first + bucket.count; idx++) {
-			if (RSPAMD_TASK_IS_SKIPPED(task)) {
+			if (RSPAMD_TASK_IS_SKIPPED(task) && !run_skipped) {
 				/* E.g. whitelisted by settings */
 				return true;
 			}

@@ -326,7 +326,7 @@ if opts then
       name = 'HISTORY_SAVE',
       type = 'idempotent',
       callback = history_save,
-      flags = 'empty,explicit_disable,ignore_passthrough',
+      flags = 'empty,explicit_disable,ignore_passthrough,hang_blocked',
       augmentations = { string.format("timeout=%f", redis_params.timeout or 0.0) }
     })
     lua_redis.register_prefix(lua_util.jinja_template(settings.key_prefix, template_env, false, true), N,

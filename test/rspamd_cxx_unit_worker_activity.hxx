@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <vector>
 #include "libserver/worker_activity.h"
@@ -1071,6 +1072,342 @@ TEST_SUITE("worker_activity")
 		CHECK(bl->live_strikes >= RSPAMD_HANG_STRIKES_MAX);
 		CHECK(rspamd_hang_strikes_record(bl, 1, 5001.0, 5, 1e9, &n) == false);
 		CHECK(n == 2);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("fingerprint hex formatting and parsing")
+	{
+		char hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
+		uint64_t fp = 0;
+
+		/* Zero padded, lower case, unlike %xL */
+		rspamd_message_fingerprint_hex(0x1, hex);
+		CHECK(std::string(hex) == "0000000000000001");
+		rspamd_message_fingerprint_hex(0xDEADBEEF01234567ULL, hex);
+		CHECK(std::string(hex) == "deadbeef01234567");
+		CHECK(std::strlen(hex) == 16);
+
+		CHECK(rspamd_message_fingerprint_parse("deadbeef01234567", 16, &fp));
+		CHECK(fp == 0xDEADBEEF01234567ULL);
+		CHECK(rspamd_message_fingerprint_parse("DEADBEEF01234567", 16, &fp));
+		CHECK(fp == 0xDEADBEEF01234567ULL);
+		CHECK(rspamd_message_fingerprint_parse("0000000000000001", 16, &fp));
+		CHECK(fp == 1);
+
+		/* Wrong length, bad digits, zero, NULL */
+		CHECK(rspamd_message_fingerprint_parse("deadbeef0123456", 15, &fp) == false);
+		CHECK(rspamd_message_fingerprint_parse("deadbeef012345678", 17, &fp) == false);
+		CHECK(rspamd_message_fingerprint_parse("deadbeef0123456g", 16, &fp) == false);
+		CHECK(rspamd_message_fingerprint_parse("0x adbeef01234567", 16, &fp) == false);
+		CHECK(rspamd_message_fingerprint_parse("0000000000000000", 16, &fp) == false);
+		CHECK(rspamd_message_fingerprint_parse(nullptr, 16, &fp) == false);
+		CHECK(rspamd_message_fingerprint_parse("all", 3, &fp) == false);
+
+		/* Round trip */
+		for (uint64_t v: {1ULL, 0xffffffffffffffffULL, 0x0123456789abcdefULL, 0x00000000000000ffULL}) {
+			rspamd_message_fingerprint_hex(v, hex);
+			CHECK(rspamd_message_fingerprint_parse(hex, 16, &fp));
+			CHECK(fp == v);
+		}
+	}
+
+	TEST_CASE("hang place text of a snapshot")
+	{
+		struct rspamd_worker_activity_copy act;
+		char buf[RSPAMD_HANG_WHERE_LEN];
+
+		std::memset(&act, 0, sizeof(act));
+		act.phase = RSPAMD_WORKER_PHASE_TASK_PART;
+		act.symbol_id = 3;
+		std::strcpy(act.name, "lua_content");
+		std::memcpy(act.tag, "tasktag123456789", 16);
+		act.fingerprint = 0xabc;
+		rspamd_worker_activity_where(&act, buf, sizeof(buf));
+		/* Phase and name only: no tag, no fingerprint, no ids */
+		CHECK(std::string(buf) == "message step lua_content");
+
+		act.phase = RSPAMD_WORKER_PHASE_SYMBOL;
+		std::strcpy(act.name, "SPIN_SYM");
+		rspamd_worker_activity_where(&act, buf, sizeof(buf));
+		CHECK(std::string(buf) == "symbol SPIN_SYM");
+
+		/* Untrusted name: control bytes, quotes and backslashes are replaced */
+		std::memcpy(act.name, "a\"b\\c\nd\x01", 8);
+		act.name[8] = '\0';
+		rspamd_worker_activity_where(&act, buf, sizeof(buf));
+		CHECK(std::string(buf) == "symbol a?b?c?d?");
+
+		act.phase = RSPAMD_WORKER_PHASE_IDLE;
+		act.name[0] = '\0';
+		rspamd_worker_activity_where(&act, buf, sizeof(buf));
+		CHECK(std::string(buf) == "idle/unknown");
+
+		/* Truncated to the buffer, always terminated */
+		char small[8];
+		act.phase = RSPAMD_WORKER_PHASE_SYMBOL;
+		std::strcpy(act.name, "LONG_SYMBOL_NAME");
+		rspamd_worker_activity_where(&act, small, sizeof(small));
+		CHECK(std::string(small) == "symbol ");
+		rspamd_worker_activity_where(&act, small, 0);
+	}
+
+	TEST_CASE("hang blacklist entries keep where and the last hang time")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		struct rspamd_hang_entry_info info[RSPAMD_HANG_BLACKLIST_SIZE];
+
+		CHECK(rspamd_hang_blacklist_snapshot(nullptr, 100, info, 4) == 0);
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 100, info, 4) == 0);
+
+		rspamd_hang_blacklist_add_where(bl, 5, 500, 100, 150, "message step lua_content");
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 100, info, RSPAMD_HANG_BLACKLIST_SIZE) == 1);
+		CHECK(info[0].fingerprint == 5);
+		CHECK(std::string(info[0].where) == "message step lua_content");
+		CHECK(info[0].last_hang == 100);
+		CHECK(info[0].expiry == 500);
+		CHECK(info[0].next_probe == 150);
+		CHECK(info[0].probes == 0);
+
+		/* A refresh is a new hang: the place and the time are replaced, the schedule stays */
+		uint64_t np = 0;
+		unsigned int probes = 99;
+		CHECK(rspamd_hang_blacklist_refresh_where(bl, 5, 900, 200, &np, &probes, "symbol SPIN_SYM"));
+		CHECK(np == 150);
+		CHECK(probes == 0);
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 200, info, RSPAMD_HANG_BLACKLIST_SIZE) == 1);
+		CHECK(std::string(info[0].where) == "symbol SPIN_SYM");
+		CHECK(info[0].last_hang == 200);
+		CHECK(info[0].expiry == 900);
+		CHECK(info[0].next_probe == 150);
+
+		/* add on a live entry is a refresh as well */
+		rspamd_hang_blacklist_add_where(bl, 5, 1200, 300, RSPAMD_HANG_NO_PROBE, "map X");
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 300, info, RSPAMD_HANG_BLACKLIST_SIZE) == 1);
+		CHECK(std::string(info[0].where) == "map X");
+		CHECK(info[0].last_hang == 300);
+		CHECK(info[0].next_probe == 150);
+
+		/* The old text does not leak into a shorter one: the field is zero padded */
+		CHECK(std::strlen(bl->entries[0].where) == 5);
+		CHECK(bl->entries[0].where[5] == '\0');
+		CHECK(bl->entries[0].where[RSPAMD_HANG_WHERE_LEN - 1] == '\0');
+
+		/* A long text is truncated and terminated */
+		std::string longtxt(200, 'x');
+		rspamd_hang_blacklist_add_where(bl, 6, 1200, 300, RSPAMD_HANG_NO_PROBE, longtxt.c_str());
+		struct rspamd_hang_entry_info one;
+		CHECK(rspamd_hang_blacklist_get(bl, 6, 300, &one));
+		CHECK(std::strlen(one.where) == RSPAMD_HANG_WHERE_LEN - 1);
+		CHECK(std::string(one.where) == std::string(RSPAMD_HANG_WHERE_LEN - 1, 'x'));
+		CHECK(one.next_probe == RSPAMD_HANG_NO_PROBE);
+
+		/* NULL text: empty */
+		rspamd_hang_blacklist_add(bl, 7, 1200, 300, RSPAMD_HANG_NO_PROBE);
+		CHECK(rspamd_hang_blacklist_get(bl, 7, 300, &one));
+		CHECK(one.where[0] == '\0');
+		CHECK(one.last_hang == 300);
+
+		/* Expired entries are not listed, an expired one of the same message restarts in place with new text */
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 1200, info, RSPAMD_HANG_BLACKLIST_SIZE) == 0);
+		CHECK(rspamd_hang_blacklist_get(bl, 5, 1200, &one) == false);
+		rspamd_hang_blacklist_add_where(bl, 5, 2000, 1300, 1400, "symbol AGAIN");
+		CHECK(rspamd_hang_blacklist_get(bl, 5, 1300, &one));
+		CHECK(std::string(one.where) == "symbol AGAIN");
+		CHECK(one.last_hang == 1300);
+		CHECK(one.next_probe == 1400);
+		CHECK(one.probes == 0);
+
+		/* The snapshot respects the output size */
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 1300, info, 1) == 1);
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 1300, info, 0) == 0);
+
+		/* Removal by a worker: not listed any more, whatever the slot still contains */
+		CHECK(rspamd_hang_state_clear(bl, 5, nullptr, nullptr));
+		CHECK(rspamd_hang_blacklist_get(bl, 5, 1300, &one) == false);
+		for (size_t i = 0, n = rspamd_hang_blacklist_snapshot(bl, 1300, info, RSPAMD_HANG_BLACKLIST_SIZE); i < n; i++) {
+			CHECK(info[i].fingerprint != 5);
+		}
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang strikes keep where, first and last")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int n = 0;
+		struct rspamd_hang_strike_info info[RSPAMD_HANG_STRIKES_MAX];
+
+		CHECK(rspamd_hang_strikes_snapshot(nullptr, info, 4) == 0);
+		CHECK(rspamd_hang_strikes_snapshot(bl, info, 4) == 0);
+
+		CHECK(rspamd_hang_strikes_record_where(bl, 42, 1000.0, 3, 600.0, &n, "message step lua_content") == false);
+		CHECK(n == 1);
+		CHECK(rspamd_hang_strikes_snapshot(bl, info, RSPAMD_HANG_STRIKES_MAX) == 1);
+		CHECK(info[0].fingerprint == 42);
+		CHECK(info[0].strikes == 1);
+		CHECK(info[0].first == 1000.0);
+		CHECK(info[0].last == 1000.0);
+		CHECK(std::string(info[0].where) == "message step lua_content");
+
+		/* The last place wins, the first time stays */
+		CHECK(rspamd_hang_strikes_record_where(bl, 42, 1100.0, 3, 600.0, &n, "symbol SPIN_SYM") == false);
+		CHECK(n == 2);
+		CHECK(rspamd_hang_strikes_snapshot(bl, info, RSPAMD_HANG_STRIKES_MAX) == 1);
+		CHECK(info[0].strikes == 2);
+		CHECK(info[0].first == 1000.0);
+		CHECK(info[0].last == 1100.0);
+		CHECK(std::string(info[0].where) == "symbol SPIN_SYM");
+
+		/* A new series after the window restarts the time */
+		CHECK(rspamd_hang_strikes_record_where(bl, 42, 1700.0, 3, 600.0, &n, "symbol OTHER") == false);
+		CHECK(n == 1);
+		CHECK(rspamd_hang_strikes_snapshot(bl, info, RSPAMD_HANG_STRIKES_MAX) == 1);
+		CHECK(info[0].first == 1700.0);
+		CHECK(std::string(info[0].where) == "symbol OTHER");
+
+		/* Truncation, NULL text through the old entry point */
+		std::string longtxt(100, 'y');
+		CHECK(rspamd_hang_strikes_record_where(bl, 43, 1000.0, 3, 600.0, &n, longtxt.c_str()) == false);
+		CHECK(rspamd_hang_strikes_record(bl, 44, 1000.0, 3, 600.0, &n) == false);
+		CHECK(rspamd_hang_strikes_snapshot(bl, info, RSPAMD_HANG_STRIKES_MAX) == 3);
+
+		for (int i = 0; i < 3; i++) {
+			if (info[i].fingerprint == 43) {
+				CHECK(std::string(info[i].where) == std::string(RSPAMD_HANG_WHERE_LEN - 1, 'y'));
+			}
+			else if (info[i].fingerprint == 44) {
+				CHECK(info[i].where[0] == '\0');
+			}
+		}
+
+		/* A record that reaches the limit is removed and not listed */
+		CHECK(rspamd_hang_strikes_record_where(bl, 43, 1100.0, 2, 600.0, &n, "x") == true);
+		CHECK(rspamd_hang_strikes_snapshot(bl, info, RSPAMD_HANG_STRIKES_MAX) == 2);
+
+		/* Removal by a worker */
+		CHECK(rspamd_hang_state_clear(bl, 42, nullptr, nullptr));
+		size_t cnt = rspamd_hang_strikes_snapshot(bl, info, RSPAMD_HANG_STRIKES_MAX);
+		CHECK(cnt == 1);
+		CHECK(info[0].fingerprint == 44);
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang state removal as done by the controller")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		unsigned int n = 0, nb = 99, ns = 99;
+		struct rspamd_hang_entry_info einfo[RSPAMD_HANG_BLACKLIST_SIZE];
+		struct rspamd_hang_strike_info sinfo[RSPAMD_HANG_STRIKES_MAX];
+
+		CHECK(rspamd_hang_state_clear_all(nullptr, &nb, &ns) == 0);
+		CHECK(nb == 0);
+		CHECK(ns == 0);
+		CHECK(rspamd_hang_state_clear_all(bl, nullptr, nullptr) == 0);
+
+		rspamd_hang_blacklist_add_where(bl, 11, 5000, 100, 200, "symbol A");
+		rspamd_hang_blacklist_add_where(bl, 12, 5000, 100, 200, "symbol B");
+		rspamd_hang_blacklist_add_where(bl, 13, 5000, 100, 200, "symbol C");
+		rspamd_hang_strikes_record_where(bl, 11, 100.0, 3, 600.0, &n, "symbol A");
+		rspamd_hang_strikes_record_where(bl, 21, 100.0, 3, 600.0, &n, "symbol D");
+
+		/* One fingerprint: both tables, nothing else */
+		CHECK(rspamd_hang_state_clear(bl, 11, &nb, &ns));
+		CHECK(nb == 1);
+		CHECK(ns == 1);
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 100, einfo, RSPAMD_HANG_BLACKLIST_SIZE) == 2);
+		CHECK(rspamd_hang_strikes_snapshot(bl, sinfo, RSPAMD_HANG_STRIKES_MAX) == 1);
+		CHECK(rspamd_hang_state_clear(bl, 11, &nb, &ns) == false);
+		CHECK(nb == 0);
+		CHECK(ns == 0);
+
+		/* The hints are the business of main only: a removal by a worker does not touch them */
+		CHECK(bl->live_entries == 3);
+		CHECK(bl->live_strikes == 2);
+
+		/* Everything */
+		CHECK(rspamd_hang_state_clear_all(bl, &nb, &ns) == 3);
+		CHECK(nb == 2);
+		CHECK(ns == 1);
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 100, einfo, RSPAMD_HANG_BLACKLIST_SIZE) == 0);
+		CHECK(rspamd_hang_strikes_snapshot(bl, sinfo, RSPAMD_HANG_STRIKES_MAX) == 0);
+		CHECK(hang_real_entries(bl) == 0);
+		CHECK(hang_real_strikes(bl) == 0);
+		CHECK(bl->live_entries == 3);
+		CHECK(bl->live_strikes == 2);
+
+		/* Main's sweep brings the hints back and the tables are usable again */
+		rspamd_hang_state_sweep(bl, 100, 600.0);
+		CHECK(rspamd_hang_state_has_entries(bl) == false);
+		rspamd_hang_blacklist_add_where(bl, 11, 5000, 100, 200, "symbol A2");
+		CHECK(rspamd_hang_blacklist_snapshot(bl, 100, einfo, RSPAMD_HANG_BLACKLIST_SIZE) == 1);
+		CHECK(std::string(einfo[0].where) == "symbol A2");
+		rspamd_hang_blacklist_free(bl);
+	}
+
+	TEST_CASE("hang blacklist snapshot is never torn while main refreshes in place")
+	{
+		struct rspamd_hang_blacklist *bl = rspamd_hang_blacklist_alloc();
+		REQUIRE(bl != nullptr);
+		std::atomic<bool> stop{false};
+		std::atomic<unsigned long> bad{0}, seen{0};
+		/* Texts of different length: any mix of two of them is detectable */
+		const std::string ta(40, 'a'), tb(17, 'b');
+
+		rspamd_hang_blacklist_add_where(bl, 77, 1000000, 1, RSPAMD_HANG_NO_PROBE, tb.c_str());
+
+		std::thread reader([&]() {
+			struct rspamd_hang_entry_info info[RSPAMD_HANG_BLACKLIST_SIZE];
+			struct rspamd_hang_strike_info sinfo[RSPAMD_HANG_STRIKES_MAX];
+
+			while (!stop.load()) {
+				size_t n = rspamd_hang_blacklist_snapshot(bl, 2, info, RSPAMD_HANG_BLACKLIST_SIZE);
+
+				for (size_t i = 0; i < n; i++) {
+					std::string w(info[i].where);
+					seen++;
+
+					if (!((w == ta && info[i].last_hang % 2 == 0) || (w == tb && info[i].last_hang % 2 == 1))) {
+						bad++;
+					}
+				}
+
+				n = rspamd_hang_strikes_snapshot(bl, sinfo, RSPAMD_HANG_STRIKES_MAX);
+
+				for (size_t i = 0; i < n; i++) {
+					std::string w(sinfo[i].where);
+					seen++;
+
+					/* The text and the counters belong to the same update: 'a' with an even count */
+					if (!((w == ta && sinfo[i].strikes % 2 == 0) || (w == tb && sinfo[i].strikes % 2 == 1))) {
+						bad++;
+					}
+				}
+			}
+		});
+
+		unsigned int n = 0;
+		/* Odd values go with the short text, even ones with the long one */
+		rspamd_hang_strikes_record_where(bl, 88, 10.0, 1000000, 1e9, &n, tb.c_str());
+
+		for (uint64_t i = 2; i < 40000; i++) {
+			rspamd_hang_blacklist_add_where(bl, 77, 1000000, i, RSPAMD_HANG_NO_PROBE,
+											i % 2 == 0 ? ta.c_str() : tb.c_str());
+			/* Strike count 1 is 'b' (odd), 2 is 'a'... */
+			rspamd_hang_strikes_record_where(bl, 88, 10.0, 1000000, 1e9, &n,
+											 n % 2 == 1 ? ta.c_str() : tb.c_str());
+		}
+
+		/* A slow or single CPU machine may not have scheduled the reader yet */
+		for (int spin = 0; seen.load() == 0 && spin < 5000; spin++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+
+		stop = true;
+		reader.join();
+		CHECK(bad.load() == 0);
+		CHECK(seen.load() > 0);
 		rspamd_hang_blacklist_free(bl);
 	}
 

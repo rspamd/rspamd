@@ -26,6 +26,7 @@
 #include "libstat/stat_api.h"
 #include "rspamd.h"
 #include "libserver/worker_util.h"
+#include "libserver/worker_activity.h"
 #include "libserver/ssl_util.h"
 #include "worker_private.h"
 #include "lua/lua_common.h"
@@ -85,6 +86,8 @@
 #define PATH_STAT_RESET "/statreset"
 #define PATH_COUNTERS "/counters"
 #define PATH_ERRORS "/errors"
+#define PATH_HANG_BLACKLIST "/hangblacklist"
+#define PATH_HANG_BLACKLIST_DELETE "/hangblacklistdelete"
 #define PATH_NEIGHBOURS "/neighbours"
 #define PATH_PLUGINS "/plugins"
 #define PATH_PING "/ping"
@@ -2040,6 +2043,175 @@ rspamd_controller_handle_errors(struct rspamd_http_connection_entry *conn_ent,
 	top = rspamd_log_errorbuf_export(ctx->worker->srv->logger);
 	rspamd_controller_send_ucl(conn_ent, top);
 	ucl_object_unref(top);
+
+	return 0;
+}
+
+/*
+ * Hang blacklist command handler:
+ * request: /hangblacklist
+ * headers: Password
+ * reply: json {
+ *   enabled: true, strikes_to_blacklist: 2,
+ *   blacklist: [ { fingerprint: "<16 hex>", where: "symbol FOO", last_hang: 100500,
+ *                  expires: 100900, probes: 0, next_probe: 100600 or null } ],
+ *   strikes: [ { fingerprint, strikes: 1, first: 100500, last: 100500, where } ]
+ * }
+ * Read only: the shared tables are copied lock free, entry by entry.
+ */
+static int
+rspamd_controller_handle_hangblacklist(struct rspamd_http_connection_entry *conn_ent,
+									   struct rspamd_http_message *msg)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	struct rspamd_controller_worker_ctx *ctx;
+	ucl_object_t *top, *arr, *obj;
+	struct rspamd_hang_entry_info *entries;
+	struct rspamd_hang_strike_info *strikes;
+	size_t nentries, nstrikes, i;
+	char hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
+
+	ctx = session->ctx;
+
+	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+		return 0;
+	}
+
+	entries = g_new(struct rspamd_hang_entry_info, RSPAMD_HANG_BLACKLIST_SIZE);
+	strikes = g_new(struct rspamd_hang_strike_info, RSPAMD_HANG_STRIKES_MAX);
+	nentries = rspamd_hang_blacklist_snapshot(rspamd_hang_blacklist_shared, (uint64_t) ev_time(),
+											  entries, RSPAMD_HANG_BLACKLIST_SIZE);
+	nstrikes = rspamd_hang_strikes_snapshot(rspamd_hang_blacklist_shared,
+											strikes, RSPAMD_HANG_STRIKES_MAX);
+
+	top = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(top,
+						  ucl_object_frombool(ctx->cfg->hang_blacklist_strikes > 0 &&
+											  rspamd_hang_blacklist_shared != NULL),
+						  "enabled", 0, false);
+	ucl_object_insert_key(top, ucl_object_fromint(ctx->cfg->hang_blacklist_strikes),
+						  "strikes_to_blacklist", 0, false);
+
+	arr = ucl_object_typed_new(UCL_ARRAY);
+
+	for (i = 0; i < nentries; i++) {
+		obj = ucl_object_typed_new(UCL_OBJECT);
+		rspamd_message_fingerprint_hex(entries[i].fingerprint, hex);
+		ucl_object_insert_key(obj, ucl_object_fromstring(hex), "fingerprint", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromstring(entries[i].where), "where", 0, true);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) entries[i].last_hang),
+							  "last_hang", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) entries[i].expiry),
+							  "expires", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint(entries[i].probes), "probes", 0, false);
+
+		if (entries[i].next_probe == RSPAMD_HANG_NO_PROBE) {
+			ucl_object_insert_key(obj, ucl_object_typed_new(UCL_NULL), "next_probe", 0, false);
+		}
+		else {
+			ucl_object_insert_key(obj, ucl_object_fromint((int64_t) entries[i].next_probe),
+								  "next_probe", 0, false);
+		}
+
+		ucl_array_append(arr, obj);
+	}
+
+	ucl_object_insert_key(top, arr, "blacklist", 0, false);
+
+	arr = ucl_object_typed_new(UCL_ARRAY);
+
+	for (i = 0; i < nstrikes; i++) {
+		obj = ucl_object_typed_new(UCL_OBJECT);
+		rspamd_message_fingerprint_hex(strikes[i].fingerprint, hex);
+		ucl_object_insert_key(obj, ucl_object_fromstring(hex), "fingerprint", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint(strikes[i].strikes), "strikes", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) strikes[i].first), "first", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) strikes[i].last), "last", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromstring(strikes[i].where), "where", 0, true);
+		ucl_array_append(arr, obj);
+	}
+
+	ucl_object_insert_key(top, arr, "strikes", 0, false);
+
+	g_free(entries);
+	g_free(strikes);
+
+	rspamd_controller_send_ucl(conn_ent, top);
+	ucl_object_unref(top);
+
+	return 0;
+}
+
+/*
+ * Hang blacklist removal command handler:
+ * request: POST /hangblacklistdelete
+ * headers: Password (enable password), Fingerprint: <16 hex digits> or `all`
+ * reply: json {"success":true,"removed":N,"blacklist":N,"strikes":N}
+ * The controller removes records the way scanners do (CAS on the fingerprint of
+ * a slot), it never writes the other fields or the hints of the main process.
+ */
+static int
+rspamd_controller_handle_hangblacklistdelete(struct rspamd_http_connection_entry *conn_ent,
+											 struct rspamd_http_message *msg)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	const rspamd_ftok_t *fp_header;
+	unsigned int nbl = 0, nstrikes = 0;
+	uint64_t fp = 0;
+	bool all = false;
+	char reply[160];
+
+	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+		return 0;
+	}
+
+	if (msg->method != HTTP_POST) {
+		rspamd_controller_send_error(conn_ent, 405, "POST is required");
+		return 0;
+	}
+
+	fp_header = rspamd_http_message_find_header(msg, "Fingerprint");
+
+	if (fp_header == NULL || fp_header->len == 0) {
+		rspamd_controller_send_error(conn_ent, 400,
+									 "Fingerprint header is required: 16 hex digits or `all`");
+		return 0;
+	}
+
+	if (fp_header->len == 3 && g_ascii_strncasecmp(fp_header->begin, "all", 3) == 0) {
+		all = true;
+	}
+	else if (!rspamd_message_fingerprint_parse(fp_header->begin, fp_header->len, &fp)) {
+		rspamd_controller_send_error(conn_ent, 400,
+									 "Invalid Fingerprint header: 16 hex digits or `all` expected");
+		return 0;
+	}
+
+	if (rspamd_hang_blacklist_shared != NULL) {
+		if (all) {
+			rspamd_hang_state_clear_all(rspamd_hang_blacklist_shared, &nbl, &nstrikes);
+		}
+		else {
+			rspamd_hang_state_clear(rspamd_hang_blacklist_shared, fp, &nbl, &nstrikes);
+		}
+	}
+
+	if (all) {
+		msg_info_session("<%s> hang blacklist: removed all records on request: %ud blacklisted, "
+						 "%ud strike records",
+						 rspamd_inet_address_to_string(session->from_addr), nbl, nstrikes);
+	}
+	else {
+		msg_info_session("<%s> hang blacklist: removed fingerprint %*s on request: %ud blacklisted, "
+						 "%ud strike records",
+						 rspamd_inet_address_to_string(session->from_addr),
+						 (int) fp_header->len, fp_header->begin, nbl, nstrikes);
+	}
+
+	rspamd_snprintf(reply, sizeof(reply),
+					"{\"success\":true,\"removed\":%ud,\"blacklist\":%ud,\"strikes\":%ud}",
+					nbl + nstrikes, nbl, nstrikes);
+	rspamd_controller_send_string(conn_ent, reply);
 
 	return 0;
 }
@@ -4675,6 +4847,12 @@ start_controller_worker(struct rspamd_worker *worker)
 	rspamd_http_router_add_path(ctx->http,
 								PATH_ERRORS,
 								rspamd_controller_handle_errors);
+	rspamd_http_router_add_path(ctx->http,
+								PATH_HANG_BLACKLIST,
+								rspamd_controller_handle_hangblacklist);
+	rspamd_http_router_add_path(ctx->http,
+								PATH_HANG_BLACKLIST_DELETE,
+								rspamd_controller_handle_hangblacklistdelete);
 	rspamd_http_router_add_path(ctx->http,
 								PATH_NEIGHBOURS,
 								rspamd_controller_handle_neighbours);

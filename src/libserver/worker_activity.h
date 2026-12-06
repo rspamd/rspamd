@@ -222,6 +222,16 @@ const char *rspamd_worker_phase_to_string(unsigned int phase);
 void rspamd_worker_activity_describe(const struct rspamd_worker_activity_copy *act,
 									 char *buf, size_t buflen);
 
+/**
+ * Short place of a snapshot for the hang blacklist and events: the phase and
+ * the name only ("message step lua_content", "symbol SPIN_SYM"), no task tag,
+ * no fingerprint, no ids. Content is untrusted: non printable bytes, double
+ * quotes and backslashes are replaced by '?', so the text can be put into a
+ * quoted log field as is. Truncated to buflen - 1, always NUL terminates buf.
+ */
+void rspamd_worker_activity_where(const struct rspamd_worker_activity_copy *act,
+								  char *buf, size_t buflen);
+
 /* ---- Message fingerprint ---- */
 
 /**
@@ -242,6 +252,24 @@ uint64_t rspamd_message_fingerprint_seeded(const char *msg, size_t len, uint64_t
  * blacklist state, or a fixed one in processes that have no such state
  */
 uint64_t rspamd_message_fingerprint(const char *msg, size_t len, bool is_mime);
+
+/** Symbol inserted into the result of a message soft rejected by the hang blacklist */
+#define RSPAMD_HANG_BLACKLISTED_SYMBOL "HANG_BLACKLISTED"
+
+/** Size of the buffer for rspamd_message_fingerprint_hex */
+#define RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN 17
+
+/**
+ * Formats a fingerprint as 16 lower case hex digits (zero padded, unlike
+ * `%xL`) and a trailing NUL. out must hold RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN bytes.
+ */
+void rspamd_message_fingerprint_hex(uint64_t fingerprint, char *out);
+
+/**
+ * Parses exactly 16 hex digits (either case) into a fingerprint. False on any
+ * other input and for zero (0 is never a valid fingerprint).
+ */
+bool rspamd_message_fingerprint_parse(const char *str, size_t len, uint64_t *fingerprint);
 
 /* ---- Hang blacklist and strikes: shared state ---- */
 
@@ -266,7 +294,8 @@ uint64_t rspamd_message_fingerprint(const char *msg, size_t len, bool is_mime);
  *  - main writes the other fields of a slot first and publishes the
  *    fingerprint last (release store); readers load the fingerprint with
  *    acquire, so a reader that sees a newly installed fingerprint sees its
- *    complete fields. A refresh of a live entry changes only `expiry`. An
+ *    complete fields. A refresh of a live entry changes `expiry` and, under
+ *    the record's `seq`, the place and time of the last hang. An
  *    expired entry of the same fingerprint is reinstalled in place with the
  *    fingerprint unchanged: there main stores expiry = 0, the other fields,
  *    then expiry (release), and readers load expiry with acquire before they
@@ -293,20 +322,36 @@ uint64_t rspamd_message_fingerprint(const char *msg, size_t len, bool is_mime);
 /** next_probe value of an entry that is never probed */
 #define RSPAMD_HANG_NO_PROBE UINT64_MAX
 
+/** Size of the place description kept in an entry or a strike record: NUL padded, at most 47 chars plus NUL */
+#define RSPAMD_HANG_WHERE_LEN 48
+
+/*
+ * `where` and `last_hang` (and, for strikes, first/last/strikes) are guarded
+ * by the per record sequence counter `seq`: main (the only writer) makes it
+ * odd, writes, makes it even again. A reader copies the fields and accepts the
+ * copy only if the counter was even and unchanged and the fingerprint was the
+ * same before and after (rspamd_hang_blacklist_snapshot, rspamd_hang_strikes_snapshot), so it never gets
+ * a text torn by an in place refresh nor one of another message. The text is
+ * written before the fingerprint of a new record is published as well.
+ */
 struct rspamd_hang_blacklist_entry {
-	uint64_t fingerprint; /**< 0 for a free slot */
-	uint64_t expiry;      /**< unix seconds, 0 while the slot is being filled */
-	uint64_t next_probe;  /**< unix seconds, RSPAMD_HANG_NO_PROBE if never */
-	uint32_t probes;      /**< probes claimed so far */
-	uint32_t reserved;
+	uint64_t fingerprint;              /**< 0 for a free slot */
+	uint64_t expiry;                   /**< unix seconds, 0 while the slot is being filled */
+	uint64_t next_probe;               /**< unix seconds, RSPAMD_HANG_NO_PROBE if never */
+	uint64_t last_hang;                /**< unix seconds of the last hang (guarded by seq) */
+	uint32_t probes;                   /**< probes claimed so far */
+	uint32_t seq;                      /**< sequence counter of where/last_hang, main writes */
+	char where[RSPAMD_HANG_WHERE_LEN]; /**< place of the last hang, NUL padded (guarded by seq) */
 };
 
 /** Strike record, main writes everything except a worker clearing fingerprint */
 struct rspamd_hang_strike {
-	uint64_t fingerprint; /**< 0 for a free slot */
-	double first;         /**< time of the first strike of the current series */
-	double last;
-	unsigned int strikes;
+	uint64_t fingerprint;              /**< 0 for a free slot */
+	double first;                      /**< time of the first strike of the current series (guarded by seq) */
+	double last;                       /**< (guarded by seq) */
+	unsigned int strikes;              /**< (guarded by seq) */
+	uint32_t seq;                      /**< sequence counter of the fields above and where, main writes */
+	char where[RSPAMD_HANG_WHERE_LEN]; /**< place of the last strike, NUL padded (guarded by seq) */
 };
 
 struct rspamd_hang_blacklist {
@@ -339,6 +384,16 @@ void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t finger
 							   uint64_t expiry, uint64_t now, uint64_t next_probe);
 
 /**
+ * Same, and records where the message hung (NULL: empty text, truncated to
+ * RSPAMD_HANG_WHERE_LEN - 1) with now as the time of the last hang. For an
+ * existing entry the text and the time are updated as well (a refresh is a
+ * new hang).
+ */
+void rspamd_hang_blacklist_add_where(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+									 uint64_t expiry, uint64_t now, uint64_t next_probe,
+									 const char *where);
+
+/**
  * Main only. If the fingerprint is live in the blacklist, sets its expiry,
  * keeps next_probe and the probe counter, stores them in *next_probe /
  * *probes (either may be NULL) and returns true; otherwise false.
@@ -346,6 +401,12 @@ void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t finger
 bool rspamd_hang_blacklist_refresh(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
 								   uint64_t expiry, uint64_t now,
 								   uint64_t *next_probe, unsigned int *probes);
+
+/** Same, and the text and the time of the last hang of the entry are updated (where NULL: empty text) */
+bool rspamd_hang_blacklist_refresh_where(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+										 uint64_t expiry, uint64_t now,
+										 uint64_t *next_probe, unsigned int *probes,
+										 const char *where);
 
 /**
  * Whole seconds of the probe interval option for the shared code of main and
@@ -393,6 +454,53 @@ enum rspamd_hang_check rspamd_hang_blacklist_check(struct rspamd_hang_blacklist 
 bool rspamd_hang_state_clear(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
 							 unsigned int *bl_removed, unsigned int *strikes_removed);
 
+/**
+ * Worker side (the controller): removes everything, CAS on each fingerprint
+ * like rspamd_hang_state_clear, no hints and no other field is written.
+ * Returns how many records were removed.
+ */
+unsigned int rspamd_hang_state_clear_all(struct rspamd_hang_blacklist *bl,
+										 unsigned int *bl_removed, unsigned int *strikes_removed);
+
+/** Consistent copy of a live blacklist entry, for any reader process */
+struct rspamd_hang_entry_info {
+	uint64_t fingerprint;
+	uint64_t expiry;
+	uint64_t next_probe; /**< RSPAMD_HANG_NO_PROBE if never */
+	uint64_t last_hang;
+	uint32_t probes;
+	char where[RSPAMD_HANG_WHERE_LEN + 1]; /**< always NUL terminated */
+};
+
+/** Consistent copy of a strike record */
+struct rspamd_hang_strike_info {
+	uint64_t fingerprint;
+	double first;
+	double last;
+	unsigned int strikes;
+	char where[RSPAMD_HANG_WHERE_LEN + 1]; /**< always NUL terminated */
+};
+
+/**
+ * Lock free, no syscalls: copies live (not expired at now, fully installed)
+ * entries into out (at most max_out), each one consistent (see the comment at
+ * the entry layout; an entry that cannot be read consistently after a few
+ * retries is left out). Removed slots are not listed. Returns the number of
+ * entries written. NULL bl: 0.
+ */
+size_t rspamd_hang_blacklist_snapshot(const struct rspamd_hang_blacklist *bl, uint64_t now,
+									  struct rspamd_hang_entry_info *out, size_t max_out);
+
+/** Same for strike records */
+size_t rspamd_hang_strikes_snapshot(const struct rspamd_hang_blacklist *bl,
+									struct rspamd_hang_strike_info *out, size_t max_out);
+
+/**
+ * Consistent copy of the live entry of one fingerprint; false if there is none.
+ */
+bool rspamd_hang_blacklist_get(const struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+							   uint64_t now, struct rspamd_hang_entry_info *out);
+
 /** True if either table may hold something: the cheap per task hint */
 bool rspamd_hang_state_has_entries(const struct rspamd_hang_blacklist *bl);
 
@@ -408,6 +516,11 @@ bool rspamd_hang_state_has_entries(const struct rspamd_hang_blacklist *bl);
 bool rspamd_hang_strikes_record(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
 								double now, int max_strikes, double window,
 								unsigned int *strikes);
+
+/** Same, and the place of this strike is stored in the record (where NULL: empty text) */
+bool rspamd_hang_strikes_record_where(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+									  double now, int max_strikes, double window,
+									  unsigned int *strikes, const char *where);
 
 /** Main only: removes all strike records, returns how many were dropped */
 unsigned int rspamd_hang_strikes_flush(struct rspamd_hang_blacklist *bl);

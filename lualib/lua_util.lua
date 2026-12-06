@@ -381,6 +381,19 @@ exports.is_rspamc_or_controller = function(task)
 end
 
 --[[[
+-- @function lua_util.is_hang_blocked(task)
+-- True for a task that was soft rejected by the hang blacklist without being
+-- parsed (it also has the `HANG_BLACKLISTED` symbol). Such a task has the `skip`
+-- flag, no MIME parts and no headers, and only the symbols registered with the
+-- `hang_blocked` flag run for it
+-- @param {rspamd_task} task
+-- @return {boolean}
+--]]
+exports.is_hang_blocked = function(task)
+  return task:has_flag('hang_blocked')
+end
+
+--[[[
 -- @function lua_util.unpack(table)
 -- Converts numeric table to varargs
 -- This is `unpack` on Lua 5.1/5.2/LuaJIT and `table.unpack` on Lua 5.3

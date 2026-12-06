@@ -418,6 +418,7 @@ void rspamd_symcache_get_symbol_details(struct rspamd_symcache *cache,
 			{SYMBOL_TYPE_SKIPPED, "skip"},
 			{SYMBOL_TYPE_GHOST, "ghost"},
 			{SYMBOL_TYPE_USE_CORO, "coro"},
+			{SYMBOL_TYPE_HANG_BLOCKED, "hang_blocked"},
 		};
 
 		auto *flags_ucl = ucl_object_typed_new(UCL_ARRAY);

@@ -341,16 +341,93 @@ void rspamd_worker_activity_describe(const struct rspamd_worker_activity_copy *a
 	}
 
 	if (act->fingerprint != 0 && rspamd_worker_phase_is_task_bound(act->phase)) {
-		static const char hexd[] = "0123456789abcdef";
-		char hex[16];
+		char hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
 
-		for (int i = 0; i < 16; i++) {
-			hex[i] = hexd[(act->fingerprint >> (60 - 4 * i)) & 0xf];
+		rspamd_message_fingerprint_hex(act->fingerprint, hex);
+		APPEND_LIT(", message fingerprint ");
+		pos = activity_append(buf, buflen, pos, hex, sizeof(hex) - 1, false);
+	}
+}
+
+void rspamd_worker_activity_where(const struct rspamd_worker_activity_copy *act,
+								  char *buf, size_t buflen)
+{
+	size_t pos = 0;
+	const char *ph;
+
+	if (buflen == 0) {
+		return;
+	}
+
+	buf[0] = '\0';
+	ph = rspamd_worker_phase_to_string(act->phase);
+	pos = activity_append(buf, buflen, pos, ph, strlen(ph), false);
+
+	if (act->name[0] != '\0') {
+		size_t start;
+
+		APPEND_LIT(" ");
+		start = pos;
+		pos = activity_append(buf, buflen, pos, act->name,
+							  strnlen(act->name, sizeof(act->name)), true);
+
+		/* The text goes into quoted log fields */
+		for (size_t i = start; i < pos; i++) {
+			if (buf[i] == '"' || buf[i] == '\\') {
+				buf[i] = '?';
+			}
+		}
+	}
+}
+
+void rspamd_message_fingerprint_hex(uint64_t fingerprint, char *out)
+{
+	static const char hexd[] = "0123456789abcdef";
+
+	for (int i = 0; i < 16; i++) {
+		out[i] = hexd[(fingerprint >> (60 - 4 * i)) & 0xf];
+	}
+
+	out[16] = '\0';
+}
+
+bool rspamd_message_fingerprint_parse(const char *str, size_t len, uint64_t *fingerprint)
+{
+	uint64_t v = 0;
+
+	if (str == NULL || len != 16) {
+		return false;
+	}
+
+	for (size_t i = 0; i < 16; i++) {
+		char c = str[i];
+		unsigned int d;
+
+		if (c >= '0' && c <= '9') {
+			d = (unsigned int) (c - '0');
+		}
+		else if (c >= 'a' && c <= 'f') {
+			d = (unsigned int) (c - 'a') + 10;
+		}
+		else if (c >= 'A' && c <= 'F') {
+			d = (unsigned int) (c - 'A') + 10;
+		}
+		else {
+			return false;
 		}
 
-		APPEND_LIT(", message fingerprint ");
-		pos = activity_append(buf, buflen, pos, hex, sizeof(hex), false);
+		v = (v << 4) | d;
 	}
+
+	if (v == 0) {
+		return false;
+	}
+
+	if (fingerprint) {
+		*fingerprint = v;
+	}
+
+	return true;
 }
 
 /* ---- Message fingerprint ---- */
@@ -560,6 +637,177 @@ hang_hint_recount(struct rspamd_hang_blacklist *bl)
 	__atomic_store_n(&bl->live_strikes, ns, __ATOMIC_RELAXED);
 }
 
+/*
+ * Main only: the per record sequence counter (a seqlock with a single writer).
+ * Odd while the guarded fields (where, last_hang, the strike counters) are
+ * being written; readers use hang_seq_read_begin/validate.
+ */
+static inline void
+hang_seq_write_begin(uint32_t *seq)
+{
+	__atomic_store_n(seq, HANG_LOAD(seq) + 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+static inline void
+hang_seq_write_end(uint32_t *seq)
+{
+	__atomic_store_n(seq, HANG_LOAD(seq) + 1, __ATOMIC_RELEASE);
+}
+
+/* Copies a NUL terminated string, truncated, zero padding the whole field */
+static void
+hang_set_where(char *dst, const char *where)
+{
+	size_t i = 0;
+
+	if (where != NULL) {
+		for (; i < RSPAMD_HANG_WHERE_LEN - 1 && where[i] != '\0'; i++) {
+			dst[i] = where[i];
+		}
+	}
+
+	memset(dst + i, 0, RSPAMD_HANG_WHERE_LEN - i);
+}
+
+/* Main only: updates the text and the time of the last hang of an entry */
+static void
+hang_entry_set_where(struct rspamd_hang_blacklist_entry *e, const char *where, uint64_t now)
+{
+	hang_seq_write_begin(&e->seq);
+	hang_set_where(e->where, where);
+	e->last_hang = now;
+	hang_seq_write_end(&e->seq);
+}
+
+#define HANG_SNAPSHOT_RETRIES 8
+
+/* A consistent copy of a published entry; fingerprint is the one the caller saw */
+static bool
+hang_entry_read(const struct rspamd_hang_blacklist_entry *e, struct rspamd_hang_entry_info *out)
+{
+	for (int i = 0; i < HANG_SNAPSHOT_RETRIES; i++) {
+		uint64_t fp = HANG_LOAD_ACQ(&e->fingerprint);
+		uint32_t s1 = HANG_LOAD_ACQ(&e->seq);
+
+		if (fp == 0) {
+			return false;
+		}
+
+		if (s1 & 1u) {
+			continue;
+		}
+
+		out->fingerprint = fp;
+		out->expiry = HANG_LOAD_ACQ(&e->expiry);
+		out->next_probe = HANG_LOAD(&e->next_probe);
+		out->probes = HANG_LOAD(&e->probes);
+		out->last_hang = e->last_hang;
+		memcpy(out->where, e->where, RSPAMD_HANG_WHERE_LEN);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+		if (HANG_LOAD(&e->seq) == s1 && HANG_LOAD(&e->fingerprint) == fp) {
+			out->where[RSPAMD_HANG_WHERE_LEN] = '\0';
+
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool
+hang_strike_read(const struct rspamd_hang_strike *e, struct rspamd_hang_strike_info *out)
+{
+	for (int i = 0; i < HANG_SNAPSHOT_RETRIES; i++) {
+		uint64_t fp = HANG_LOAD_ACQ(&e->fingerprint);
+		uint32_t s1 = HANG_LOAD_ACQ(&e->seq);
+
+		if (fp == 0) {
+			return false;
+		}
+
+		if (s1 & 1u) {
+			continue;
+		}
+
+		out->fingerprint = fp;
+		out->first = e->first;
+		out->last = e->last;
+		out->strikes = e->strikes;
+		memcpy(out->where, e->where, RSPAMD_HANG_WHERE_LEN);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+		if (HANG_LOAD(&e->seq) == s1 && HANG_LOAD(&e->fingerprint) == fp) {
+			out->where[RSPAMD_HANG_WHERE_LEN] = '\0';
+
+			return true;
+		}
+	}
+
+	return false;
+}
+
+size_t rspamd_hang_blacklist_snapshot(const struct rspamd_hang_blacklist *bl, uint64_t now,
+									  struct rspamd_hang_entry_info *out, size_t max_out)
+{
+	size_t n = 0;
+
+	if (bl == NULL || out == NULL) {
+		return 0;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE && n < max_out; i++) {
+		struct rspamd_hang_entry_info info;
+
+		/* expiry is 0 while the slot is being filled, <= now when it is not live */
+		if (hang_entry_read(&bl->entries[i], &info) && info.expiry > now &&
+			HANG_LOAD_ACQ(&bl->entries[i].expiry) > now) {
+			out[n++] = info;
+		}
+	}
+
+	return n;
+}
+
+size_t rspamd_hang_strikes_snapshot(const struct rspamd_hang_blacklist *bl,
+									struct rspamd_hang_strike_info *out, size_t max_out)
+{
+	size_t n = 0;
+
+	if (bl == NULL || out == NULL) {
+		return 0;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX && n < max_out; i++) {
+		struct rspamd_hang_strike_info info;
+
+		if (hang_strike_read(&bl->strikes[i], &info)) {
+			out[n++] = info;
+		}
+	}
+
+	return n;
+}
+
+bool rspamd_hang_blacklist_get(const struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+							   uint64_t now, struct rspamd_hang_entry_info *out)
+{
+	if (bl == NULL || fingerprint == 0 || out == NULL) {
+		return false;
+	}
+
+	for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+		if (HANG_LOAD_ACQ(&bl->entries[i].fingerprint) == fingerprint &&
+			hang_entry_read(&bl->entries[i], out) && out->fingerprint == fingerprint &&
+			out->expiry > now) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 struct rspamd_hang_blacklist *
 rspamd_hang_blacklist_alloc(void)
 {
@@ -585,6 +833,13 @@ void rspamd_hang_blacklist_free(struct rspamd_hang_blacklist *bl)
 
 void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
 							   uint64_t expiry, uint64_t now, uint64_t next_probe)
+{
+	rspamd_hang_blacklist_add_where(bl, fingerprint, expiry, now, next_probe, NULL);
+}
+
+void rspamd_hang_blacklist_add_where(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+									 uint64_t expiry, uint64_t now, uint64_t next_probe,
+									 const char *where)
 {
 	int same = -1, freeslot = -1, expired = -1, soonest = 0;
 	uint64_t soonest_expiry = UINT64_MAX;
@@ -622,12 +877,17 @@ void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t finger
 		struct rspamd_hang_blacklist_entry *e = &bl->entries[same];
 
 		if (HANG_LOAD(&e->expiry) > now) {
-			/* A refresh keeps the probe schedule so that the backoff keeps growing */
+			/*
+			 * A refresh keeps the probe schedule so that the backoff keeps growing;
+			 * the place and the time of the new hang replace the old ones
+			 */
+			hang_entry_set_where(e, where, now);
 			HANG_STORE_REL(&e->expiry, expiry);
 		}
 		else {
 			/* The expired entry of the same message starts afresh in place */
 			HANG_STORE_REL(&e->expiry, 0);
+			hang_entry_set_where(e, where, now);
 			HANG_STORE_REL(&e->next_probe, next_probe);
 			HANG_STORE_REL(&e->probes, 0);
 			HANG_STORE_REL(&e->expiry, expiry);
@@ -644,10 +904,12 @@ void rspamd_hang_blacklist_add(struct rspamd_hang_blacklist *bl, uint64_t finger
 	hang_slot_release(&e->fingerprint, &bl->live_entries, HANG_LOAD(&e->fingerprint));
 
 	/*
-	 * Writer order: expiry = 0, the other fields, the live counter, then the
-	 * fingerprint, then the expiry (the entry matches only after the last store)
+	 * Writer order: expiry = 0, the other fields (the text under the sequence
+	 * counter), the live counter, then the fingerprint, then the expiry (the
+	 * entry matches only after the last store)
 	 */
 	HANG_STORE_REL(&e->expiry, 0);
+	hang_entry_set_where(e, where, now);
 	HANG_STORE_REL(&e->next_probe, next_probe);
 	HANG_STORE_REL(&e->probes, 0);
 	hang_hint_raise(&bl->live_entries);
@@ -659,6 +921,14 @@ bool rspamd_hang_blacklist_refresh(struct rspamd_hang_blacklist *bl, uint64_t fi
 								   uint64_t expiry, uint64_t now,
 								   uint64_t *next_probe, unsigned int *probes)
 {
+	return rspamd_hang_blacklist_refresh_where(bl, fingerprint, expiry, now, next_probe, probes, NULL);
+}
+
+bool rspamd_hang_blacklist_refresh_where(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+										 uint64_t expiry, uint64_t now,
+										 uint64_t *next_probe, unsigned int *probes,
+										 const char *where)
+{
 	if (bl == NULL || fingerprint == 0 || expiry == 0) {
 		return false;
 	}
@@ -667,6 +937,7 @@ bool rspamd_hang_blacklist_refresh(struct rspamd_hang_blacklist *bl, uint64_t fi
 		struct rspamd_hang_blacklist_entry *e = &bl->entries[i];
 
 		if (HANG_LOAD(&e->fingerprint) == fingerprint && HANG_LOAD(&e->expiry) > now) {
+			hang_entry_set_where(e, where, now);
 			HANG_STORE_REL(&e->expiry, expiry);
 
 			if (next_probe) {
@@ -827,6 +1098,40 @@ bool rspamd_hang_state_clear(struct rspamd_hang_blacklist *bl, uint64_t fingerpr
 	return nb + ns != 0;
 }
 
+unsigned int rspamd_hang_state_clear_all(struct rspamd_hang_blacklist *bl,
+										 unsigned int *bl_removed, unsigned int *strikes_removed)
+{
+	unsigned int nb = 0, ns = 0;
+
+	if (bl != NULL) {
+		for (int i = 0; i < RSPAMD_HANG_BLACKLIST_SIZE; i++) {
+			uint64_t fp = HANG_LOAD_ACQ(&bl->entries[i].fingerprint);
+
+			if (fp != 0 && hang_slot_release(&bl->entries[i].fingerprint, NULL, fp)) {
+				nb++;
+			}
+		}
+
+		for (int i = 0; i < RSPAMD_HANG_STRIKES_MAX; i++) {
+			uint64_t fp = HANG_LOAD_ACQ(&bl->strikes[i].fingerprint);
+
+			if (fp != 0 && hang_slot_release(&bl->strikes[i].fingerprint, NULL, fp)) {
+				ns++;
+			}
+		}
+	}
+
+	if (bl_removed) {
+		*bl_removed = nb;
+	}
+
+	if (strikes_removed) {
+		*strikes_removed = ns;
+	}
+
+	return nb + ns;
+}
+
 /* ---- Strike accounting ---- */
 
 unsigned int rspamd_hang_strikes_flush(struct rspamd_hang_blacklist *bl)
@@ -926,7 +1231,15 @@ bool rspamd_hang_strikes_record(struct rspamd_hang_blacklist *bl, uint64_t finge
 								double now, int max_strikes, double window,
 								unsigned int *strikes)
 {
+	return rspamd_hang_strikes_record_where(bl, fingerprint, now, max_strikes, window, strikes, NULL);
+}
+
+bool rspamd_hang_strikes_record_where(struct rspamd_hang_blacklist *bl, uint64_t fingerprint,
+									  double now, int max_strikes, double window,
+									  unsigned int *strikes, const char *where)
+{
 	struct rspamd_hang_strike *e = NULL;
+	unsigned int nstrikes;
 
 	if (strikes) {
 		*strikes = 0;
@@ -982,14 +1295,22 @@ bool rspamd_hang_strikes_record(struct rspamd_hang_blacklist *bl, uint64_t finge
 		}
 
 		e = &bl->strikes[slot];
+		/* The record is not published yet: fields, then the counter, then the fingerprint */
+		hang_seq_write_begin(&e->seq);
 		e->first = now;
 		e->last = now;
 		e->strikes = 1;
+		hang_set_where(e->where, where);
+		hang_seq_write_end(&e->seq);
+		nstrikes = 1;
 		/* Counter first, then publish the fingerprint: the counter is never too low */
 		hang_hint_raise(&bl->live_strikes);
 		HANG_STORE_REL(&e->fingerprint, fingerprint);
 	}
 	else {
+		/* A reader copies these under the sequence counter */
+		hang_seq_write_begin(&e->seq);
+
 		if (now - e->first > window) {
 			/* The series is older than the window: start a new one */
 			e->strikes = 0;
@@ -998,13 +1319,16 @@ bool rspamd_hang_strikes_record(struct rspamd_hang_blacklist *bl, uint64_t finge
 
 		e->strikes++;
 		e->last = now;
+		nstrikes = e->strikes;
+		hang_set_where(e->where, where);
+		hang_seq_write_end(&e->seq);
 	}
 
 	if (strikes) {
-		*strikes = e->strikes;
+		*strikes = nstrikes;
 	}
 
-	if (e->strikes >= (unsigned int) max_strikes) {
+	if (nstrikes >= (unsigned int) max_strikes) {
 		/* Lost to a worker that cleared the record: the scan completed, no verdict */
 		return hang_slot_release(&e->fingerprint, &bl->live_strikes, fingerprint);
 	}

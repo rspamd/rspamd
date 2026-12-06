@@ -162,6 +162,12 @@ class symcache_runtime {
 	static auto should_skip(const cache_item *item, check_status status) -> bool;
 	/* Marks every not started item of the stages before `stage` as skipped */
 	auto sweep_earlier_stages(struct rspamd_task *task, exec_stage stage) -> void;
+	/**
+	 * Task soft rejected by the hang blacklist, idempotent stage: only the
+	 * symbols with the `hang_blocked` flag run, the others are marked skipped
+	 * (so that no dependency of a flagged symbol can start them)
+	 */
+	auto skip_unflagged_idempotent(struct rspamd_task *task) -> void;
 
 public:
 	/**

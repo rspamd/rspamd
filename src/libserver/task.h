@@ -242,6 +242,7 @@ struct rspamd_task {
 	gboolean hang_probe;      /**< blacklisted message let through as a probe of the hang blacklist */
 	gboolean hang_bypass;     /**< client asked to ignore the hang blacklist (`ignore_hang_blacklist` flag) */
 	gboolean hang_timed_out;  /**< the task timeout fired: a completion does not prove the message is fine */
+	gboolean hang_blocked;    /**< soft rejected by the hang blacklist without being parsed (symbols with the `hang_blocked` flag still run at the idempotent stage) */
 	char task_uuid[37];       /**< UUID v7 for cross-system correlation */
 
 	gboolean (*fin_callback)(struct rspamd_task *task, void *arg);
