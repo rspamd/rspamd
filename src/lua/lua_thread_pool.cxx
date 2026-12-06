@@ -352,6 +352,25 @@ lua_thread_pool_get_running_entry_full(struct lua_thread_pool *pool,
 	return pool->get_running_entry();
 }
 
+lua_State *
+lua_thread_pool_get_crash_state(struct lua_thread_pool *pool, int *is_coroutine)
+{
+	*is_coroutine = 0;
+
+	if (pool == nullptr) {
+		return nullptr;
+	}
+
+	auto *ent = pool->running_entry;
+
+	if (ent != nullptr && ent->state == LUA_THREAD_RUNNING && ent->lua_state != nullptr) {
+		*is_coroutine = 1;
+		return ent->lua_state;
+	}
+
+	return pool->L;
+}
+
 /*
  * A yield is possible only if nothing but Lua code (and resumable frames) is
  * between lua_resume() and the caller: lua_yield() raises an error otherwise.

@@ -24,6 +24,7 @@
 #include "hs_cache_backend.h"
 #include "hyperscan_tools.h"
 #include "re_cache.h"
+#include "lua/lua_thread_pool.h"
 #include "libserver/maps/map.h"
 #include "libserver/maps/map_private.h"
 #include "libserver/maps/map_helpers.h"
@@ -535,6 +536,7 @@ rspamd_prepare_worker(struct rspamd_worker *worker, const char *name,
 	event_loop = ev_loop_new(rspamd_config_ev_backend_get(worker->srv->cfg));
 
 	worker->srv->event_loop = event_loop;
+	rspamd_worker_crash_lua_register(worker->srv->cfg);
 
 	rspamd_worker_init_signals(worker, event_loop);
 	rspamd_control_worker_add_default_cmd_handlers(worker, event_loop);
@@ -2028,6 +2030,234 @@ rspamd_crash_propagate(gpointer key, gpointer value, gpointer unused)
 extern void rspamd_print_crash(void);
 #endif
 
+/*
+ * Lua traceback of a worker that main aborted after lost heartbeats.
+ *
+ * The signal handler must not walk the Lua stack itself: the VM was
+ * interrupted at an arbitrary point (LuaJIT keeps L->base stale while
+ * interpreted code runs after a C function returned), so lua_getinfo may fault.
+ * Instead the handler installs a debug hook and returns: the hook runs at the
+ * next VM safe point, in normal context, with the state that is really
+ * executing. If the hook does not run before the alarm (a hang in C code, or
+ * in a JIT compiled loop, where LuaJIT does not run hooks) the SIGALRM handler
+ * walks the stack directly, best effort. Both paths end with SIGABRT at the
+ * default action, so the worker dies as an aborted one (core where allowed).
+ */
+
+/* Cached while the config that owns the state is alive (see cfg_utils.cxx) */
+static lua_State *volatile crash_lua_main = NULL;
+static struct lua_thread_pool *volatile crash_lua_pool = NULL;
+static volatile sig_atomic_t crash_lua_alarm_secs = 2;
+/* 0: idle, 1: hook armed and waiting for a safe point, 2: traceback is being produced */
+static volatile sig_atomic_t crash_lua_phase = 0;
+static lua_State *volatile crash_lua_hooked_main = NULL;
+static lua_State *volatile crash_lua_hooked_co = NULL;
+/* Tests: lines go here, and the hook raises a Lua error instead of terminating */
+static void (*volatile crash_lua_test_sink)(const char *line) = NULL;
+
+#define CRASH_LUA_TB_MAX_FRAMES 20
+#define CRASH_LUA_HOOK_MASK (LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT)
+
+void rspamd_worker_crash_lua_register(struct rspamd_config *cfg)
+{
+	double hb = cfg->heartbeat_interval;
+	int secs = 2;
+
+	/* Main kills with SIGKILL one check (heartbeat_interval) after SIGABRT: the alarm must win */
+	if (hb < 2.0) {
+		secs = hb < 1.0 ? 1 : (int) hb;
+	}
+
+	crash_lua_alarm_secs = secs;
+	crash_lua_pool = (struct lua_thread_pool *) cfg->lua_thread_pool;
+	crash_lua_main = (lua_State *) cfg->lua_state;
+}
+
+void rspamd_worker_crash_lua_unregister(void *lua_state)
+{
+	if (lua_state == (void *) crash_lua_main) {
+		crash_lua_main = NULL;
+		crash_lua_pool = NULL;
+	}
+}
+
+void rspamd_worker_crash_lua_set_test_sink(void (*sink)(const char *line))
+{
+	crash_lua_test_sink = sink;
+}
+
+/* Dies by SIGABRT with the default action (core dump where allowed), never returns */
+static void
+rspamd_crash_lua_terminate(void)
+{
+	struct sigaction sa;
+	sigset_t set;
+
+	alarm(0);
+	sigemptyset(&sa.sa_mask);
+	sa.sa_handler = SIG_DFL;
+	sa.sa_flags = 0;
+	sigaction(SIGABRT, &sa, NULL);
+	sigemptyset(&set);
+	sigaddset(&set, SIGABRT);
+	sigprocmask(SIG_UNBLOCK, &set, NULL);
+	kill(getpid(), SIGABRT);
+	_exit(128 + SIGABRT);
+}
+
+static void
+rspamd_crash_lua_emit(const char *line)
+{
+	void (*sink)(const char *) = crash_lua_test_sink;
+
+	if (sink) {
+		sink(line);
+	}
+	else {
+		msg_err("%s", line);
+	}
+}
+
+/* Not async-signal-safe (logging); called from the hook or from the alarm handler */
+static void
+rspamd_crash_lua_report(lua_State *L, const char *header)
+{
+	char frame[256], line[300];
+
+	rspamd_crash_lua_emit(header);
+
+	for (int level = 0; level < CRASH_LUA_TB_MAX_FRAMES; level++) {
+		if (!rspamd_lua_describe_frame(L, level, frame, sizeof(frame))) {
+			if (level == 0) {
+				rspamd_crash_lua_emit("lua frame: <empty stack>");
+			}
+			break;
+		}
+
+		rspamd_snprintf(line, sizeof(line), "lua frame %s", frame);
+		rspamd_crash_lua_emit(line);
+	}
+}
+
+static void
+rspamd_crash_lua_hook(lua_State *L, lua_Debug *ar)
+{
+	char header[160];
+	lua_State *m = crash_lua_main, *c = crash_lua_hooked_co;
+
+	(void) ar;
+
+	if (crash_lua_phase != 1) {
+		return;
+	}
+
+	crash_lua_phase = 2;
+	/* The alarm stays armed: it bounds the logging below as well */
+	lua_sethook(L, NULL, 0, 0);
+	if (crash_lua_hooked_main) {
+		lua_sethook(crash_lua_hooked_main, NULL, 0, 0);
+	}
+	if (c) {
+		lua_sethook(c, NULL, 0, 0);
+	}
+
+	rspamd_snprintf(header, sizeof(header),
+					"Lua stack of the %s at the next VM safe point after the abort "
+					"(most recent call first):",
+					(L == m || L == crash_lua_hooked_main) ? "main Lua state" : "running coroutine");
+	rspamd_crash_lua_report(L, header);
+
+	if (crash_lua_test_sink) {
+		crash_lua_phase = 0;
+		luaL_error(L, "abort hook reported");
+	}
+
+	rspamd_crash_lua_terminate();
+}
+
+static void
+rspamd_crash_lua_alarm(int sig)
+{
+	lua_State *L, *m = crash_lua_main;
+	int is_coroutine = 0;
+
+	(void) sig;
+
+	if (crash_lua_phase == 2) {
+		/* The traceback itself did not finish in time */
+		rspamd_crash_lua_terminate();
+	}
+
+	crash_lua_phase = 2;
+	alarm(1);
+
+	if (m == NULL) {
+		rspamd_crash_lua_terminate();
+	}
+
+	L = lua_thread_pool_get_crash_state((struct lua_thread_pool *) crash_lua_pool, &is_coroutine);
+
+	if (L == NULL) {
+		L = m;
+	}
+
+	rspamd_crash_lua_report(L,
+							is_coroutine ? "Lua stack of the running coroutine: the VM did not reach a safe point "
+										   "(hang in C code or in a JIT compiled loop), frames are best effort "
+										   "(most recent call first):"
+										 : "Lua stack of the main Lua state: the VM did not reach a safe point "
+										   "(hang in C code or in a JIT compiled loop), frames are best effort "
+										   "(most recent call first):");
+	rspamd_crash_lua_terminate();
+}
+
+/* Installs the hook on the running coroutine (if any) and on the main state */
+void rspamd_worker_crash_lua_arm(lua_State *main_state, lua_State *co)
+{
+	crash_lua_hooked_main = main_state;
+	crash_lua_hooked_co = (co != main_state) ? co : NULL;
+	crash_lua_phase = 1;
+
+	if (crash_lua_hooked_co) {
+		lua_sethook(crash_lua_hooked_co, rspamd_crash_lua_hook, CRASH_LUA_HOOK_MASK, 1);
+	}
+	if (main_state) {
+		lua_sethook(main_state, rspamd_crash_lua_hook, CRASH_LUA_HOOK_MASK, 1);
+	}
+}
+
+/* From the SIGABRT handler: arms the hook and the alarm. FALSE if there is no Lua state */
+static gboolean
+rspamd_crash_lua_start(void)
+{
+	lua_State *m = crash_lua_main, *co = NULL;
+	struct lua_thread_pool *pool = crash_lua_pool;
+	struct sigaction sa;
+	int is_coroutine = 0;
+
+	if (m == NULL) {
+		return FALSE;
+	}
+
+	if (pool != NULL) {
+		lua_State *cl = lua_thread_pool_get_crash_state(pool, &is_coroutine);
+
+		if (is_coroutine) {
+			co = cl;
+		}
+	}
+
+	sigemptyset(&sa.sa_mask);
+	sa.sa_handler = rspamd_crash_lua_alarm;
+	/* NODEFER: the alarm handler re-arms the alarm to bound its own work */
+	sa.sa_flags = SA_ONSTACK | SA_NODEFER;
+	sigaction(SIGALRM, &sa, NULL);
+	alarm(crash_lua_alarm_secs);
+	rspamd_worker_crash_lua_arm(m, co);
+
+	return TRUE;
+}
+
 static void
 rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 {
@@ -2053,6 +2283,19 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 	}
 	(void) uap;
 
+	if (crash_lua_phase != 0 && aborted_by_main) {
+		/* A second SIGABRT while the Lua traceback is pending: do not wait any longer */
+		rspamd_crash_lua_terminate();
+	}
+
+	if (crash_lua_phase == 2 && !aborted_by_main) {
+		/* A fault while the Lua stack was being read: still an abort, not a crash of rspamd */
+		msg_err("the Lua stack could not be read (fatal signal %d(%s) while producing it), "
+				"worker is aborted anyway",
+				sig, strsignal(sig));
+		rspamd_crash_lua_terminate();
+	}
+
 	if (rspamd_worker_activity_slot != NULL) {
 		/* Our own slot: the faulting code is the one stamped last */
 		char act_buf[160];
@@ -2063,6 +2306,14 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 #ifdef BACKWARD_ENABLE
 	rspamd_print_crash();
 #endif
+	if (aborted_by_main && rspamd_crash_lua_start()) {
+		/*
+		 * After the C trace, which must not be lost. The hook (or the alarm)
+		 * logs the Lua stack and aborts the process: return and let the worker run
+		 */
+		return;
+	}
+
 	if (!aborted_by_main) {
 		msg_err("please see Rspamd FAQ to learn how to dump core files and how to "
 				"fill a bug report");

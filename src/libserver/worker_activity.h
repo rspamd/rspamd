@@ -47,6 +47,7 @@ enum rspamd_worker_phase {
 	RSPAMD_WORKER_PHASE_SYMBOL_ASYNC, /**< async callback of a symbol */
 	RSPAMD_WORKER_PHASE_MAP,          /**< map data processing */
 	RSPAMD_WORKER_PHASE_PERIODIC,     /**< periodic Lua callback */
+	RSPAMD_WORKER_PHASE_TASK_PART,    /**< step of message parsing/processing: name is the step, symbol_id the part number or -1 */
 	RSPAMD_WORKER_PHASE_MAX
 };
 
@@ -168,6 +169,22 @@ rspamd_worker_activity_leave(struct rspamd_worker_activity_scope *scope)
 		rspamd_worker_activity_leave_slow(scope);
 	}
 }
+
+/**
+ * Stamps a step of message parsing/processing of a task (C callers). part_no is
+ * the index of the MIME part in the parts array, -1 if the step is not per part;
+ * step_name must be a short string (literal). The task tag and the message
+ * fingerprint are taken from the task. Pair it with rspamd_worker_activity_leave
+ * on every exit path of the stamped region. Without a slot this is one store
+ * and one load of the global pointer.
+ */
+#define RSPAMD_TASK_STEP_ENTER(scope, task, part_no, step_name)                                   \
+	do {                                                                                          \
+		rspamd_worker_activity_scope_init(scope);                                                 \
+		rspamd_worker_activity_enter((scope), RSPAMD_WORKER_PHASE_TASK_PART, (int32_t) (part_no), \
+									 (task)->msg_fingerprint, (task)->task_pool->tag.uid,         \
+									 (step_name));                                                \
+	} while (0)
 
 /**
  * Reads a slot of another process. Retries a bounded number of times if the

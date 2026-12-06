@@ -17,6 +17,7 @@
 
 #include "lua/lua_common.h"
 #include "lua/lua_thread_pool.h"
+#include "worker_util.h"
 
 #include "cfg_file.h"
 #include "rspamd.h"
@@ -464,6 +465,8 @@ void rspamd_config_free(struct rspamd_config *cfg)
 	 * thread pool nor the closed state of this config.
 	 */
 	if (RSPAMD_LUA_CFG_STATE(cfg) && cfg->own_lua_state) {
+		/* The crash handler of an aborted worker must not use the state or the pool any more */
+		rspamd_worker_crash_lua_unregister(RSPAMD_LUA_CFG_STATE(cfg));
 		lua_thread_pool_free((struct lua_thread_pool *) cfg->lua_thread_pool);
 		/* The finalisers run by lua_close() must not use the freed pool */
 		cfg->lua_thread_pool = nullptr;

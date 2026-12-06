@@ -214,6 +214,8 @@ rspamd_worker_phase_to_string(unsigned int phase)
 		return "map";
 	case RSPAMD_WORKER_PHASE_PERIODIC:
 		return "periodic callback";
+	case RSPAMD_WORKER_PHASE_TASK_PART:
+		return "message step";
 	default:
 		return "invalid";
 	}
@@ -269,7 +271,8 @@ bool rspamd_worker_phase_is_task_bound(unsigned int phase)
 	return phase == RSPAMD_WORKER_PHASE_TASK_PARSE ||
 		   phase == RSPAMD_WORKER_PHASE_TASK_STAGE ||
 		   phase == RSPAMD_WORKER_PHASE_SYMBOL ||
-		   phase == RSPAMD_WORKER_PHASE_SYMBOL_ASYNC;
+		   phase == RSPAMD_WORKER_PHASE_SYMBOL_ASYNC ||
+		   phase == RSPAMD_WORKER_PHASE_TASK_PART;
 }
 
 void rspamd_worker_activity_describe(const struct rspamd_worker_activity_copy *act,
@@ -295,7 +298,8 @@ void rspamd_worker_activity_describe(const struct rspamd_worker_activity_copy *a
 	}
 
 	if ((act->phase == RSPAMD_WORKER_PHASE_SYMBOL ||
-		 act->phase == RSPAMD_WORKER_PHASE_SYMBOL_ASYNC) &&
+		 act->phase == RSPAMD_WORKER_PHASE_SYMBOL_ASYNC ||
+		 act->phase == RSPAMD_WORKER_PHASE_TASK_PART) &&
 		act->symbol_id >= 0) {
 		/* No printf here: this runs from the crash handler as well */
 		unsigned int v = (unsigned int) act->symbol_id;
@@ -312,9 +316,15 @@ void rspamd_worker_activity_describe(const struct rspamd_worker_activity_copy *a
 			idbuf[n++] = tmp[--tl];
 		}
 		idbuf[n] = '\0';
-		APPEND_LIT(" (id ");
-		pos = activity_append(buf, buflen, pos, idbuf, n, false);
-		APPEND_LIT(")");
+		if (act->phase == RSPAMD_WORKER_PHASE_TASK_PART) {
+			APPEND_LIT(", part ");
+			pos = activity_append(buf, buflen, pos, idbuf, n, false);
+		}
+		else {
+			APPEND_LIT(" (id ");
+			pos = activity_append(buf, buflen, pos, idbuf, n, false);
+			APPEND_LIT(")");
+		}
 	}
 
 	if (act->tag[0] != '\0') {

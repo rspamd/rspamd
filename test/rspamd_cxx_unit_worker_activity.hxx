@@ -33,6 +33,8 @@
 #include <thread>
 #include <vector>
 #include "libserver/worker_activity.h"
+#include "lua/lua_common.h"
+#include "libserver/worker_util.h"
 
 namespace {
 unsigned int
@@ -1255,6 +1257,207 @@ TEST_SUITE("worker_activity")
 		char small[4];
 		rspamd_worker_activity_describe(&a, small, sizeof(small));
 		CHECK(std::string(small) == "sym");
+	}
+
+	TEST_CASE("message step phase: describe, task bound, nesting")
+	{
+		activity_slot_fixture f;
+		struct rspamd_worker_activity_copy out;
+		char buf[160];
+		struct rspamd_worker_activity_scope stage, step, inner;
+
+		CHECK(rspamd_worker_phase_is_task_bound(RSPAMD_WORKER_PHASE_TASK_PART));
+		CHECK(RSPAMD_WORKER_PHASE_TASK_PART < RSPAMD_WORKER_PHASE_MAX);
+		CHECK(std::string(rspamd_worker_phase_to_string(RSPAMD_WORKER_PHASE_TASK_PART)) == "message step");
+		/* The wording of the other phases is unchanged */
+		CHECK(std::string(rspamd_worker_phase_to_string(RSPAMD_WORKER_PHASE_TASK_STAGE)) == "task stage");
+		CHECK(std::string(rspamd_worker_phase_to_string(RSPAMD_WORKER_PHASE_MAX)) == "invalid");
+
+		/* The macro takes the tag and the fingerprint from the task */
+		struct {
+			uint64_t msg_fingerprint;
+			struct {
+				struct {
+					char uid[16];
+				} tag;
+			} *task_pool;
+		} fake_task;
+		struct {
+			struct {
+				char uid[16];
+			} tag;
+		} fake_pool;
+		strcpy(fake_pool.tag.uid, "abc123");
+		fake_task.msg_fingerprint = 0xfeedULL;
+		fake_task.task_pool = (decltype(fake_task.task_pool)) &fake_pool;
+
+		rspamd_worker_activity_scope_init(&stage);
+		rspamd_worker_activity_enter(&stage, RSPAMD_WORKER_PHASE_TASK_STAGE, -1, 0xfeedULL, "abc123", "process_message");
+
+		RSPAMD_TASK_STEP_ENTER(&step, &fake_task, 3, "lua_content");
+		rspamd_worker_activity_read_describe(f.slot, buf, sizeof(buf), nullptr);
+		CHECK(std::string(buf) == "message step lua_content, part 3, task abc123, message fingerprint 000000000000feed");
+
+		/* Nested steps restore the outer one */
+		RSPAMD_TASK_STEP_ENTER(&inner, &fake_task, -1, "html");
+		rspamd_worker_activity_read_describe(f.slot, buf, sizeof(buf), nullptr);
+		CHECK(std::string(buf) == "message step html, task abc123, message fingerprint 000000000000feed");
+		rspamd_worker_activity_leave(&inner);
+		rspamd_worker_activity_read(f.slot, &out);
+		CHECK(out.phase == RSPAMD_WORKER_PHASE_TASK_PART);
+		CHECK(out.symbol_id == 3);
+		CHECK(std::string(out.name) == "lua_content");
+
+		rspamd_worker_activity_leave(&step);
+		rspamd_worker_activity_read_describe(f.slot, buf, sizeof(buf), nullptr);
+		CHECK(std::string(buf) == "task stage process_message, task abc123, message fingerprint 000000000000feed");
+
+		rspamd_worker_activity_leave(&stage);
+		rspamd_worker_activity_read(f.slot, &out);
+		CHECK(out.phase == RSPAMD_WORKER_PHASE_IDLE);
+	}
+
+	TEST_CASE("message step is a no-op without a slot")
+	{
+		struct rspamd_worker_activity *saved = rspamd_worker_activity_slot;
+		struct rspamd_worker_activity_scope sc;
+		struct {
+			struct {
+				char uid[16];
+			} tag;
+		} pool;
+		struct {
+			uint64_t msg_fingerprint;
+			decltype(pool) *task_pool;
+		} t = {1, &pool};
+
+		pool.tag.uid[0] = '\0';
+		rspamd_worker_activity_slot = nullptr;
+
+		RSPAMD_TASK_STEP_ENTER(&sc, &t, 1, "x");
+		CHECK(sc.active == 0);
+		rspamd_worker_activity_leave(&sc);
+		rspamd_worker_activity_slot = saved;
+	}
+
+	TEST_CASE("lua frames are described from a C function called by Lua")
+	{
+		static std::vector<std::string> frames;
+		static std::string beyond;
+		lua_State *L = luaL_newstate();
+
+		frames.clear();
+		beyond = "unset";
+		lua_pushcfunction(L, [](lua_State *Ls) -> int {
+			char buf[256];
+
+			for (int level = 0; level < 20; level++) {
+				if (!rspamd_lua_describe_frame(Ls, level, buf, sizeof(buf))) {
+					break;
+				}
+				frames.emplace_back(buf);
+			}
+			/* A missing frame leaves an empty string */
+			beyond = "x";
+			CHECK(!rspamd_lua_describe_frame(Ls, 100, buf, sizeof(buf)));
+			beyond = buf;
+			/* Tiny buffers are terminated */
+			char tiny[8];
+			CHECK(rspamd_lua_describe_frame(Ls, 0, tiny, sizeof(tiny)));
+			CHECK(strlen(tiny) < sizeof(tiny));
+			/* the Lua stack is not touched */
+			CHECK(lua_gettop(Ls) == 0);
+			return 0;
+		});
+		lua_setglobal(L, "probe");
+
+		const char *code =
+			"local function inner()\n"
+			"  probe()\n"
+			"  return 1\n"
+			"end\n"
+			"local function outer()\n"
+			"  local r = inner()\n"
+			"  return r + 1\n"
+			"end\n"
+			"local v = outer()\n"
+			"return v\n";
+		REQUIRE(luaL_loadbuffer(L, code, strlen(code), "=chunk") == 0);
+		REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+		lua_close(L);
+
+		REQUIRE(frames.size() >= 4);
+		CHECK(frames[0].find("#0 [C]:") == 0);
+		CHECK(frames[1].find("#1 chunk:2 in function 'inner' [Lua]") == 0);
+		CHECK(frames[2].find("#2 chunk:6 in function 'outer' [Lua]") == 0);
+		CHECK(frames[3].find("#3 chunk:9") == 0);
+		CHECK(beyond.empty());
+	}
+
+	TEST_CASE("abort hook reports the Lua stack at a safe point")
+	{
+		static std::vector<std::string> lines;
+
+		for (int use_coroutine = 0; use_coroutine < 2; use_coroutine++) {
+			lines.clear();
+			lua_State *L = luaL_newstate();
+			lua_State *co = nullptr;
+			static lua_State *main_state;
+
+			main_state = L;
+			rspamd_worker_crash_lua_set_test_sink([](const char *line) { lines.emplace_back(line); });
+			/* Arms the hook from inside the Lua code, as the signal would do mid-loop */
+			lua_pushcfunction(L, [](lua_State *Ls) -> int {
+				rspamd_worker_crash_lua_arm(main_state, Ls == main_state ? nullptr : Ls);
+				return 0;
+			});
+			lua_setglobal(L, "arm");
+
+			const char *code =
+				"local function spin()\n"
+				"  local n = 0\n"
+				"  arm()\n"
+				"  while true do n = n + #string.rep('a', 3) end\n"
+				"end\n"
+				"local function outer()\n"
+				"  spin()\n"
+				"  return 1\n"
+				"end\n"
+				"outer()\n"
+				"return 2\n";
+			int rc;
+
+			if (use_coroutine) {
+				co = lua_newthread(L);
+				REQUIRE(luaL_loadbuffer(co, code, strlen(code), "=spinner") == 0);
+				rc = lua_resume(co, 0);
+				CHECK(rc != 0);
+			}
+			else {
+				REQUIRE(luaL_loadbuffer(L, code, strlen(code), "=spinner") == 0);
+				rc = lua_pcall(L, 0, 1, 0);
+				CHECK(rc != 0);
+			}
+
+			rspamd_worker_crash_lua_set_test_sink(nullptr);
+			lua_close(L);
+
+			REQUIRE(lines.size() >= 3);
+			CHECK(lines[0].find("at the next VM safe point") != std::string::npos);
+			CHECK(lines[0].find(use_coroutine ? "running coroutine" : "main Lua state") != std::string::npos);
+
+			bool saw_spin = false, saw_outer = false;
+			for (const auto &l: lines) {
+				if (l.find("spinner:4 in function 'spin'") != std::string::npos) {
+					saw_spin = true;
+				}
+				if (l.find("spinner:7 in function 'outer'") != std::string::npos) {
+					saw_outer = true;
+				}
+			}
+			CHECK(saw_spin);
+			CHECK(saw_outer);
+		}
 	}
 }
 
