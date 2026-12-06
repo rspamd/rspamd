@@ -2644,13 +2644,43 @@ rspamd_url_replace_field(rspamd_mempool_t *pool, struct rspamd_url *uri,
 }
 
 /*
+ * Checks a part of the url for the zero width spaces that the normalisation
+ * drops. It is called before the percent-decoding: an encoded zero width
+ * space outside of the host is a part of the data and it hides nothing.
+ */
+static bool
+rspamd_url_part_has_zw_spaces(const char *data, gsize len)
+{
+	int32_t pos = 0;
+
+	while (pos < (int32_t) len) {
+		UChar32 uc;
+
+		if (!((unsigned char) data[pos] & 0x80)) {
+			pos++;
+			continue;
+		}
+
+		U8_NEXT((const uint8_t *) data, pos, (int32_t) len, uc);
+
+		/* The same set as in the normalisation: ZWJ is a part of emojis */
+		if (uc == 0x200B || uc == 0x200C || uc == 0xFEFF || uc == 0x00AD) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
  * NFKC-normalises a host, path, query or fragment of the url, whatever the
  * length of the result is. If the result cannot be stored, the part is kept
- * as it is and the url is flagged.
+ * as it is and the url is flagged. Zero width spaces are dropped in any case,
+ * but the url is flagged for them only if `flag_zw` is set.
  */
 static void
 rspamd_url_normalise_field(rspamd_mempool_t *pool, struct rspamd_url *uri,
-						   enum http_parser_url_fields field)
+						   enum http_parser_url_fields field, bool flag_zw)
 {
 	const char *data;
 	gsize len;
@@ -2709,7 +2739,7 @@ rspamd_url_normalise_field(rspamd_mempool_t *pool, struct rspamd_url *uri,
 	if (res & RSPAMD_UNICODE_NORM_UNNORMAL) {
 		uri->flags |= RSPAMD_URL_FLAG_UNNORMALISED;
 	}
-	if (res & RSPAMD_UNICODE_NORM_ZERO_SPACES) {
+	if (flag_zw && (res & RSPAMD_UNICODE_NORM_ZERO_SPACES)) {
 		uri->flags |= RSPAMD_URL_FLAG_ZW_SPACES;
 	}
 	if (res & RSPAMD_UNICODE_NORM_ERROR) {
@@ -3109,7 +3139,8 @@ rspamd_url_parse(struct rspamd_url *uri,
 									 rspamd_url_host_unsafe(uri), uri->hostlen);
 
 	rspamd_url_shift(uri, unquoted_len, UF_HOST);
-	rspamd_url_normalise_field(pool, uri, UF_HOST);
+	/* A browser decodes the host, so encoded zero width spaces do count */
+	rspamd_url_normalise_field(pool, uri, UF_HOST, true);
 
 	/*
 	 * URL-decoding the host can collapse it to nothing (e.g. a host that
@@ -3207,13 +3238,20 @@ rspamd_url_parse(struct rspamd_url *uri,
 		return URI_ERRNO_HOST_MISSING;
 	}
 
-	/* Process data part */
+	/*
+	 * Process data part. Outside of the host only the raw zero width spaces
+	 * are flagged, so they are looked for before the decoding.
+	 */
+	bool raw_zw;
+
 	if (uri->datalen) {
+		raw_zw = rspamd_url_part_has_zw_spaces(rspamd_url_data_unsafe(uri),
+											   uri->datalen);
 		unquoted_len = rspamd_url_decode(rspamd_url_data_unsafe(uri),
 										 rspamd_url_data_unsafe(uri), uri->datalen);
 
 		rspamd_url_shift(uri, unquoted_len, UF_PATH);
-		rspamd_url_normalise_field(pool, uri, UF_PATH);
+		rspamd_url_normalise_field(pool, uri, UF_PATH, raw_zw);
 		/* We now normalize path */
 		rspamd_normalize_path_inplace(rspamd_url_data_unsafe(uri),
 									  uri->datalen, &unquoted_len);
@@ -3221,21 +3259,25 @@ rspamd_url_parse(struct rspamd_url *uri,
 	}
 
 	if (uri->querylen) {
+		raw_zw = rspamd_url_part_has_zw_spaces(rspamd_url_query_unsafe(uri),
+											   uri->querylen);
 		unquoted_len = rspamd_url_decode(rspamd_url_query_unsafe(uri),
 										 rspamd_url_query_unsafe(uri),
 										 uri->querylen);
 
 		rspamd_url_shift(uri, unquoted_len, UF_QUERY);
-		rspamd_url_normalise_field(pool, uri, UF_QUERY);
+		rspamd_url_normalise_field(pool, uri, UF_QUERY, raw_zw);
 	}
 
 	if (uri->fragmentlen) {
+		raw_zw = rspamd_url_part_has_zw_spaces(rspamd_url_fragment_unsafe(uri),
+											   uri->fragmentlen);
 		unquoted_len = rspamd_url_decode(rspamd_url_fragment_unsafe(uri),
 										 rspamd_url_fragment_unsafe(uri),
 										 uri->fragmentlen);
 
 		rspamd_url_shift(uri, unquoted_len, UF_FRAGMENT);
-		rspamd_url_normalise_field(pool, uri, UF_FRAGMENT);
+		rspamd_url_normalise_field(pool, uri, UF_FRAGMENT, raw_zw);
 	}
 
 	rspamd_str_lc(uri->string, uri->protocollen);
