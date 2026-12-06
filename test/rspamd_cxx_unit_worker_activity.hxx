@@ -1458,7 +1458,12 @@ TEST_SUITE("worker_activity")
 
 			bool saw_spin = false, saw_outer = false;
 			for (const auto &l: lines) {
-				if (l.find("spinner:4 in function 'spin'") != std::string::npos) {
+				/*
+				 * No line number here: the first hook event differs between
+				 * Lua implementations (PUC Lua reports the return from the C
+				 * function that armed the hook, LuaJIT the next line)
+				 */
+				if (l.find("spinner:") != std::string::npos && l.find("in function 'spin'") != std::string::npos) {
 					saw_spin = true;
 				}
 				if (l.find("spinner:7 in function 'outer'") != std::string::npos) {
