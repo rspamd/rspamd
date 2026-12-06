@@ -19,6 +19,7 @@
 #include "config.h"
 #include "ucl.h"
 #include "cfg_file.h"
+#include "worker_activity.h"
 #include "contrib/libev/ev.h"
 
 /* Lua headers do not have __cplusplus guards, so keep their C linkage
@@ -454,6 +455,16 @@ struct rspamd_symcache_dynamic_item *rspamd_symcache_get_cur_item(struct rspamd_
 struct rspamd_symcache_dynamic_item *rspamd_symcache_set_cur_item(struct rspamd_task *task,
 																  struct rspamd_symcache_dynamic_item *item);
 
+/**
+ * Like rspamd_symcache_set_cur_item, but also stamps the worker activity slot
+ * (async callback of the symbol). The caller must call
+ * rspamd_worker_activity_leave(scope) when the callback returns: leave touches
+ * only the slot, so it is safe even if the task has been destroyed meanwhile.
+ * scope must be initialised with rspamd_worker_activity_scope_init().
+ */
+struct rspamd_symcache_dynamic_item *rspamd_symcache_set_cur_item_scoped(struct rspamd_task *task,
+																		 struct rspamd_symcache_dynamic_item *item,
+																		 struct rspamd_worker_activity_scope *scope);
 
 /**
  * Finalize the current async element potentially calling its deps
@@ -708,6 +719,12 @@ gboolean rspamd_symcache_has_profile(struct rspamd_task *task);
  * @return
  */
 GString *rspamd_symcache_describe_inflight_symbols(struct rspamd_task *task);
+
+/**
+ * True if any symcache item of the task was not run because of a passthrough
+ * result or the score limit. False if there is no runtime.
+ */
+bool rspamd_symcache_skipped_by_result(struct rspamd_task *task);
 
 struct rspamd_symcache_timeout_item {
 	double timeout;

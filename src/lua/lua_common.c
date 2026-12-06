@@ -2112,6 +2112,43 @@ int rspamd_lua_traceback(lua_State *L)
 	return 1;
 }
 
+int rspamd_lua_describe_frame(lua_State *L, int level, char *buf, size_t buflen)
+{
+	lua_Debug d;
+	glong r;
+
+	if (buflen == 0) {
+		return FALSE;
+	}
+
+	buf[0] = '\0';
+	memset(&d, 0, sizeof(d));
+
+	if (L == NULL || level < 0 || !lua_getstack(L, level, &d)) {
+		return FALSE;
+	}
+
+	lua_getinfo(L, "nSl", &d);
+
+	if (d.name != NULL) {
+		r = rspamd_snprintf(buf, buflen, "#%d %s:%d in function '%s' [%s]",
+							level, d.short_src, d.currentline, d.name, d.what);
+	}
+	else {
+		r = rspamd_snprintf(buf, buflen, "#%d %s:%d in function <%s:%d> [%s]",
+							level, d.short_src, d.currentline, d.short_src,
+							d.linedefined, d.what);
+	}
+
+	if (r < 0 || (size_t) r >= buflen) {
+		r = (glong) buflen - 1;
+	}
+
+	buf[r] = '\0';
+
+	return TRUE;
+}
+
 void rspamd_lua_get_traceback_string(lua_State *L, luaL_Buffer *buf)
 {
 	luaL_addstring(buf, "trace:");
@@ -2242,9 +2279,7 @@ err:
 		for (i = 1; i <= nstack; i++) {
 			if (lua_type(L, i) == LUA_TUSERDATA) {
 				r = rspamd_snprintf(tmp, sizeof(tmp), "[%d: ud=%s] ", i,
-									stack_classnames[i - 1] ?
-										stack_classnames[i - 1] :
-										"unknown");
+									stack_classnames[i - 1] ? stack_classnames[i - 1] : "unknown");
 				luaL_addlstring(&buf, tmp, r);
 			}
 			else {

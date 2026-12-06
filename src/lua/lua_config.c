@@ -23,6 +23,7 @@
 #include "libserver/re_cache.h"
 #include "lua/lua_map.h"
 #include "lua/lua_thread_pool.h"
+#include "libserver/worker_activity.h"
 #include "utlist.h"
 #include <math.h>
 
@@ -4325,7 +4326,22 @@ lua_periodic_callback(struct ev_loop *loop, ev_timer *w, int revents)
 	*pev_base = periodic->event_loop;
 	lua_pushnumber(L, ev_now(periodic->event_loop));
 
+	/* Name is the registration place; keep its tail (file:line) when truncated */
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+	const char *act_name = periodic->lua_src_pos;
+
+	if (act_name != NULL) {
+		size_t nlen = strlen(act_name);
+
+		if (nlen >= RSPAMD_WORKER_ACTIVITY_NAME_LEN) {
+			act_name += nlen - (RSPAMD_WORKER_ACTIVITY_NAME_LEN - 1);
+		}
+	}
+
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_PERIODIC, -1, 0, NULL, act_name);
 	lua_thread_call(thread, 3);
+	rspamd_worker_activity_leave(&act_scope);
 }
 
 static void

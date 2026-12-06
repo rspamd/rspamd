@@ -352,6 +352,25 @@ lua_thread_pool_get_running_entry_full(struct lua_thread_pool *pool,
 	return pool->get_running_entry();
 }
 
+lua_State *
+lua_thread_pool_get_crash_state(struct lua_thread_pool *pool, int *is_coroutine)
+{
+	*is_coroutine = 0;
+
+	if (pool == nullptr) {
+		return nullptr;
+	}
+
+	auto *ent = pool->running_entry;
+
+	if (ent != nullptr && ent->state == LUA_THREAD_RUNNING && ent->lua_state != nullptr) {
+		*is_coroutine = 1;
+		return ent->lua_state;
+	}
+
+	return pool->L;
+}
+
 /*
  * A yield is possible only if nothing but Lua code (and resumable frames) is
  * between lua_resume() and the caller: lua_yield() raises an error otherwise.
@@ -488,7 +507,7 @@ lua_do_resume_full(lua_State *L, int narg, const char *loc)
 static void
 lua_resume_thread_internal_full(struct thread_entry *thread_entry,
 								struct thread_entry *prev_running,
-								int narg, const char *loc)
+								int narg, const char *loc, bool is_resume)
 {
 	int ret;
 	struct rspamd_task *task;
@@ -511,12 +530,24 @@ lua_resume_thread_internal_full(struct thread_entry *thread_entry,
 
 	pool->set_running_entry(thread_entry);
 
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+
 	if (thread_entry->task != nullptr && thread_entry->item != nullptr) {
 		/* Whoever resumes us, the code that follows works for this symbol */
-		rspamd_symcache_set_cur_item(thread_entry->task, thread_entry->item);
+		if (is_resume) {
+			/* A real resume after a yield: an async callback of the symbol */
+			rspamd_symcache_set_cur_item_scoped(thread_entry->task, thread_entry->item, &act_scope);
+		}
+		else {
+			/* The first run is already inside the stamp of the symbol start */
+			rspamd_symcache_set_cur_item(thread_entry->task, thread_entry->item);
+		}
 	}
 
 	ret = lua_do_resume_full(thread_entry->lua_state, narg, loc);
+	/* Slot only: thread_entry->task may be gone by now */
+	rspamd_worker_activity_leave(&act_scope);
 
 	/* A task-bound thread whose task has been destroyed while it was running */
 	bool orphaned = had_task && thread_entry->task == nullptr;
@@ -645,7 +676,7 @@ void lua_thread_resume_full(struct thread_entry *thread_entry, int narg,
 	thread_entry->state = LUA_THREAD_RUNNING;
 	lua_resume_thread_internal_full(thread_entry,
 									lua_thread_entry_get_pool(thread_entry)->get_running_entry(),
-									narg, loc);
+									narg, loc, true);
 }
 
 bool lua_thread_resume_checked_full(struct thread_entry *thread_entry,
@@ -687,7 +718,7 @@ bool lua_thread_resume_checked_full(struct thread_entry *thread_entry,
 	thread_entry->state = LUA_THREAD_RUNNING;
 	lua_resume_thread_internal_full(thread_entry,
 									lua_thread_entry_get_pool(thread_entry)->get_running_entry(),
-									narg, loc);
+									narg, loc, true);
 
 	return true;
 }
@@ -703,7 +734,7 @@ void lua_thread_call_full(struct thread_entry *thread_entry,
 	auto *prev_running = thread_entry->prev_running;
 	thread_entry->prev_running = NULL;
 
-	lua_resume_thread_internal_full(thread_entry, prev_running, narg, loc);
+	lua_resume_thread_internal_full(thread_entry, prev_running, narg, loc, false);
 }
 
 int lua_thread_yield_full(struct thread_entry *thread_entry,

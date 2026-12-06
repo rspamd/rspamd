@@ -34,6 +34,7 @@
 #include <worker_util.h>
 
 #include "libutil/compression.h"
+#include "worker_activity.h"
 
 #undef MAP_DEBUG_REFS
 #ifdef MAP_DEBUG_REFS
@@ -58,6 +59,33 @@ static void free_http_cbdata_common(struct http_callback_data *cbd,
 static void free_http_cbdata_dtor(gpointer p);
 static void free_http_cbdata(struct http_callback_data *cbd);
 static void rspamd_map_process_periodic(struct map_periodic_cbdata *cbd);
+
+/* Map data callbacks are stamped in the worker activity slot (see worker_activity.h) */
+static char *
+rspamd_map_call_read(struct rspamd_map *map, char *chunk, int len,
+					 struct map_cb_data *data, gboolean final)
+{
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+	char *ret;
+
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, 0, NULL, map->name);
+	ret = map->read_callback(chunk, len, data, final);
+	rspamd_worker_activity_leave(&act_scope);
+
+	return ret;
+}
+
+static void
+rspamd_map_call_fin(struct rspamd_map *map, struct map_cb_data *data)
+{
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, 0, NULL, map->name);
+	map->fin_callback(data, map->user_data);
+	rspamd_worker_activity_leave(&act_scope);
+}
 static gboolean read_map_file_chunks(struct rspamd_map *map,
 									 struct map_cb_data *cbdata,
 									 const char *fname,
@@ -980,12 +1008,12 @@ http_map_finish(struct rspamd_http_connection *conn,
 				rspamd_map_cache_file_path(bk, map->cfg->maps_cache_dir,
 										   cache_path, sizeof(cache_path));
 				map->no_file_read_offset = RSPAMD_MAP_CACHE_HEADER_SIZE;
-				map->read_callback(cache_path, strlen(cache_path),
-								   &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, cache_path, strlen(cache_path),
+									 &cbd->periodic->cbdata, TRUE);
 			}
 			else {
-				map->read_callback(decompressed->str, decompressed->len,
-								   &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, decompressed->str, decompressed->len,
+									 &cbd->periodic->cbdata, TRUE);
 			}
 			rspamd_fstring_free(decompressed);
 		}
@@ -1008,11 +1036,11 @@ http_map_finish(struct rspamd_http_connection *conn,
 				rspamd_map_cache_file_path(bk, map->cfg->maps_cache_dir,
 										   cache_path, sizeof(cache_path));
 				map->no_file_read_offset = RSPAMD_MAP_CACHE_HEADER_SIZE;
-				map->read_callback(cache_path, strlen(cache_path),
-								   &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, cache_path, strlen(cache_path),
+									 &cbd->periodic->cbdata, TRUE);
 			}
 			else {
-				map->read_callback(payload, payload_len, &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, payload, payload_len, &cbd->periodic->cbdata, TRUE);
 			}
 		}
 
@@ -1207,7 +1235,7 @@ read_map_file_chunks(struct rspamd_map *map, struct map_cb_data *cbdata,
 		char *end = bytes + (pos - bytes) + r;
 		msg_debug_map("%s: read map chunk, %z bytes", fname,
 					  r);
-		pos = map->read_callback(bytes, end - bytes, cbdata, r == len);
+		pos = rspamd_map_call_read(map, bytes, end - bytes, cbdata, r == len);
 
 		if (pos && pos > bytes && pos < end) {
 			unsigned int remain = end - pos;
@@ -1419,8 +1447,8 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 		if (map->no_file_read) {
 			/* We just call read callback with backend name, a plain file */
 			map->no_file_read_offset = 0;
-			map->read_callback(data->filename, strlen(data->filename),
-							   &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, data->filename, strlen(data->filename),
+								 &periodic->cbdata, TRUE);
 		}
 		else {
 			if (bk->is_compressed || bk->is_encrypted) {
@@ -1474,8 +1502,8 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 								 "%z uncompressed)",
 								 data->filename,
 								 payload_len, decompressed->len);
-					map->read_callback(decompressed->str, decompressed->len,
-									   &periodic->cbdata, TRUE);
+					rspamd_map_call_read(map, decompressed->str, decompressed->len,
+										 &periodic->cbdata, TRUE);
 					rspamd_fstring_free(decompressed);
 
 					if (dec) {
@@ -1488,7 +1516,7 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 					/* Already decrypted, pass through */
 					msg_info_map("%s: read map data, %z bytes (decrypted)",
 								 data->filename, payload_len);
-					map->read_callback(payload, payload_len, &periodic->cbdata, TRUE);
+					rspamd_map_call_read(map, payload, payload_len, &periodic->cbdata, TRUE);
 					rspamd_explicit_memzero(payload, payload_len);
 					g_free(payload);
 					munmap(bytes, len);
@@ -1513,7 +1541,7 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 	}
 	else {
 		/* Empty map */
-		map->read_callback(NULL, 0, &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, NULL, 0, &periodic->cbdata, TRUE);
 	}
 
 	g_atomic_int_set(&map->shared->loaded, 1);
@@ -1559,18 +1587,18 @@ read_map_static(struct rspamd_map *map, struct static_map_data *data,
 						 "%z uncompressed)",
 						 map->name,
 						 len, decompressed->len);
-			map->read_callback(decompressed->str, decompressed->len,
-							   &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, decompressed->str, decompressed->len,
+								 &periodic->cbdata, TRUE);
 			rspamd_fstring_free(decompressed);
 		}
 		else {
 			msg_info_map("%s: read map data, %z bytes",
 						 map->name, len);
-			map->read_callback(bytes, len, &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, bytes, len, &periodic->cbdata, TRUE);
 		}
 	}
 	else {
-		map->read_callback(NULL, 0, &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, NULL, 0, &periodic->cbdata, TRUE);
 	}
 
 	data->processed = TRUE;
@@ -1596,7 +1624,7 @@ rspamd_map_periodic_dtor(struct map_periodic_cbdata *periodic)
 
 	if (periodic->need_modify || periodic->cbdata.errored) {
 		/* Need to notify the real data structure */
-		periodic->map->fin_callback(&periodic->cbdata, periodic->map->user_data);
+		rspamd_map_call_fin(periodic->map, &periodic->cbdata);
 
 		if (periodic->need_modify && !periodic->cbdata.errored &&
 			periodic->cbdata.cur_data != NULL) {
@@ -2078,8 +2106,8 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 					 bk->uri, cache_path,
 					 (gsize) (st.st_size - RSPAMD_MAP_CACHE_HEADER_SIZE),
 					 RSPAMD_MAP_CACHE_HEADER_SIZE);
-		map->read_callback(cache_path, strlen(cache_path),
-						   &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, cache_path, strlen(cache_path),
+							 &periodic->cbdata, TRUE);
 		return TRUE;
 	}
 
@@ -2155,8 +2183,8 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 						 "%z uncompressed",
 						 bk->uri,
 						 payload_len, decompressed->len);
-			map->read_callback(decompressed->str, decompressed->len,
-							   &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, decompressed->str, decompressed->len,
+								 &periodic->cbdata, TRUE);
 			rspamd_fstring_free(decompressed);
 			if (dec) {
 				rspamd_explicit_memzero(dec, declen);
@@ -2166,7 +2194,7 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 		else {
 			msg_info_map("%s: read map data cached %z bytes%s", bk->uri, payload_len,
 						 bk->is_encrypted ? " (decrypted)" : "");
-			map->read_callback(payload, payload_len, &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, payload, payload_len, &periodic->cbdata, TRUE);
 			if (dec) {
 				rspamd_explicit_memzero(dec, declen);
 				g_free(dec);
@@ -2180,7 +2208,7 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 	else {
 		/* Neither encrypted nor compressed: pass cached bytes as-is */
 		msg_info_map("%s: read map data cached %z bytes", bk->uri, len);
-		map->read_callback(in, len, &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, in, len, &periodic->cbdata, TRUE);
 		munmap(in, mmap_len);
 		return TRUE;
 	}
@@ -2563,7 +2591,7 @@ rspamd_map_read_http_cached_file(struct rspamd_map *map,
 		map->no_file_read_offset = header.data_off;
 		msg_info_map("%s: passing cached file %s for no_file_read (offset %z)",
 					 bk->uri, path, (gsize) header.data_off);
-		map->read_callback(path, strlen(path), cbdata, TRUE);
+		rspamd_map_call_read(map, path, strlen(path), cbdata, TRUE);
 	}
 	else {
 		if (!read_map_file_chunks(map, cbdata, path,

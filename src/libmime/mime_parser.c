@@ -28,6 +28,7 @@
 #include <openssl/cms.h>
 #include <openssl/pkcs7.h>
 #include "rspamd_simdutf.h"
+#include "libserver/worker_activity.h"
 
 struct rspamd_mime_parser_config {
 	struct rspamd_multipattern *mp_boundary;
@@ -988,11 +989,11 @@ void rspamd_mime_parser_calc_digest(struct rspamd_mime_part *part)
 }
 
 static enum rspamd_mime_parse_error
-rspamd_mime_parse_normal_part(struct rspamd_task *task,
-							  struct rspamd_mime_part *part,
-							  struct rspamd_mime_parser_runtime *st,
-							  struct rspamd_content_type *ct,
-							  GError **err)
+rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
+								   struct rspamd_mime_part *part,
+								   struct rspamd_mime_parser_runtime *st,
+								   struct rspamd_content_type *ct,
+								   GError **err)
 {
 	rspamd_fstring_t *parsed;
 	gssize r;
@@ -1186,6 +1187,38 @@ rspamd_mime_parse_normal_part(struct rspamd_task *task,
 	return RSPAMD_MIME_PARSE_OK;
 }
 
+/* The part is registered inside, so it gets the next index of the parts array */
+static enum rspamd_mime_parse_error
+rspamd_mime_parse_normal_part(struct rspamd_task *task,
+							  struct rspamd_mime_part *part,
+							  struct rspamd_mime_parser_runtime *st,
+							  struct rspamd_content_type *ct,
+							  GError **err)
+{
+	struct rspamd_worker_activity_scope act_scope;
+	enum rspamd_mime_parse_error ret;
+
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, MESSAGE_FIELD(task, parts)->len, "mime_part_decode");
+	ret = rspamd_mime_parse_normal_part_impl(task, part, st, ct, err);
+	rspamd_worker_activity_leave(&act_scope);
+
+	return ret;
+}
+
+static void
+rspamd_mime_headers_process_step(struct rspamd_task *task,
+								 struct rspamd_mime_headers_table *target,
+								 struct rspamd_mime_header **order_ptr,
+								 const char *in, gsize len,
+								 gboolean check_newlines)
+{
+	struct rspamd_worker_activity_scope act_scope;
+
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "mime_headers");
+	rspamd_mime_headers_process(task, target, order_ptr, in, len, check_newlines);
+	rspamd_worker_activity_leave(&act_scope);
+}
+
 /*
  * Whether the decoded data of a part is binary: more than 1/32 of its first
  * `limit` bytes are control characters that text does not use. 8bit bytes do
@@ -1298,7 +1331,13 @@ rspamd_mime_maybe_detect_type(struct rspamd_task *task,
 		rspamd_lua_setclass(L, rspamd_task_classname, -1);
 		*ptask = task;
 
-		if (lua_pcall(L, 2, 2, err_idx) != 0) {
+		struct rspamd_worker_activity_scope act_scope;
+
+		RSPAMD_TASK_STEP_ENTER(&act_scope, task, npart->part_number, "lua_magic_pass1");
+		int magic_rc = lua_pcall(L, 2, 2, err_idx);
+		rspamd_worker_activity_leave(&act_scope);
+
+		if (magic_rc != 0) {
 			msg_err_task("cannot detect type (lua_magic): %s", lua_tostring(L, -1));
 		}
 		else {
@@ -1552,11 +1591,11 @@ rspamd_mime_process_multipart_node(struct rspamd_task *task,
 		npart->raw_data.len = (end - start) - body_pos;
 
 		if (npart->raw_headers_len > 0) {
-			rspamd_mime_headers_process(task, npart->raw_headers,
-										&npart->headers_order,
-										npart->raw_headers_str,
-										npart->raw_headers_len,
-										FALSE);
+			rspamd_mime_headers_process_step(task, npart->raw_headers,
+											 &npart->headers_order,
+											 npart->raw_headers_str,
+											 npart->raw_headers_len,
+											 FALSE);
 
 			/* Preserve the natural order */
 			if (npart->headers_order) {
@@ -2569,12 +2608,12 @@ rspamd_mime_parse_message(struct rspamd_task *task,
 			MESSAGE_FIELD(task, raw_headers_content).body_start = str.str + body_pos;
 
 			if (MESSAGE_FIELD(task, raw_headers_content).len > 0) {
-				rspamd_mime_headers_process(task,
-											MESSAGE_FIELD(task, raw_headers),
-											&MESSAGE_FIELD(task, headers_order),
-											MESSAGE_FIELD(task, raw_headers_content).begin,
-											MESSAGE_FIELD(task, raw_headers_content).len,
-											TRUE);
+				rspamd_mime_headers_process_step(task,
+												 MESSAGE_FIELD(task, raw_headers),
+												 &MESSAGE_FIELD(task, headers_order),
+												 MESSAGE_FIELD(task, raw_headers_content).begin,
+												 MESSAGE_FIELD(task, raw_headers_content).len,
+												 TRUE);
 				/* Owned by the message, registering the part takes a ref */
 				npart->raw_headers = MESSAGE_FIELD(task, raw_headers);
 
@@ -2599,12 +2638,12 @@ rspamd_mime_parse_message(struct rspamd_task *task,
 																	  body_pos;
 
 				if (MESSAGE_FIELD(task, raw_headers_content).len > 0) {
-					rspamd_mime_headers_process(task,
-												MESSAGE_FIELD(task, raw_headers),
-												&MESSAGE_FIELD(task, headers_order),
-												MESSAGE_FIELD(task, raw_headers_content).begin,
-												MESSAGE_FIELD(task, raw_headers_content).len,
-												TRUE);
+					rspamd_mime_headers_process_step(task,
+													 MESSAGE_FIELD(task, raw_headers),
+													 &MESSAGE_FIELD(task, headers_order),
+													 MESSAGE_FIELD(task, raw_headers_content).begin,
+													 MESSAGE_FIELD(task, raw_headers_content).len,
+													 TRUE);
 					/* Owned by the message, registering the part takes a ref */
 					npart->raw_headers = MESSAGE_FIELD(task, raw_headers);
 
@@ -2657,12 +2696,12 @@ rspamd_mime_parse_message(struct rspamd_task *task,
 			npart->raw_data.begin = str.str + body_pos;
 
 			if (npart->raw_headers_len > 0) {
-				rspamd_mime_headers_process(task,
-											npart->raw_headers,
-											&npart->headers_order,
-											npart->raw_headers_str,
-											npart->raw_headers_len,
-											FALSE);
+				rspamd_mime_headers_process_step(task,
+												 npart->raw_headers,
+												 &npart->headers_order,
+												 npart->raw_headers_str,
+												 npart->raw_headers_len,
+												 FALSE);
 
 				/* Preserve the natural order */
 				if (npart->headers_order) {

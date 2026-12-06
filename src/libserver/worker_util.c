@@ -24,6 +24,7 @@
 #include "hs_cache_backend.h"
 #include "hyperscan_tools.h"
 #include "re_cache.h"
+#include "lua/lua_thread_pool.h"
 #include "libserver/maps/map.h"
 #include "libserver/maps/map_private.h"
 #include "libserver/maps/map_helpers.h"
@@ -35,6 +36,7 @@
 /* sys/resource.h */
 #ifdef HAVE_SYS_RESOURCE_H
 #include <sys/resource.h>
+#include <sys/time.h>
 #endif
 /* pwd and grp */
 #ifdef HAVE_PWD_H
@@ -535,6 +537,7 @@ rspamd_prepare_worker(struct rspamd_worker *worker, const char *name,
 	event_loop = ev_loop_new(rspamd_config_ev_backend_get(worker->srv->cfg));
 
 	worker->srv->event_loop = event_loop;
+	rspamd_worker_crash_lua_register(worker->srv->cfg);
 
 	rspamd_worker_init_signals(worker, event_loop);
 	rspamd_control_worker_add_default_cmd_handlers(worker, event_loop);
@@ -1045,6 +1048,131 @@ rspamd_worker_heartbeat_start(struct rspamd_worker *wrk, struct ev_loop *event_l
 	ev_timer_start(event_loop, &wrk->hb.heartbeat_ev);
 }
 
+/*
+ * Strikes of messages that got workers killed live in the shared state next
+ * to the blacklist (main writes them, a worker may remove the record of a
+ * message whose scan completed)
+ */
+void rspamd_main_hang_reset(struct rspamd_main *rspamd_main)
+{
+	unsigned int nbl = rspamd_hang_blacklist_flush(rspamd_hang_blacklist_shared);
+	unsigned int nstrikes = rspamd_hang_strikes_flush(rspamd_hang_blacklist_shared);
+
+	msg_info_main("hang blacklist reset on config reload: dropped %ud blacklisted "
+				  "messages and %ud strike records%s",
+				  nbl, nstrikes,
+				  rspamd_main->cfg->hang_blacklist_strikes <= 0 ? " (disabled by the config)" : "");
+}
+
+/*
+ * Other workers that lost their heartbeats and are not busy: if they are
+ * stalled in some other state, the stall is probably not caused by a message
+ */
+static bool
+rspamd_main_hang_stall_is_environmental(struct rspamd_main *rspamd_main,
+										const struct rspamd_worker *self, uint64_t fingerprint)
+{
+	struct rspamd_hang_peer peers[64];
+	size_t npeers = 0;
+	GHashTableIter it;
+	gpointer k, v;
+
+	g_hash_table_iter_init(&it, rspamd_main->workers);
+
+	while (g_hash_table_iter_next(&it, &k, &v) && npeers < G_N_ELEMENTS(peers)) {
+		struct rspamd_worker *peer = (struct rspamd_worker *) v;
+		struct rspamd_worker_activity_copy snap;
+
+		if (peer == self || peer->hb.nbeats >= 0 || peer->hb.is_busy || peer->activity == NULL) {
+			continue;
+		}
+
+		peers[npeers].consistent = rspamd_worker_activity_read(peer->activity, &snap);
+		peers[npeers].phase = snap.phase;
+		peers[npeers].fingerprint = snap.fingerprint;
+		npeers++;
+	}
+
+	return rspamd_hang_stall_is_environmental(fingerprint, peers, npeers);
+}
+
+static void
+rspamd_main_hang_strike(struct rspamd_main *rspamd_main, const struct rspamd_worker *wrk,
+						const struct rspamd_worker_activity_copy *snap,
+						bool consistent, const char *act_desc)
+{
+	struct rspamd_config *cfg = rspamd_main->cfg;
+	unsigned int strikes = 0;
+	double now = ev_time();
+	uint64_t probe_interval = rspamd_hang_probe_interval(cfg->hang_blacklist_probe_interval);
+
+	if (cfg->hang_blacklist_strikes <= 0 || !consistent || snap->fingerprint == 0 ||
+		!rspamd_worker_phase_is_task_bound(snap->phase)) {
+		return;
+	}
+
+	if (rspamd_hang_blacklist_shared == NULL) {
+		/* Strikes live in the shared state as well: nothing can be counted */
+		msg_warn_main("no strike for message fingerprint %xL of worker %P: "
+					  "the shared hang blacklist state is not available (%s)",
+					  snap->fingerprint, wrk->pid, act_desc);
+		return;
+	}
+
+	if (rspamd_main_hang_stall_is_environmental(rspamd_main, wrk, snap->fingerprint)) {
+		msg_info_main("no strike for message fingerprint %xL of worker %P: other workers "
+					  "lost heartbeats in a different state, the stall looks environmental (%s)",
+					  snap->fingerprint, wrk->pid, act_desc);
+		return;
+	}
+
+	if (rspamd_hang_blacklist_shared != NULL) {
+		uint64_t next_probe = 0;
+		unsigned int probes = 0;
+
+		/*
+		 * A message that is already blacklisted hung again (a probe, a scan
+		 * that was in flight, or a bypass): no new strike series, just keep it
+		 * blacklisted for another ttl. The probe schedule stays, so the
+		 * backoff keeps growing.
+		 */
+		if (rspamd_hang_blacklist_refresh(rspamd_hang_blacklist_shared, snap->fingerprint,
+										  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
+										  &next_probe, &probes)) {
+			if (next_probe == RSPAMD_HANG_NO_PROBE || probe_interval == 0) {
+				msg_warn_main("blacklisted message with fingerprint %xL hung worker %P again (%s): "
+							  "blacklisted for another %.0f seconds, probing is disabled",
+							  snap->fingerprint, wrk->pid, act_desc, cfg->hang_blacklist_ttl);
+			}
+			else {
+				msg_warn_main("blacklisted message with fingerprint %xL hung worker %P again (%s): "
+							  "blacklisted for another %.0f seconds, probes so far: %ud, "
+							  "next probe allowed in %L seconds",
+							  snap->fingerprint, wrk->pid, act_desc, cfg->hang_blacklist_ttl, probes,
+							  next_probe > (uint64_t) now ? (int64_t) (next_probe - (uint64_t) now) : (int64_t) 0);
+			}
+
+			return;
+		}
+	}
+
+	if (rspamd_hang_strikes_record(rspamd_hang_blacklist_shared, snap->fingerprint, now,
+								   cfg->hang_blacklist_strikes, cfg->hang_blacklist_window,
+								   &strikes)) {
+		rspamd_hang_blacklist_add(rspamd_hang_blacklist_shared, snap->fingerprint,
+								  (uint64_t) (now + cfg->hang_blacklist_ttl), (uint64_t) now,
+								  probe_interval > 0 ? (uint64_t) now + probe_interval : RSPAMD_HANG_NO_PROBE);
+		msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s): "
+					  "blacklisted for %.0f seconds",
+					  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc,
+					  cfg->hang_blacklist_ttl);
+	}
+	else {
+		msg_warn_main("strike %ud of %d recorded for message fingerprint %xL (%s)",
+					  strikes, cfg->hang_blacklist_strikes, snap->fingerprint, act_desc);
+	}
+}
+
 static void
 rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 {
@@ -1055,6 +1183,9 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 	struct tm tm;
 	char timebuf[64];
 	char usec_buf[16];
+	char act_buf[160];
+	struct rspamd_worker_activity_copy act_snap;
+	bool act_consistent = false;
 	int r;
 
 	time_from_last -= wrk->hb.last_event;
@@ -1063,6 +1194,10 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 	if (wrk->hb.is_busy || rspamd_main->wanna_die) {
 		return;
 	}
+
+	/* Expired blacklist entries and old strikes go away, so the empty state hint of workers recovers */
+	rspamd_hang_state_sweep(rspamd_hang_blacklist_shared, (uint64_t) ev_time(),
+							rspamd_main->cfg->hang_blacklist_window);
 
 	if (wrk->hb.last_event > 0 &&
 		time_from_last > 0 &&
@@ -1075,6 +1210,15 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 		rspamd_snprintf(timebuf + r, sizeof(timebuf) - r,
 						"%s", usec_buf + 1);
 
+		/* What the worker is doing now, at check time (untrusted bytes) */
+		if (wrk->activity != NULL) {
+			act_consistent = rspamd_worker_activity_read_describe(wrk->activity, act_buf,
+																  sizeof(act_buf), &act_snap);
+		}
+		else {
+			rspamd_strlcpy(act_buf, "unknown (no activity slot)", sizeof(act_buf));
+		}
+
 		if (wrk->hb.nbeats > 0) {
 			/* First time lost event */
 			cmd.type = RSPAMD_CONTROL_CHILD_CHANGE;
@@ -1082,42 +1226,84 @@ rspamd_main_heartbeat_cb(EV_P_ ev_timer *w, int revents)
 			cmd.cmd.child_change.pid = wrk->pid;
 			rspamd_control_broadcast_srv_cmd(rspamd_main, &cmd, wrk->pid);
 			msg_warn_main("lost heartbeat from worker type %s with pid %P, "
-						  "last beat on: %s (%L beats received previously)",
+						  "last beat on: %s (%L beats received previously); "
+						  "worker is in: %s",
 						  g_quark_to_string(wrk->type), wrk->pid,
 						  timebuf,
-						  wrk->hb.nbeats);
+						  wrk->hb.nbeats,
+						  act_buf);
 			wrk->hb.nbeats = -1;
 			/* TODO: send notify about worker problem */
 		}
 		else {
 			wrk->hb.nbeats--;
 			msg_warn_main("lost %L heartbeat from worker type %s with pid %P, "
-						  "last beat on: %s",
+						  "last beat on: %s; worker is in: %s",
 						  -(wrk->hb.nbeats),
 						  g_quark_to_string(wrk->type),
 						  wrk->pid,
-						  timebuf);
+						  timebuf,
+						  act_buf);
 
 			if (rspamd_main->cfg->heartbeats_loss_max > 0 &&
 				-(wrk->hb.nbeats) >= rspamd_main->cfg->heartbeats_loss_max) {
 
+				if (!wrk->hb.received_heartbeat &&
+					(wrk->activity == NULL || act_snap.phase == RSPAMD_WORKER_PHASE_IDLE)) {
+					/*
+					 * A worker that has never beaten and is idle per its slot
+					 * is probably still starting: keep logging, but do not
+					 * signal it, and hold the count at the threshold so that
+					 * the escalation starts from SIGTERM once it is stuck
+					 */
+					wrk->hb.nbeats = -(rspamd_main->cfg->heartbeats_loss_max - 1);
+				}
+				else if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 1) {
+					/*
+					 * SIGTERM has not helped: the event loop is not alive.
+					 * SIGABRT first: the crash handler prints a backtrace and
+					 * the activity slot, then re-raises for a core. If the
+					 * worker is still here on the next tick, SIGKILL it.
+					 */
+					if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 2) {
+						msg_err_main("force kill worker type %s with pid %P, "
+									 "last beat on: %s; %L heartbeat lost; "
+									 "worker is in: %s",
+									 g_quark_to_string(wrk->type),
+									 wrk->pid,
+									 timebuf,
+									 -(wrk->hb.nbeats),
+									 act_buf);
+						kill(wrk->pid, SIGKILL);
+					}
+					else {
+						msg_err_main("abort worker type %s with pid %P to get a backtrace, "
+									 "last beat on: %s; %L heartbeat lost; "
+									 "worker is in: %s",
+									 g_quark_to_string(wrk->type),
+									 wrk->pid,
+									 timebuf,
+									 -(wrk->hb.nbeats),
+									 act_buf);
+						if (!wrk->hb.abort_strike_done) {
+							/* Once per killed worker: not on the earlier ticks nor on the SIGKILL one */
+							wrk->hb.abort_strike_done = TRUE;
+							rspamd_main_hang_strike(rspamd_main, wrk, &act_snap, act_consistent, act_buf);
+						}
 
-				if (-(wrk->hb.nbeats) > rspamd_main->cfg->heartbeats_loss_max + 1) {
-					msg_err_main("force kill worker type %s with pid %P, "
-								 "last beat on: %s; %L heartbeat lost",
-								 g_quark_to_string(wrk->type),
-								 wrk->pid,
-								 timebuf,
-								 -(wrk->hb.nbeats));
-					kill(wrk->pid, SIGKILL);
+						rspamd_worker_activity_request_abort(wrk->activity);
+						kill(wrk->pid, SIGABRT);
+					}
 				}
 				else {
 					msg_err_main("terminate worker type %s with pid %P, "
-								 "last beat on: %s; %L heartbeat lost",
+								 "last beat on: %s; %L heartbeat lost; "
+								 "worker is in: %s",
 								 g_quark_to_string(wrk->type),
 								 wrk->pid,
 								 timebuf,
-								 -(wrk->hb.nbeats));
+								 -(wrk->hb.nbeats),
+								 act_buf);
 					kill(wrk->pid, SIGTERM);
 				}
 			}
@@ -1149,6 +1335,13 @@ static void
 rspamd_main_heartbeat_start(struct rspamd_worker *wrk, struct ev_loop *event_loop)
 {
 	wrk->hb.heartbeat_ev.data = (void *) wrk;
+	/*
+	 * Count a worker that never beats from its start: the callback ignores
+	 * workers with last_event == 0, so one that hangs before its first
+	 * heartbeat (e.g. on a message accepted right after a respawn) would
+	 * otherwise never be detected
+	 */
+	wrk->hb.last_event = ev_time();
 	ev_timer_init(&wrk->hb.heartbeat_ev, rspamd_main_heartbeat_cb,
 				  0.0, wrk->srv->cfg->heartbeat_interval * 2);
 	ev_timer_start(event_loop, &wrk->hb.heartbeat_ev);
@@ -1485,6 +1678,13 @@ rspamd_fork_worker(struct rspamd_main *rspamd_main,
 					  index);
 	}
 
+	/* Shared slot must exist before fork: both sides see the same page */
+	wrk->activity = rspamd_worker_activity_alloc();
+
+	if (wrk->activity == NULL) {
+		msg_warn_main("cannot allocate worker activity slot: %s", strerror(errno));
+	}
+
 	wrk->srv = rspamd_main;
 	wrk->type = cf->type;
 	wrk->cf = cf;
@@ -1501,6 +1701,8 @@ rspamd_fork_worker(struct rspamd_main *rspamd_main,
 	switch (wrk->pid) {
 	case 0:
 		rspamd_current_worker = wrk;
+		/* The child stamps its own slot; no slot means stamps are no-ops */
+		rspamd_worker_activity_slot = wrk->activity;
 		rspamd_handle_child_fork(wrk, rspamd_main, cf, listen_sockets);
 		break;
 	case -1:
@@ -1829,6 +2031,395 @@ rspamd_crash_propagate(gpointer key, gpointer value, gpointer unused)
 extern void rspamd_print_crash(void);
 #endif
 
+/*
+ * Lua traceback of a worker that main aborted after lost heartbeats.
+ *
+ * The signal handler must not walk the Lua stack itself: the VM was
+ * interrupted at an arbitrary point (LuaJIT keeps L->base stale while
+ * interpreted code runs after a C function returned), so lua_getinfo may fault.
+ * Instead the handler installs a debug hook and returns: the hook runs at the
+ * next VM safe point, in normal context, with the state that is really
+ * executing. If the hook does not run before the alarm (a hang in C code, or
+ * in a JIT compiled loop, where LuaJIT does not run hooks) the SIGALRM handler
+ * walks the stack directly, best effort. Both paths end with SIGABRT at the
+ * default action, so the worker dies as an aborted one (core where allowed).
+ */
+
+/* Cached while the config that owns the state is alive (see cfg_utils.cxx) */
+static lua_State *volatile crash_lua_main = NULL;
+static struct lua_thread_pool *volatile crash_lua_pool = NULL;
+/* Seconds to wait for a VM safe point, and to finish the report after that */
+static volatile double crash_lua_wait = 2.0;
+static volatile double crash_lua_finish = 1.0;
+/* 0: idle, 1: hook armed and waiting for a safe point, 2: traceback is being produced */
+static volatile sig_atomic_t crash_lua_phase = 0;
+/* Only compared to tell the main state from a coroutine in the header, never used */
+static lua_State *volatile crash_lua_label_main = NULL;
+/* Tests: lines go here, and the hook raises a Lua error instead of terminating */
+static void (*volatile crash_lua_test_sink)(const char *line) = NULL;
+
+/* Taken in the SIGABRT handler with plain copies, printed later at termination */
+#define CRASH_FRAMES_MAX 64
+#define CRASH_FRAMES_EXTRA 24
+static struct rspamd_worker_activity_copy crash_act_snapshot;
+static volatile sig_atomic_t crash_act_valid = 0;
+static volatile sig_atomic_t crash_act_consistent = 0;
+static void *crash_frames[CRASH_FRAMES_MAX + CRASH_FRAMES_EXTRA];
+static volatile size_t crash_nframes = 0;
+
+#define CRASH_LUA_TB_MAX_FRAMES 20
+#define CRASH_LUA_HOOK_MASK (LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT)
+
+/* See backtrace.cxx */
+extern size_t rspamd_capture_backtrace(void **addrs, size_t cap, size_t limit, void *pc);
+extern void rspamd_print_backtrace_addrs(void *const *addrs, size_t n);
+
+void rspamd_worker_crash_lua_register(struct rspamd_config *cfg)
+{
+	double hb = cfg->heartbeat_interval;
+	void *prime[8];
+
+	/*
+	 * Main escalates to SIGKILL at its next check, heartbeat_interval * 2 after
+	 * the SIGABRT: the wait plus the time to finish the report must be shorter
+	 */
+	crash_lua_wait = hb < 2.0 ? hb : 2.0;
+	if (crash_lua_wait < 0.2) {
+		crash_lua_wait = 0.2;
+	}
+	crash_lua_finish = hb / 2.0 < 1.0 ? hb / 2.0 : 1.0;
+	if (crash_lua_finish < 0.1) {
+		crash_lua_finish = 0.1;
+	}
+
+	crash_lua_pool = (struct lua_thread_pool *) cfg->lua_thread_pool;
+	crash_lua_main = (lua_State *) cfg->lua_state;
+	/* Loads the lazily bound unwinder now, not in the signal handler */
+	(void) rspamd_capture_backtrace(prime, G_N_ELEMENTS(prime), G_N_ELEMENTS(prime), NULL);
+}
+
+void rspamd_worker_crash_lua_unregister(void *lua_state)
+{
+	if (lua_state == (void *) crash_lua_main) {
+		crash_lua_main = NULL;
+		crash_lua_pool = NULL;
+	}
+}
+
+void rspamd_worker_crash_lua_set_test_sink(void (*sink)(const char *line))
+{
+	crash_lua_test_sink = sink;
+}
+
+static void
+rspamd_crash_timer(double secs)
+{
+	struct itimerval it;
+
+	memset(&it, 0, sizeof(it));
+
+	if (secs > 0) {
+		it.it_value.tv_sec = (time_t) secs;
+		it.it_value.tv_usec = (suseconds_t) ((secs - (double) it.it_value.tv_sec) * 1e6);
+
+		if (it.it_value.tv_sec == 0 && it.it_value.tv_usec == 0) {
+			it.it_value.tv_usec = 1000;
+		}
+	}
+
+	setitimer(ITIMER_REAL, &it, NULL);
+}
+
+/* Dies by SIGABRT with the default action (core dump where allowed), never returns */
+static void G_GNUC_NORETURN
+rspamd_crash_lua_terminate(void)
+{
+	struct sigaction sa;
+	sigset_t set;
+
+	rspamd_crash_timer(0);
+	sigemptyset(&sa.sa_mask);
+	sa.sa_handler = SIG_DFL;
+	sa.sa_flags = 0;
+	sigaction(SIGABRT, &sa, NULL);
+	sigemptyset(&set);
+	sigaddset(&set, SIGABRT);
+	sigprocmask(SIG_UNBLOCK, &set, NULL);
+	kill(getpid(), SIGABRT);
+	_exit(128 + SIGABRT);
+}
+
+static void
+rspamd_crash_lua_emit(const char *line)
+{
+	void (*sink)(const char *) = crash_lua_test_sink;
+
+	if (sink) {
+		sink(line);
+	}
+	else {
+		msg_err("%s", line);
+	}
+}
+
+/*
+ * What the SIGABRT handler saved: the line about the abort, the activity slot
+ * and the C backtrace of the hung code (not of the hook or the alarm handler)
+ */
+static void
+rspamd_crash_print_saved(void)
+{
+	char line[320], act[160];
+
+	if (!crash_act_valid) {
+		return;
+	}
+
+	rspamd_snprintf(line, sizeof(line),
+					"worker was aborted by the main process (SIGABRT) after lost heartbeats, "
+					"pid: %d; the trace below shows where it was stuck",
+					(int) getpid());
+	rspamd_crash_lua_emit(line);
+	rspamd_worker_activity_describe(&crash_act_snapshot, act, sizeof(act));
+	rspamd_snprintf(line, sizeof(line), "worker activity at the time of the signal: %s%s", act,
+					crash_act_consistent ? "" : " (inconsistent snapshot)");
+	rspamd_crash_lua_emit(line);
+
+	if (crash_nframes > 0 && crash_lua_test_sink == NULL) {
+		rspamd_print_backtrace_addrs(crash_frames, crash_nframes);
+	}
+}
+
+/* Not async-signal-safe (logging); called from the hook or from the alarm handler */
+static void
+rspamd_crash_lua_report(lua_State *L, const char *header)
+{
+	char frame[256], line[300];
+
+	rspamd_crash_lua_emit(header);
+
+	for (int level = 0; level < CRASH_LUA_TB_MAX_FRAMES; level++) {
+		if (!rspamd_lua_describe_frame(L, level, frame, sizeof(frame))) {
+			if (level == 0) {
+				rspamd_crash_lua_emit("lua frame: <empty stack>");
+			}
+			break;
+		}
+
+		rspamd_snprintf(line, sizeof(line), "lua frame %s", frame);
+		rspamd_crash_lua_emit(line);
+	}
+}
+
+/* TRUE if the activity slot is not what it was when the abort arrived */
+static gboolean
+rspamd_crash_activity_changed(char *desc, size_t desclen)
+{
+	struct rspamd_worker_activity_copy now;
+
+	if (!crash_act_valid || rspamd_worker_activity_slot == NULL) {
+		return FALSE;
+	}
+
+	rspamd_worker_activity_read(rspamd_worker_activity_slot, &now);
+
+	if (now.phase == crash_act_snapshot.phase &&
+		now.symbol_id == crash_act_snapshot.symbol_id &&
+		memcmp(now.tag, crash_act_snapshot.tag, sizeof(now.tag)) == 0 &&
+		strncmp(now.name, crash_act_snapshot.name, sizeof(now.name)) == 0) {
+		return FALSE;
+	}
+
+	rspamd_worker_activity_describe(&now, desc, desclen);
+
+	return TRUE;
+}
+
+static void
+rspamd_crash_lua_hook(lua_State *L, lua_Debug *ar)
+{
+	char header[512], desc[160];
+
+	(void) ar;
+
+	if (crash_lua_phase != 1) {
+		return;
+	}
+
+	crash_lua_phase = 2;
+	/* Only the state this ran on: the process is terminating anyway */
+	lua_sethook(L, NULL, 0, 0);
+	/* Bounds the report below, as the alarm handler does */
+	if (!crash_lua_test_sink) {
+		rspamd_crash_timer(crash_lua_finish);
+	}
+
+	rspamd_crash_print_saved();
+
+	if (rspamd_crash_activity_changed(desc, sizeof(desc))) {
+		rspamd_snprintf(header, sizeof(header),
+						"Lua stack of the %s at the next VM safe point after the abort: the stuck "
+						"activity finished before the Lua VM reached a safe point, the stack below "
+						"belongs to \"%s\" and not to the stuck one (most recent call first):",
+						L == crash_lua_label_main ? "main Lua state" : "running coroutine", desc);
+	}
+	else {
+		rspamd_snprintf(header, sizeof(header),
+						"Lua stack of the %s at the next VM safe point after the abort "
+						"(most recent call first):",
+						L == crash_lua_label_main ? "main Lua state" : "running coroutine");
+	}
+
+	rspamd_crash_lua_report(L, header);
+
+	if (crash_lua_test_sink) {
+		crash_lua_phase = 0;
+		luaL_error(L, "abort hook reported");
+	}
+
+	rspamd_crash_lua_terminate();
+}
+
+static void
+rspamd_crash_lua_alarm(int sig)
+{
+	lua_State *m = crash_lua_main, *co = NULL;
+	int is_coroutine = 0;
+	char frame[8];
+
+	(void) sig;
+
+	if (crash_lua_phase == 2) {
+		/* The report itself did not finish in time */
+		rspamd_crash_lua_terminate();
+	}
+
+	crash_lua_phase = 2;
+	rspamd_crash_timer(crash_lua_finish);
+
+	rspamd_crash_print_saved();
+
+	if (m == NULL) {
+		rspamd_crash_lua_terminate();
+	}
+
+	if (crash_lua_pool != NULL) {
+		lua_State *cl = lua_thread_pool_get_crash_state((struct lua_thread_pool *) crash_lua_pool,
+														&is_coroutine);
+
+		if (is_coroutine) {
+			co = cl;
+		}
+	}
+
+	if (co != NULL) {
+		rspamd_crash_lua_report(co,
+								"Lua stack of the running coroutine: the VM did not reach a safe point "
+								"(hang in C code or in a JIT compiled loop), frames are best effort "
+								"(most recent call first):");
+	}
+
+	/* C code under a coroutine calls into the main state (lua_magic, lua_content...) */
+	if (m != co && rspamd_lua_describe_frame(m, 0, frame, sizeof(frame))) {
+		rspamd_crash_lua_report(m,
+								co != NULL ? "Lua stack of the main Lua state (C code under the coroutine may "
+											 "call it): the VM did not reach a safe point, frames are best "
+											 "effort (most recent call first):"
+										   : "Lua stack of the main Lua state: the VM did not reach a safe "
+											 "point (hang in C code or in a JIT compiled loop), frames are "
+											 "best effort (most recent call first):");
+	}
+	else if (co == NULL) {
+		rspamd_crash_lua_emit("lua frame: <empty stack>");
+	}
+
+	rspamd_crash_lua_terminate();
+}
+
+/* Installs the hook on the running coroutine (if any) and on the main state */
+void rspamd_worker_crash_lua_arm(lua_State *main_state, lua_State *co)
+{
+	crash_act_valid = 0;
+	if (rspamd_worker_activity_slot != NULL) {
+		crash_act_consistent = rspamd_worker_activity_read(rspamd_worker_activity_slot, &crash_act_snapshot);
+		crash_act_valid = 1;
+	}
+
+	crash_lua_label_main = main_state;
+	crash_lua_phase = 1;
+
+	if (co != NULL && co != main_state) {
+		lua_sethook(co, rspamd_crash_lua_hook, CRASH_LUA_HOOK_MASK, 1);
+	}
+	if (main_state) {
+		lua_sethook(main_state, rspamd_crash_lua_hook, CRASH_LUA_HOOK_MASK, 1);
+	}
+}
+
+static void *
+rspamd_crash_ctx_pc(void *ctx)
+{
+	ucontext_t *uap = ctx;
+
+	if (uap == NULL) {
+		return NULL;
+	}
+
+#if defined(__linux__) && defined(__x86_64__) && defined(REG_RIP)
+	return (void *) uap->uc_mcontext.gregs[REG_RIP];
+#elif defined(__linux__) && defined(__aarch64__)
+	return (void *) uap->uc_mcontext.pc;
+#elif defined(__APPLE__) && defined(__aarch64__)
+	return (void *) uap->uc_mcontext->__ss.__pc;
+#elif defined(__APPLE__) && defined(__x86_64__)
+	return (void *) uap->uc_mcontext->__ss.__rip;
+#else
+	return NULL;
+#endif
+}
+
+/*
+ * From the first SIGABRT of main: saves what is needed for the report with no
+ * allocation and no logging, arms the hook and the timer. FALSE (nothing done)
+ * if there is no Lua state
+ */
+static gboolean
+rspamd_crash_lua_start(void *ctx)
+{
+	lua_State *m = crash_lua_main, *co = NULL;
+	struct lua_thread_pool *pool = crash_lua_pool;
+	struct sigaction sa;
+	int is_coroutine = 0;
+
+	if (m == NULL) {
+		return FALSE;
+	}
+
+	crash_nframes = rspamd_capture_backtrace(crash_frames, G_N_ELEMENTS(crash_frames),
+											 CRASH_FRAMES_MAX, rspamd_crash_ctx_pc(ctx));
+
+	if (pool != NULL) {
+		lua_State *cl = lua_thread_pool_get_crash_state(pool, &is_coroutine);
+
+		if (is_coroutine) {
+			co = cl;
+		}
+	}
+
+	/* Main sends it once: a later SIGABRT is a genuine abort() */
+	rspamd_worker_activity_clear_abort(rspamd_worker_activity_slot);
+
+	sigemptyset(&sa.sa_mask);
+	sa.sa_handler = rspamd_crash_lua_alarm;
+	/* NODEFER: the alarm handler re-arms the timer to bound its own work */
+	sa.sa_flags = SA_ONSTACK | SA_NODEFER;
+	sigaction(SIGALRM, &sa, NULL);
+	rspamd_crash_timer(crash_lua_wait);
+	rspamd_worker_crash_lua_arm(m, co);
+
+	return TRUE;
+}
+
 static void
 rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 {
@@ -1836,16 +2427,66 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 	ucontext_t *uap = ctx;
 	pid_t pid;
 
-	pid = getpid();
-	msg_err("caught fatal signal %d(%s), "
-			"pid: %P, trace: ",
-			sig, strsignal(sig), pid);
 	(void) uap;
+	pid = getpid();
+	/* SIGABRT sent by the main process after lost heartbeats is not a crash */
+	/* siginfo is not reliable for kill() on every OS: main leaves a flag in our slot */
+	gboolean aborted_by_main = (sig == SIGABRT &&
+								rspamd_worker_activity_abort_requested(rspamd_worker_activity_slot));
+
+	if (crash_lua_phase == 2) {
+		/* A fault or an abort while the Lua stack was being read: still an abort of the hang */
+		if (sig != SIGABRT) {
+			msg_err("the Lua stack could not be read (fatal signal %d(%s) while producing it), "
+					"worker is aborted anyway",
+					sig, strsignal(sig));
+		}
+		rspamd_crash_lua_terminate();
+	}
+
+	if (crash_lua_phase == 1) {
+		/*
+		 * A crash or a genuine abort while the hook was pending: print what was
+		 * saved for the hang first, then go the normal crash way below
+		 */
+		rspamd_crash_timer(0);
+		rspamd_crash_print_saved();
+		crash_lua_phase = 0;
+	}
+	else if (aborted_by_main && rspamd_crash_lua_start(ctx)) {
+		/*
+		 * Nothing is logged here: the signal may have landed in malloc. The
+		 * hook (or the alarm) logs the report and aborts the process
+		 */
+		return;
+	}
+
+	if (aborted_by_main) {
+		msg_err("worker was aborted by the main process (SIGABRT) after lost heartbeats, "
+				"pid: %P; the trace below shows where it was stuck",
+				pid);
+	}
+	else {
+		msg_err("caught fatal signal %d(%s), "
+				"pid: %P, trace: ",
+				sig, strsignal(sig), pid);
+	}
+
+	if (rspamd_worker_activity_slot != NULL) {
+		/* Our own slot: the faulting code is the one stamped last */
+		char act_buf[160];
+
+		rspamd_worker_activity_read_describe(rspamd_worker_activity_slot, act_buf, sizeof(act_buf), NULL);
+		msg_err("worker activity at the time of the signal: %s", act_buf);
+	}
 #ifdef BACKWARD_ENABLE
 	rspamd_print_crash();
 #endif
-	msg_err("please see Rspamd FAQ to learn how to dump core files and how to "
-			"fill a bug report");
+
+	if (!aborted_by_main) {
+		msg_err("please see Rspamd FAQ to learn how to dump core files and how to "
+				"fill a bug report");
+	}
 
 	if (saved_main) {
 		if (pid == saved_main->pid) {
@@ -1866,6 +2507,28 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 	sa.sa_flags = 0;
 	sigaction(sig, &sa, NULL);
 	kill(pid, sig);
+}
+#else
+
+void rspamd_worker_crash_lua_register(struct rspamd_config *cfg)
+{
+	(void) cfg;
+}
+
+void rspamd_worker_crash_lua_unregister(void *lua_state)
+{
+	(void) lua_state;
+}
+
+void rspamd_worker_crash_lua_arm(lua_State *main_state, lua_State *co)
+{
+	(void) main_state;
+	(void) co;
+}
+
+void rspamd_worker_crash_lua_set_test_sink(void (*sink)(const char *line))
+{
+	(void) sink;
 }
 #endif
 
@@ -2226,9 +2889,7 @@ rspamd_worker_regexp_map_ready(struct rspamd_main *rspamd_main,
 	struct rspamd_control_reply rep;
 	struct rspamd_regexp_map_helper *re_map;
 	const char *name = cmd->cmd.re_map_loaded.name;
-	const char *cache_dir = worker->srv->cfg->hs_cache_dir ?
-								worker->srv->cfg->hs_cache_dir :
-								RSPAMD_DBDIR;
+	const char *cache_dir = worker->srv->cfg->hs_cache_dir ? worker->srv->cfg->hs_cache_dir : RSPAMD_DBDIR;
 
 	memset(&rep, 0, sizeof(rep));
 	rep.type = RSPAMD_CONTROL_REGEXP_MAP_LOADED;

@@ -465,13 +465,18 @@ lua_redis_push_error(const char *err,
 			/* Data is nil */
 			lua_pushnil(cbs.L);
 
+			struct rspamd_worker_activity_scope act_scope;
+			rspamd_worker_activity_scope_init(&act_scope);
+
 			if (ud->item) {
-				rspamd_symcache_set_cur_item(ud->task, ud->item);
+				rspamd_symcache_set_cur_item_scoped(ud->task, ud->item, &act_scope);
 			}
 
 			if (lua_pcall(cbs.L, 2, 0, err_idx) != 0) {
 				msg_info("call to callback failed: %s", lua_tostring(cbs.L, -1));
 			}
+
+			rspamd_worker_activity_leave(&act_scope);
 
 			lua_settop(L, err_idx - 1);
 			lua_thread_pool_restore_callback(&cbs);
@@ -608,11 +613,15 @@ lua_redis_push_data(const redisReply *r, struct lua_redis_ctx *ctx,
 			/* Data */
 			lua_redis_push_reply(cbs.L, r, ctx->flags & LUA_REDIS_TEXTDATA, FALSE);
 
+			struct rspamd_worker_activity_scope act_scope;
+			rspamd_worker_activity_scope_init(&act_scope);
+
 			if (ud->item) {
-				rspamd_symcache_set_cur_item(ud->task, ud->item);
+				rspamd_symcache_set_cur_item_scoped(ud->task, ud->item, &act_scope);
 			}
 
 			int ret = lua_pcall(cbs.L, 2, 0, err_idx);
+			rspamd_worker_activity_leave(&act_scope);
 
 			if (ret != 0) {
 				msg_info("call to lua_redis callback failed (%d): %s",

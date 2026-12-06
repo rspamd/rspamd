@@ -99,8 +99,11 @@ rspamd_dns_fin_cb(gpointer arg)
 	if (reqdata->reply == NULL) {
 		struct rdns_reply fake_reply;
 
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
 		if (reqdata->item) {
-			rspamd_symcache_set_cur_item(reqdata->task, reqdata->item);
+			rspamd_symcache_set_cur_item_scoped(reqdata->task, reqdata->item, &act_scope);
 		}
 
 		memset(&fake_reply, 0, sizeof(fake_reply));
@@ -110,6 +113,7 @@ rspamd_dns_fin_cb(gpointer arg)
 		fake_reply.requested_name = reqdata->req->requested_names[0].name;
 
 		reqdata->cb(&fake_reply, reqdata->ud);
+		rspamd_worker_activity_leave(&act_scope);
 
 		/* The request is still in flight: dropping its only reference cancels it */
 		rdns_request_release(reqdata->req);
@@ -151,11 +155,15 @@ rspamd_dns_callback(struct rdns_reply *reply, gpointer ud)
 		 */
 		reqdata->finalised = &finalised;
 
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
 		if (reqdata->item) {
-			rspamd_symcache_set_cur_item(reqdata->task, reqdata->item);
+			rspamd_symcache_set_cur_item_scoped(reqdata->task, reqdata->item, &act_scope);
 		}
 
 		reqdata->cb(reply, reqdata->ud);
+		rspamd_worker_activity_leave(&act_scope);
 
 		if (!finalised && reqdata->item) {
 			struct rspamd_symcache_dynamic_item *item = reqdata->item;

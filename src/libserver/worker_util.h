@@ -200,6 +200,11 @@ void rspamd_worker_unblock_signals(void);
 void rspamd_hard_terminate(struct rspamd_main *rspamd_main) G_GNUC_NORETURN;
 
 /**
+ * Forgets all hang blacklisting (shared table and main's strikes), e.g. on a config reload
+ */
+void rspamd_main_hang_reset(struct rspamd_main *rspamd_main);
+
+/**
  * Returns TRUE if a specific worker is a scanner worker
  * @param w
  * @return
@@ -265,6 +270,31 @@ struct rspamd_worker *rspamd_fork_worker(struct rspamd_main *,
  * Sets crash signals handlers if compiled with libunwind
  */
 RSPAMD_NO_SANITIZE void rspamd_set_crash_handler(struct rspamd_main *);
+
+struct lua_State;
+
+/**
+ * Caches the Lua state and the thread pool of the config for the crash handler of
+ * an aborted worker (called by rspamd_prepare_worker)
+ */
+void rspamd_worker_crash_lua_register(struct rspamd_config *cfg);
+
+/**
+ * Forgets the cached state if it is lua_state: called before the config closes it
+ */
+void rspamd_worker_crash_lua_unregister(void *lua_state);
+
+/**
+ * Installs the abort traceback hook on the state of the running coroutine
+ * (may be NULL) and on the main state. Used by the crash handler and by tests
+ */
+void rspamd_worker_crash_lua_arm(struct lua_State *main_state, struct lua_State *co);
+
+/**
+ * Tests only: log lines go to sink and the hook raises a Lua error instead of
+ * terminating the process. NULL restores the normal behaviour
+ */
+void rspamd_worker_crash_lua_set_test_sink(void (*sink)(const char *line));
 
 /**
  * Restore memory for crash signals

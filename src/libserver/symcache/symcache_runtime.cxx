@@ -22,6 +22,7 @@
 #include "libmime/scan_result.h"
 #include "utlist.h"
 #include "libserver/worker_util.h"
+#include "libserver/worker_activity.h"
 #include <limits>
 #include <cmath>
 
@@ -56,6 +57,7 @@ auto symcache_runtime::create(struct rspamd_task *task, symcache &cache) -> symc
 	checkpoint->cur_stage = exec_stage::none;
 	checkpoint->order = std::move(cur_order);
 	checkpoint->slow_status = slow_status::none;
+	checkpoint->items_skipped_by_result = false;
 	/* Calculate profile probability */
 	ev_now_update_if_cheap(task->event_loop);
 	ev_tstamp now = ev_now(task->event_loop);
@@ -681,6 +683,7 @@ auto symcache_runtime::process_stage(struct rspamd_task *task, symcache &cache, 
 				msg_debug_cache_task_lambda("skip %s(%d): task has %s",
 											item->symbol.c_str(), item->id,
 											check_result == check_status::passthrough ? "the passthrough result" : "reached the score limit");
+				items_skipped_by_result = true;
 				set_status(dyn_item, cache_item_status::skipped);
 				continue;
 			}
@@ -852,7 +855,16 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 		/* Callback now must finalize itself */
 
 
-		if (item->call(task, dyn_item)) {
+		/* Tell the main process what this worker runs now (restored on exit) */
+		bool call_res = [&]() {
+			worker_activity_guard act_guard(RSPAMD_WORKER_PHASE_SYMBOL, item->id,
+											/* connection level work does not depend on the message */
+											item->stage == exec_stage::connfilters ? 0 : task->msg_fingerprint,
+											task->task_pool->tag.uid, item->symbol.c_str());
+			return item->call(task, dyn_item);
+		}();
+
+		if (call_res) {
 			cur_item = saved_cur_item;
 
 			if (timing && !(timing->flags & cache_item_timing::finished)) {
@@ -1317,6 +1329,7 @@ auto symcache_runtime::process_item_rdeps(struct rspamd_task *task, cache_item *
 					/* The same rule as in the stage loop: e.g. the score limit has been reached */
 					msg_debug_cache_task("skip %d(%s) rdep of %s: passthrough or limit",
 										 rdep.item->id, rdep.item->symbol.c_str(), item->symbol.c_str());
+					items_skipped_by_result = true;
 					set_status(dyn_item, cache_item_status::skipped);
 					continue;
 				}

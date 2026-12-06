@@ -162,6 +162,16 @@ lua_thread_pool_get_running_entry_full(struct lua_thread_pool *pool,
 	lua_thread_pool_get_running_entry_full(pool, G_STRLOC)
 
 /**
+ * For the crash handler of an aborted worker: the Lua state most likely
+ * executing right now. It is the coroutine of the running entry if there is
+ * one that is in the RUNNING state (*is_coroutine is set to 1), the main state
+ * of the pool otherwise (0). Only reads plain pointers, takes no locks, logs
+ * nothing. pool may be NULL (returns NULL).
+ */
+lua_State *
+lua_thread_pool_get_crash_state(struct lua_thread_pool *pool, int *is_coroutine);
+
+/**
  * Currently running thread, but only if `L` is that very thread and it is
  * allowed to yield right now. Every API that suspends its caller must take the
  * entry from here (and not from lua_thread_pool_get_running_entry()) before it

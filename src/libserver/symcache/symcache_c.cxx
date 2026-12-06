@@ -370,6 +370,15 @@ rspamd_symcache_item_stat(struct rspamd_symcache_item *item)
 	return real_item->st;
 }
 
+bool rspamd_symcache_skipped_by_result(struct rspamd_task *task)
+{
+	if (task == nullptr || task->symcache_runtime == nullptr) {
+		return false;
+	}
+
+	return C_API_SYMCACHE_RUNTIME(task->symcache_runtime)->skipped_by_result();
+}
+
 GString *
 rspamd_symcache_describe_inflight_symbols(struct rspamd_task *task)
 {
@@ -816,6 +825,30 @@ rspamd_symcache_set_cur_item(struct rspamd_task *task, struct rspamd_symcache_dy
 
 	if (!cache_runtime || !real_dyn_item) {
 		return nullptr;
+	}
+
+	return (struct rspamd_symcache_dynamic_item *) cache_runtime->set_cur_item(real_dyn_item);
+}
+
+struct rspamd_symcache_dynamic_item *
+rspamd_symcache_set_cur_item_scoped(struct rspamd_task *task, struct rspamd_symcache_dynamic_item *item,
+									struct rspamd_worker_activity_scope *scope)
+{
+	auto *cache_runtime = C_API_SYMCACHE_RUNTIME(task->symcache_runtime);
+	auto *real_dyn_item = C_API_SYMCACHE_DYN_ITEM(item);
+
+	if (!cache_runtime || !real_dyn_item) {
+		return nullptr;
+	}
+
+	if (rspamd_worker_activity_slot != nullptr) {
+		auto *static_item = cache_runtime->get_item_by_dynamic_item(real_dyn_item);
+
+		if (static_item) {
+			rspamd_worker_activity_enter(scope, RSPAMD_WORKER_PHASE_SYMBOL_ASYNC, static_item->id,
+										 static_item->stage == rspamd::symcache::exec_stage::connfilters ? 0 : task->msg_fingerprint,
+										 task->task_pool->tag.uid, static_item->symbol.c_str());
+		}
 	}
 
 	return (struct rspamd_symcache_dynamic_item *) cache_runtime->set_cur_item(real_dyn_item);

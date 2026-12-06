@@ -592,6 +592,16 @@ gboolean rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 int rspamd_lua_traceback(lua_State *L);
 
 /**
+ * Describes one frame of the Lua call stack of L as
+ * "#<level> <short_src>:<currentline> in <function 'name' | <src:linedefined>> [<what>]".
+ * Level 0 is the running function. Uses lua_getstack/lua_getinfo only and does
+ * not touch the Lua stack (no pushes, no allocation), so it can be used on a VM
+ * that was interrupted (crash handler); it is NOT async-signal-safe.
+ * @return TRUE and fills buf (always NUL terminated) if the frame exists, FALSE otherwise
+ */
+int rspamd_lua_describe_frame(lua_State *L, int level, char *buf, size_t buflen);
+
+/**
 * Appends the stack trace to an initialised buffer. It does not read or
 * change the Lua stack: the buffer may own its top elements.
 * @param L

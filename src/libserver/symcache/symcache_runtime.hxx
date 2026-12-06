@@ -119,6 +119,8 @@ class symcache_runtime {
 		passthrough,
 	};
 	bool profile;
+	/* Some item was not run because of a passthrough result or the score limit */
+	bool items_skipped_by_result;
 	/* Every item of the task is timed precisely (RSPAMD_TASK_FLAG_PROFILE) */
 	bool profile_all;
 	/* Precise timings, indexed as dynamic_items; nullptr when nothing is timed */
@@ -283,6 +285,15 @@ public:
 	auto get_cur_item() const -> auto
 	{
 		return cur_item;
+	}
+
+	/**
+	 * True if any item was not run because of a passthrough result or the
+	 * score limit (the task was not really scanned in full)
+	 */
+	auto skipped_by_result() const -> bool
+	{
+		return items_skipped_by_result;
 	}
 
 	/**

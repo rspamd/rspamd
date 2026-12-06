@@ -483,6 +483,12 @@ rspamd_protocol_handle_flag(struct rspamd_task *task, const char *str,
 	CHECK_TASK_FLAG("ssl", RSPAMD_TASK_FLAG_SSL);
 	CHECK_TASK_FLAG("profile", RSPAMD_TASK_FLAG_PROFILE);
 
+	if (!known && COMPARE_FLAG_LIT("ignore_hang_blacklist")) {
+		task->hang_bypass = TRUE;
+		known = TRUE;
+		msg_debug_protocol("add flag ignore_hang_blacklist");
+	}
+
 	CHECK_PROTOCOL_FLAG("milter", RSPAMD_TASK_PROTOCOL_FLAG_MILTER);
 	CHECK_PROTOCOL_FLAG("zstd", RSPAMD_TASK_PROTOCOL_FLAG_COMPRESSED);
 	CHECK_PROTOCOL_FLAG("ext_urls", RSPAMD_TASK_PROTOCOL_FLAG_EXT_URLS);
