@@ -123,6 +123,12 @@ struct rspamd_worker_activity *rspamd_worker_activity_alloc(void);
 void rspamd_worker_activity_request_abort(struct rspamd_worker_activity *slot);
 
 /**
+ * Worker side: forgets the request (main sends it once), so that a genuine
+ * abort() later is not taken for the one of main
+ */
+void rspamd_worker_activity_clear_abort(struct rspamd_worker_activity *slot);
+
+/**
  * True if main requested the abort. NULL slot: false.
  */
 bool rspamd_worker_activity_abort_requested(const struct rspamd_worker_activity *slot);

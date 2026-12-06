@@ -36,6 +36,8 @@
 #include "lua/lua_common.h"
 #include "libserver/worker_util.h"
 
+extern "C" size_t rspamd_capture_backtrace(void **addrs, size_t cap, size_t limit, void *pc);
+
 namespace {
 unsigned int
 hang_real_entries(const struct rspamd_hang_blacklist *bl)
@@ -1394,6 +1396,7 @@ TEST_SUITE("worker_activity")
 		CHECK(beyond.empty());
 	}
 
+#ifdef HAVE_SA_SIGINFO
 	TEST_CASE("abort hook reports the Lua stack at a safe point")
 	{
 		static std::vector<std::string> lines;
@@ -1466,6 +1469,75 @@ TEST_SUITE("worker_activity")
 			CHECK(saw_outer);
 		}
 	}
+
+	TEST_CASE("abort hook says when the stuck activity has finished")
+	{
+		static std::vector<std::string> lines;
+		static bool change;
+		static struct rspamd_worker_activity_scope other;
+
+		for (int do_change = 0; do_change < 2; do_change++) {
+			activity_slot_fixture f;
+			struct rspamd_worker_activity_scope stuck;
+			lua_State *L = luaL_newstate();
+
+			lines.clear();
+			change = do_change != 0;
+			rspamd_worker_activity_scope_init(&stuck);
+			rspamd_worker_activity_scope_init(&other);
+			rspamd_worker_activity_enter(&stuck, RSPAMD_WORKER_PHASE_SYMBOL, 1, 0, "t1", "STUCK_SYM");
+			rspamd_worker_crash_lua_set_test_sink([](const char *line) { lines.emplace_back(line); });
+			lua_pushcfunction(L, [](lua_State *Ls) -> int {
+				rspamd_worker_crash_lua_arm(Ls, nullptr);
+				if (change) {
+					/* The next activity starts before the VM reaches a safe point */
+					rspamd_worker_activity_enter(&other, RSPAMD_WORKER_PHASE_SYMBOL, 2, 0, "t2", "OTHER_SYM");
+				}
+				return 0;
+			});
+			lua_setglobal(L, "arm");
+
+			const char *code = "arm()\nwhile true do end\n";
+
+			REQUIRE(luaL_loadbuffer(L, code, strlen(code), "=spinner") == 0);
+			CHECK(lua_pcall(L, 0, 0, 0) != 0);
+			rspamd_worker_crash_lua_set_test_sink(nullptr);
+			lua_close(L);
+			rspamd_worker_activity_leave(&other);
+			rspamd_worker_activity_leave(&stuck);
+
+			std::string all;
+			for (const auto &l: lines) {
+				all += l + "\n";
+			}
+
+			CHECK(all.find("worker activity at the time of the signal: symbol STUCK_SYM (id 1), task t1") != std::string::npos);
+
+			if (do_change) {
+				CHECK(all.find("finished before the Lua VM reached a safe point") != std::string::npos);
+				CHECK(all.find("belongs to \"symbol OTHER_SYM (id 2), task t2\"") != std::string::npos);
+			}
+			else {
+				CHECK(all.find("finished before") == std::string::npos);
+			}
+		}
+	}
+#endif
+
+#ifdef BACKWARD_ENABLE
+	TEST_CASE("raw backtrace capture needs no allocation and finds frames")
+	{
+		void *addrs[40];
+		size_t n = rspamd_capture_backtrace(addrs, 40, 32, nullptr);
+
+		CHECK(n >= 3);
+		CHECK(addrs[0] != nullptr);
+		/* A pc that is not on the stack keeps everything */
+		CHECK(rspamd_capture_backtrace(addrs, 40, 32, (void *) 0x10) == n);
+		/* limit cuts */
+		CHECK(rspamd_capture_backtrace(addrs, 40, 2, nullptr) == 2);
+	}
+#endif
 }
 
 #endif

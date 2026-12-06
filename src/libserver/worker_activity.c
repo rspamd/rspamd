@@ -73,6 +73,13 @@ void rspamd_worker_activity_request_abort(struct rspamd_worker_activity *slot)
 	}
 }
 
+void rspamd_worker_activity_clear_abort(struct rspamd_worker_activity *slot)
+{
+	if (slot != NULL) {
+		__atomic_store_n(&slot->abort_requested, 0, __ATOMIC_RELEASE);
+	}
+}
+
 bool rspamd_worker_activity_abort_requested(const struct rspamd_worker_activity *slot)
 {
 	return slot != NULL && __atomic_load_n(&slot->abort_requested, __ATOMIC_ACQUIRE) != 0;
