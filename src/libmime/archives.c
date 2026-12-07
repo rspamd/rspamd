@@ -18,6 +18,7 @@
 #include "message.h"
 #include "task.h"
 #include "archives.h"
+#include "libserver/worker_activity.h"
 #include "libmime/mime_encoding.h"
 #include "rspamd_simdutf.h"
 #include <unicode/uchar.h>
@@ -6369,6 +6370,9 @@ void rspamd_archives_process(struct rspamd_task *task)
 		if (part->parsed_data.len > 0 && part->part_type != RSPAMD_MIME_PART_ARCHIVE) {
 			const char *ext = part->detected_ext;
 			gboolean known = TRUE;
+			struct rspamd_worker_activity_scope act_scope;
+
+			RSPAMD_TASK_STEP_ENTER(&act_scope, task, i, "archive");
 
 			if (ext) {
 				if (g_ascii_strcasecmp(ext, "zip") == 0) {
@@ -6422,6 +6426,8 @@ void rspamd_archives_process(struct rspamd_task *task)
 					part->ct->flags |= RSPAMD_CONTENT_TYPE_BROKEN;
 				}
 			}
+
+			rspamd_worker_activity_leave(&act_scope);
 		}
 	}
 }

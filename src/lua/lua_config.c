@@ -23,6 +23,7 @@
 #include "libserver/re_cache.h"
 #include "lua/lua_map.h"
 #include "lua/lua_thread_pool.h"
+#include "libserver/worker_activity.h"
 #include "utlist.h"
 #include <math.h>
 
@@ -237,6 +238,11 @@ LUA_FUNCTION_DEF(config, get_classifier);
  *   + `trivial` symbol is trivial (e.g. no network requests)
  *   + `explicit_disable` requires explicit disabling (e.g. via settings)
  *   + `ignore_passthrough` executed even if passthrough result has been set
+ *   + `hang_blocked` (idempotent symbols only) also executed for a message that was
+ *     soft rejected by the hang blacklist (the `HANG_BLACKLISTED` symbol is set on such
+ *     a task). The message of such a task is NOT parsed and nothing else runs: use it
+ *     only for pure exporters that do not need MIME parts or headers and must not update
+ *     any state from the content (ratelimit, reputation, learning...)
  * - `parent`: id of parent symbol (useful for virtual symbols)
  * - `score`: default score of the symbol
  * - `description`: description of the symbol
@@ -2126,6 +2132,9 @@ lua_parse_symbol_flags(const char *str)
 		if (strstr(str, "coro") != NULL) {
 			ret |= SYMBOL_TYPE_USE_CORO;
 		}
+		if (strstr(str, "hang_blocked") != NULL) {
+			ret |= SYMBOL_TYPE_HANG_BLOCKED;
+		}
 	}
 
 	return ret;
@@ -2270,6 +2279,10 @@ lua_push_symbol_flags(lua_State *L, unsigned int flags, enum lua_push_symbol_fla
 
 	if (flags & SYMBOL_TYPE_COMPOSITE) {
 		LUA_OPTION_PUSH(composite);
+	}
+
+	if (flags & SYMBOL_TYPE_HANG_BLOCKED) {
+		LUA_OPTION_PUSH(hang_blocked);
 	}
 }
 
@@ -4325,7 +4338,22 @@ lua_periodic_callback(struct ev_loop *loop, ev_timer *w, int revents)
 	*pev_base = periodic->event_loop;
 	lua_pushnumber(L, ev_now(periodic->event_loop));
 
+	/* Name is the registration place; keep its tail (file:line) when truncated */
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+	const char *act_name = periodic->lua_src_pos;
+
+	if (act_name != NULL) {
+		size_t nlen = strlen(act_name);
+
+		if (nlen >= RSPAMD_WORKER_ACTIVITY_NAME_LEN) {
+			act_name += nlen - (RSPAMD_WORKER_ACTIVITY_NAME_LEN - 1);
+		}
+	}
+
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_PERIODIC, -1, 0, NULL, act_name);
 	lua_thread_call(thread, 3);
+	rspamd_worker_activity_leave(&act_scope);
 }
 
 static void

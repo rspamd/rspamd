@@ -690,7 +690,7 @@ local function get_general_metadata(task)
   end
 
   local message_id = task:get_message_id()
-  if message_id == 'undef' then
+  if message_id == nil or message_id == 'undef' then
     r.message_id = empty
   else
     r.message_id = message_id
@@ -840,7 +840,10 @@ local function get_general_metadata(task)
 
   local parts = task:get_text_parts()
   local lang_t = {}
-  if parts then
+  if lua_util.is_hang_blocked(task) then
+    -- Not parsed: there is no text to detect a language of
+    r.language = empty
+  elseif parts then
     for _, part in ipairs(parts) do
       local l = part:get_language()
       if l and not contains(lang_t, l) then
@@ -914,7 +917,9 @@ local function get_general_metadata(task)
 end
 
 local function elastic_collect(task)
-  if task:has_flag('skip') then
+  -- A message soft rejected by the hang blacklist is skipped but not parsed:
+  -- it still gets a record (the message level fields are empty)
+  if task:has_flag('skip') and not lua_util.is_hang_blocked(task) then
     return
   end
 
@@ -1900,7 +1905,7 @@ if opts then
       name = 'ELASTIC_COLLECT',
       type = 'idempotent',
       callback = elastic_collect,
-      flags = 'empty,explicit_disable,ignore_passthrough',
+      flags = 'empty,explicit_disable,ignore_passthrough,hang_blocked',
       augmentations = { string.format("timeout=%f", settings.timeout) },
     })
 

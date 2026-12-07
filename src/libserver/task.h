@@ -236,7 +236,14 @@ struct rspamd_task {
 	rspamd_mempool_t *task_pool; /**< memory pool for task							*/
 	double time_real_finish;
 	ev_tstamp task_timestamp;
-	char task_uuid[37]; /**< UUID v7 for cross-system correlation */
+	uint64_t msg_fingerprint; /**< fingerprint of the raw message (see worker_activity.h), 0 if not computed */
+	gboolean hang_checked;    /**< the message was fingerprinted and checked against the hang blacklist */
+	gboolean hang_scan;       /**< a scan command, as decided when the hang blacklist was checked */
+	gboolean hang_probe;      /**< blacklisted message let through as a probe of the hang blacklist */
+	gboolean hang_bypass;     /**< client asked to ignore the hang blacklist (`ignore_hang_blacklist` flag) */
+	gboolean hang_timed_out;  /**< the task timeout fired: a completion does not prove the message is fine */
+	gboolean hang_blocked;    /**< soft rejected by the hang blacklist without being parsed (symbols with the `hang_blocked` flag still run at the idempotent stage) */
+	char task_uuid[37];       /**< UUID v7 for cross-system correlation */
 
 	gboolean (*fin_callback)(struct rspamd_task *task, void *arg);
 	/**< callback for filters finalizing					*/

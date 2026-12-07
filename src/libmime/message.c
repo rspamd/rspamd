@@ -42,6 +42,7 @@
 #include "mime_parser.h"
 #include "libstat/tokenizers/custom_tokenizer.h"
 #include "received.h"
+#include "libserver/worker_activity.h"
 
 #define GTUBE_SYMBOL "GTUBE"
 
@@ -884,6 +885,17 @@ exceptions_compare_func(gconstpointer a, gconstpointer b)
 	return ea->pos - eb->pos;
 }
 
+static inline int32_t
+rspamd_text_part_step_no(const struct rspamd_mime_text_part *text_part)
+{
+	/* Computed (injected) parts have no meaningful part_number */
+	if (text_part->mime_part == NULL || (text_part->mime_part->flags & RSPAMD_MIME_PART_COMPUTED)) {
+		return -1;
+	}
+
+	return (int32_t) text_part->mime_part->part_number;
+}
+
 static gboolean
 rspamd_message_process_plain_text_part(struct rspamd_task *task,
 									   struct rspamd_mime_text_part *text_part)
@@ -894,7 +906,11 @@ rspamd_message_process_plain_text_part(struct rspamd_task *task,
 		return TRUE;
 	}
 
+	struct rspamd_worker_activity_scope act_scope;
+
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "charset_convert");
 	rspamd_mime_text_part_maybe_convert(task, text_part);
+	rspamd_worker_activity_leave(&act_scope);
 
 	if (text_part->utf_raw_content != NULL) {
 		/* Just have the same content */
@@ -928,13 +944,17 @@ rspamd_message_process_html_text_part(struct rspamd_task *task,
 		return TRUE;
 	}
 
+	struct rspamd_worker_activity_scope act_scope;
+
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "charset_convert");
 	rspamd_mime_text_part_maybe_convert(task, text_part);
+	rspamd_worker_activity_leave(&act_scope);
 
 	if (text_part->utf_raw_content == NULL) {
 		return FALSE;
 	}
 
-
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "html");
 	text_part->html = rspamd_html_process_part_full(
 		task,
 		text_part->utf_raw_content,
@@ -943,6 +963,7 @@ rspamd_message_process_html_text_part(struct rspamd_task *task,
 		text_part->mime_part->urls,
 		task->cfg ? task->cfg->enable_css_parser : true,
 		cur_url_order);
+	rspamd_worker_activity_leave(&act_scope);
 
 	/* Wire aggregated HTML features */
 	text_part->html_features = (struct rspamd_html_features *) rspamd_html_get_features(text_part->html);
@@ -1041,7 +1062,13 @@ rspamd_message_process_html_text_part(struct rspamd_task *task,
 			}
 			lua_settable(L, -3); /* ctx.candidates = [...] */
 
-			if (lua_pcall(L, 3, 1, err_idx) != 0) {
+			int cta_rc;
+
+			RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "lua_cta");
+			cta_rc = lua_pcall(L, 3, 1, err_idx);
+			rspamd_worker_activity_leave(&act_scope);
+
+			if (cta_rc != 0) {
 				msg_debug_task("lua_cta.process_html_links error: %s", lua_tostring(L, -1));
 			}
 			else if (lua_istable(L, -1)) {
@@ -1350,6 +1377,8 @@ rspamd_message_process_text_part_maybe(struct rspamd_task *task,
 	text_part->utf_stripped_text = (UText) UTEXT_INITIALIZER;
 	text_part->flags |= flags;
 
+	struct rspamd_worker_activity_scope act_scope;
+
 	if (is_text == RSPAMD_MESSAGE_PART_IS_TEXT_HTML) {
 		if (!rspamd_message_process_html_text_part(task, text_part, cur_url_order)) {
 			return FALSE;
@@ -1387,7 +1416,9 @@ rspamd_message_process_text_part_maybe(struct rspamd_task *task,
 	}
 
 	/* Post process part */
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "text_normalize");
 	rspamd_normalize_text_part(task, text_part);
+	rspamd_worker_activity_leave(&act_scope);
 
 	enum rspamd_url_find_type how = RSPAMD_URL_FIND_STRICT;
 
@@ -1405,6 +1436,7 @@ rspamd_message_process_text_part_maybe(struct rspamd_task *task,
 		}
 	}
 
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "text_urls");
 	rspamd_url_text_extract(task->task_pool, task, text_part, cur_url_order, how);
 
 	if (IS_TEXT_PART_UTF(text_part)) {
@@ -1412,6 +1444,7 @@ rspamd_message_process_text_part_maybe(struct rspamd_task *task,
 											  IS_TEXT_PART_HTML(text_part), how,
 											  RSPAMD_URL_FLAG_FROM_TEXT, cur_url_order);
 	}
+	rspamd_worker_activity_leave(&act_scope);
 
 	if (text_part->exceptions) {
 		text_part->exceptions = g_list_sort(text_part->exceptions,
@@ -1421,7 +1454,9 @@ rspamd_message_process_text_part_maybe(struct rspamd_task *task,
 									  text_part->exceptions);
 	}
 
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "text_words");
 	rspamd_mime_part_create_words(task, text_part);
+	rspamd_worker_activity_leave(&act_scope);
 
 	return TRUE;
 }
@@ -1796,10 +1831,13 @@ rspamd_message_parse(struct rspamd_task *task)
 
 	if (task->flags & RSPAMD_TASK_FLAG_MIME) {
 		enum rspamd_mime_parse_error ret;
+		struct rspamd_worker_activity_scope act_scope;
 
 		debug_task("construct mime parser from string length %d",
 				   (int) task->msg.len);
+		RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "mime_parse");
 		ret = rspamd_mime_parse_task(task, &err);
+		rspamd_worker_activity_leave(&act_scope);
 
 		switch (ret) {
 		case RSPAMD_MIME_PARSE_FATAL:
@@ -1815,7 +1853,9 @@ rspamd_message_parse(struct rspamd_task *task)
 			}
 			else {
 				task->flags &= ~RSPAMD_TASK_FLAG_MIME;
+				RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "raw_message");
 				rspamd_message_from_data(task, p, len);
+				rspamd_worker_activity_leave(&act_scope);
 			}
 			break;
 		case RSPAMD_MIME_PARSE_NESTING:
@@ -1833,7 +1873,11 @@ rspamd_message_parse(struct rspamd_task *task)
 		}
 	}
 	else {
+		struct rspamd_worker_activity_scope act_scope;
+
+		RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "raw_message");
 		rspamd_message_from_data(task, p, len);
+		rspamd_worker_activity_leave(&act_scope);
 	}
 
 
@@ -2256,6 +2300,7 @@ void rspamd_message_process(struct rspamd_task *task)
 	struct rspamd_mime_part *part;
 	lua_State *L = NULL;
 	int content_func_pos = -1, old_top = -1, funcs_top = -1;
+	struct rspamd_worker_activity_scope act_scope;
 
 	MESSAGE_FIELD(task, text_words_processed) = FALSE;
 
@@ -2301,7 +2346,11 @@ void rspamd_message_process(struct rspamd_task *task)
 				rspamd_lua_setclass(L, rspamd_task_classname, -1);
 				*ptask = task;
 
-				if (lua_pcall(L, 2, 2, err_idx2) == 0) {
+				RSPAMD_TASK_STEP_ENTER(&act_scope, task, j, "lua_magic_pass2");
+				int magic_rc = lua_pcall(L, 2, 2, err_idx2);
+				rspamd_worker_activity_leave(&act_scope);
+
+				if (magic_rc == 0) {
 					if (lua_istable(L, -1)) {
 						const char *mb;
 						const char *old_ext = pp->detected_ext;
@@ -2394,7 +2443,11 @@ void rspamd_message_process(struct rspamd_task *task)
 			 */
 			lua_pushboolean(L, !!(part->flags & RSPAMD_MIME_PART_TEXT_CONTENT));
 
-			if (lua_pcall(L, 3, 0, err_idx) != 0) {
+			RSPAMD_TASK_STEP_ENTER(&act_scope, task, i, "lua_content");
+			int content_rc = lua_pcall(L, 3, 0, err_idx);
+			rspamd_worker_activity_leave(&act_scope);
+
+			if (content_rc != 0) {
 				msg_err_task("cannot detect content: %s", lua_tostring(L, -1));
 			}
 
@@ -2402,7 +2455,9 @@ void rspamd_message_process(struct rspamd_task *task)
 		}
 
 		/* Try to detect image before checking for text */
+		RSPAMD_TASK_STEP_ENTER(&act_scope, task, i, "image");
 		rspamd_images_process_mime_part_maybe(task, part);
+		rspamd_worker_activity_leave(&act_scope);
 
 		if (part->part_type == RSPAMD_MIME_PART_UNDEFINED &&
 			!(part->flags & RSPAMD_MIME_PART_NO_TEXT_EXTRACTION)) {
@@ -2435,12 +2490,14 @@ void rspamd_message_process(struct rspamd_task *task)
 
 	/* Parse urls inside Subject header */
 	if (MESSAGE_FIELD(task, subject)) {
+		RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "subject_urls");
 		rspamd_url_find_multiple(task->task_pool, MESSAGE_FIELD(task, subject),
 								 strlen(MESSAGE_FIELD(task, subject)),
 								 RSPAMD_URL_FIND_STRICT, NULL,
 								 rspamd_url_task_subject_callback,
 								 task,
 								 task->cfg ? task->cfg->lua_state : NULL);
+		rspamd_worker_activity_leave(&act_scope);
 	}
 
 	/* Calculate average words length and number of short words */
@@ -2451,10 +2508,14 @@ void rspamd_message_process(struct rspamd_task *task)
 	PTR_ARRAY_FOREACH(MESSAGE_FIELD(task, text_parts), i, text_part)
 	{
 		if (!text_part->language) {
+			RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "lang_detect");
 			rspamd_mime_part_detect_language(task, text_part);
+			rspamd_worker_activity_leave(&act_scope);
 		}
 
+		RSPAMD_TASK_STEP_ENTER(&act_scope, task, rspamd_text_part_step_no(text_part), "extract_words");
 		rspamd_mime_part_extract_words(task, text_part, TRUE);
+		rspamd_worker_activity_leave(&act_scope);
 
 		if (text_part->utf_words.a) {
 			total_words += text_part->nwords;
@@ -2464,6 +2525,7 @@ void rspamd_message_process(struct rspamd_task *task)
 	/* Compute alternative text parts for each text part */
 	unsigned int alt_budget = max_alt_search_iterations;
 
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "alt_link");
 	PTR_ARRAY_FOREACH(MESSAGE_FIELD(task, text_parts), i, text_part)
 	{
 		if (alt_budget == 0) {
@@ -2478,6 +2540,7 @@ void rspamd_message_process(struct rspamd_task *task)
 		text_part->alt_text_part = rspamd_mime_text_part_find_alternative(text_part,
 																		  &alt_budget);
 	}
+	rspamd_worker_activity_leave(&act_scope);
 
 	/* Calculate distance for alternative parts */
 	struct rspamd_mime_text_part *html_part = rspamd_message_get_alternative_html_part(task);
@@ -2508,9 +2571,11 @@ void rspamd_message_process(struct rspamd_task *task)
 			tw = p1->normalized_hashes->len + p2->normalized_hashes->len;
 
 			if (tw > 0) {
+				RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "alt_distance");
 				dw = rspamd_words_levenshtein_distance(task,
 													   p1->normalized_hashes,
 													   p2->normalized_hashes);
+				rspamd_worker_activity_leave(&act_scope);
 				diff = dw / (double) tw;
 
 				msg_debug_task(
@@ -2594,7 +2659,9 @@ void rspamd_message_process(struct rspamd_task *task)
 
 	MESSAGE_FIELD(task, text_words_processed) = TRUE;
 
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "images_link");
 	rspamd_images_link(task);
+	rspamd_worker_activity_leave(&act_scope);
 
 	/*
 	 * Parts read as a file that clients show as text: their links, after
@@ -2612,6 +2679,8 @@ void rspamd_message_process(struct rspamd_task *task)
 			struct rspamd_message_content_url_cbd cbd = {.task = task, .part = part, .only_new = FALSE, .url_flags = RSPAMD_URL_FLAG_CONTENT};
 			const char *text = part->parsed_data.begin, *charset = NULL;
 			gsize text_len = part->parsed_data.len;
+
+			RSPAMD_TASK_STEP_ENTER(&act_scope, task, i, "file_urls");
 
 			if (part->ct && part->ct->charset.len > 0) {
 				/*
@@ -2665,6 +2734,7 @@ void rspamd_message_process(struct rspamd_task *task)
 														  &cur_url_order);
 				}
 
+				rspamd_worker_activity_leave(&act_scope);
 				continue;
 			}
 
@@ -2683,10 +2753,13 @@ void rspamd_message_process(struct rspamd_task *task)
 									 RSPAMD_URL_FIND_STRICT, NULL,
 									 rspamd_message_content_url_callback, &cbd,
 									 task->cfg ? task->cfg->lua_state : NULL);
+			rspamd_worker_activity_leave(&act_scope);
 		}
 	}
 
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "meta_words");
 	rspamd_tokenize_meta_words(task);
+	rspamd_worker_activity_leave(&act_scope);
 }
 
 
