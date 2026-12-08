@@ -332,6 +332,43 @@ def multistage_data_retry(host, port, controller_port, scenario):
         client.close()
 
 
+def multistage_deadline_policy(host, port, stub_port, controller_port):
+    """A policy fired by a finished check survives a check that never answers."""
+    def stats():
+        return _stats(host, controller_port)
+
+    # The kernel completes the handshake; nobody accepts or answers
+    stalled = socket.create_server((host, int(stub_port)))
+    client = None
+    try:
+        client = Milter(host, port)
+        before = stats()
+        client.envelope('stall')
+        assert client.data() == b'r'
+        assert client.data_reply == b'554 5.7.1 test sender policy\0', client.data_reply
+        after = stats()
+        moved = {name: value - before['multistage'][name]
+                 for name, value in after['multistage'].items()
+                 if isinstance(value, int) and value != before['multistage'][name]}
+        # Decided at the deadline, and counted as an ordinary rejection
+        assert moved.pop('scanner_timeout') == 1, moved
+        assert moved.pop('data_started') == 1 and moved.pop('data_rejected') == 1, moved
+        assert not any(name.startswith('data_') and not name.startswith('data_duration')
+                       for name in moved), moved
+        assert after['actions']['reject'] == before['actions']['reject'] + 1
+        assert after['scanned'] == before['scanned'] + 1
+
+        # The connection serves the next transaction as usual
+        client.send(b'A')
+        client.envelope()
+        assert client.data() == b'c'
+        client.eom('replayed')
+    finally:
+        if client:
+            client.close()
+        stalled.close()
+
+
 def multistage_accounting(host, port, controller_port, sender):
     def stats():
         return _stats(host, controller_port)

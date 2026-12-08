@@ -214,6 +214,27 @@ TEST_SUITE("scan_finalization")
 		CHECK(history.cur_row == 0);
 	}
 
+	TEST_CASE_FIXTURE(finalization_fixture, "an interrupted checkpoint is terminal once its unstarted checks are given up")
+	{
+		add("DNS", envelope, SYMBOL_TYPE_NORMAL, true);
+		add("CONSUMER", envelope);
+		depends("CONSUMER", "DNS");
+		observer("OBSERVER");
+		init();
+		REQUIRE(checkpoint() == RSPAMD_SYMCACHE_CHECKPOINT_PENDING);
+		CHECK_FALSE(rspamd_symcache_abandon_checkpoint(task));
+		rspamd_session_cleanup(task->s, true);
+		CHECK(rspamd_session_events_pending(task->s) == 0);
+		/* CONSUMER is still waiting for a prerequisite that was cancelled */
+		CHECK_FALSE(rspamd_task_begin_early_result(task, "reject", "policy", "", nullptr));
+		REQUIRE(rspamd_symcache_abandon_checkpoint(task));
+		begin();
+		REQUIRE(rspamd_task_process_early_result(task, false) == RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE);
+		CHECK(calls == std::vector<std::string>{"DNS", "OBSERVER"});
+		CHECK(statistics.messages_scanned == 1);
+		CHECK(statistics.actions_stat[METRIC_ACTION_REJECT] == 1);
+	}
+
 	TEST_CASE_FIXTURE(finalization_fixture, "ordinary EOM completion accounts once and retains normal observers")
 	{
 		observer("AUDITED");

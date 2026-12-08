@@ -15,7 +15,7 @@ local id = rspamd_config:register_symbol {
     task:get_mempool():set_variable('data_callback_ran', true)
     task:insert_result('DATA_PRODUCER', 1.0, sender)
     task:set_check_fact('sender', sender)
-    if sender == 'reject' then
+    if sender == 'reject' or sender == 'stall' then
       task:insert_result('DATA_REJECT', 1.0)
     elseif sender == 'defer' then
       task:insert_result('DATA_DEFER', 1.0)
@@ -27,6 +27,28 @@ local id = rspamd_config:register_symbol {
 for _, name in ipairs({ 'DATA_REJECT', 'DATA_DEFER' }) do
   rspamd_config:register_symbol { name = name, type = 'virtual', parent = id }
 end
+
+-- An unrelated envelope check whose lookup is never answered: the harness
+-- listens on this port without accepting
+local stalled_url = string.format('http://%s:%s/stalled',
+    rspamd_env and rspamd_env.LOCAL_ADDR or '127.0.0.1',
+    rspamd_env and rspamd_env.PORT_DUMMY_HTTP or 18080)
+
+rspamd_config:register_symbol {
+  name = 'DATA_STALLED',
+  required_inputs = envelope,
+  replay_version = 1,
+  callback = function(task)
+    if sender_user(task) == 'stall' then
+      require('rspamd_http').request({
+        task = task,
+        url = stalled_url,
+        timeout = 5.0,
+        callback = function() end,
+      })
+    end
+  end,
+}
 
 rspamd_config:register_symbol {
   name = 'EOM_CONSUMER',

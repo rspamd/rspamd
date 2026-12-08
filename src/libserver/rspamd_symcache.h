@@ -130,6 +130,26 @@ ucl_object_t *rspamd_symcache_export_checkpoint(struct rspamd_task *task,
 gboolean rspamd_symcache_import_checkpoint(struct rspamd_task *task,
 										   const ucl_object_t *record, const char *binding);
 
+enum rspamd_symcache_checkpoint_symbol {
+	/* Nothing that can still produce the symbol at this checkpoint is left */
+	RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED = 0,
+	/* Inserted by a completed check that an exported record would carry */
+	RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_FIRED,
+	/* A producer, or one of its prerequisites, was cancelled or never ran */
+	RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED,
+};
+
+/* What a checkpoint knows about a symbol without exporting a record, e.g.
+ * after the owner cancelled unfinished work at its deadline. Producers are
+ * the symbol's item, the parent of a virtual symbol and the parts of a split
+ * check; an unknown symbol is settled. */
+enum rspamd_symcache_checkpoint_symbol rspamd_symcache_checkpoint_symbol_state(
+	struct rspamd_task *task, const char *symbol);
+
+/* Give up the input-ready checks that never started, so that a checkpoint
+ * interrupted by its owner counts as drained. Fails while work is in flight. */
+gboolean rspamd_symcache_abandon_checkpoint(struct rspamd_task *task);
+
 /* Facts are copied, bounded JSON-compatible values scoped to the currently
  * executing producer. Consumers get a borrowed value after the producer ran
  * or was replayed. These APIs do not serialize arbitrary Lua/mempool state.

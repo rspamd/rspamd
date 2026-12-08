@@ -246,6 +246,69 @@ auto checkpoint_store::discard(const cache_item &item) -> void
 	}
 }
 
+auto checkpoint_store::cancel(const cache_item &item) -> void
+{
+	discard(item);
+	cancelled.insert(item.symbol);
+}
+
+auto checkpoint_store::is_cancelled(const cache_item &item) const -> bool
+{
+	return cancelled.contains(item.symbol);
+}
+
+auto checkpoint_store::exportable(const cache_item &item, const symcache &cache, eligibility &seen) const -> bool
+{
+	if (auto it = seen.find(item.symbol); it != seen.end()) {
+		return it->second;
+	}
+
+	seen[item.symbol] = false;
+	auto it = checks.find(item.symbol);
+
+	if (it == checks.end() || !it->second.complete || !it->second.valid ||
+		!prerequisites(item, cache, [&](const cache_item &dep) {
+			return exportable(dep, cache, seen);
+		})) {
+		return false;
+	}
+
+	seen[item.symbol] = true;
+	return true;
+}
+
+auto checkpoint_store::recorded(struct rspamd_task *task, std::string_view symbol) const -> bool
+{
+	if (!valid || imported || insertion_depth != 0) {
+		return false;
+	}
+
+	auto &cache = *reinterpret_cast<symcache *>(task->cfg->cache);
+	eligibility seen;
+
+	for (const auto &[name, c]: checks) {
+		auto *ops = ucl_object_lookup(c.data.get(), "ops");
+		ucl_object_iter_t it = nullptr;
+		const ucl_object_t *op;
+		auto inserted = false;
+
+		while (!inserted && (op = ucl_object_iterate(ops, &it, true))) {
+			auto *inserted_symbol = cstring(ucl_object_lookup(op, "symbol"), 256);
+			inserted = inserted_symbol && symbol == inserted_symbol;
+		}
+
+		if (inserted) {
+			auto *item = cache.get_item_by_name(name, false);
+
+			if (item && exportable(*item, cache, seen)) {
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 auto checkpoint_store::current(struct rspamd_task *task) -> check *
 {
 	if (!valid || imported) {
@@ -437,22 +500,7 @@ auto checkpoint_store::export_record(struct rspamd_task *task, const char *bindi
 	}
 
 	auto &cache = *reinterpret_cast<symcache *>(task->cfg->cache);
-	ankerl::unordered_dense::map<std::string, bool> eligible;
-	std::function<bool(const cache_item &)> visit = [&](const cache_item &item) {
-		if (auto it = eligible.find(item.symbol); it != eligible.end()) {
-			return it->second;
-		}
-
-		eligible[item.symbol] = false;
-		auto it = checks.find(item.symbol);
-
-		if (it == checks.end() || !it->second.complete || !it->second.valid || !prerequisites(item, cache, visit)) {
-			return false;
-		}
-
-		eligible[item.symbol] = true;
-		return true;
-	};
+	eligibility eligible;
 	checkpoint_ucl_ptr record{ucl_object_typed_new(UCL_OBJECT)};
 	ucl_object_insert_key(record.get(), ucl_object_fromint(1), "format", 0, true);
 	ucl_object_insert_key(record.get(), ucl_object_fromstring(binding), "binding", 0, true);
@@ -464,7 +512,7 @@ auto checkpoint_store::export_record(struct rspamd_task *task, const char *bindi
 	for (const auto &[name, c]: checks) {
 		auto *item = cache.get_item_by_name(name, false);
 
-		if (item && visit(*item)) {
+		if (item && exportable(*item, cache, eligible)) {
 			ucl_object_insert_key(out, copy_value(c.data.get()), name.c_str(), 0, true);
 		}
 	}
@@ -621,6 +669,23 @@ ucl_object_t *rspamd_symcache_export_checkpoint(struct rspamd_task *task, const 
 	}
 
 	return checkpoint_store::get(task, true)->export_record(task, binding);
+}
+
+enum rspamd_symcache_checkpoint_symbol rspamd_symcache_checkpoint_symbol_state(struct rspamd_task *task,
+																			   const char *symbol)
+{
+	if (!task || !symbol || !task->cfg || !task->cfg->cache || !task->symcache_runtime) {
+		return RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED;
+	}
+
+	return static_cast<rspamd::symcache::symcache_runtime *>(task->symcache_runtime)
+		->checkpoint_symbol_state(task, *reinterpret_cast<rspamd::symcache::symcache *>(task->cfg->cache), symbol);
+}
+
+gboolean rspamd_symcache_abandon_checkpoint(struct rspamd_task *task)
+{
+	return task && task->s && !rspamd_session_blocked(task->s) && task->symcache_runtime &&
+		   static_cast<rspamd::symcache::symcache_runtime *>(task->symcache_runtime)->abandon_checkpoint(task);
 }
 
 gboolean rspamd_symcache_import_checkpoint(struct rspamd_task *task, const ucl_object_t *record, const char *binding)

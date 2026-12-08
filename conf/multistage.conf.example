@@ -4,6 +4,11 @@
 enabled = true;
 key = "REPLACE_WITH_YOUR_GENERATED_SHARED_KEY";
 timeout = 2s;
+# When the timeout expires, policies still apply to the checks that finished
+# in time. A policy whose own check did not finish is skipped ("continue") or
+# defers the transaction with 451 and timeout_reason ("soft reject").
+#on_timeout = "continue";
+#timeout_reason = "Try again later";
 
 # Only these explicit policies may reject before the body arrives.
 # Ordinary score thresholds and EOM settings do not override DATA decisions.

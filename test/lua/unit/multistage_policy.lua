@@ -72,6 +72,26 @@ context('DATA policy selection', function()
     assert_equal(select(task({ 'first@example.org' }), { true, true }), 1)
   end)
 
+  test('scopes and settings apply to whichever policies are marked', function()
+    local select = assert(compile(rspamd_config, {
+      policies = {
+        { name = 'fired', action = 'reject' },
+        { name = 'unsettled', action = 'reject', except = { rcpt = 'exempt@example.org' } },
+        { name = 'disabled', action = 'reject' },
+      },
+      settings = {
+        trusted = { match = { rcpt = '@example.org' }, apply = { policies_disabled = { 'disabled' } } },
+      },
+    }))
+    -- A deadline marks only the policies whose checks did not finish
+    local unsettled = { false, true, true }
+    assert_nil(select(task({ 'exempt@example.org' }), unsettled))
+    local index, recipient = select(task({ 'exempt@example.org', 'other@example.org' }), unsettled)
+    assert_equal(index, 2)
+    assert_equal(recipient, 'other@example.org')
+    assert_equal(select(task({ 'other@example.net' }), { false, false, true }), 3)
+  end)
+
   test('scopes reuse address, CIDR and regexp matching', function()
     local select = assert(compile(rspamd_config, { policies = {
       { name = 'block', action = 'reject', match = {

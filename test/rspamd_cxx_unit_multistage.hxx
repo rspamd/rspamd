@@ -5,6 +5,7 @@
 #include "rspamd_cxx_unit_symcache_replay.hxx"
 #include "rspamd_test_fake_time.hxx"
 #include "libserver/multistage.h"
+#include "libserver/scan_finalization.h"
 #include "libserver/http/http_message.h"
 #include "libserver/http/http_private.h"
 
@@ -14,6 +15,9 @@ struct multistage_fixture : checkpoint_fixture {
 	replay_record metadata{ucl_object_typed_new(UCL_OBJECT), &ucl_object_unref};
 	transport_string reply{nullptr, &rspamd_fstring_free};
 	unsigned int replies = 0;
+	struct rspamd_stat statistics{};
+	struct rspamd_main server{};
+	struct rspamd_worker worker{};
 	static constexpr const char *id = "0123456789abcdef0123456789abcdef";
 
 	multistage_fixture()
@@ -34,6 +38,23 @@ struct multistage_fixture : checkpoint_fixture {
 	~multistage_fixture()
 	{
 		clear_data_task();
+
+		if (task) {
+			task->worker = nullptr;
+		}
+	}
+
+	/* Counts what the scanner accounts for the task created by init() */
+	void account()
+	{
+		server.stat = &statistics;
+		worker.srv = &server;
+		task->worker = &worker;
+	}
+
+	auto counter(enum rspamd_multistage_counter which) const -> uint64_t
+	{
+		return statistics.multistage.counters[which];
 	}
 
 	void clear_data_task()
@@ -54,6 +75,62 @@ struct multistage_fixture : checkpoint_fixture {
 		auto *policies = ucl_object_typed_new(UCL_ARRAY);
 		ucl_array_append(policies, p);
 		replay_replace(replay_field(cfg->cfg_ucl_obj, "multistage"), "policies", policies);
+	}
+
+	void option(const char *key, ucl_object_t *value)
+	{
+		replay_replace(replay_field(cfg->cfg_ucl_obj, "multistage"), key, value);
+	}
+
+	/* A check that the DATA scan may run and that journals its results */
+	void producer(const char *name, bool async, const char *inserts = nullptr)
+	{
+		add(name, envelope, SYMBOL_TYPE_NORMAL, async, 0, 1);
+
+		if (inserts) {
+			callbacks.back().run = [inserts](auto *t) {
+				rspamd_task_insert_result(t, inserts, 1.0, nullptr);
+			};
+		}
+	}
+
+	void observer(const char *name, bool async)
+	{
+		add(name, envelope, SYMBOL_TYPE_IDEMPOTENT, async);
+		REQUIRE(rspamd_symcache_set_terminal_observer(cfg->cache, rspamd_symcache_find_symbol(cfg->cache, name)));
+	}
+
+	/* Arms a 1 s deadline; expire() moves the fake clock past it */
+	void deadline(const char *on_timeout = nullptr)
+	{
+		policy("reject");
+		option("timeout", ucl_object_fromdouble(1.0));
+
+		if (on_timeout) {
+			option("on_timeout", ucl_object_fromstring(on_timeout));
+		}
+	}
+
+	void expire(rspamd_test::fake_clock &clk, double seconds = 1.5)
+	{
+		clk.advance(seconds);
+		ev_run(loop, EVRUN_NOWAIT);
+	}
+
+	auto reply_field(const char *key, bool terminal = false) -> std::string
+	{
+		auto payload = response();
+		REQUIRE(payload != nullptr);
+		auto *value =
+			ucl_object_lookup(terminal ? ucl_object_lookup(payload.get(), "terminal") : payload.get(), key);
+		return value && ucl_object_type(value) == UCL_STRING ? ucl_object_tostring(value) : "";
+	}
+
+	auto has_record() -> bool
+	{
+		auto payload = response();
+		REQUIRE(payload != nullptr);
+		return ucl_object_lookup(payload.get(), "record") != nullptr;
 	}
 
 	static void on_reply(struct rspamd_task *, const rspamd_fstring_t *wire, void *ud)
@@ -265,6 +342,8 @@ TEST_SUITE("multistage")
 		rspamd_test::fake_clock clk(1000.0, loop);
 		policy("reject");
 		replay_replace(replay_field(cfg->cfg_ucl_obj, "multistage"), "timeout", ucl_object_fromdouble(1.0));
+		/* The policy is live: its own producer is the check that never finishes */
+		REQUIRE(rspamd_multistage_validate(cfg));
 		add("EARLY", envelope, SYMBOL_TYPE_NORMAL, true, 0, 1);
 		init();
 		start();
@@ -280,6 +359,253 @@ TEST_SUITE("multistage")
 		CHECK(std::string(ucl_object_tostring(ucl_object_lookup(payload.get(), "decision"))) == "continue");
 		CHECK(ucl_object_lookup(payload.get(), "record") == nullptr);
 		CHECK(task->processed_stages == 0);
+	}
+
+	TEST_CASE_FIXTURE(multistage_fixture, "deadline applies the policies of checks that finished in time")
+	{
+		rspamd_test::fake_clock clk(1000.0, loop);
+		deadline();
+		REQUIRE(rspamd_multistage_validate(cfg));
+		producer("EARLY", false, "EARLY");
+		producer("SLOW", true);
+		init();
+		account();
+		start();
+		CHECK(calls == std::vector<std::string>{"EARLY", "SLOW"});
+		CHECK(replies == 0);
+		expire(clk);
+		REQUIRE(replies == 1);
+		CHECK(counter(RSPAMD_MULTISTAGE_SCANNER_TIMEOUT) == 1);
+		CHECK(statistics.actions_stat[METRIC_ACTION_REJECT] == 1);
+		CHECK(statistics.messages_scanned == 1);
+		CHECK(reply_field("decision") == "reject");
+		CHECK(reply_field("policy", true) == "explicit-envelope-policy");
+		CHECK(reply_field("reason", true) == "test policy");
+		CHECK(reply_field("policy_recipient", true) == "recipient@example.org");
+		CHECK(reply_field("observer_status", true) == "complete");
+		CHECK_FALSE(has_record());
+		CHECK((task->processed_stages & RSPAMD_TASK_STAGE_DONE) != 0);
+		expire(clk);
+		CHECK(replies == 1);
+	}
+
+	TEST_CASE_FIXTURE(multistage_fixture, "on_timeout decides for a policy the deadline left unsettled")
+	{
+		rspamd_test::fake_clock clk(1000.0, loop);
+		std::string expected = "continue", reason;
+
+		SUBCASE("continue by default")
+		{
+			deadline();
+			producer("EARLY", true);
+		}
+
+		SUBCASE("soft reject on request")
+		{
+			deadline("soft reject");
+			producer("EARLY", true);
+			expected = "soft reject";
+			reason = "Try again later";
+		}
+
+		SUBCASE("soft reject with a configured reason")
+		{
+			deadline("soft reject");
+			option("timeout_reason", ucl_object_fromstring("slow lookups"));
+			producer("EARLY", true);
+			expected = "soft reject";
+			reason = "slow lookups";
+		}
+
+		SUBCASE("a producer waiting for a slow prerequisite is unsettled")
+		{
+			deadline("soft reject");
+			producer("SLOW", true);
+			producer("EARLY", false, "EARLY");
+			depends("EARLY", "SLOW");
+			expected = "soft reject";
+			reason = "Try again later";
+		}
+
+		SUBCASE("a symbol inserted by a check the deadline cancelled does not fire")
+		{
+			deadline();
+			producer("EARLY", true, "EARLY");
+		}
+
+		SUBCASE("a symbol inserted by a cancelled check is unsettled")
+		{
+			deadline("soft reject");
+			producer("EARLY", true, "EARLY");
+			expected = "soft reject";
+			reason = "Try again later";
+		}
+
+		SUBCASE("settled policies continue past a slow unrelated check")
+		{
+			deadline("soft reject");
+			producer("EARLY", false);
+			producer("SLOW", true);
+		}
+
+		SUBCASE("a policy that exempts every recipient does not defer")
+		{
+			deadline("soft reject");
+			auto *item = const_cast<ucl_object_t *>(
+				ucl_array_find_index(replay_field(replay_field(cfg->cfg_ucl_obj, "multistage"), "policies"), 0));
+			auto *scope = ucl_object_typed_new(UCL_OBJECT);
+			replay_replace(scope, "rcpt", ucl_object_fromstring("recipient@example.org"));
+			replay_replace(item, "except", scope);
+			producer("EARLY", true);
+		}
+
+		REQUIRE(rspamd_multistage_validate(cfg));
+		init();
+		start();
+		CHECK(replies == 0);
+		expire(clk);
+		REQUIRE(replies == 1);
+		CHECK(reply_field("decision") == expected);
+		CHECK_FALSE(has_record());
+
+		if (expected == "continue") {
+			CHECK(task->processed_stages == 0);
+		}
+		else {
+			CHECK(reply_field("action", true) == expected);
+			CHECK(reply_field("policy", true) == "explicit-envelope-policy");
+			CHECK(reply_field("reason", true) == reason);
+		}
+
+		expire(clk);
+		CHECK(replies == 1);
+	}
+
+	TEST_CASE_FIXTURE(multistage_fixture, "poisoned checks do not fire a policy at the deadline")
+	{
+		rspamd_test::fake_clock clk(1000.0, loop);
+		deadline("soft reject");
+		REQUIRE(rspamd_multistage_validate(cfg));
+
+		SUBCASE("the producer itself")
+		{
+			producer("EARLY", false);
+			callbacks.back().run = [](auto *t) {
+				rspamd_task_insert_result(t, "EARLY", 1.0, nullptr);
+				rspamd_symcache_checkpoint_invalidate(t);
+			};
+		}
+
+		SUBCASE("a prerequisite of the producer")
+		{
+			producer("POISONED", false);
+			callbacks.back().run = [](auto *t) {
+				rspamd_symcache_checkpoint_invalidate(t);
+			};
+			producer("EARLY", false, "EARLY");
+			depends("EARLY", "POISONED");
+		}
+
+		producer("SLOW", true);
+		init();
+		start();
+		CHECK(replies == 0);
+		REQUIRE(rspamd_task_find_symbol_result(task, "EARLY", nullptr) != nullptr);
+		expire(clk);
+		REQUIRE(replies == 1);
+		/* Finished, so nothing is unsettled either */
+		CHECK(reply_field("decision") == "continue");
+		CHECK_FALSE(has_record());
+	}
+
+	TEST_CASE_FIXTURE(multistage_fixture, "observers of a deadline decision get a bounded grace and one reply")
+	{
+		rspamd_test::fake_clock clk(1000.0, loop);
+		deadline();
+		REQUIRE(rspamd_multistage_validate(cfg));
+		producer("EARLY", false, "EARLY");
+		producer("SLOW", true);
+		observer("OBSERVER", true);
+		auto &pending = callbacks.back();
+		init();
+		account();
+		start();
+		expire(clk);
+		/* The decision is frozen and its observer runs instead of being cancelled */
+		CHECK(calls == std::vector<std::string>{"EARLY", "SLOW", "OBSERVER"});
+		REQUIRE(replies == 0);
+		REQUIRE(rspamd_task_get_terminal_event(task) != nullptr);
+		unsigned int expected = 1;
+		std::string status;
+
+		SUBCASE("the grace expires")
+		{
+			expire(clk, 0.2);
+			CHECK(replies == 0);
+			expire(clk, 0.1);
+			status = "timeout";
+		}
+
+		SUBCASE("observers finish within the grace")
+		{
+			expire(clk, 0.1);
+			CHECK(replies == 0);
+			rspamd_session_remove_event(task->s, event_done, &pending);
+			status = "complete";
+		}
+
+		SUBCASE("the task is destroyed during the grace")
+		{
+			clear_data_task();
+			expected = 0;
+		}
+
+		CHECK(replies == expected);
+
+		if (expected) {
+			CHECK(reply_field("decision") == "reject");
+			CHECK(reply_field("observer_status", true) == status);
+			CHECK_FALSE(has_record());
+			CHECK(counter(RSPAMD_MULTISTAGE_OBSERVER_TIMEOUT) == (status == "timeout" ? 1 : 0));
+			CHECK(statistics.actions_stat[METRIC_ACTION_REJECT] == 1);
+		}
+
+		expire(clk);
+		CHECK(replies == expected);
+		/* The grace is not a second deadline */
+		CHECK(counter(RSPAMD_MULTISTAGE_SCANNER_TIMEOUT) == 1);
+		CHECK(statistics.messages_scanned == expected);
+	}
+
+	TEST_CASE_FIXTURE(multistage_fixture, "on_timeout and timeout_reason are validated")
+	{
+		policy("reject");
+		REQUIRE(rspamd_multistage_validate(cfg));
+
+		for (const auto &[mode, valid]: {std::pair{"continue", true},
+										 {"soft reject", true},
+										 {"reject", false},
+										 {"tempfail", false},
+										 {"", false}}) {
+			CAPTURE(mode);
+			option("on_timeout", ucl_object_fromstring(mode));
+			CHECK(bool(rspamd_multistage_validate(cfg)) == valid);
+		}
+
+		option("on_timeout", ucl_object_frombool(true));
+		CHECK_FALSE(rspamd_multistage_validate(cfg));
+		option("on_timeout", ucl_object_fromstring("soft reject"));
+
+		for (const auto &[text, valid]: {std::pair{"Try later", true},
+										 {"", false},
+										 {"bad\r\n250 injected", false}}) {
+			CAPTURE(text);
+			option("timeout_reason", ucl_object_fromstring(text));
+			CHECK(bool(rspamd_multistage_validate(cfg)) == valid);
+		}
+
+		option("timeout_reason", ucl_object_fromint(451));
+		CHECK_FALSE(rspamd_multistage_validate(cfg));
 	}
 
 	TEST_CASE_FIXTURE(multistage_fixture, "configuration rejects invalid keys and unsupported early actions")

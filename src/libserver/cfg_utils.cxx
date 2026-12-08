@@ -969,7 +969,7 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 	 * must still run; without a compiled policy DATA scans only continue
 	 */
 	if (!rspamd_multistage_validate(cfg)) {
-		msg_err_config("invalid multistage configuration: expected a 32-64 byte key, timeout in (0, 30] seconds, and reject/soft reject policies with name, symbol and reason");
+		msg_err_config("invalid multistage configuration: expected a 32-64 byte key, timeout in (0, 30] seconds, on_timeout continue or soft reject, and reject/soft reject policies with name, symbol and reason");
 		ret = tl::make_unexpected(std::string{"invalid multistage configuration"});
 	}
 

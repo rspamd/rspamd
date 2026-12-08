@@ -26,6 +26,7 @@
 #include "libserver/worker_activity.h"
 #include <limits>
 #include <cmath>
+#include <functional>
 
 namespace rspamd::symcache {
 
@@ -852,6 +853,85 @@ auto symcache_runtime::can_import_checkpoint() const -> bool
 	return !checkpoint_mode && !checkpoint_running && items_inflight == 0 && cur_stage == exec_stage::none;
 }
 
+auto symcache_runtime::checkpoint_symbol_state(struct rspamd_task *task, const symcache &cache,
+											   std::string_view symbol) const -> rspamd_symcache_checkpoint_symbol
+{
+	if (!checkpoint_mode) {
+		return RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED;
+	}
+
+	const auto *store = checkpoint_store::get(task);
+
+	if (store && store->recorded(task, symbol)) {
+		return RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_FIRED;
+	}
+
+	const auto *item = cache.get_item_by_name(symbol, true);
+
+	if (!item) {
+		return RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED;
+	}
+
+	ankerl::unordered_dense::map<int, bool> seen;
+	const std::function<bool(const cache_item &)> settled = [&](const cache_item &producer) -> bool {
+		if (auto it = seen.find(producer.id); it != seen.end()) {
+			return it->second;
+		}
+
+		seen[producer.id] = true;
+		const auto *dyn = get_dynamic_item(producer.id);
+		auto result = true;
+
+		if (dyn && (dyn->status == cache_item_status::not_started || dyn->status == cache_item_status::started ||
+					dyn->status == cache_item_status::pending)) {
+			result = false;
+		}
+		else if (dyn && dyn->status == cache_item_status::finished) {
+			result = !(store && store->is_cancelled(producer));
+
+			/* A check that ran on a cancelled prerequisite has seen truncated input */
+			for (const auto &[id, dep]: producer.deps) {
+				const auto *prerequisite = result && dep.item ? cache.get_item_by_id(dep.item->id, true) : nullptr;
+
+				if (prerequisite && !settled(*prerequisite)) {
+					result = false;
+				}
+			}
+		}
+
+		seen[producer.id] = result;
+		return result;
+	};
+
+	if (!settled(*item)) {
+		return RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED;
+	}
+
+	for (const auto *part: item->execution_children) {
+		if (!settled(*part)) {
+			return RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED;
+		}
+	}
+
+	return RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED;
+}
+
+auto symcache_runtime::abandon_checkpoint(struct rspamd_task *task) -> bool
+{
+	if (!checkpoint_mode || terminal_mode || checkpoint_running || items_inflight != 0 ||
+		cur_stage != exec_stage::none || session_has_events(task)) {
+		return false;
+	}
+
+	for (auto i = 0u; i < order->size(); i++) {
+		if (dynamic_items[i].status == cache_item_status::not_started) {
+			set_status(&dynamic_items[i], cache_item_status::skipped);
+		}
+	}
+
+	return true;
+}
+
 auto symcache_runtime::process_stage(struct rspamd_task *task, symcache &cache, exec_stage stage) -> bool
 {
 	auto log_func = RSPAMD_LOG_FUNC;
@@ -1458,7 +1538,7 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 				 * the check were cancelled, so its journal is truncated and
 				 * must never be exported as a completed check
 				 */
-				store->discard(*item);
+				store->cancel(*item);
 			}
 			else {
 				store->finish(*item);

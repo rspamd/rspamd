@@ -238,6 +238,9 @@ public:
 
 	auto can_export_checkpoint() const -> bool;
 	auto can_import_checkpoint() const -> bool;
+	auto checkpoint_symbol_state(struct rspamd_task *task, const symcache &cache, std::string_view symbol) const
+		-> rspamd_symcache_checkpoint_symbol;
+	auto abandon_checkpoint(struct rspamd_task *task) -> bool;
 	auto checkpoint_inputs() const -> unsigned int
 	{
 		return available_inputs;

@@ -236,6 +236,8 @@ local function compile(cfg, options)
     return a.priority == b.priority and a.name < b.name or a.priority < b.priority
   end)
 
+  -- `eligible[i]` marks the policies to consider: those whose symbol fired or,
+  -- after a DATA deadline, those whose check did not finish in time.
   return function(task, eligible)
     local recipients = task:get_recipients('smtp') or {}
 

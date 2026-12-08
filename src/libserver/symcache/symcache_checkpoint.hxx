@@ -30,14 +30,20 @@ class checkpoint_store {
 	ankerl::unordered_dense::map<std::string, check> checks;
 	ankerl::unordered_dense::map<std::string, checkpoint_ucl_ptr> facts;
 	ankerl::unordered_dense::set<std::string> replayed;
+	/* Items whose events were cancelled, with or without a journal entry */
+	ankerl::unordered_dense::set<std::string> cancelled;
 	bool imported = false;
 	bool valid = true;
 	unsigned int insertion_depth = 0;
 	std::size_t bytes = 0;
 	std::size_t operations = 0;
 
+	using eligibility = ankerl::unordered_dense::map<std::string, bool>;
+
 	auto current(struct rspamd_task *task) -> check *;
 	auto reserve(std::size_t size) -> bool;
+	/* A completed, unpoisoned check whose prerequisites are all exportable */
+	auto exportable(const cache_item &item, const symcache &cache, eligibility &seen) const -> bool;
 
 public:
 	static constexpr std::size_t max_bytes = 64 * 1024;
@@ -56,6 +62,11 @@ public:
 	auto invalidate(struct rspamd_task *task) -> void;
 
 	auto discard(const cache_item &item) -> void;
+	/* The events of a running check were cancelled: it never completes */
+	auto cancel(const cache_item &item) -> void;
+	auto is_cancelled(const cache_item &item) const -> bool;
+	/* True if a check that export_record() would accept has inserted the symbol */
+	auto recorded(struct rspamd_task *task, std::string_view symbol) const -> bool;
 	auto insert_begin(struct rspamd_task *task, const char *symbol, double weight,
 					  const char *option, unsigned int flags, struct rspamd_scan_result *result) -> void;
 	auto insert_end(struct rspamd_task *task, struct rspamd_symbol_result *result) -> void;

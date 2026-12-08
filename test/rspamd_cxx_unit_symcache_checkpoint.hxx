@@ -416,6 +416,76 @@ cfg:register_symbol({name = 'LUA_CONDITION', required_inputs = {'sender'},
 		CHECK(calls == std::vector<std::string>{"FIRST", "SECOND"});
 	}
 
+	TEST_CASE_FIXTURE(checkpoint_fixture, "symbol state tells fired, settled and unsettled producers apart")
+	{
+		auto hit = [this](const char *name, const char *parent) {
+			REQUIRE(rspamd_symcache_add_symbol(cfg->cache, name, 0, nullptr, nullptr, SYMBOL_TYPE_VIRTUAL,
+											   rspamd_symcache_find_symbol(cfg->cache, parent)) >= 0);
+		};
+		auto inserts = [this](const char *symbol) {
+			callbacks.back().run = [symbol](auto *t) {
+				rspamd_task_insert_result(t, symbol, 1.0, nullptr);
+			};
+		};
+		auto state = [this](const char *name) {
+			return rspamd_symcache_checkpoint_symbol_state(task, name);
+		};
+		add("FAST", envelope, SYMBOL_TYPE_NORMAL, false, 0, 1);
+		inserts("FAST_HIT");
+		hit("FAST_HIT", "FAST");
+		add("DNS", envelope, SYMBOL_TYPE_NORMAL, true, 0, 1);
+		inserts("DNS_HIT");
+		hit("DNS_HIT", "DNS");
+		add("AFTER_DNS", envelope, SYMBOL_TYPE_NORMAL, false, 0, 1);
+		depends("AFTER_DNS", "DNS");
+		add("BODY", RSPAMD_SYMCACHE_INPUT_BODY, SYMBOL_TYPE_NORMAL, false, 0, 1);
+		add("PUBLIC");
+		add("PART", envelope, SYMBOL_TYPE_NORMAL, true, 0, 1);
+		REQUIRE(rspamd_symcache_set_execution_parent(cfg->cache, rspamd_symcache_find_symbol(cfg->cache, "PART"),
+													 rspamd_symcache_find_symbol(cfg->cache, "PUBLIC")));
+		hit("PUBLIC_HIT", "PUBLIC");
+		init();
+		CHECK(state("FAST_HIT") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED);
+		REQUIRE(checkpoint() == RSPAMD_SYMCACHE_CHECKPOINT_PENDING);
+		CHECK(calls.size() == 3);
+		CHECK(std::count(calls.begin(), calls.end(), "AFTER_DNS") == 0);
+
+		for (auto cancelled: {false, true}) {
+			CAPTURE(cancelled);
+
+			if (cancelled) {
+				CHECK_FALSE(rspamd_symcache_abandon_checkpoint(task));
+				rspamd_session_cleanup(task->s, true);
+			}
+
+			CHECK(state("FAST_HIT") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_FIRED);
+			/* Finished without inserting its own name */
+			CHECK(state("FAST") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED);
+			/* Inserted already, but by a check that has not completed */
+			REQUIRE(rspamd_task_find_symbol_result(task, "DNS_HIT", nullptr) != nullptr);
+			CHECK(state("DNS_HIT") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED);
+			CHECK(state("AFTER_DNS") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED);
+			CHECK(state("PUBLIC_HIT") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED);
+			CHECK(state("PUBLIC") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED);
+			/* Cannot run before the body arrives */
+			CHECK(state("BODY") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED);
+			CHECK(state("UNKNOWN") == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED);
+		}
+
+		/* The dependent of a cancelled check never starts */
+		CHECK(rspamd_symcache_export_checkpoint(task, "txn") == nullptr);
+		REQUIRE(rspamd_symcache_abandon_checkpoint(task));
+		CHECK(calls.size() == 3);
+		auto *record = rspamd_symcache_export_checkpoint(task, "txn");
+		REQUIRE(record != nullptr);
+		auto *checks = ucl_object_lookup(record, "checks");
+		CHECK(checks->len == 1);
+		CHECK(ucl_object_lookup(checks, "FAST") != nullptr);
+		ucl_object_unref(record);
+		full_scan();
+		CHECK(std::count(calls.begin(), calls.end(), "AFTER_DNS") == 0);
+	}
+
 	TEST_CASE_FIXTURE(checkpoint_fixture, "disabling deferred work is preserved when EOM starts")
 	{
 		add("BODY", RSPAMD_SYMCACHE_INPUT_BODY);

@@ -50,6 +50,11 @@ One Terminal Scan Per Transaction
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  reject
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  defer
 
+Deadline Applies Policies Of Finished Checks
+  [Template]  Multistage Deadline Policy
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_DUMMY_HTTP}  ${RSPAMD_PORT_CONTROLLER}
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_DUMMY_HTTP}  ${RSPAMD_PORT_CONTROLLER}
+
 Unparsed Envelope Bypasses DATA And Is Scanned At EOM
   [Template]  Multistage Unparsed Envelope
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_CONTROLLER}  no_domain

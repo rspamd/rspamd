@@ -32,6 +32,9 @@ constexpr double max_age = 300.0;
 constexpr double max_data_age = 30.0;
 constexpr double default_timeout = 2.0;
 constexpr double max_timeout = 30.0;
+/* The proxy waits for a remote DATA reply 0.5 s longer than the deadline */
+constexpr double observer_grace = 0.25;
+constexpr const char *default_timeout_reason = "Try again later";
 constexpr size_t signature_length = rspamd_cryptobox_HASHBYTES * 2;
 constexpr size_t wire_prefix_length = signature_length + 1; /* Hex MAC and '.' */
 constexpr unsigned int max_nodes = 16384;
@@ -116,9 +119,9 @@ bool string_field_equals(const ucl_object_t *obj, const char *name, std::string_
 		   std::string_view{ucl_object_tostring(value), value->len} == expected;
 }
 
-auto smtp_reason(const ucl_object_t *obj) -> const char *
+auto smtp_reason(const ucl_object_t *obj, const char *name = "reason") -> const char *
 {
-	auto *reason = string_field(obj, "reason");
+	auto *reason = string_field(obj, name);
 
 	/* Leave room for "554 5.7.1 " and CRLF in a 512-byte SMTP reply. */
 	if (!reason || !*reason || strlen(reason) > 500) {
@@ -362,6 +365,15 @@ gboolean rspamd_multistage_validate(struct rspamd_config *cfg)
 			!std::isfinite(timeout) || timeout <= 0 || timeout > max_timeout) {
 			return FALSE;
 		}
+	}
+
+	if (ucl_object_lookup(opts, "on_timeout") && !string_field_equals(opts, "on_timeout", "continue") &&
+		!string_field_equals(opts, "on_timeout", "soft reject")) {
+		return FALSE;
+	}
+
+	if (ucl_object_lookup(opts, "timeout_reason") && !smtp_reason(opts, "timeout_reason")) {
+		return FALSE;
 	}
 
 	if (auto *policies = ucl_object_lookup(opts, "policies")) {
@@ -657,6 +669,8 @@ struct data_scan {
 	bool running = false;
 	bool finished = false;
 	bool timed_out = false;
+	/* Observers of a decision frozen at the deadline still have time to run */
+	bool grace = false;
 };
 
 auto recorded_symbol(const ucl_object_t *record, const char *symbol) -> bool
@@ -680,12 +694,21 @@ auto recorded_symbol(const ucl_object_t *record, const char *symbol) -> bool
 	return false;
 }
 
-void apply_policy(struct rspamd_task *task, data_scan *scan)
+struct selected_policy {
+	const ucl_object_t *policy = nullptr;
+	std::string recipient;
+	bool has_recipient = false;
+};
+
+/* Runs the compiled selector over the policies marked by the predicate */
+template<typename Candidate>
+auto select_policy(struct rspamd_task *task, Candidate &&candidate) -> selected_policy
 {
+	selected_policy out;
 	auto *policies = ucl_object_lookup(multistage_options(task->cfg), "policies");
 
 	if (!policies || ucl_object_type(policies) != UCL_ARRAY || task->cfg->multistage_policy_ref <= 0) {
-		return;
+		return out;
 	}
 
 	auto *L = RSPAMD_LUA_CFG_STATE(task->cfg);
@@ -697,43 +720,134 @@ void apply_policy(struct rspamd_task *task, data_scan *scan)
 	unsigned int index = 0;
 
 	while (auto *policy = ucl_object_iterate(policies, &it, true)) {
-		auto *symbol = string_field(policy, "symbol");
-		auto *result = symbol ? rspamd_task_find_symbol_result(task, symbol, nullptr) : nullptr;
-		lua_pushboolean(L, result && !(result->flags & RSPAMD_SYMBOL_RESULT_IGNORED) &&
-							   recorded_symbol(scan->record.get(), symbol));
+		lua_pushboolean(L, candidate(index, string_field(policy, "symbol")));
 		lua_rawseti(L, -2, ++index);
 	}
 
 	if (lua_pcall(L, 2, 2, 0) != 0) {
 		msg_err_task("cannot select DATA policy: %s", lua_tostring(L, -1));
 		lua_settop(L, top);
-		return;
+		return out;
 	}
 
 	if (lua_type(L, -2) == LUA_TNUMBER) {
 		auto selected = lua_tointeger(L, -2);
-		auto *policy = selected > 0 && selected <= policies->len ? ucl_array_find_index(policies, selected - 1) : nullptr;
+		out.policy = selected > 0 && selected <= policies->len ? ucl_array_find_index(policies, selected - 1) : nullptr;
 
-		if (policy) {
-			rspamd_task_begin_early_result_full(task, string_field(policy, "action"), string_field(policy, "name"),
-												string_field(policy, "reason"), string_field(scan->request.get(), "id"),
-												lua_tostring(L, -1));
+		if (auto *recipient = lua_tostring(L, -1)) {
+			out.recipient = recipient;
+			out.has_recipient = true;
 		}
 	}
 
 	lua_settop(L, top);
+	return out;
+}
+
+auto has_result(struct rspamd_task *task, const char *symbol) -> bool
+{
+	auto *result = symbol ? rspamd_task_find_symbol_result(task, symbol, nullptr) : nullptr;
+	return result && !(result->flags & RSPAMD_SYMBOL_RESULT_IGNORED);
+}
+
+auto begin_decision(struct rspamd_task *task, const data_scan *scan, const selected_policy &selected,
+					const char *action, const char *reason) -> bool
+{
+	return rspamd_task_begin_early_result_full(task, action, string_field(selected.policy, "name"), reason,
+											   string_field(scan->request.get(), "id"),
+											   selected.has_recipient ? selected.recipient.c_str() : nullptr);
+}
+
+void apply_policy(struct rspamd_task *task, data_scan *scan)
+{
+	auto selected = select_policy(task, [&](unsigned int, const char *symbol) {
+		return has_result(task, symbol) && recorded_symbol(scan->record.get(), symbol);
+	});
+
+	if (selected.policy) {
+		begin_decision(task, scan, selected, string_field(selected.policy, "action"),
+					   string_field(selected.policy, "reason"));
+	}
+}
+
+/* Nothing can be exported after the deadline: the policies see only what the
+ * checks that finished in time have journaled. */
+void apply_deadline_policy(struct rspamd_task *task, data_scan *scan)
+{
+	std::vector<rspamd_symcache_checkpoint_symbol> states;
+	auto selected = select_policy(task, [&](unsigned int, const char *symbol) {
+		states.push_back(symbol ? rspamd_symcache_checkpoint_symbol_state(task, symbol)
+								: RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED);
+		return states.back() == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_FIRED && has_result(task, symbol);
+	});
+
+	if (selected.policy) {
+		auto *action = string_field(selected.policy, "action");
+
+		if (rspamd_symcache_abandon_checkpoint(task) &&
+			begin_decision(task, scan, selected, action, string_field(selected.policy, "reason"))) {
+			msg_info_task("DATA policy %s decided at the deadline: %s", string_field(selected.policy, "name"), action);
+		}
+		else {
+			msg_warn_task("DATA policy %s matched at the deadline but checks are still in flight: continue",
+						  string_field(selected.policy, "name"));
+		}
+
+		return;
+	}
+
+	auto *opts = multistage_options(task->cfg);
+
+	if (!string_field_equals(opts, "on_timeout", "soft reject")) {
+		return;
+	}
+
+	/* The same scopes and exemptions apply to a policy that could not be evaluated */
+	selected = select_policy(task, [&](unsigned int index, const char *) {
+		return states[index] == RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED;
+	});
+
+	if (selected.policy) {
+		auto *reason = smtp_reason(opts, "timeout_reason");
+
+		if (rspamd_symcache_abandon_checkpoint(task) &&
+			begin_decision(task, scan, selected, "soft reject", reason ? reason : default_timeout_reason)) {
+			msg_info_task("DATA policy %s is unsettled at the deadline: soft reject",
+						  string_field(selected.policy, "name"));
+		}
+		else {
+			msg_warn_task("DATA policy %s is unsettled at the deadline but checks are still in flight: continue",
+						  string_field(selected.policy, "name"));
+		}
+	}
 }
 
 auto process_data_scan(struct rspamd_task *task, data_scan *scan) -> rspamd_symcache_checkpoint_result
 {
 	if (task->early_result) {
-		return rspamd_task_process_early_result(task, scan->timed_out);
+		return rspamd_task_process_early_result(task, scan->timed_out && !scan->grace);
 	}
 
 	if (scan->timed_out) {
 		rspamd_session_cleanup(task->s, true);
-		return rspamd_session_events_pending(task->s) ? RSPAMD_SYMCACHE_CHECKPOINT_PENDING
-													  : RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE;
+
+		if (rspamd_session_events_pending(task->s)) {
+			return RSPAMD_SYMCACHE_CHECKPOINT_PENDING;
+		}
+
+		apply_deadline_policy(task, scan);
+
+		if (!task->early_result) {
+			return RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE;
+		}
+
+		/* Terminal observers have not started yet: cancelling them now would
+		 * lose the event of this decision. */
+		scan->grace = true;
+		ev_timer_stop(task->event_loop, &task->timeout_ev);
+		ev_timer_set(&task->timeout_ev, observer_grace, 0);
+		ev_timer_start(task->event_loop, &task->timeout_ev);
+		return rspamd_task_process_early_result(task, FALSE);
 	}
 
 	auto result = rspamd_symcache_process_checkpoint(task, task->cfg->cache, RSPAMD_SYMCACHE_INPUT_ENVELOPE);
@@ -814,8 +928,16 @@ gboolean data_scan_finish(void *ud)
 void data_scan_timeout(EV_P_ ev_timer *timer, int revents)
 {
 	auto *task = static_cast<rspamd_task *>(timer->data);
-	rspamd_multistage_count(task->worker, RSPAMD_MULTISTAGE_SCANNER_TIMEOUT);
-	static_cast<data_scan *>(task->multistage)->timed_out = true;
+	auto *scan = static_cast<data_scan *>(task->multistage);
+
+	if (scan->grace) {
+		scan->grace = false;
+	}
+	else {
+		rspamd_multistage_count(task->worker, RSPAMD_MULTISTAGE_SCANNER_TIMEOUT);
+		scan->timed_out = true;
+	}
+
 	data_scan_finish(task);
 }
 }// namespace
