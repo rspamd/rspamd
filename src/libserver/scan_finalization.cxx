@@ -293,8 +293,8 @@ enum rspamd_symcache_checkpoint_result rspamd_task_process_early_result(struct r
 		}
 	}
 	else {
-		/* The envelope is final for a terminal decision: observers that take
-		 * a sender run without one, as they do at EOM. */
+		/* The envelope is final for a terminal decision: no later stage can
+		 * supply a sender, so observers that take one run without it. */
 		result = runtime->process_checkpoint(task, *reinterpret_cast<rspamd::symcache::symcache *>(task->cfg->cache),
 											 RSPAMD_SYMCACHE_INPUT_ENVELOPE, true);
 	}
