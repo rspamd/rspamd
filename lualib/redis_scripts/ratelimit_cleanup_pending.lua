@@ -2,7 +2,7 @@
 
 -- KEYS: Input parameters
 -- KEYS[1] - prefix: The Redis key prefix used to store the bucket information.
--- KEYS[2] - now: The current time in milliseconds.
+-- KEYS[2] - now: The current time in milliseconds (unused, kept for compatibility).
 -- KEYS[3] - expire: The expiration time for the Redis key storing the bucket information, in seconds.
 -- KEYS[4] - number_of_recipients: The number of requests to be allowed (or the increase rate).
 
@@ -26,7 +26,8 @@ else
 end
 
 -- 3. Set the updated values back to Redis and update the expiration time for the bucket
-redis.call('HMSET', prefix, 'p', tostring(pending), 'l', KEYS[2])
+-- The leak clock (`l`) is not touched here: it is advanced by the check script only
+redis.call('HSET', prefix, 'p', tostring(pending))
 redis.call('EXPIRE', prefix, KEYS[3])
 
 -- 4. Return the updated pending value

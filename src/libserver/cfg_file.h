@@ -390,18 +390,22 @@ struct rspamd_config {
 	gboolean composites_inverted_index; /**< Use inverted index for composite lookup			*/
 	gboolean composites_stats_always;   /**< Always collect composite stats (not sampled)		*/
 
-	gsize max_cores_size;        /**< maximum size occupied by rspamd core files			*/
-	gsize max_cores_count;       /**< maximum number of core files						*/
-	char *cores_dir;             /**< directory for core files							*/
-	gsize max_message;           /**< maximum size for messages							*/
-	gsize max_pic_size;          /**< maximum size for a picture to process				*/
-	gsize max_lua_http_response; /**< maximum size of a reply in the Lua HTTP client		*/
-	gsize images_cache_size;     /**< size of LRU cache for DCT data from images			*/
-	double task_timeout;         /**< maximum message processing time					*/
-	int default_max_shots;       /**< default maximum count of symbols hits permitted (-1 for unlimited) */
-	int url_rewrite_fold_limit;  /**< line fold limit for URL rewrite MIME encoding (default 76) */
-	int32_t heartbeats_loss_max; /**< number of heartbeats lost to consider worker's termination */
-	double heartbeat_interval;   /**< interval for heartbeats for workers				*/
+	gsize max_cores_size;                 /**< maximum size occupied by rspamd core files			*/
+	gsize max_cores_count;                /**< maximum number of core files						*/
+	char *cores_dir;                      /**< directory for core files							*/
+	gsize max_message;                    /**< maximum size for messages							*/
+	gsize max_pic_size;                   /**< maximum size for a picture to process				*/
+	gsize max_lua_http_response;          /**< maximum size of a reply in the Lua HTTP client		*/
+	gsize images_cache_size;              /**< size of LRU cache for DCT data from images			*/
+	double task_timeout;                  /**< maximum message processing time					*/
+	int default_max_shots;                /**< default maximum count of symbols hits permitted (-1 for unlimited) */
+	int url_rewrite_fold_limit;           /**< line fold limit for URL rewrite MIME encoding (default 76) */
+	int32_t heartbeats_loss_max;          /**< number of heartbeats lost to consider worker's termination */
+	double heartbeat_interval;            /**< interval for heartbeats for workers				*/
+	int32_t hang_blacklist_strikes;       /**< worker kills blamed on one message before it is blacklisted (0 - disabled) */
+	double hang_blacklist_window;         /**< strikes older than this do not add up				*/
+	double hang_blacklist_ttl;            /**< how long a blacklisted message is soft rejected		*/
+	double hang_blacklist_probe_interval; /**< first probe of a blacklisted message is let through after this (0 - no probes) */
 
 	enum rspamd_log_type log_type;                      /**< log type											*/
 	int log_facility;                                   /**< log facility in case of syslog						*/
@@ -439,8 +443,7 @@ struct rspamd_config {
 	GList *statfiles;                                /**< list of all statfiles in config file order         */
 	GHashTable *classifiers_symbols;                 /**< hashtable indexed by symbol name of classifiers    */
 	GHashTable *cfg_params;                          /**< all cfg params indexed by its name in this structure */
-	char *dynamic_conf;                              /**< path to dynamic configuration						*/
-	ucl_object_t *current_dynamic_conf;              /**< currently loaded dynamic configuration				*/
+	char *dynamic_conf;                              /**< path of the legacy dynamic configuration (import only)	*/
 	int clock_res;                                   /**< resolution of clock used							*/
 
 	GList *maps;                      /**< maps active										*/
@@ -529,6 +532,10 @@ struct rspamd_config {
 	struct rspamd_lang_detector *lang_det;              /**< language detector									*/
 	struct rspamd_tokenizer_manager *tokenizer_manager; /**< custom tokenizer manager						*/
 	struct rspamd_worker *cur_worker;                   /**< set dynamically by each worker							*/
+
+	void *dynconf_ctx;       /**< dynamic configuration state (see cfg_dynamic.h)		*/
+	double dyn_next_check;   /**< dynconf: absolute time of the next check, 0 if disarmed	*/
+	uint64_t dyn_generation; /**< dynconf: bumped on every applied dynamic change		*/
 
 	ref_entry_t ref; /**< reference counter									*/
 };
@@ -716,12 +723,14 @@ gboolean rspamd_config_add_symbol_group(struct rspamd_config *cfg,
 										const char *group);
 
 /**
- * Sets action score for a specified metric with the specified priority
+ * Sets the threshold (and flags) of an action. The priority is taken from the `priority`
+ * attribute of `obj` if it is an object, or from the priority of `obj` itself (the priority
+ * of the file where it is defined) otherwise, and is stored with the action: a definition
+ * with a lower priority does not replace the one that is stored, an equal one does
  * @param cfg config file
- * @param metric metric name (or NULL for default metric)
  * @param action_name symbolic name of action
  * @param obj data to set for action
- * @return TRUE if symbol has been inserted or FALSE if action already exists with higher priority
+ * @return TRUE if the action has been set (or kept, as it is defined with a higher priority) or FALSE if the definition is invalid
  */
 gboolean rspamd_config_set_action_score(struct rspamd_config *cfg,
 										const char *action_name,
@@ -840,6 +849,12 @@ struct rspamd_action *rspamd_config_get_action(struct rspamd_config *cfg,
 
 struct rspamd_action *rspamd_config_get_action_by_type(struct rspamd_config *cfg,
 													   enum rspamd_action_type type);
+
+/**
+ * Sorts the actions by thresholds again (needed after a threshold has been changed
+ * in place)
+ */
+void rspamd_config_actions_resort(struct rspamd_config *cfg);
 
 /**
  * Iterate over all actions

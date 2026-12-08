@@ -119,6 +119,7 @@ struct rspamd_lua_ip {
 enum rspamd_text_newline_mode {
 	RSPAMD_TEXT_NEWLINES_LF = 0,   /* Normalize to LF only */
 	RSPAMD_TEXT_NEWLINES_CRLF = 1, /* Normalize to CRLF */
+	RSPAMD_TEXT_NEWLINES_SMTP = 2, /* Every bare CR or LF to CRLF (RFC 5321 2.3.8) */
 };
 struct rspamd_lua_text {
 	const char *start;
@@ -243,6 +244,14 @@ gpointer rspamd_lua_check_class(lua_State *L, int index, const char *name);
 lua_State *rspamd_lua_init(bool wipe_mem);
 
 /**
+ * Seeds math.random of the given Lua state from the ottery CSPRNG.
+ * Must be called in a forked child after ottery has been re-initialised,
+ * otherwise all the children share the sequence of the parent.
+ * Never throws, the stack is left balanced.
+ */
+void rspamd_lua_seed_random(lua_State *L);
+
+/**
  * Close lua_state and free remainders
  * @param L
  */
@@ -348,7 +357,7 @@ bool lua_is_text_binary(struct rspamd_lua_text *t);
  *
  * @param t      text to normalize (may be modified in-place if owned)
  * @param pool   optional mempool for allocation (NULL = g_malloc)
- * @param mode   target newline mode (LF or CRLF)
+ * @param mode   target newline mode (LF, CRLF or SMTP)
  * @return       normalized text (may be same pointer if no changes needed)
  */
 struct rspamd_lua_text *rspamd_lua_text_normalize_newlines(
@@ -561,6 +570,12 @@ enum rspamd_lua_parse_arguments_flags {
 * - u{classname} - userdata of the following class (stored directly)
 *
 * If any of keys is prefixed with `*` then it is treated as required argument
+*
+* On success the caller owns the function references ('F') and the UCL
+* objects ('O') it gets. On failure the references and objects taken by the
+* call are released and their outputs are set to -1 and NULL, other outputs
+* can be filled up to the key that has failed, `err` is set and the stack is
+* restored to its state before the call.
 * @param L lua state
 * @param pos at which pos start extraction
 * @param err error pointer
@@ -577,9 +592,20 @@ gboolean rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 int rspamd_lua_traceback(lua_State *L);
 
 /**
-* Returns stack trace as a string. Caller should clear memory.
+ * Describes one frame of the Lua call stack of L as
+ * "#<level> <short_src>:<currentline> in <function 'name' | <src:linedefined>> [<what>]".
+ * Level 0 is the running function. Uses lua_getstack/lua_getinfo only and does
+ * not touch the Lua stack (no pushes, no allocation), so it can be used on a VM
+ * that was interrupted (crash handler); it is NOT async-signal-safe.
+ * @return TRUE and fills buf (always NUL terminated) if the frame exists, FALSE otherwise
+ */
+int rspamd_lua_describe_frame(lua_State *L, int level, char *buf, size_t buflen);
+
+/**
+* Appends the stack trace to an initialised buffer. It does not read or
+* change the Lua stack: the buffer may own its top elements.
 * @param L
-* @return
+* @param buf
 */
 void rspamd_lua_get_traceback_string(lua_State *L, luaL_Buffer *buf);
 
@@ -702,6 +728,18 @@ gboolean rspamd_lua_require_function(lua_State *L, const char *modname,
 */
 gboolean rspamd_lua_try_load_redis(lua_State *L, const ucl_object_t *obj,
 								   struct rspamd_config *cfg, int *ref_id);
+
+struct rspamd_redis_connection_opts;
+/**
+ * Decode a Redis connection table, or the `connection` table of a request.
+ * A nested connection is authoritative; flat request fields are supported for
+ * existing callers. Strings are copied when pool is non-NULL. Otherwise they
+ * are borrowed and kept alive on the Lua stack. The caller restores the stack
+ * after consuming the options (or after decoding when strings were copied).
+ */
+void rspamd_lua_redis_parse_connection(lua_State *L, int index,
+									   struct rspamd_redis_connection_opts *opts,
+									   rspamd_mempool_t *pool);
 
 struct rspamd_stat_token_s;
 

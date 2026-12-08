@@ -97,7 +97,7 @@ clickhouse {
     try:
         until(lambda: ready(11332, proc) and ready(11336, proc))
         until(lambda: query("SELECT count() FROM system.tables WHERE database='%s' AND name='rspamd_version'" % database).strip() == '1')
-        until(lambda: query('SELECT max(Version) FROM rspamd_version', database).strip() == '13')
+        until(lambda: query('SELECT max(Version) FROM rspamd_version', database).strip() == '14')
         columns = [json.loads(line) for line in query(
             "SELECT name,type FROM system.columns WHERE database='%s' AND table='rspamd' AND name IN ('Size','NUrls') FORMAT JSONEachRow" % database).splitlines()]
         assert {column['name']: column['type'] for column in columns} == {'Size': 'UInt32', 'NUrls': 'Int32'}, columns
@@ -126,7 +126,7 @@ clickhouse {
             assert next(r for r in full if r['MessageId'] == 'legacy')['Size'] == 42
         mean_size = float(query('SELECT avgIf(Size, HasBody = 1) FROM rspamd', database))
         assert mean_size == sum(row['Size'] for row in full) / len(full), (mean_size, full)
-        print('PASS', database, expected, 'rows; schema v13; UInt32/Int32; self+remote; DATA zeros and EOM values preserved', flush=True)
+        print('PASS', database, expected, 'rows; schema v14; UInt32/Int32; self+remote; DATA zeros and EOM values preserved', flush=True)
     except Exception:
         print((root / 'stdout').read_text())
         print((root / 'rspamd.log').read_text()[-30000:])

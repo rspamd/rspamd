@@ -184,6 +184,7 @@ struct rspamd_task_data_storage {
 struct rspamd_request_header_chain {
 	rspamd_ftok_t *hdr;
 	struct rspamd_request_header_chain *next;
+	struct rspamd_request_header_chain *tail; /* valid in the first element only */
 };
 
 __KHASH_TYPE(rspamd_req_headers_hash, rspamd_ftok_t *, struct rspamd_request_header_chain *);
@@ -235,7 +236,14 @@ struct rspamd_task {
 	rspamd_mempool_t *task_pool; /**< memory pool for task							*/
 	double time_real_finish;
 	ev_tstamp task_timestamp;
-	char task_uuid[37]; /**< UUID v7 for cross-system correlation */
+	uint64_t msg_fingerprint; /**< fingerprint of the raw message (see worker_activity.h), 0 if not computed */
+	gboolean hang_checked;    /**< the message was fingerprinted and checked against the hang blacklist */
+	gboolean hang_scan;       /**< a scan command, as decided when the hang blacklist was checked */
+	gboolean hang_probe;      /**< blacklisted message let through as a probe of the hang blacklist */
+	gboolean hang_bypass;     /**< client asked to ignore the hang blacklist (`ignore_hang_blacklist` flag) */
+	gboolean hang_timed_out;  /**< the task timeout fired: a completion does not prove the message is fine */
+	gboolean hang_blocked;    /**< soft rejected by the hang blacklist without being parsed (symbols with the `hang_blocked` flag still run at the idempotent stage) */
+	char task_uuid[37];       /**< UUID v7 for cross-system correlation */
 
 	gboolean (*fin_callback)(struct rspamd_task *task, void *arg);
 	/**< callback for filters finalizing					*/
@@ -485,23 +493,6 @@ void rspamd_task_add_request_header(struct rspamd_task *task,
  * Write log line about the specified task if needed
  */
 void rspamd_task_write_log(struct rspamd_task *task);
-
-/**
- * Set profiling value for a specific key
- * @param task
- * @param key
- * @param value
- */
-void rspamd_task_profile_set(struct rspamd_task *task, const char *key,
-							 double value);
-
-/**
- * Get value for a specific profiling key
- * @param task
- * @param key
- * @return
- */
-double *rspamd_task_profile_get(struct rspamd_task *task, const char *key);
 
 /**
  * Sets finishing time for a task if not yet set

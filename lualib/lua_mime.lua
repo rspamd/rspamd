@@ -379,6 +379,12 @@ local function newline(task)
   return '\r\n'
 end
 
+-- The delimiter needs its own line break even when the body ends in one
+-- (RFC 2046, section 5.1.1). Empty parts already have a break after the headers.
+local function body_entry(content, has_boundary)
+  return { content, has_boundary and #content > 0 }
+end
+
 local function do_append_footer(task, part, footer, is_multipart, out, state)
   local tp = part:get_text()
   local ct = 'text/plain'
@@ -647,7 +653,7 @@ exports.add_text_footer = function(task, html_footer, text_footer)
             parent and parent:is_multipart(), out, state)
       else
         out[#out + 1] = { part:get_raw_headers(), true }
-        out[#out + 1] = { part:get_raw_content(), false }
+        out[#out + 1] = body_entry(part:get_raw_content(), #boundaries > 0)
       end
     end
   end
@@ -710,9 +716,7 @@ local function do_replacement (task, part, mp, replacements,
     -- Handle the case of empty match
     if #matches_flattened == 0 then
       out[#out + 1] = { part:get_raw_headers(), true }
-      out[#out + 1] = { part:get_raw_content(), false }
-
-      return
+      return part:get_raw_content()
     end
 
     if is_multipart then
@@ -785,12 +789,11 @@ local function do_replacement (task, part, mp, replacements,
       fragments[#fragments + 1] = content:span(cur_start)
     end
 
-    -- Final stuff
-    out[#out + 1] = { encode_func(rspamd_text.fromtable(fragments)), false }
+    return encode_func(rspamd_text.fromtable(fragments))
   else
     -- No matches
     out[#out + 1] = { part:get_raw_headers(), true }
-    out[#out + 1] = { part:get_raw_content(), false }
+    return part:get_raw_content()
   end
 end
 
@@ -900,14 +903,15 @@ exports.multipattern_text_replace = function(task, mp, replacements)
             boundary), true }
       end
 
+      local content
       if not skip_replacement then
-        do_replacement(task, part, mp, replacements,
+        content = do_replacement(task, part, mp, replacements,
             parent and parent:is_multipart(), out, state)
       else
-        -- Append as is
         out[#out + 1] = { part:get_raw_headers(), true }
-        out[#out + 1] = { part:get_raw_content(), false }
+        content = part:get_raw_content()
       end
+      out[#out + 1] = body_entry(content, #boundaries > 0)
     end
   end
 
@@ -2144,11 +2148,60 @@ exports.extract_text_limited = function(task, opts)
 
   local skip_rest = false
 
-  for line in line_iterator do
+  for src_line in line_iterator do
+    -- Truncated below; the loop variable is constant in Lua 5.5
+    local line = src_line
     if skip_rest then break end
 
     local keep_line = true
-    local trimmed_line = line:match("^%s*(.-)%s*$") or ""
+    local last_line = false
+
+    -- A line that does not fit is cut to what is left of the limit, and is
+    -- the last one: a first paragraph without line breaks is longer than
+    -- the limit on its own, and leaving it out leaves no text at all. It is
+    -- cut before anything else looks at it, so that the work on a line is
+    -- bounded by the limit as well
+    if current_bytes + #line + 1 > max_bytes then
+      local room = max_bytes - current_bytes - 1
+
+      if room <= 0 then
+        truncated = true
+        break
+      end
+
+      -- Not in the middle of a character
+      while room > 0 do
+        local b = line:byte(room + 1)
+        if not b or b < 0x80 or b >= 0xc0 then
+          break
+        end
+        room = room - 1
+      end
+
+      line = line:sub(1, room)
+      truncated = true
+      last_line = true
+    end
+
+    -- Without a pattern that backtracks: `^%s*(.-)%s*$` takes a time that is
+    -- the square of the length of a run of spaces inside of a line
+    local trimmed_line = ''
+    local first = line:find('%S')
+
+    if first then
+      local last = #line
+
+      while last > first do
+        local b = line:byte(last)
+        if b == 32 or (b >= 9 and b <= 13) then
+          last = last - 1
+        else
+          break
+        end
+      end
+
+      trimmed_line = line:sub(first, last)
+    end
 
 
     -- Check for standard signature separator (-- or --- with optional trailing whitespace)
@@ -2225,6 +2278,9 @@ exports.extract_text_limited = function(task, opts)
       current_bytes = current_bytes + line_len
     end
 
+    if last_line then
+      break
+    end
   end
 
   local text = table.concat(result_lines, "\n")

@@ -15,7 +15,7 @@
  */
 #include "config.h"
 #include "libserver/scan_finalization.h"
-#include "libserver/dynamic_cfg.h"
+#include "rspamd_build_id.h"
 #include "libserver/cfg_file_private.h"
 #include "libutil/rrd.h"
 #include "libutil/hash.h"
@@ -27,6 +27,7 @@
 #include "libstat/stat_api.h"
 #include "rspamd.h"
 #include "libserver/worker_util.h"
+#include "libserver/worker_activity.h"
 #include "libserver/ssl_util.h"
 #include "worker_private.h"
 #include "lua/lua_common.h"
@@ -86,6 +87,8 @@
 #define PATH_STAT_RESET "/statreset"
 #define PATH_COUNTERS "/counters"
 #define PATH_ERRORS "/errors"
+#define PATH_HANG_BLACKLIST "/hangblacklist"
+#define PATH_HANG_BLACKLIST_DELETE "/hangblacklistdelete"
 #define PATH_NEIGHBOURS "/neighbours"
 #define PATH_PLUGINS "/plugins"
 #define PATH_PING "/ping"
@@ -823,12 +826,12 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 	if (password == NULL) {
 		if (ctx->secure_map == NULL) {
 			if (ctx->password == NULL && !is_enable) {
-				return TRUE;
+				goto end;
 			}
 			else if (is_enable && (ctx->password == NULL &&
 								   ctx->enable_password == NULL)) {
 				session->is_read_only = FALSE;
-				return TRUE;
+				goto end;
 			}
 		}
 
@@ -2050,6 +2053,175 @@ rspamd_controller_handle_errors(struct rspamd_http_connection_entry *conn_ent,
 }
 
 /*
+ * Hang blacklist command handler:
+ * request: /hangblacklist
+ * headers: Password
+ * reply: json {
+ *   enabled: true, strikes_to_blacklist: 2,
+ *   blacklist: [ { fingerprint: "<16 hex>", where: "symbol FOO", last_hang: 100500,
+ *                  expires: 100900, probes: 0, next_probe: 100600 or null } ],
+ *   strikes: [ { fingerprint, strikes: 1, first: 100500, last: 100500, where } ]
+ * }
+ * Read only: the shared tables are copied lock free, entry by entry.
+ */
+static int
+rspamd_controller_handle_hangblacklist(struct rspamd_http_connection_entry *conn_ent,
+									   struct rspamd_http_message *msg)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	struct rspamd_controller_worker_ctx *ctx;
+	ucl_object_t *top, *arr, *obj;
+	struct rspamd_hang_entry_info *entries;
+	struct rspamd_hang_strike_info *strikes;
+	size_t nentries, nstrikes, i;
+	char hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
+
+	ctx = session->ctx;
+
+	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+		return 0;
+	}
+
+	entries = g_new(struct rspamd_hang_entry_info, RSPAMD_HANG_BLACKLIST_SIZE);
+	strikes = g_new(struct rspamd_hang_strike_info, RSPAMD_HANG_STRIKES_MAX);
+	nentries = rspamd_hang_blacklist_snapshot(rspamd_hang_blacklist_shared, (uint64_t) ev_time(),
+											  entries, RSPAMD_HANG_BLACKLIST_SIZE);
+	nstrikes = rspamd_hang_strikes_snapshot(rspamd_hang_blacklist_shared,
+											strikes, RSPAMD_HANG_STRIKES_MAX);
+
+	top = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(top,
+						  ucl_object_frombool(ctx->cfg->hang_blacklist_strikes > 0 &&
+											  rspamd_hang_blacklist_shared != NULL),
+						  "enabled", 0, false);
+	ucl_object_insert_key(top, ucl_object_fromint(ctx->cfg->hang_blacklist_strikes),
+						  "strikes_to_blacklist", 0, false);
+
+	arr = ucl_object_typed_new(UCL_ARRAY);
+
+	for (i = 0; i < nentries; i++) {
+		obj = ucl_object_typed_new(UCL_OBJECT);
+		rspamd_message_fingerprint_hex(entries[i].fingerprint, hex);
+		ucl_object_insert_key(obj, ucl_object_fromstring(hex), "fingerprint", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromstring(entries[i].where), "where", 0, true);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) entries[i].last_hang),
+							  "last_hang", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) entries[i].expiry),
+							  "expires", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint(entries[i].probes), "probes", 0, false);
+
+		if (entries[i].next_probe == RSPAMD_HANG_NO_PROBE) {
+			ucl_object_insert_key(obj, ucl_object_typed_new(UCL_NULL), "next_probe", 0, false);
+		}
+		else {
+			ucl_object_insert_key(obj, ucl_object_fromint((int64_t) entries[i].next_probe),
+								  "next_probe", 0, false);
+		}
+
+		ucl_array_append(arr, obj);
+	}
+
+	ucl_object_insert_key(top, arr, "blacklist", 0, false);
+
+	arr = ucl_object_typed_new(UCL_ARRAY);
+
+	for (i = 0; i < nstrikes; i++) {
+		obj = ucl_object_typed_new(UCL_OBJECT);
+		rspamd_message_fingerprint_hex(strikes[i].fingerprint, hex);
+		ucl_object_insert_key(obj, ucl_object_fromstring(hex), "fingerprint", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint(strikes[i].strikes), "strikes", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) strikes[i].first), "first", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromint((int64_t) strikes[i].last), "last", 0, false);
+		ucl_object_insert_key(obj, ucl_object_fromstring(strikes[i].where), "where", 0, true);
+		ucl_array_append(arr, obj);
+	}
+
+	ucl_object_insert_key(top, arr, "strikes", 0, false);
+
+	g_free(entries);
+	g_free(strikes);
+
+	rspamd_controller_send_ucl(conn_ent, top);
+	ucl_object_unref(top);
+
+	return 0;
+}
+
+/*
+ * Hang blacklist removal command handler:
+ * request: POST /hangblacklistdelete
+ * headers: Password (enable password), Fingerprint: <16 hex digits> or `all`
+ * reply: json {"success":true,"removed":N,"blacklist":N,"strikes":N}
+ * The controller removes records the way scanners do (CAS on the fingerprint of
+ * a slot), it never writes the other fields or the hints of the main process.
+ */
+static int
+rspamd_controller_handle_hangblacklistdelete(struct rspamd_http_connection_entry *conn_ent,
+											 struct rspamd_http_message *msg)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	const rspamd_ftok_t *fp_header;
+	unsigned int nbl = 0, nstrikes = 0;
+	uint64_t fp = 0;
+	bool all = false;
+	char reply[160];
+
+	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+		return 0;
+	}
+
+	if (msg->method != HTTP_POST) {
+		rspamd_controller_send_error(conn_ent, 405, "POST is required");
+		return 0;
+	}
+
+	fp_header = rspamd_http_message_find_header(msg, "Fingerprint");
+
+	if (fp_header == NULL || fp_header->len == 0) {
+		rspamd_controller_send_error(conn_ent, 400,
+									 "Fingerprint header is required: 16 hex digits or `all`");
+		return 0;
+	}
+
+	if (fp_header->len == 3 && g_ascii_strncasecmp(fp_header->begin, "all", 3) == 0) {
+		all = true;
+	}
+	else if (!rspamd_message_fingerprint_parse(fp_header->begin, fp_header->len, &fp)) {
+		rspamd_controller_send_error(conn_ent, 400,
+									 "Invalid Fingerprint header: 16 hex digits or `all` expected");
+		return 0;
+	}
+
+	if (rspamd_hang_blacklist_shared != NULL) {
+		if (all) {
+			rspamd_hang_state_clear_all(rspamd_hang_blacklist_shared, &nbl, &nstrikes);
+		}
+		else {
+			rspamd_hang_state_clear(rspamd_hang_blacklist_shared, fp, &nbl, &nstrikes);
+		}
+	}
+
+	if (all) {
+		msg_info_session("<%s> hang blacklist: removed all records on request: %ud blacklisted, "
+						 "%ud strike records",
+						 rspamd_inet_address_to_string(session->from_addr), nbl, nstrikes);
+	}
+	else {
+		msg_info_session("<%s> hang blacklist: removed fingerprint %*s on request: %ud blacklisted, "
+						 "%ud strike records",
+						 rspamd_inet_address_to_string(session->from_addr),
+						 (int) fp_header->len, fp_header->begin, nbl, nstrikes);
+	}
+
+	rspamd_snprintf(reply, sizeof(reply),
+					"{\"success\":true,\"removed\":%ud,\"blacklist\":%ud,\"strikes\":%ud}",
+					nbl + nstrikes, nbl, nstrikes);
+	rspamd_controller_send_string(conn_ent, reply);
+
+	return 0;
+}
+
+/*
  * Neighbours command handler:
  * request: /neighbours
  * headers: Password
@@ -2667,257 +2839,47 @@ end:
 	return 0;
 }
 
+static int rspamd_controller_handle_plugin_alias(struct rspamd_http_connection_entry *conn_ent,
+												 struct rspamd_http_message *msg,
+												 const char *path);
+
 /*
  * Save actions command handler:
  * request: /saveactions
  * headers: Password
- * input: json array [<spam>,<probable spam>,<greylist>]
+ * input: json array [<spam>,<rewrite subject>,<probable spam>,<greylist>]
  * reply: json {"success":true} or {"error":"error message"}
+ *
+ * The thresholds are stored as the dynamic configuration (the `actions` module
+ * of dynconf): this is a name of the handler of the `dynconf` controller
+ * plugin (rules/controller/dynconf.lua) that does the work
  */
 static int
 rspamd_controller_handle_saveactions(
 	struct rspamd_http_connection_entry *conn_ent,
 	struct rspamd_http_message *msg)
 {
-	struct rspamd_controller_session *session = conn_ent->ud;
-	struct ucl_parser *parser;
-	ucl_object_t *obj;
-	const ucl_object_t *cur;
-	struct rspamd_controller_worker_ctx *ctx;
-	const char *error;
-	double score;
-	int i, added = 0;
-	enum rspamd_action_type act;
-	ucl_object_iter_t it = NULL;
-
-	ctx = session->ctx;
-
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
-		return 0;
-	}
-
-	if (rspamd_http_message_get_body(msg, NULL) == NULL) {
-		msg_err_session("got zero length body, cannot continue");
-		rspamd_controller_send_error(conn_ent,
-									 400,
-									 "Empty body is not permitted");
-		return 0;
-	}
-
-	parser = rspamd_ucl_parser_new_untrusted(msg->body_buf.len);
-	if (!ucl_parser_add_chunk(parser, msg->body_buf.begin, msg->body_buf.len)) {
-		if ((error = ucl_parser_get_error(parser)) != NULL) {
-			msg_err_session("cannot parse input: %s", error);
-			rspamd_controller_send_error(conn_ent, 400, "Cannot parse input");
-			ucl_parser_free(parser);
-			return 0;
-		}
-
-		msg_err_session("cannot parse input: unknown error");
-		rspamd_controller_send_error(conn_ent, 400, "Cannot parse input");
-		ucl_parser_free(parser);
-		return 0;
-	}
-
-	obj = ucl_parser_get_object(parser);
-	ucl_parser_free(parser);
-
-	if (obj->type != UCL_ARRAY || obj->len != 4) {
-		msg_err_session("input is not an array of 4 elements");
-		rspamd_controller_send_error(conn_ent, 400, "Cannot parse input");
-		ucl_object_unref(obj);
-		return 0;
-	}
-
-	it = ucl_object_iterate_new(obj);
-
-	for (i = 0; i < 4; i++) {
-		cur = ucl_object_iterate_safe(it, TRUE);
-
-		switch (i) {
-		case 0:
-		default:
-			act = METRIC_ACTION_REJECT;
-			break;
-		case 1:
-			act = METRIC_ACTION_REWRITE_SUBJECT;
-			break;
-		case 2:
-			act = METRIC_ACTION_ADD_HEADER;
-			break;
-		case 3:
-			act = METRIC_ACTION_GREYLIST;
-			break;
-		}
-
-		if (ucl_object_type(cur) == UCL_NULL) {
-			/* Assume NaN */
-			score = NAN;
-		}
-		else {
-			score = ucl_object_todouble(cur);
-		}
-
-		struct rspamd_action *cfg_action = rspamd_config_get_action_by_type(ctx->cfg, act);
-
-		if (cfg_action && ((isnan(cfg_action->threshold) != isnan(score)) ||
-						   (cfg_action->threshold != score))) {
-			add_dynamic_action(ctx->cfg, DEFAULT_METRIC, act, score);
-			added++;
-		}
-		else {
-			if (remove_dynamic_action(ctx->cfg, DEFAULT_METRIC, act)) {
-				added++;
-			}
-		}
-	}
-
-	ucl_object_iterate_free(it);
-
-	if (dump_dynamic_config(ctx->cfg)) {
-		msg_info_session("<%s> modified %d actions",
-						 rspamd_inet_address_to_string(session->from_addr),
-						 added);
-
-		rspamd_controller_send_string(conn_ent, "{\"success\":true}");
-	}
-	else {
-		rspamd_controller_send_error(conn_ent, 500, "Save error");
-	}
-
-	ucl_object_unref(obj);
-
-	return 0;
+	return rspamd_controller_handle_plugin_alias(conn_ent, msg,
+												 "/plugins/dynconf/saveactions");
 }
 
 /*
  * Save symbols command handler:
  * request: /savesymbols
  * headers: Password
- * input: json data
+ * input: json data [{"name": <symbol>, "value": <score>}, ...]
  * reply: json {"success":true} or {"error":"error message"}
+ *
+ * The scores are stored as the dynamic configuration (the `scores` module of
+ * dynconf), see the handler of the `dynconf` controller plugin
  */
 static int
 rspamd_controller_handle_savesymbols(
 	struct rspamd_http_connection_entry *conn_ent,
 	struct rspamd_http_message *msg)
 {
-	struct rspamd_controller_session *session = conn_ent->ud;
-	struct ucl_parser *parser;
-	ucl_object_t *obj;
-	const ucl_object_t *cur, *jname, *jvalue;
-	ucl_object_iter_t iter = NULL;
-	struct rspamd_controller_worker_ctx *ctx;
-	const char *error;
-	double val;
-	struct rspamd_symbol *sym;
-	int added = 0;
-
-	ctx = session->ctx;
-
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
-		return 0;
-	}
-
-	if (rspamd_http_message_get_body(msg, NULL) == NULL) {
-		msg_err_session("got zero length body, cannot continue");
-		rspamd_controller_send_error(conn_ent,
-									 400,
-									 "Empty body is not permitted");
-		return 0;
-	}
-
-	parser = rspamd_ucl_parser_new_untrusted(msg->body_buf.len);
-	if (!ucl_parser_add_chunk(parser, msg->body_buf.begin, msg->body_buf.len)) {
-		if ((error = ucl_parser_get_error(parser)) != NULL) {
-			msg_err_session("cannot parse input: %s", error);
-			rspamd_controller_send_error(conn_ent, 400, "Cannot parse input");
-			ucl_parser_free(parser);
-			return 0;
-		}
-
-		msg_err_session("cannot parse input: unknown error");
-		rspamd_controller_send_error(conn_ent, 400, "Cannot parse input");
-		ucl_parser_free(parser);
-		return 0;
-	}
-
-	obj = ucl_parser_get_object(parser);
-	ucl_parser_free(parser);
-
-	if (obj->type != UCL_ARRAY) {
-		msg_err_session("input is not an array");
-		rspamd_controller_send_error(conn_ent, 400, "Cannot parse input");
-		ucl_object_unref(obj);
-		return 0;
-	}
-
-	iter = ucl_object_iterate_new(obj);
-
-	while ((cur = ucl_object_iterate_safe(iter, true))) {
-		if (cur->type != UCL_OBJECT) {
-			msg_err_session("json array data error");
-			rspamd_controller_send_error(conn_ent, 400, "Cannot parse input");
-			ucl_object_unref(obj);
-			ucl_object_iterate_free(iter);
-
-			return 0;
-		}
-
-		jname = ucl_object_lookup(cur, "name");
-		jvalue = ucl_object_lookup(cur, "value");
-		val = ucl_object_todouble(jvalue);
-		sym = g_hash_table_lookup(session->cfg->symbols, ucl_object_tostring(jname));
-
-		if (sym && fabs(*sym->weight_ptr - val) > DBL_EPSILON) {
-			if (!add_dynamic_symbol(ctx->cfg, DEFAULT_METRIC,
-									ucl_object_tostring(jname), val)) {
-				msg_err_session("add symbol failed for %s",
-								ucl_object_tostring(jname));
-				rspamd_controller_send_error(conn_ent, 506,
-											 "Add symbol failed");
-				ucl_object_unref(obj);
-				ucl_object_iterate_free(iter);
-
-				return 0;
-			}
-			added++;
-		}
-		else if (sym && ctx->cfg->dynamic_conf) {
-			if (remove_dynamic_symbol(ctx->cfg, DEFAULT_METRIC,
-									  ucl_object_tostring(jname))) {
-				added++;
-			}
-		}
-	}
-
-	ucl_object_iterate_free(iter);
-
-	if (added > 0) {
-		if (ctx->cfg->dynamic_conf) {
-			if (dump_dynamic_config(ctx->cfg)) {
-				msg_info_session("<%s> modified %d symbols",
-								 rspamd_inet_address_to_string(session->from_addr),
-								 added);
-
-				rspamd_controller_send_string(conn_ent, "{\"success\":true}");
-			}
-			else {
-				rspamd_controller_send_error(conn_ent, 500, "Save error");
-			}
-		}
-		else {
-			rspamd_controller_send_string(conn_ent, "{\"success\":true}");
-		}
-	}
-	else {
-		msg_err_session("no symbols to save");
-		rspamd_controller_send_error(conn_ent, 404, "No symbols to save");
-	}
-
-	ucl_object_unref(obj);
-
-	return 0;
+	return rspamd_controller_handle_plugin_alias(conn_ent, msg,
+												 "/plugins/dynconf/savesymbols");
 }
 
 /*
@@ -3002,13 +2964,30 @@ rspamd_controller_handle_savemap(struct rspamd_http_connection_entry *conn_ent,
 		return 0;
 	}
 
-	if (write(fd, msg->body_buf.begin, msg->body_buf.len) == -1) {
-		msg_info_session("map %s write error: %s", tempname, strerror(errno));
-		unlink(tempname);
-		close(fd);
-		rspamd_controller_send_error(conn_ent, 500, "Map write error: %s",
-									 strerror(errno));
-		return 0;
+	/* A short write must not replace the map with a truncated copy */
+	const char *wpos = msg->body_buf.begin;
+	gsize wremain = msg->body_buf.len;
+
+	while (wremain > 0) {
+		gssize w = write(fd, wpos, wremain);
+
+		if (w == -1 && errno == EINTR) {
+			continue;
+		}
+
+		if (w <= 0) {
+			int saved_errno = w == 0 ? EIO : errno;
+
+			msg_info_session("map %s write error: %s", tempname, strerror(saved_errno));
+			unlink(tempname);
+			close(fd);
+			rspamd_controller_send_error(conn_ent, 500, "Map write error: %s",
+										 strerror(saved_errno));
+			return 0;
+		}
+
+		wpos += w;
+		wremain -= w;
 	}
 
 	/* Rename */
@@ -3057,6 +3036,7 @@ rspamd_controller_stat_fin_task(void *ud)
 
 	if (cbdata->stat) {
 		ucl_object_insert_key(top, cbdata->stat, "statfiles", 0, false);
+		cbdata->stat = NULL; /* Ownership has moved to top */
 	}
 
 	GHashTable *fuzzy_elts = rspamd_mempool_get_variable(cbdata->task->task_pool, RSPAMD_MEMPOOL_FUZZY_STAT);
@@ -3089,6 +3069,8 @@ rspamd_controller_stat_cleanup_task(void *ud)
 	struct rspamd_stat_cbdata *cbdata = ud;
 
 	rspamd_task_free(cbdata->task);
+	/* Metrics and unfinished requests retain ownership of stat */
+	ucl_object_unref(cbdata->stat);
 	ucl_object_unref(cbdata->top);
 	if (cbdata->req_msg) {
 		rspamd_http_message_unref(cbdata->req_msg);
@@ -3149,6 +3131,15 @@ rspamd_controller_handle_stat_common(
 	/* Build git id (RID, -DGIT_ID builds); release builds send no git_id */
 #if defined(GIT_VERSION) && GIT_VERSION == 1
 	ucl_object_insert_key(top, ucl_object_fromstring(RID), "git_id", 0, false);
+#endif
+	/* Build identity: release tag the build descends from */
+	ucl_object_insert_key(top, ucl_object_fromstring(RSPAMD_RELEASE_BASE), "release_base", 0, false);
+	ucl_object_insert_key(top, ucl_object_frombool(RSPAMD_VERSION_DEV ? true : false), "dev", 0, false);
+#ifdef RSPAMD_GIT_DESCRIBE
+	ucl_object_insert_key(top, ucl_object_fromstring(RSPAMD_GIT_DESCRIBE), "git_describe", 0, false);
+#endif
+#ifdef RSPAMD_GIT_DISTANCE
+	ucl_object_insert_key(top, ucl_object_fromint(RSPAMD_GIT_DISTANCE), "git_distance", 0, false);
 #endif
 	ucl_object_insert_key(top, ucl_object_fromstring(session->ctx->cfg->checksum), "config_id", 0, false);
 	uptime = ev_time() - session->ctx->srv->start_time;
@@ -3595,8 +3586,7 @@ rspamd_controller_handle_custom(struct rspamd_http_connection_entry *conn_ent,
 		while (g_hash_table_iter_next(&it, &k, &v)) {
 			key = k;
 			value = v;
-			/* Steal strings */
-			g_hash_table_iter_steal(&it);
+			/* Header construction copies both strings; the table owns the originals. */
 			url_str = rspamd_ftok_cstr(key);
 			rspamd_http_message_add_header_len(msg, url_str,
 											   value->begin, value->len);
@@ -3716,9 +3706,10 @@ rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 	else {
 		rep = rspamd_http_new_message(HTTP_RESPONSE);
 		rep->date = time(NULL);
-		rep->code = 500;
-		rep->status = rspamd_fstring_new_init("Invalid method",
-											  strlen("Invalid method"));
+		rep->code = 405;
+		rep->status = rspamd_fstring_new_init("Method Not Allowed",
+											  strlen("Method Not Allowed"));
+		rspamd_http_message_add_header(rep, "Allow", "GET, POST, OPTIONS");
 		rspamd_http_connection_reset(conn_ent->conn);
 		rspamd_http_router_insert_headers(conn_ent->rt, rep);
 		rspamd_http_connection_write_message(conn_ent->conn,
@@ -3733,59 +3724,49 @@ rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 	return 0;
 }
 
-static int
-rspamd_controller_handle_lua_plugin(struct rspamd_http_connection_entry *conn_ent,
-									struct rspamd_http_message *msg)
+/*
+ * The checks that precede any handler of a plugin: the password and the body (if the handler reads it).
+ * If they fail, the reply has been sent already
+ */
+static gboolean
+rspamd_controller_plugin_precheck(struct rspamd_http_connection_entry *conn_ent,
+								  struct rspamd_http_message *msg,
+								  gboolean is_enable, gboolean need_body)
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
-	struct rspamd_controller_plugin_cbdata *cbd;
-	struct rspamd_task *task, **ptask;
-	struct rspamd_http_connection_entry **pconn;
-	struct rspamd_controller_worker_ctx *ctx;
-	lua_State *L;
-	struct http_parser_url u;
-	rspamd_ftok_t lookup;
 
-
-	http_parser_parse_url(msg->url->str, msg->url->len, TRUE, &u);
-
-	if (u.field_set & (1 << UF_PATH)) {
-		gsize unnorm_len;
-		lookup.begin = msg->url->str + u.field_data[UF_PATH].off;
-		lookup.len = u.field_data[UF_PATH].len;
-
-		rspamd_normalize_path_inplace((char *) lookup.begin,
-									  lookup.len,
-									  &unnorm_len);
-		lookup.len = unnorm_len;
-	}
-	else {
-		lookup.begin = msg->url->str;
-		lookup.len = msg->url->len;
+	if (!rspamd_controller_check_password(conn_ent, session, msg, is_enable)) {
+		return FALSE;
 	}
 
-	cbd = g_hash_table_lookup(session->ctx->plugins, &lookup);
-
-	if (cbd == NULL || cbd->handler == NULL) {
-		msg_err_session("plugin handler %T has not been found", &lookup);
-		rspamd_controller_send_error(conn_ent, 404, "No command associated");
-		return 0;
-	}
-
-	L = cbd->L;
-	ctx = cbd->ctx;
-
-	if (!rspamd_controller_check_password(conn_ent, session, msg,
-										  cbd->is_enable)) {
-		return 0;
-	}
-	if (cbd->need_task && (rspamd_http_message_get_body(msg, NULL) == NULL)) {
+	if (need_body && (rspamd_http_message_get_body(msg, NULL) == NULL)) {
 		msg_err_session("got zero length body, cannot continue");
 		rspamd_controller_send_error(conn_ent,
 									 400,
 									 "Empty body is not permitted");
-		return 0;
+		return FALSE;
 	}
+
+	return TRUE;
+}
+
+/*
+ * Runs a handler of a plugin (a Lua function registered by `rspamd_plugins.<name>.webui`)
+ * after `rspamd_controller_plugin_precheck`
+ */
+static int
+rspamd_controller_run_lua_plugin(struct rspamd_http_connection_entry *conn_ent,
+								 struct rspamd_http_message *msg,
+								 struct rspamd_controller_plugin_cbdata *cbd)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	struct rspamd_task *task, **ptask;
+	struct rspamd_http_connection_entry **pconn;
+	struct rspamd_controller_worker_ctx *ctx;
+	lua_State *L;
+
+	L = cbd->L;
+	ctx = cbd->ctx;
 
 	task = rspamd_task_new(session->ctx->worker, session->cfg, session->pool,
 						   ctx->lang_det, ctx->event_loop, FALSE);
@@ -3854,6 +3835,81 @@ rspamd_controller_handle_lua_plugin(struct rspamd_http_connection_entry *conn_en
 	rspamd_session_pending(task->s);
 
 	return 0;
+}
+
+static int
+rspamd_controller_handle_lua_plugin(struct rspamd_http_connection_entry *conn_ent,
+									struct rspamd_http_message *msg)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	struct rspamd_controller_plugin_cbdata *cbd;
+	struct http_parser_url u;
+	rspamd_ftok_t lookup;
+
+
+	http_parser_parse_url(msg->url->str, msg->url->len, TRUE, &u);
+
+	if (u.field_set & (1 << UF_PATH)) {
+		gsize unnorm_len;
+		lookup.begin = msg->url->str + u.field_data[UF_PATH].off;
+		lookup.len = u.field_data[UF_PATH].len;
+
+		rspamd_normalize_path_inplace((char *) lookup.begin,
+									  lookup.len,
+									  &unnorm_len);
+		lookup.len = unnorm_len;
+	}
+	else {
+		lookup.begin = msg->url->str;
+		lookup.len = msg->url->len;
+	}
+
+	cbd = g_hash_table_lookup(session->ctx->plugins, &lookup);
+
+	if (cbd == NULL || cbd->handler == NULL) {
+		msg_err_session("plugin handler %T has not been found", &lookup);
+		rspamd_controller_send_error(conn_ent, 404, "No command associated");
+		return 0;
+	}
+
+	if (!rspamd_controller_plugin_precheck(conn_ent, msg, cbd->is_enable, cbd->need_task)) {
+		return 0;
+	}
+
+	return rspamd_controller_run_lua_plugin(conn_ent, msg, cbd);
+}
+
+/*
+ * A built-in path that is served by a plugin handler registered under `path`: it needs
+ * the privileged password and the body of the request
+ */
+static int
+rspamd_controller_handle_plugin_alias(struct rspamd_http_connection_entry *conn_ent,
+									  struct rspamd_http_message *msg,
+									  const char *path)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	struct rspamd_controller_plugin_cbdata *cbd;
+	rspamd_ftok_t lookup;
+
+	if (!rspamd_controller_plugin_precheck(conn_ent, msg, TRUE, TRUE)) {
+		return 0;
+	}
+
+	lookup.begin = path;
+	lookup.len = strlen(path);
+
+	cbd = g_hash_table_lookup(session->ctx->plugins, &lookup);
+
+	if (cbd == NULL || cbd->handler == NULL) {
+		msg_err_session("plugin handler %s has not been found: "
+						"the controller rules are not loaded?",
+						path);
+		rspamd_controller_send_error(conn_ent, 404, "No command associated");
+		return 0;
+	}
+
+	return rspamd_controller_run_lua_plugin(conn_ent, msg, cbd);
 }
 
 /*
@@ -4799,6 +4855,12 @@ start_controller_worker(struct rspamd_worker *worker)
 	rspamd_http_router_add_path(ctx->http,
 								PATH_ERRORS,
 								rspamd_controller_handle_errors);
+	rspamd_http_router_add_path(ctx->http,
+								PATH_HANG_BLACKLIST,
+								rspamd_controller_handle_hangblacklist);
+	rspamd_http_router_add_path(ctx->http,
+								PATH_HANG_BLACKLIST_DELETE,
+								rspamd_controller_handle_hangblacklistdelete);
 	rspamd_http_router_add_path(ctx->http,
 								PATH_NEIGHBOURS,
 								rspamd_controller_handle_neighbours);

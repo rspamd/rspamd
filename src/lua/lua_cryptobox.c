@@ -742,15 +742,11 @@ lua_cryptobox_signature_save(lua_State *L)
 			lua_pushboolean(L, FALSE);
 		}
 		else {
-			while (write(fd, sig->str, sig->len) == -1) {
-				if (errno == EINTR) {
-					continue;
-				}
+			if (!rspamd_write_all(fd, sig->str, sig->len)) {
 				msg_err("cannot write to a signature file: %s, %s",
 						filename,
 						strerror(errno));
 				res = FALSE;
-				break;
 			}
 			lua_pushboolean(L, res);
 			close(fd);
@@ -1500,7 +1496,7 @@ lua_cryptobox_update_pos(lua_State *L, struct rspamd_lua_cryptobox_hash *h, int 
 		/* Hash array part */
 		gsize alen;
 #if LUA_VERSION_NUM >= 502
-		alen = lua_rawlen(L, 2);
+		alen = lua_rawlen(L, pos);
 #else
 		alen = lua_objlen(L, pos);
 #endif
@@ -1550,7 +1546,7 @@ lua_cryptobox_update_pos(lua_State *L, struct rspamd_lua_cryptobox_hash *h, int 
 	}
 
 	case LUA_TUSERDATA:
-		t = lua_check_text(L, 2);
+		t = lua_check_text(L, pos);
 		if (t) {
 			rspamd_lua_hash_update(h, t->start, t->len);
 		}

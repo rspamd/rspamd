@@ -116,6 +116,24 @@ struct rspamd_compat_lua_text {
 	unsigned int flags;
 };
 
+static bool
+lua_ucl_is_text(lua_State *L, int idx)
+{
+	bool is_text = false;
+
+	if (luaL_getmetafield(L, idx, "cookie")) {
+		/* The public rspamd_text metatable cookie, also used by text slices. */
+		is_text = lua_isnumber(L, -1) && lua_tonumber(L, -1) == 0x2b21ef6fU;
+		lua_pop(L, 1);
+	}
+
+#if LUA_VERSION_NUM >= 502
+	return is_text && lua_rawlen(L, idx) >= sizeof(struct rspamd_compat_lua_text);
+#else
+	return is_text && lua_objlen(L, idx) >= sizeof(struct rspamd_compat_lua_text);
+#endif
+}
+
 enum lua_ucl_push_flags {
 	LUA_UCL_DEFAULT_FLAGS = 0,
 	LUA_UCL_ALLOW_ARRAY = (1u << 0u),
@@ -205,7 +223,8 @@ ucl_object_lua_push_object(lua_State *L, const ucl_object_t *obj,
 }
 
 /**
- * Push an array to lua as table indexed by integers
+ * Push an array to lua as table indexed by integers: the values of a repeated
+ * key with LUA_UCL_ALLOW_ARRAY, or the elements of an explicit array
  * @param L
  * @param obj
  * @return
@@ -214,24 +233,25 @@ static int
 ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags)
 {
 	const ucl_object_t *cur;
-	ucl_object_iter_t it;
+	ucl_object_iter_t it = NULL;
 	int i = 1, nelt = 0;
 
-	if (obj->type == UCL_ARRAY) {
+	if (!(flags & LUA_UCL_ALLOW_ARRAY) || obj->next == NULL) {
+		/*
+		 * Only the array's own elements: the values of a repeated key that
+		 * follow it are not, even if the array is the first of them
+		 */
 		nelt = obj->len;
-		it = ucl_object_iterate_new(obj);
 		lua_createtable(L, nelt, 0);
 
-		while ((cur = ucl_object_iterate_safe(it, true))) {
-			ucl_object_push_lua(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY));
+		while ((cur = ucl_object_iterate(obj, &it, true))) {
+			ucl_object_push_lua_common(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY));
 			lua_rawseti(L, -2, i);
 			i++;
 		}
 
 		luaL_getmetatable(L, UCL_ARRAY_TYPE_META);
 		lua_setmetatable(L, -2);
-
-		ucl_object_iterate_free(it);
 	}
 	else {
 		/* Optimize allocation by preallocation of table */
@@ -244,7 +264,7 @@ ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags)
 
 		LL_FOREACH(obj, cur)
 		{
-			ucl_object_push_lua(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY));
+			ucl_object_push_lua_common(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY));
 			lua_rawseti(L, -2, i);
 			i++;
 		}
@@ -531,7 +551,9 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 		break;
 	case LUA_TNUMBER:
 		num = lua_tonumber(L, idx);
-		if (num == (int64_t) num) {
+		/* The cast is undefined for NaN and out of range values */
+		if (num >= -9223372036854775808.0 && num < 9223372036854775808.0 &&
+			num == (int64_t) num) {
 			obj = ucl_object_fromint(num);
 		}
 		else {
@@ -545,8 +567,7 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 		if (lua_topointer(L, idx) == ucl_null) {
 			obj = ucl_object_typed_new(UCL_NULL);
 		}
-		else {
-			/* Assume it is a text like object */
+		else if (lua_ucl_is_text(L, idx)) {
 			struct rspamd_compat_lua_text *t = lua_touserdata(L, idx);
 
 			if (t) {
@@ -562,6 +583,14 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 					obj->flags |= UCL_OBJECT_BINARY;
 				}
 			}
+		}
+		else if (luaL_callmeta(L, idx, "__tostring")) {
+			str = lua_tolstring(L, -1, &sz);
+			obj = str ? ucl_object_fromlstring(str, sz) : ucl_object_typed_new(UCL_NULL);
+			lua_pop(L, 1);
+		}
+		else {
+			obj = ucl_object_typed_new(UCL_NULL);
 		}
 		break;
 	case LUA_TTABLE:
@@ -1016,6 +1045,9 @@ lua_ucl_str_to_parse_type(const char *str)
 	if (str != NULL) {
 		if (strcasecmp(str, "msgpack") == 0) {
 			type = UCL_PARSE_MSGPACK;
+		}
+		else if (strcasecmp(str, "cbor") == 0) {
+			type = UCL_PARSE_CBOR;
 		}
 		else if (strcasecmp(str, "sexp") == 0 ||
 				 strcasecmp(str, "csexp") == 0) {
@@ -1823,6 +1855,10 @@ lua_ucl_object_iter(lua_State *L)
 				if (idx >= 0) {
 					lua_pushinteger(L, idx + 1);
 				}
+				else {
+					/* Initial state of pairs(): first array element has key 1 */
+					lua_pushinteger(L, 1);
+				}
 			}
 			else {
 				lua_pushnumber(L, -1);
@@ -2141,6 +2177,9 @@ lua_ucl_to_format(lua_State *L)
 			else if (strcasecmp(strtype, "msgpack") == 0 ||
 					 strcasecmp(strtype, "messagepack") == 0) {
 				format = UCL_EMIT_MSGPACK;
+			}
+			else if (strcasecmp(strtype, "cbor") == 0) {
+				format = UCL_EMIT_CBOR;
 			}
 		}
 

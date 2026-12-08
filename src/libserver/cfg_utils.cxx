@@ -17,6 +17,7 @@
 
 #include "lua/lua_common.h"
 #include "lua/lua_thread_pool.h"
+#include "worker_util.h"
 
 #include "cfg_file.h"
 #include "multistage.h"
@@ -27,7 +28,7 @@
 #include "maps/map.h"
 #include "maps/map_helpers.h"
 #include "maps/map_private.h"
-#include "dynamic_cfg.h"
+#include "cfg_dynamic.h"
 #include "utlist.h"
 #include "stat_api.h"
 #include "unix-std.h"
@@ -62,6 +63,7 @@
 #ifdef HAVE_SYS_RESOURCE_H
 #include <sys/resource.h>
 #endif
+#include <algorithm>
 #include <cmath>
 #include "libserver/composites/composites.h"
 
@@ -365,6 +367,11 @@ rspamd_config_new(enum rspamd_config_init_flags flags)
 	cfg->maps_cache_dir = rspamd_mempool_strdup(cfg->cfg_pool, RSPAMD_DBDIR);
 	cfg->c_modules = g_ptr_array_new();
 	cfg->heartbeat_interval = 10.0;
+	cfg->heartbeats_loss_max = 12;
+	cfg->hang_blacklist_strikes = 2;
+	cfg->hang_blacklist_window = 3600.0;
+	cfg->hang_blacklist_ttl = 86400.0;
+	cfg->hang_blacklist_probe_interval = 600.0;
 
 	cfg->enable_css_parser = true;
 	cfg->enable_mime_utf = false;
@@ -403,6 +410,19 @@ void rspamd_config_free(struct rspamd_config *cfg)
 	DL_FOREACH_SAFE(cfg->post_init_scripts, sc, sctmp)
 	{
 		luaL_unref(RSPAMD_LUA_CFG_STATE(cfg), LUA_REGISTRYINDEX, sc->cbref);
+	}
+
+	/* Dynamic configuration state (holds a Lua ref) */
+	rspamd_dynconf_free(cfg);
+
+	/*
+	 * The compiled DATA policy selector: a config that borrows the Lua state
+	 * of its caller (lua_util.load_rspamd_config/config_from_ucl) must not
+	 * leave the reference behind in a state that outlives it
+	 */
+	if (cfg->multistage_policy_ref > 0 && RSPAMD_LUA_CFG_STATE(cfg)) {
+		luaL_unref(RSPAMD_LUA_CFG_STATE(cfg), LUA_REGISTRYINDEX, cfg->multistage_policy_ref);
+		cfg->multistage_policy_ref = 0;
 	}
 
 	DL_FOREACH_SAFE(cfg->config_unload_scripts, sc, sctmp)
@@ -446,9 +466,23 @@ void rspamd_config_free(struct rspamd_config *cfg)
 		rspamd_monitored_ctx_destroy(cfg->monitored_ctx);
 	}
 
+	/*
+	 * The Lua state goes before the redis pool. A Lua object that holds a
+	 * redis connection gives it back to the pool when lua_close() collects
+	 * it; the pool frees every connection it still has, so it must outlive
+	 * such objects. A command that is still pending keeps its context alive
+	 * past lua_close(), and destroying the pool runs its callback: the
+	 * pointers are cleared, so that the callback finds neither the freed
+	 * thread pool nor the closed state of this config.
+	 */
 	if (RSPAMD_LUA_CFG_STATE(cfg) && cfg->own_lua_state) {
+		/* The crash handler of an aborted worker must not use the state or the pool any more */
+		rspamd_worker_crash_lua_unregister(RSPAMD_LUA_CFG_STATE(cfg));
 		lua_thread_pool_free((struct lua_thread_pool *) cfg->lua_thread_pool);
+		/* The finalisers run by lua_close() must not use the freed pool */
+		cfg->lua_thread_pool = nullptr;
 		rspamd_lua_close(RSPAMD_LUA_CFG_STATE(cfg));
+		cfg->lua_state = nullptr;
 	}
 
 	if (cfg->redis_pool) {
@@ -622,6 +656,8 @@ rspamd_config_process_var(struct rspamd_config *cfg, const rspamd_ftok_t *var,
 								"lua log variable") != 0) {
 				msg_err_config("error loading lua code: '%T': %s", content,
 							   lua_tostring(RSPAMD_LUA_CFG_STATE(cfg), -1));
+				lua_pop(RSPAMD_LUA_CFG_STATE(cfg), 1);
+
 				return FALSE;
 			}
 			if (lua_pcall(RSPAMD_LUA_CFG_STATE(cfg), 0, 1, 0) != 0) {
@@ -942,7 +978,8 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 	}
 
 #if defined(WITH_HYPERSCAN) && !defined(__aarch64__) && !defined(__powerpc64__)
-	if (!cfg->disable_hyperscan) {
+	/* A config without libraries (config_from_ucl without INIT_LIBS) has no CPU flags */
+	if (!cfg->disable_hyperscan && cfg->libs_ctx != nullptr) {
 		if (!(cfg->libs_ctx->crypto_ctx->cpu_config & CPUID_SSSE3)) {
 			msg_warn_config("CPU doesn't have SSSE3 instructions set "
 							"required for hyperscan, disable it");
@@ -1001,7 +1038,6 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 									  nullptr);
 	}
 
-	init_dynamic_config(cfg);
 	/* Insert classifiers symbols */
 	rspamd_config_insert_classify_symbols(cfg);
 
@@ -1020,6 +1056,13 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 		if (!symcache_ret) {
 			ret = tl::make_unexpected(std::string{"symcache init failed"});
 		}
+
+		/*
+		 * Actions, scores and symbols can be changed dynamically: this needs a loaded
+		 * configuration and the initialised cache (the other callers of this function
+		 * have neither, and may have no Lua libraries yet)
+		 */
+		rspamd_dynconf_register_metric_modules(cfg);
 
 		/* Init re cache */
 		rspamd_re_cache_init(cfg->re_cache, cfg);
@@ -2175,6 +2218,12 @@ rspamd_config_action_from_ucl(struct rspamd_config *cfg,
 
 	act->threshold = threshold;
 	act->flags = flags;
+	/*
+	 * The priority is what decides who wins later: `override.d` (10) beats a dynamic
+	 * threshold (3), which beats `local.d` (1) and the main file (0), the same as for
+	 * the scores of symbols
+	 */
+	act->priority = priority;
 
 	enum rspamd_action_type std_act;
 
@@ -2209,6 +2258,14 @@ rspamd_config_set_action_score(struct rspamd_config *cfg,
 
 		if (elt) {
 			priority = ucl_object_toint(elt);
+		}
+		else if ((elt = ucl_object_lookup_any(obj, "score", "threshold", nullptr)) != nullptr) {
+			/*
+			 * When objects of several files are merged (`duplicate=merge` of local.d) the object keeps
+			 * the priority of its first definition, but the threshold has the priority of the file
+			 * that has set it last
+			 */
+			priority = std::max(priority, ucl_object_get_priority(elt));
 		}
 	}
 
@@ -2273,11 +2330,26 @@ rspamd_config_set_action_score(struct rspamd_config *cfg,
 	return TRUE;
 }
 
+void rspamd_config_actions_resort(struct rspamd_config *cfg)
+{
+	RSPAMD_CFG_ACTIONS(cfg)->sort();
+}
+
 gboolean
 rspamd_config_maybe_disable_action(struct rspamd_config *cfg,
 								   const char *action_name,
 								   unsigned int priority)
 {
+	enum rspamd_action_type std_act;
+
+	/*
+	 * The actions are stored by their canonical names, the configuration uses both spellings
+	 * (`add_header = null`), the same as rspamd_config_set_action_score expects
+	 */
+	if (rspamd_action_from_str(action_name, &std_act)) {
+		action_name = rspamd_action_to_str(std_act);
+	}
+
 	auto actions = RSPAMD_CFG_ACTIONS(cfg);
 	auto maybe_act = rspamd::find_map(actions->actions_by_name, action_name);
 

@@ -115,6 +115,10 @@ local function maybe_make_hash(data, rule)
     if rule.hash_format then
       if rule.hash_format == 'base32' then
         s = h:base32()
+      elseif rule.hash_format == 'rbase32' then
+        -- RFC 4648 alphabet, no '=' padding (the encoder never emits it);
+        -- the name is lowercased like any other DNS name, see fold_case
+        s = h:base32('rfc')
       elseif rule.hash_format == 'base64' then
         s = h:base64()
       else
@@ -132,6 +136,108 @@ local function maybe_make_hash(data, rule)
   else
     return data
   end
+end
+
+-- Ordering of requests when `max_dns_requests` truncates the work: lower rank
+-- is submitted first. Keys are the check labels used by add_dns_request;
+-- every named selector shares one class and is ordered by its name inside it
+local check_ranks = {
+  from = 1,
+  received = 2,
+  rdns = 3,
+  helo = 4,
+  dkim = 5,
+  replyto = 6,
+  email = 7,
+  url = 8, -- urls, content_urls, numeric_urls and images all use this label
+}
+local SELECTOR_RANK = 100
+local UNKNOWN_RANK = 99
+
+-- Keep the best (lowest, then lexicographically smallest selector name) rank
+local function merge_rank(dst, rank, sel_name)
+  if not rank then
+    return
+  end
+  if not dst.rank or rank < dst.rank or
+      (rank == dst.rank and sel_name and (not dst.sel_name or sel_name < dst.sel_name)) then
+    dst.rank = rank
+    dst.sel_name = sel_name
+  end
+end
+
+-- Merge the labels, origins, forced flag and rank of `req` into `dst`.
+-- With `want_delta` returns what was new to `dst` (and whether any origin
+-- was), in the shape of a request
+local function merge_request(dst, req, want_delta)
+  local delta, has_delta
+  if want_delta then
+    delta = { what = {}, origins = {} }
+    has_delta = false
+  end
+  for label in pairs(req.what) do
+    if not dst.what[label] then
+      dst.what[label] = true
+      if delta then
+        delta.what[label] = true
+      end
+    end
+  end
+  for origin, labels in pairs(req.origins) do
+    local dst_labels = dst.origins[origin]
+    if not dst_labels then
+      dst_labels = {}
+      dst.origins[origin] = dst_labels
+    end
+    for label in pairs(labels) do
+      if not dst_labels[label] then
+        dst_labels[label] = true
+        if delta then
+          delta.origins[origin] = delta.origins[origin] or {}
+          delta.origins[origin][label] = true
+          has_delta = true
+        end
+      end
+    end
+  end
+  if req.forced and not dst.forced then
+    dst.forced = true
+  end
+  merge_rank(dst, req.rank, req.sel_name)
+  return delta, has_delta
+end
+
+-- Total order independent of table iteration order
+local function request_less(a, b)
+  if a.rank ~= b.rank then
+    return a.rank < b.rank
+  end
+  local sa, sb = a.sel_name or '', b.sel_name or ''
+  if sa ~= sb then
+    return sa < sb
+  end
+  if a.n ~= b.n then
+    return a.n < b.n
+  end
+  return (a.resolve_ip and 1 or 0) < (b.resolve_ip and 1 or 0)
+end
+
+-- Only the one legal root dot goes, so a malformed "name.." stays invalid
+local function strip_root_dot(s)
+  if s:sub(-1) == '.' and s:sub(-2) ~= '..' then
+    return s:sub(1, -2)
+  end
+
+  return s
+end
+
+-- DNS names are case-insensitive, but a base64 hash carries data in its case
+local function fold_case(rule, name)
+  if rule.hash and rule.hash_format == 'base64' then
+    return name
+  end
+
+  return name:lower()
 end
 
 local function is_excluded_ip(rip)
@@ -257,46 +363,125 @@ matchers.glob = function(_, to_match, _, map)
   return map and map:get_key(to_match) or false
 end
 
-local function rbl_dns_process(task, rbl, to_resolve, results, err, resolve_table_elt, match)
-  local function make_option(ip, label)
+-- `late_req` (optional): the already submitted request this call merges into,
+-- after its answer was processed; `resolve_table_elt` then only carries the
+-- part that is new
+local function rbl_dns_process(task, rbl, to_resolve, results, err, resolve_table_elt, match, late_req)
+  local function make_option(origin, ip, label)
     if ip then
       return string.format('%s:%s:%s',
-          resolve_table_elt.orig,
+          origin,
           label,
           ip)
     else
       return string.format('%s:%s',
-          resolve_table_elt.orig,
+          origin,
           label)
     end
   end
 
-  local function insert_result(s, ip, label)
-    if rbl.symbols_prefixes then
-      local prefix = rbl.symbols_prefixes[label]
+  -- merge_checks false restores the pre-4.2.3 one-insertion-per-check behavior
+  local merge_checks = rbl.merge_checks ~= false
 
-      if not prefix then
-        rspamd_logger.warnx(task, 'unlisted symbol prefix for %s', label)
-        task:insert_result(s, 1.0, make_option(ip, label))
-      else
-        task:insert_result(prefix .. '_' .. s, 1.0, make_option(ip, label))
+  -- Symbols that were inserted when the answer was processed first: a late
+  -- merge must not score them again, so the outcome does not depend on
+  -- whether the answer or the merge came first. Only requests with a budget,
+  -- or of a rule split in two parts, keep the record (they are the only ones
+  -- merged into later)
+  local record = late_req or (resolve_table_elt.answer and resolve_table_elt)
+  local prior
+  if late_req and late_req.inserted then
+    prior = {}
+    for k in pairs(late_req.inserted) do
+      prior[k] = true
+    end
+  end
+
+  -- One merged insertion with all the options of a symbol
+  local function insert_merged(sym_name, options)
+    if prior and prior[sym_name] then
+      -- Options only: NaN keeps the score and the shot count. The symbol
+      -- might be gone (e.g. dropped by a group limit)
+      if task:has_symbol(sym_name) then
+        task:adjust_result(sym_name, 0 / 0, options)
       end
-    else
-      task:insert_result(s, 1.0, make_option(ip, label))
+      return
+    end
+    task:insert_result(sym_name, 1.0, options)
+    if record then
+      record.inserted = record.inserted or {}
+      record.inserted[sym_name] = true
     end
   end
 
   local function insert_results(s, ip)
-    for label in pairs(resolve_table_elt.what) do
-      insert_result(s, ip, label)
+    -- Symbol name -> origin -> labels; symbols_prefixes may split one origin
+    local by_symbol = {}
+
+    for origin, origin_labels in pairs(resolve_table_elt.origins) do
+      for label in pairs(origin_labels) do
+        local sym_name = s
+        if rbl.symbols_prefixes then
+          local prefix = rbl.symbols_prefixes[label]
+          if not prefix then
+            rspamd_logger.warnx(task, 'unlisted symbol prefix for %s', label)
+          else
+            sym_name = prefix .. '_' .. s
+          end
+        end
+        local sym_origins = by_symbol[sym_name]
+        if not sym_origins then
+          sym_origins = {}
+          by_symbol[sym_name] = sym_origins
+        end
+        if not sym_origins[origin] then
+          sym_origins[origin] = {}
+        end
+        table.insert(sym_origins[origin], tostring(label))
+      end
+    end
+
+    for sym_name, sym_origins in pairs(by_symbol) do
+      local options = {}
+      for origin, labels in pairs(sym_origins) do
+        table.sort(labels)
+        if merge_checks then
+          for _, label in ipairs(labels) do
+            options[#options + 1] = make_option(origin, ip, label)
+          end
+        else
+          for _, label in ipairs(labels) do
+            task:insert_result(sym_name, 1.0, make_option(origin, ip, label))
+          end
+        end
+      end
+
+      if merge_checks then
+        -- A single insertion with one option per check, so the weight is
+        -- counted (and a shot spent) once
+        table.sort(options)
+        insert_merged(sym_name, options)
+      end
     end
   end
 
   if err and (err ~= 'requested record is not found' and
       err ~= 'no records with this name') then
     rspamd_logger.infox(task, 'error looking up %s: %s', to_resolve, err)
-    task:insert_result(rbl.symbol .. '_FAIL', 1, string.format('%s:%s',
-        resolve_table_elt.orig, err))
+    -- Report every merged origin
+    local failed_origins = lua_util.keys(resolve_table_elt.origins)
+    table.sort(failed_origins)
+    local options = {}
+    for i, origin in ipairs(failed_origins) do
+      options[i] = string.format('%s:%s', origin, err)
+    end
+    if merge_checks then
+      insert_merged(rbl.symbol .. '_FAIL', options)
+    else
+      for _, opt in ipairs(options) do
+        task:insert_result(rbl.symbol .. '_FAIL', 1.0, opt)
+      end
+    end
     return
   end
 
@@ -356,9 +541,14 @@ local function rbl_dns_process(task, rbl, to_resolve, results, err, resolve_tabl
 
 end
 
-local function gen_rbl_callback(rule, phase, replayable)
+-- `split`: the rule has both an envelope and a message part. They are two
+-- callbacks for one rule, so they share its DNS answers and its DNS budget
+local function gen_rbl_callback(rule, phase, replayable, split)
   local envelope = phase == 'envelope'
+  -- The message part is the last one to run (it depends on the envelope part)
+  local last = not (envelope and split)
   local cache_key = 'rbl_answers:' .. rule.symbol
+  local budget_key = 'rbl_budget:' .. rule.symbol
   local whitelist_key = envelope and 'rbl_envelope_whitelisted' or 'rbl_whitelisted'
 
   local function is_whitelisted(task, req, req_str, whitelist, what)
@@ -382,9 +572,13 @@ local function gen_rbl_callback(rule, phase, replayable)
     -- Maybe whitelisted by some other rbl rule
     if whitelist then
       local wl = whitelist[req_str]
+      -- Element -> check label -> whitelisting symbol (see collect_whitelist):
+      -- one element can be whitelisted for several checks, by several rules
       if wl and wl[what] then
         lua_util.debugm(N, task,
             'whitelisted request to %s by %s (%s)', req_str, wl[what], what)
+        -- Adjusting the whitelist symbol here was decided to be a bad idea
+        -- as in case of whitelisting a request to blacklist is not even sent
 
         return true
       end
@@ -393,64 +587,133 @@ local function gen_rbl_callback(rule, phase, replayable)
     return false
   end
 
-  local function add_dns_request(task, req, forced, is_ip, requests_table, label, whitelist, origin)
-    local req_str = req
-    if is_ip then
-      req_str = tostring(req)
+  -- Only with `max_dns_requests`: requests are ordered and charged
+  local budgeted = rule.max_dns_requests ~= nil
+  -- Selector values are already encoded hashes: do not hash them again
+  local selector_raw = rule.hash and rule.selector_hash == false
+
+  -- `opts` (optional): selector = true for named selector results,
+  -- rank/sel_name to inherit the order of the request this one derives from
+  local function add_dns_request(task, req, forced, is_ip, requests_table, label, whitelist, opts)
+    local do_hash = rule.hash
+    local rank, sel_name
+
+    if opts and opts.selector and selector_raw then
+      do_hash = nil
     end
 
-    if whitelist and is_whitelisted(task, req, req_str, whitelist, label) then
+    if budgeted then
+      if opts and opts.rank then
+        rank, sel_name = opts.rank, opts.sel_name
+      elseif opts and opts.selector then
+        rank, sel_name = SELECTOR_RANK, label
+      else
+        rank = check_ranks[label] or UNKNOWN_RANK
+      end
+    end
+
+    -- Discard empty queries to avoid querying the RBL suffix itself
+    if not is_ip and (not req or req == '') then
+      lua_util.debugm(N, task, 'skip empty RBL request for %s (%s)',
+          rule.symbol, label)
       return
+    end
+
+    local req_str = tostring(req)
+
+    if whitelist then
+      if is_whitelisted(task, req, req_str, whitelist, label) then
+        return
+      end
+
+      -- The query below drops a root dot, so the whitelist must see that name too
+      if not is_ip and not rule.process_script and (rule.resolve_ip or not do_hash) then
+        local stripped = strip_root_dot(req_str)
+        if stripped ~= req_str and is_whitelisted(task, stripped, stripped, whitelist, label) then
+          return
+        end
+      end
     end
 
     if is_ip then
       req = ip_to_rbl(req)
     end
 
-    -- Keep each hostname's provenance when several names resolve to one IP.
-    -- The DNS session coalesces their identical wire queries afterwards.
-    local request_key = origin and (req .. ':' .. origin) or req
+    local resolve_ip = rule.resolve_ip and not is_ip
+    -- A name that is resolved first must not share a slot with an address
+    -- whose reversed octets are spelled the same
+    local req_key = resolve_ip and ('resolve:' .. req_str) or req
+    if selector_raw and not do_hash and not is_ip then
+      -- The same value must not share a slot with its hashed twin
+      req_key = 'raw:' .. req_key
+    end
 
-    if requests_table[request_key] then
+    if requests_table[req_key] then
       -- Duplicate request
-      local nreq = requests_table[request_key]
+      local nreq = requests_table[req_key]
       if forced and not nreq.forced then
         nreq.forced = true
       end
+      if budgeted then
+        merge_rank(nreq, rank, sel_name)
+      end
       if not nreq.what[label] then
         nreq.what[label] = true
+        lua_util.debugm(N, task, 'merging duplicate RBL request for %s: %s (%s)',
+            rule.symbol, req_str, label)
       end
+      if not nreq.origins[req_str] then
+        nreq.origins[req_str] = {}
+      end
+      nreq.origins[req_str][label] = true
 
       return true, nreq -- Duplicate
     else
       local nreq
 
-      local resolve_ip = rule.resolve_ip and not is_ip
       if rule.process_script then
         local processed = rule.process_script(req, rule.rbl, task, resolve_ip)
+        local n = processed and strip_root_dot(tostring(processed))
 
-        if processed then
+        if n and n ~= '' then
           nreq = {
             forced = forced,
-            n = processed,
+            -- The script owns the name and its case may carry data
+            n = n,
             orig = req_str,
             resolve_ip = resolve_ip,
             what = { [label] = true },
+            origins = { [req_str] = { [label] = true } },
+            rank = rank,
+            sel_name = sel_name,
           }
-          requests_table[request_key] = nreq
+          requests_table[req_key] = nreq
         end
       else
         local to_resolve
-        local query_name = req
+        local origin = tostring(req)
+
+        -- A hash covers the value as data, a trailing dot included
+        if resolve_ip or not do_hash then
+          origin = strip_root_dot(origin)
+        end
+
+        if origin == '' then
+          lua_util.debugm(N, task, 'skip empty RBL request for %s (%s)',
+              rule.symbol, label)
+          return
+        end
 
         if not resolve_ip then
-          query_name = maybe_make_hash(req, rule)
-          to_resolve = string.format('%s.%s',
-              query_name,
-              rule.rbl)
+          if do_hash then
+            origin = maybe_make_hash(origin, rule)
+          end
+          to_resolve = fold_case(rule, string.format('%s.%s',
+              origin,
+              rule.rbl))
         else
           -- First, resolve origin stuff without hashing or anything
-          to_resolve = query_name
+          to_resolve = origin:lower()
         end
 
         nreq = {
@@ -459,14 +722,12 @@ local function gen_rbl_callback(rule, phase, replayable)
           orig = req_str,
           resolve_ip = resolve_ip,
           what = { [label] = true },
+          origins = { [req_str] = { [label] = true } },
+          rank = rank,
+          sel_name = sel_name,
         }
-        requests_table[request_key] = nreq
+        requests_table[req_key] = nreq
       end
-
-      if nreq and origin then
-        nreq.orig = req_str .. ':' .. origin
-      end
-
       return false, nreq
     end
   end
@@ -551,13 +812,12 @@ local function gen_rbl_callback(rule, phase, replayable)
       if rule.dkim_match_from then
         -- We check merely mime from
         mime_from_domain = ((task:get_from('mime') or E)[1] or E).domain
-        if mime_from_domain then
-          local mime_from_domain_tld = rule.url_full_hostname and
-              mime_from_domain or rspamd_util.get_tld(mime_from_domain)
+        if mime_from_domain and rule.dkim_domainonly then
+          local mime_from_domain_tld = rspamd_util.get_tld(mime_from_domain)
 
           if rule.url_compose_map then
             mime_from_domain = rule.url_compose_map:process_url(task, mime_from_domain_tld, mime_from_domain)
-          else
+          elseif not rule.url_full_hostname then
             mime_from_domain = mime_from_domain_tld
           end
         end
@@ -572,7 +832,7 @@ local function gen_rbl_callback(rule, phase, replayable)
           if rule.dkim_match_from then
             -- We check merely mime from
             local domain_tld = domain
-            if not rule.dkim_domainonly then
+            if rule.dkim_domainonly then
               -- Adjust
               domain_tld = rspamd_util.get_tld(domain)
 
@@ -746,6 +1006,8 @@ local function gen_rbl_callback(rule, phase, replayable)
     return true
   end
 
+  local selector_opts = { selector = true }
+
   local function check_selector(task, requests_table, whitelist)
     for selector_label, selector in pairs(rule.selectors) do
       local res = selector(task)
@@ -753,11 +1015,11 @@ local function gen_rbl_callback(rule, phase, replayable)
       if res and type(res) == 'table' then
         for _, r in ipairs(res) do
           add_dns_request(task, r, false, false, requests_table,
-              selector_label, whitelist)
+              selector_label, whitelist, selector_opts)
         end
       elseif res then
         add_dns_request(task, res, false, false,
-            requests_table, selector_label, whitelist)
+            requests_table, selector_label, whitelist, selector_opts)
       end
     end
 
@@ -934,10 +1196,86 @@ local function gen_rbl_callback(rule, phase, replayable)
   end
   local match = matchers[rule.returncodes_matcher]
 
+  -- The budget is per task and per rule, so the two parts of a split rule
+  -- share one: the envelope part runs first, the message part goes on with
+  -- what is left. `used` counts resolver requests that were really submitted.
+  -- With resolve_ip, origin (A/AAAA) lookups may take at most half of the cap
+  -- (rounded down), the rest is shared by the direct and the final queries
+  local function new_budget(used, origin_used)
+    return {
+      limit = rule.max_dns_requests,
+      origin_limit = math.floor(rule.max_dns_requests / 2),
+      used = used,
+      origin_used = origin_used,
+      dropped = 0,
+      -- Requests already counted in `dropped`, see submit
+      dropped_keys = {},
+      reported = false,
+    }
+  end
+
+  -- The counters of a replayed envelope part; nil unless they are sane
+  local function restore_budget(saved)
+    if type(saved) ~= 'table' then
+      return nil
+    end
+
+    local budget = new_budget(saved.used, saved.origin_used)
+    local used, origin_used = budget.used, budget.origin_used
+
+    if type(used) ~= 'number' or type(origin_used) ~= 'number' or
+        used % 1 ~= 0 or origin_used % 1 ~= 0 or
+        origin_used < 0 or origin_used > used or
+        used > budget.limit or origin_used > budget.origin_limit then
+      return nil
+    end
+
+    return budget
+  end
+
+  -- Dropped requests are reported once, when the last phase of the last part
+  -- of the rule has been submitted: the envelope part of a split rule leaves
+  -- its count to the message part
+  local function report_limit(task, budget)
+    if last and budget and budget.dropped > 0 and not budget.reported then
+      budget.reported = true
+      task:insert_result(rule.symbol .. '_LIMIT', 1.0,
+          string.format('dropped:%d', budget.dropped))
+    end
+  end
+
+  -- Iterate requests; with a budget in a fixed priority order, otherwise as before
+  local function iter_requests(tbl)
+    if not budgeted then
+      return pairs(tbl)
+    end
+
+    local list = {}
+    for k, req in pairs(tbl) do
+      list[#list + 1] = { k, req }
+    end
+    table.sort(list, function(a, b)
+      return request_less(a[2], b[2])
+    end)
+
+    local i = 0
+    return function()
+      i = i + 1
+      local e = list[i]
+      if e then
+        return e[1], e[2]
+      end
+    end
+  end
+
+  -- What this part is going to ask, as plain data: the pipeline verdict and
+  -- the requests that are left after whitelisting and deduplication. An
+  -- envelope part exports it, and is replayed only if the plan is still the same
   local function make_plan(task)
+    -- DNS requests to issue (might be hashed afterwards)
     local dns_req = {}
     local whitelist = task:cache_get(whitelist_key) or {}
-    local plan = { stopped = false, requests = dns_req, matchers = rbl_common.matcher_digests(rule) }
+    local plan = { stopped = false, requests = {}, matchers = rbl_common.matcher_digests(rule) }
 
     -- Execute functions pipeline
     for i, f in ipairs(pipeline) do
@@ -946,9 +1284,28 @@ local function gen_rbl_callback(rule, phase, replayable)
             "skip rbl check: %s; pipeline condition %s (%s) returned false",
             rule.symbol, i, description[i])
         plan.stopped = description[i]
-        plan.requests = {}
 
         return plan
+      end
+    end
+
+    -- Deduplicate by DNS query name and resolution phase
+    local deduped_req = plan.requests
+    for _, req in pairs(dns_req) do
+      local dedupe_key = (req.resolve_ip and 'resolve:' or 'rbl:') .. req.n
+      local existing = deduped_req[dedupe_key]
+      if existing then
+        merge_request(existing, req)
+        -- The value that stays (it is only logged) must not depend on the
+        -- iteration order: plans are compared on replay
+        local merged_orig = req.orig
+        if merged_orig < existing.orig then
+          merged_orig, existing.orig = existing.orig, merged_orig
+        end
+        lua_util.debugm(N, task, 'merging DNS request for %s: %s (same query %s)',
+            rule.symbol, merged_orig, req.n)
+      else
+        deduped_req[dedupe_key] = req
       end
     end
 
@@ -972,34 +1329,149 @@ local function gen_rbl_callback(rule, phase, replayable)
       end
     end
 
+    local budget
+
+    if budgeted then
+      -- The message part goes on with what the envelope part has spent
+      budget = restore_budget(facts.budget)
+
+      if not budget then
+        return false
+      end
+    end
+
     task:cache_set(cache_key, answers)
+
+    if budget then
+      task:cache_set(budget_key, budget)
+    end
 
     return true
   end
 
   local function callback_f(task)
     local plan = make_plan(task)
-    local dns_req = plan.requests
     local dns = rbl_common.dns_session(task, cache_key, replayable)
 
-    if replayable then
-      task:set_check_fact('plan', plan)
+    -- `sent` holds the requests this callback has submitted, by query name
+    local budget, sent
+    if budgeted then
+      budget = task:cache_get(budget_key)
+
+      if not budget then
+        budget = new_budget(0, 0)
+        task:cache_set(budget_key, budget)
+      end
+
+      sent = {}
     end
 
-    local function query_rbl(req)
-      dns.query(req.n, req.forced, function(results, err)
+    if replayable and not rbl_common.set_fact(task, 'plan', plan) then
+      -- A plan that is not portable (e.g. an oversized HELO) is not a
+      -- reason to skip the checks: they run now and again at EOM
+      dns.invalidate()
+    end
+
+    -- `kind` is 'direct' or 'final' (a query for an address of resolve_ip).
+    -- The session calls back with the shared record of the answer and tells
+    -- whether the other part of the rule has asked this name before
+    local function gen_rbl_dns_callback(resolve_table_elt, kind)
+      return function(results, err, answer, foreign)
+        local to_resolve = resolve_table_elt.n
+        local late_req
+
         if rule.returncodes_maps and
             not lua_util.table_cmp(plan.matchers, rbl_common.matcher_digests(rule)) then
           dns.invalidate()
         end
 
-        rbl_dns_process(task, rule, req.n, results, err, req, match)
-      end)
+        if budgeted or split then
+          -- Kept for a request that merges in after the answer arrived: a
+          -- phase-2 one of this callback, or one of the other part of the rule
+          resolve_table_elt.answer = { to_resolve = to_resolve, results = results, err = err }
+          -- With a budget, one name is one request for the whole rule. Without
+          -- it, only the requests an unsplit rule merges share the record:
+          -- the direct ones, and the final ones of resolve_ip
+          resolve_table_elt.inserted = rbl_common.answer_marks(answer, budgeted and 'all' or kind)
+
+          if foreign then
+            -- The other part has scored this answer: a late merge into it
+            late_req = resolve_table_elt
+          end
+        end
+
+        rbl_dns_process(task, rule, to_resolve, results, err, resolve_table_elt, match, late_req)
+      end
     end
 
+    -- A phase-2 request with the name of one already submitted in phase 1:
+    -- its labels and origins go to the submitted request, no extra query.
+    -- If the answer has already been processed, the new part is reported
+    -- from the stored answer (it never adds anything to the budget)
+    local function merge_into_sent(sent_req, req)
+      local delta, has_delta = merge_request(sent_req, req, true)
+
+      local ans = sent_req.answer
+      if ans and has_delta then
+        lua_util.debugm(N, task, 'rbl %s; late merge into answered %s',
+            rule.symbol, req.n)
+        rbl_dns_process(task, rule, ans.to_resolve, ans.results, ans.err, delta, match, sent_req)
+      end
+    end
+
+    -- Now check all DNS requests pending and emit them
     -- Used for 2 passes ip resolution
     local resolved_req = {}
     local nresolved = 0
+
+    -- Submit one resolver request; without a budget this is a plain call.
+    -- A refused request (budget or resolver) is not charged, and neither is
+    -- an RBL query that needs no resolver request: the answer is known (the
+    -- other part of the rule has asked) or the same query is in flight.
+    -- `kind` is 'origin' (the A/AAAA lookups of resolve_ip), 'direct' or
+    -- 'final'
+    local function submit(rtype, params, kind)
+      local is_origin = kind == 'origin'
+      local free = not is_origin and dns.known(params.name)
+
+      if budget and not free then
+        -- An origin lookup must leave a slot for at least one final query
+        if budget.used >= budget.limit or
+            (is_origin and (budget.origin_used >= budget.origin_limit or
+                budget.used + 1 >= budget.limit)) then
+          -- A part never drops one request twice (they are deduplicated),
+          -- but both parts of a split rule can: that is one request of the
+          -- rule, as for an unsplit rule that deduplicates them
+          local drop_key = string.format('%s:%s:%s', kind, rtype, params.name)
+          if not budget.dropped_keys[drop_key] then
+            budget.dropped_keys[drop_key] = true
+            budget.dropped = budget.dropped + 1
+          end
+          lua_util.debugm(N, task, "rbl %s; max_dns_requests reached, drop %s",
+              rule.symbol, params.name)
+          -- A truncated part is not replayed: it runs again at EOM
+          dns.invalidate()
+          return false
+        end
+      end
+
+      local ok
+      if is_origin then
+        ok = dns.resolve(rtype, params)
+      else
+        -- Through the answers of the rule, shared by its parts
+        ok = dns.query(params.name, params.forced, params.callback)
+      end
+
+      if ok and budget and not free then
+        budget.used = budget.used + 1
+        if is_origin then
+          budget.origin_used = budget.origin_used + 1
+        end
+      end
+
+      return ok
+    end
 
     -- This is called when doing resolve_ip phase...
     local function gen_rbl_ip_dns_callback(orig_resolve_table_elt)
@@ -1009,9 +1481,32 @@ local function gen_rbl_callback(rule, phase, replayable)
             -- Check if we have rspamd{ip} userdata
             if type(dns_res) == 'userdata' then
               -- Add result as an actual RBL request
+              local nreq
+              local inherit
+              if budgeted then
+                -- The final query keeps the order of the lookup it comes from
+                inherit = { rank = orig_resolve_table_elt.rank,
+                            sel_name = orig_resolve_table_elt.sel_name }
+              end
               for label in pairs(orig_resolve_table_elt.what) do
-                add_dns_request(task, dns_res, false, true,
-                    resolved_req, label, nil, orig_resolve_table_elt.n)
+                -- Not `_, nreq =`: Lua 5.5 makes the loop variable `_` constant
+                nreq = select(2, add_dns_request(task, dns_res, false, true,
+                    resolved_req, label, nil, inherit))
+              end
+
+              -- No request if process_script dropped the address
+              if nreq then
+                local ip_str = tostring(dns_res)
+                nreq.origins[ip_str] = nil
+                for origin, labels in pairs(orig_resolve_table_elt.origins) do
+                  local resolved_origin = string.format('%s:%s', ip_str, origin)
+                  if not nreq.origins[resolved_origin] then
+                    nreq.origins[resolved_origin] = {}
+                  end
+                  for label in pairs(labels) do
+                    nreq.origins[resolved_origin][label] = true
+                  end
+                end
               end
             end
           end
@@ -1021,51 +1516,89 @@ local function gen_rbl_callback(rule, phase, replayable)
 
         if nresolved == 0 then
           -- Emit real RBL requests as there are no ip resolution requests
-          for name, req in pairs(resolved_req) do
-            local val_res, val_error = validate_dns(req.n)
+          local final_req = resolved_req
+          if budget then
+            -- Different addresses can give one query name (process_script):
+            -- one request, so it is charged once and reports every origin
+            final_req = {}
+            for _, req in pairs(resolved_req) do
+              if final_req[req.n] then
+                merge_request(final_req[req.n], req)
+              else
+                final_req[req.n] = req
+              end
+            end
+          end
 
-            if val_res then
+          for _, req in iter_requests(final_req) do
+            local val_res, val_error = validate_dns(req.n)
+            if sent and sent[req.n] then
+              -- Already queried in the first phase: neither resend nor charge,
+              -- but keep what this request derived
+              lua_util.debugm(N, task, "rbl %s; skip %s, already sent",
+                  rule.symbol, req.n)
+              merge_into_sent(sent[req.n], req)
+            elseif val_res then
+              -- The checked value (a resolved address), not the table key
               lua_util.debugm(N, task, "rbl %s; resolve %s -> %s",
-                  rule.symbol, name, req.n)
-              query_rbl(req)
+                  rule.symbol, req.orig, req.n)
+              if submit('a', {
+                name = req.n,
+                callback = gen_rbl_dns_callback(req, 'final'),
+                forced = req.forced
+              }, 'final') and sent then
+                -- Names are unique here after the grouping above; recorded
+                -- to keep one table of everything this callback has sent
+                sent[req.n] = req
+              end
             else
               rspamd_logger.warnx(task, 'cannot send invalid DNS request %s for %s: %s',
                   req.n, rule.symbol, val_error)
             end
           end
+
+          report_limit(task, budget)
         end
       end
     end
 
-    for name, req in pairs(dns_req) do
+    for _, req in iter_requests(plan.requests) do
       local val_res, val_error = validate_dns(req.n)
 
       if val_res then
+        -- Keyed by query name: log the value itself (hashed lists hide it),
+        -- other values sharing the query are logged when merged above
         lua_util.debugm(N, task, "rbl %s; resolve %s -> %s",
-            rule.symbol, name, req.n)
+            rule.symbol, req.orig, req.n)
 
         if req.resolve_ip then
           -- Deal with both ipv4 and ipv6
           -- Resolve names first
-          if (rule.ipv4 == nil or rule.ipv4) and dns.resolve('a', {
+          if (rule.ipv4 == nil or rule.ipv4) and submit('a', {
             task = task,
             name = req.n,
             callback = gen_rbl_ip_dns_callback(req),
             forced = req.forced
-          }) then
+          }, 'origin') then
             nresolved = nresolved + 1
           end
 
-          if (rule.ipv6 == nil or rule.ipv6) and dns.resolve('aaaa', {
+          if (rule.ipv6 == nil or rule.ipv6) and submit('aaaa', {
             task = task,
             name = req.n,
             callback = gen_rbl_ip_dns_callback(req),
             forced = req.forced
-          }) then
+          }, 'origin') then
             nresolved = nresolved + 1
           end
         else
-          query_rbl(req)
+          if submit('a', {
+            name = req.n,
+            callback = gen_rbl_dns_callback(req, 'direct'),
+            forced = req.forced
+          }, 'direct') and sent then
+            sent[req.n] = req
+          end
         end
 
       else
@@ -1074,7 +1607,16 @@ local function gen_rbl_callback(rule, phase, replayable)
       end
     end
 
-    dns.finish()
+    -- With lookups in flight the report waits for the final queries
+    if nresolved == 0 then
+      report_limit(task, budget)
+    end
+
+    -- A replayed envelope part hands its spendings over to the message part
+    dns.finish(budget and function()
+      return rbl_common.set_fact(task, 'budget',
+          { used = budget.used, origin_used = budget.origin_used })
+    end or nil)
   end
 
   return callback_f, replay_callback, table.concat(description, ',')
@@ -1089,6 +1631,12 @@ local map_match_types = {
 local function add_rbl(key, rbl, global_opts)
   if not rbl.symbol then
     rbl.symbol = key:upper()
+  end
+
+  if rbl.resolve_ip and rbl.max_dns_requests and rbl.max_dns_requests < 2 then
+    rspamd_logger.warnx(rspamd_config,
+        'rbl %s: max_dns_requests < 2 with resolve_ip: no name can be resolved',
+        rbl.symbol)
   end
 
   local flags_tbl = { 'no_squeeze' }
@@ -1256,7 +1804,7 @@ local function add_rbl(key, rbl, global_opts)
   local message_sym = check_sym .. '_MESSAGE'
 
   local function register_part(name, phase, early)
-    local cb, replay, desc = gen_rbl_callback(rbl, phase, early)
+    local cb, replay, desc = gen_rbl_callback(rbl, phase, early, has_envelope and has_message)
 
     rspamd_config:register_symbol {
       name = name,
@@ -1288,8 +1836,11 @@ local function add_rbl(key, rbl, global_opts)
     register_part(message_sym, 'message', false)
 
     if has_envelope then
-      -- Reuse answers for a query shared by the two source sets. Each part
-      -- inserts only its own labels, with ordinary settings and shot limits.
+      -- The envelope part goes first: the message part reuses its answers
+      -- for a query shared by the two source sets and goes on with its DNS
+      -- budget. Each part reports only its own labels; for a query the
+      -- envelope part has scored they are added to the inserted symbol
+      -- (see merge_checks).
       rspamd_config:register_dependency(message_sym, envelope_sym)
     end
 
@@ -1330,11 +1881,30 @@ local function add_rbl(key, rbl, global_opts)
     score = 0.0,
   }
 
+  if rbl.max_dns_requests then
+    -- Informational: max_dns_requests dropped some of the work. Named after
+    -- the rule symbol even with symbols_prefixes, like the failure symbol
+    rspamd_config:register_symbol {
+      type = 'virtual',
+      flags = 'nostat',
+      name = rbl.symbol .. '_LIMIT',
+      parent = id,
+      score = 0.0,
+    }
+  end
+
+  -- A return code named as the rule maps to a symbol registered above:
+  -- the rule symbol, or one per prefix with symbols_prefixes
+  local rule_symbols = { [rbl.symbol] = true }
+  if rbl.symbols_prefixes then
+    for _, prefix in pairs(rbl.symbols_prefixes) do
+      rule_symbols[prefix .. '_' .. rbl.symbol] = true
+    end
+  end
+
   local function process_return_code(suffix)
     local function process_specific_suffix(s)
-      if s ~= rbl.symbol then
-        -- hack
-
+      if not rule_symbols[s] then
         rspamd_config:register_symbol {
           type = 'virtual',
           parent = id,
@@ -1400,6 +1970,7 @@ end
 
 -- Configuration
 local opts = rspamd_config:get_all_opt(N)
+require("lua_dynconf").register_static(N, opts)
 if not (opts and type(opts) == 'table') then
   rspamd_logger.infox(rspamd_config, 'Module is unconfigured')
   lua_util.disable_module(N, "config")
@@ -1461,6 +2032,11 @@ for key, rbl in pairs(opts.rbls) do
         end
       end
     end
+    -- merge_checks changes scoring, so its global opt-out must also reach
+    -- the rules that ignore the other defaults
+    if rbl.merge_checks == nil then
+      rbl.merge_checks = opts.default_merge_checks
+    end
 
     if not rbl.requests_limit then
       rbl.requests_limit = rspamd_config:get_dns_max_requests()
@@ -1471,14 +2047,15 @@ for key, rbl in pairs(opts.rbls) do
       rspamd_logger.errx(rspamd_config, 'invalid config for %s: %s, RBL is DISABLED',
           key, err)
     else
-      res = rbl_common.convert_checks(res, rbl.symbol or key:upper())
-      -- Aliases
+      -- Aliases must be resolved before convert_checks, as it autodetects
+      -- the luapattern matcher by looking at returncodes
       if res.return_codes then
         res.returncodes = res.return_codes
       end
       if res.return_bits then
         res.returnbits = res.return_bits
       end
+      res = rbl_common.convert_checks(res, rbl.symbol or key:upper())
 
       if not res then
         rspamd_logger.errx(rspamd_config, 'invalid config for %s: %s, RBL is DISABLED',
@@ -1532,9 +2109,21 @@ local function collect_whitelist(task, envelope)
         lua_util.debugm(N, task, 'found whitelist from %s: %s(%s)', w,
             elt, what)
 
+        -- Keyed by the check label, so several whitelist hits for one element
+        -- do not overwrite each other. The symbol is only logged; one that
+        -- does not depend on the order of the symbols is kept, as the table
+        -- is compared on replay
         if elt and what and (not envelope or what == 'from' or what == 'helo' or what == 'rdns') then
-          whitelisted_elements[elt] = whitelisted_elements[elt] or {}
-          whitelisted_elements[elt][what] = w
+          local by_label = whitelisted_elements[elt]
+
+          if not by_label then
+            by_label = {}
+            whitelisted_elements[elt] = by_label
+          end
+
+          if not by_label[what] or w < by_label[what] then
+            by_label[what] = w
+          end
         end
       end
     end
@@ -1560,7 +2149,8 @@ rspamd_config:register_symbol {
   callback = function(task)
     local whitelist = collect_whitelist(task, true)
     task:cache_set('rbl_envelope_whitelisted', whitelist)
-    task:set_check_fact('whitelist', whitelist)
+    -- Without the fact (an element that is not portable) nothing is replayed
+    rbl_common.set_fact(task, 'whitelist', whitelist)
   end,
   replay_callback = function(task, facts)
     local whitelist = collect_whitelist(task, true)

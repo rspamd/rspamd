@@ -503,7 +503,7 @@ local function ip_reputation_filter(task, rule)
     end
 
     if math.abs(score) > 0.001 then
-      add_symbol_score(task, rule, score, table.concat(description_t, ', '))
+      add_symbol_score(task, rule, score, description_t)
     end
   end
 
@@ -732,13 +732,6 @@ local function generic_reputation_init(rule)
         'Whitelisted selectors')
   end
 
-  if cfg.exclusion_map then
-    cfg.exclusion_map = lua_maps.map_add('reputation',
-        'generic_exclusion',
-        'set',
-        'Excluded selectors')
-  end
-
   return true
 end
 
@@ -746,12 +739,8 @@ local function generic_reputation_filter(task, rule)
   local cfg = rule.selector.config
   local selector_res = cfg.selector(task)
 
-  local function tokens_cb(err, token, values)
+  local function tokens_cb(_, _, values)
     if values then
-      if cfg.exclusion_map and cfg.exclusion_map:get_key(token) then
-        lua_util.debugm(N, task, 'Generic selector token %s is excluded from reputation scoring', token)
-        return
-      end
       local score = generic_reputation_calc(values, rule, 1.0, task)
 
       if math.abs(score) > 1e-3 then
@@ -761,18 +750,19 @@ local function generic_reputation_filter(task, rule)
     end
   end
 
-  if selector_res then
-    if type(selector_res) == 'table' then
-      fun.each(function(e)
-        lua_util.debugm(N, task, 'check generic reputation (%s) %s',
-            rule['symbol'], e)
-        rule.backend.get_token(task, rule, nil, e, tokens_cb, 'string')
-      end, selector_res)
-    else
-      lua_util.debugm(N, task, 'check generic reputation (%s) %s',
-          rule['symbol'], selector_res)
-      rule.backend.get_token(task, rule, nil, selector_res, tokens_cb, 'string')
+  local function check_token(token)
+    if cfg.exclusion_map and cfg.exclusion_map:get_key(token) then
+      lua_util.debugm(N, task, 'Generic selector token %s is excluded from reputation scoring', token)
+      return
     end
+    lua_util.debugm(N, task, 'check generic reputation (%s) %s', rule.symbol, token)
+    rule.backend.get_token(task, rule, nil, token, tokens_cb, 'string')
+  end
+
+  if type(selector_res) == 'table' then
+    fun.each(check_token, selector_res)
+  elseif selector_res then
+    check_token(selector_res)
   end
 end
 
@@ -1422,21 +1412,23 @@ local function parse_rule(name, tbl)
   end
 
   -- Parse exclusion_map for reputation exclusion lists
-  if rule.config.exclusion_map then
+  local exclusion_map = rule.config.exclusion_map or rule.selector.config.exclusion_map
+  if exclusion_map then
     local map_type = 'set' -- Default to set for string-based selectors (dkim, url, spf, generic)
     if sel_type == 'ip' or sel_type == 'sender' then
       map_type = 'radix' -- Use radix for IP-based selectors
     end
-    local map = lua_maps.map_add_from_ucl(rule.config.exclusion_map,
+    local map = lua_maps.map_add_from_ucl(exclusion_map,
         map_type,
         sel_type .. ' reputation exclusion map')
     if not map then
       rspamd_logger.errx(rspamd_config, "cannot parse exclusion map config for %s: (%s)",
           sel_type,
-          rule.config.exclusion_map)
+          exclusion_map)
       return false
     end
     rule.config.exclusion_map = map
+    rule.selector.config.exclusion_map = map
   end
 
   local symbol = rule.selector.config.symbol or name
@@ -1544,6 +1536,7 @@ end
 
 redis_params = lua_redis.parse_redis_server('reputation')
 local opts = rspamd_config:get_all_opt("reputation")
+require("lua_dynconf").register_static("reputation", opts)
 
 -- Initialization part
 if not (opts and type(opts) == 'table') then

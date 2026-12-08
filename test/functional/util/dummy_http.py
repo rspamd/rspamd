@@ -2,6 +2,7 @@
 
 import asyncio
 import dummy_killer
+import email.utils
 import tornado.ioloop
 import tornado.web
 import tornado.httpserver
@@ -9,9 +10,35 @@ import ssl
 import argparse
 import os
 import sys
+import time
 import traceback
 
 class MainHandler(tornado.web.RequestHandler):
+    # /map-expiring: a map with validators that expires soon after it is
+    # fetched; /map-novalidators: a map that looks changed on every check.
+    # See 126_http_map_expiry.robot.
+    MAP_EXPIRING_ETAG = '"map-expiring-v1"'
+    MAP_EXPIRING_TTL = 3
+
+    def compute_etag(self):
+        # Tornado adds an ETag to every reply on its own and answers 304 when
+        # it matches; this map must have no validators at all
+        if self.request.path == '/map-novalidators':
+            return None
+        return super().compute_etag()
+
+    def map_expiring_headers(self):
+        """Sets the validators and the expiry; returns True for a 304 reply"""
+        self.set_header("ETag", self.MAP_EXPIRING_ETAG)
+        self.set_header("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+        self.set_header("Expires", email.utils.formatdate(
+            time.time() + self.MAP_EXPIRING_TTL, usegmt=True))
+        if self.request.headers.get("If-None-Match") == self.MAP_EXPIRING_ETAG:
+            print("dummy_http.py: /map-expiring is revalidated", file=sys.stderr)
+            self.set_status(304)
+            return True
+        return False
+
     @tornado.gen.coroutine
     def get(self, path):
         if path == '/empty':
@@ -48,6 +75,13 @@ class MainHandler(tornado.web.RequestHandler):
                 if i % 1024 == 0:
                     yield self.flush()
             self.write("CHUNKED_MAP_END\n")
+        elif path == '/map-novalidators':
+            self.set_header("Content-Type", "text/plain")
+            self.write("novalidators.example.com\n")
+        elif path == '/map-expiring':
+            if not self.map_expiring_headers():
+                self.set_header("Content-Type", "text/plain")
+                self.write("expiring.example.com\n")
         elif path == '/map-query':
             # Parse the 'key' argument from the HTTP request
             key = self.get_query_argument("key", default=None)
@@ -102,6 +136,9 @@ class MainHandler(tornado.web.RequestHandler):
         else:
             raise tornado.web.HTTPError(404)
 
+    # Requests seen by /flaky
+    flaky_hits = 0
+
     def head(self, path):
         # Log the request headers in the exact order they arrived on the
         # wire so functional tests can assert on header presence and order
@@ -113,6 +150,37 @@ class MainHandler(tornado.web.RequestHandler):
             # Rspamd checks a map with HEAD before fetching it with GET, so
             # this has to be a plain 200 (the catch-all below is not).
             self.set_status(200)
+        elif path == "/map-novalidators":
+            self.set_status(200)
+        elif path == "/map-expiring":
+            self.map_expiring_headers()
+        elif path == "/backslash_redirect":
+            # A browser reads a backslash after the scheme as a slash, so
+            # this leads to another host and not to a path on this one
+            self.set_status(302)
+            self.set_header("Location", "/\\backslash-target.example.net:%s/hello" % self.request.host.split(":")[-1])
+        elif path == "/double_location":
+            # Two Location headers
+            self.set_status(302)
+            self.add_header("Location", "http://first-target.example.net:%s/hello" % self.request.host.split(":")[-1])
+            self.add_header("Location", "http://second-target.example.net:%s/hello" % self.request.host.split(":")[-1])
+        elif path == "/long_non_http":
+            # A target of a scheme that is not followed, as long as it gets
+            self.set_status(302)
+            self.set_header("Location", "javascript:" + "a" * 4000)
+        elif path == "/flaky":
+            # Fails on the first request and redirects on the next ones
+            MainHandler.flaky_hits += 1
+            if MainHandler.flaky_hits == 1:
+                self.set_status(503)
+            else:
+                self.set_status(302)
+                self.set_header("Location", "http://flaky-target.example.net:%s/hello" % self.request.host.split(":")[-1])
+        elif path == "/hard_slow":
+            # Takes its time to answer
+            time.sleep(1.5)
+            self.set_status(302)
+            self.set_header("Location", "http://slow-target.example.net:%s/hello" % self.request.host.split(":")[-1])
         elif path == "/redirect1":
             # Send an HTTP redirect to the bind address of the server
             self.redirect(f"{self.request.protocol}://{self.request.host}/hello")
@@ -138,12 +206,22 @@ class MainHandler(tornado.web.RequestHandler):
             # Redirect to a domain matching the displayed text, so the phishing
             # module sees a 1:1 redirect target and must not fire (no FP).
             self.redirect("http://www.example.com/")
+        elif path == "/redir_to_query_decoy":
+            # The observed destination differs from the displayed cnn.com;
+            # a matching query parameter must not lower the phishing score.
+            self.redirect("http://www.example.com/?url=http://www.cnn.com/")
         elif path == "/chain_intermediate_1":
             # Intermediate hop to chain_to_tel2
             self.redirect(f"{self.request.protocol}://{self.request.host}/chain_intermediate_2")
         elif path == "/chain_intermediate_2":
             # Final hop to a tel: URL
             self.redirect("tel:88006007776")
+        elif path == "/relative_redirect":
+            # Relative location: must be resolved against this URL; the query
+            # carries a URL that must not be picked as the target instead
+            self.redirect("rel/target?u=http://decoy.example.net/")
+        elif path == "/rel/target":
+            self.redirect("/hello")
         elif path == "/chain1":
             # Intermediate hop to chain2
             self.redirect(f"{self.request.protocol}://{self.request.host}/chain2")

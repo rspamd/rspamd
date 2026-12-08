@@ -367,14 +367,18 @@ TEST_SUITE("multistage")
 		replay_replace(payload.get(), "binding", ucl_object_fromlstring(binding->str, binding->len));
 		replay_replace(payload.get(), "decision", ucl_object_fromstring("reject"));
 
-		for (const auto &[text, valid]: {std::pair{std::string(500, 'x'), true},
-										 {std::string(501, 'x'), false},
-										 {std::string{}, false},
-										 {std::string{"bad\r\n250 injected"}, false},
-										 {std::string{"bad\0hidden", 10}, false},
-										 {std::string{"bad\ttext"}, false}}) {
+		/* The JSON emitter replaces a NUL with U+FFFD, so it cannot reach the
+		 * wire: the configuration check refuses it, a sealed reply carries the
+		 * replacement character instead. */
+		for (const auto &[text, configurable, valid]: {std::tuple{std::string(500, 'x'), true, true},
+													   {std::string(501, 'x'), false, false},
+													   {std::string{}, false, false},
+													   {std::string{"bad\r\n250 injected"}, false, false},
+													   {std::string{"bad\0hidden", 10}, false, true},
+													   {std::string{"bad\ttext"}, false, false}}) {
+			CAPTURE(text.size());
 			replay_replace(item, "reason", ucl_object_fromlstring(text.data(), text.size()));
-			CHECK(bool(rspamd_multistage_validate(cfg)) == valid);
+			CHECK(bool(rspamd_multistage_validate(cfg)) == configurable);
 			replay_replace(payload.get(), "terminal", ucl_object_ref(item));
 			transport_string wire{rspamd_multistage_seal(cfg, "data-response", payload.get()), &rspamd_fstring_free};
 			rspamd_fstring_t *record = nullptr, *reason = nullptr;
@@ -382,6 +386,12 @@ TEST_SUITE("multistage")
 			transport_string owned_reason{reason, &rspamd_fstring_free};
 			CHECK(record == nullptr);
 			CHECK(bool(owned_reason) == valid);
+
+			if (owned_reason) {
+				CHECK(std::none_of(owned_reason->str, owned_reason->str + owned_reason->len, [](char c) {
+					return g_ascii_iscntrl(c);
+				}));
+			}
 		}
 	}
 

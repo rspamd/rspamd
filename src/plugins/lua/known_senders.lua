@@ -25,6 +25,7 @@ local lua_maps = require "lua_maps"
 local rspamd_cryptobox_hash = require "rspamd_cryptobox_hash"
 local T = require "lua_shape.core"
 local PluginSchema = require "lua_shape.plugin_schema"
+local dynconf = require "lua_dynconf"
 
 local redis_params
 local settings = {
@@ -47,7 +48,7 @@ local settings = {
   reply_sender_privacy_length = 16,
 }
 
-local settings_schema = lua_redis.enrich_schema({
+local settings_fields = {
   domains = lua_maps.map_schema:optional():doc({ summary = "Map of domains to track senders" }),
   enabled = T.boolean():optional():doc({ summary = "Enable the plugin" }),
   max_senders = T.one_of({
@@ -57,7 +58,7 @@ local settings_schema = lua_redis.enrich_schema({
   max_ttl = T.one_of({
     T.number(),
     T.transform(T.string(), lua_util.parse_time_interval)
-  }):optional():doc({ summary = "Maximum sender lifetime (seconds)" }),
+  }):optional():doc({ summary = "Forget senders not seen for this time (seconds, 0 to disable, not for bloom)" }),
   use_bloom = T.boolean():optional():doc({ summary = "Use Redis bloom filters" }),
   redis_key = T.string():optional():doc({ summary = "Redis key for known senders" }),
   symbol = T.string():optional():doc({ summary = "Symbol for known senders" }),
@@ -72,7 +73,11 @@ local settings_schema = lua_redis.enrich_schema({
   reply_sender_privacy_alg = T.string():optional():doc({ summary = "Hash algorithm for sender privacy" }),
   reply_sender_privacy_prefix = T.string():optional():doc({ summary = "Prefix for hashed sender keys" }),
   reply_sender_privacy_length = T.number():optional():doc({ summary = "Length of hashed sender output" }),
-}):doc({ summary = "Known senders plugin configuration" })
+}
+
+local settings_schema = lua_redis.enrich_schema(settings_fields):doc({ summary = "Known senders plugin configuration" })
+-- Redis connection keys are parsed from raw opts; validate only the plugin's own keys (open table)
+local validate_schema = T.table(settings_fields, { open = true })
 
 PluginSchema.register("plugins.known_senders", settings_schema)
 
@@ -85,7 +90,7 @@ known_senders {
   domains = "https://maps.rspamd.com/freemail/free.txt.zst";
   # Maximum number of elements
   max_senders = 100000;
-  # Maximum time to live (when not using bloom filters)
+  # Forget senders not seen for this time (not with bloom filters)
   max_ttl = 30d;
   # Use bloom filters (must be enabled in Redis as a plugin)
   use_bloom = false;
@@ -110,8 +115,28 @@ local function make_key_replies(goop, sz, prefix)
 end
 
 local zscore_script_id
+local zset_check_script_id
 
 local function configure_scripts(_, _, _)
+  -- script checks if the sender is in the known senders set; a sender seen
+  -- within max_ttl is refreshed and reported as known (1), otherwise it is
+  -- (re)inserted, and the set is trimmed by age and by cardinality (0)
+  local redis_zset_check_script = [[
+    local now = tonumber(ARGV[2])
+    local max_ttl = tonumber(ARGV[3])
+    local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+    redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+    if score and (max_ttl <= 0 or tonumber(score) >= now - max_ttl) then
+      return 1
+    end
+    if max_ttl > 0 then
+      redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', '(' .. (now - max_ttl))
+    end
+    redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -(tonumber(ARGV[4]) + 1))
+    return 0
+  ]]
+  zset_check_script_id = lua_redis.add_redis_script(redis_zset_check_script, redis_params)
+
   -- script checks if given recipients are in the local replies set of the sender
   local redis_zscore_script = [[
     local replies_recipients_addrs = ARGV
@@ -147,33 +172,13 @@ local function check_redis_key(task, key, key_ty)
     lua_util.debugm(N, task, 'got data: %s', data)
     if err then
       rspamd_logger.errx(task, 'redis error: %s', err)
-    elseif data then
-      if type(data) ~= 'userdata' then
-        -- non-null reply
-        task:insert_result(settings.symbol, 1.0, string.format("%s:%s", key_ty, key))
-      else
-        if settings.symbol_unknown then
-          task:insert_result(settings.symbol_unknown, 1.0, string.format("%s:%s", key_ty, key))
-        end
-        lua_util.debugm(N, task, 'insert key %s, type: %s', key, key_ty)
-        -- Insert key to zset and trim it's cardinality
-        lua_redis.redis_make_request(task,
-            redis_params, -- connect params
-            key, -- hash key
-            true, -- is write
-            nil, --callback
-            'ZADD', -- command
-            { settings.redis_key, tostring(task:get_timeval(true)), key } -- arguments
-        )
-        lua_redis.redis_make_request(task,
-            redis_params, -- connect params
-            key, -- hash key
-            true, -- is write
-            nil, --callback
-            'ZREMRANGEBYRANK', -- command
-            { settings.redis_key, '0',
-              tostring(-(settings.max_senders + 1)) } -- arguments
-        )
+    elseif data == 1 then
+      task:insert_result(settings.symbol, 1.0, string.format("%s:%s", key_ty, key))
+    else
+      -- The script has already inserted the key
+      lua_util.debugm(N, task, 'inserted key %s, type: %s', key, key_ty)
+      if settings.symbol_unknown then
+        task:insert_result(settings.symbol_unknown, 1.0, string.format("%s:%s", key_ty, key))
       end
     end
   end
@@ -223,14 +228,16 @@ local function check_redis_key(task, key, key_ty)
         { settings.redis_key, key } -- arguments
     )
   else
-    lua_redis.redis_make_request(task,
-        redis_params, -- connect params
-        key, -- hash key
-        false, -- is write
-        redis_zset_callback, --callback
-        'ZSCORE', -- command
-        { settings.redis_key, key } -- arguments
-    )
+    local ret = lua_redis.exec_redis_script(zset_check_script_id,
+        { task = task, key = key, is_write = true },
+        redis_zset_callback,
+        { settings.redis_key },
+        { key, tostring(task:get_timeval(true)), tostring(settings.max_ttl or 0),
+          tostring(settings.max_senders) })
+
+    if not ret then
+      rspamd_logger.errx(task, "redis script request wasn't scheduled")
+    end
   end
 end
 
@@ -282,7 +289,7 @@ local function verify_local_replies_set(task)
   end
 
   local replies_sender_string = lua_util.maybe_obfuscate_string(tostring(replies_sender), settings,
-      settings.sender_prefix)
+      'reply_sender')
   local replies_sender_key = make_key_replies(replies_sender_string:lower(), 8)
 
   local function redis_zscore_script_cb(err, data)
@@ -337,7 +344,7 @@ local function check_known_incoming_mail_callback(task)
   -- making sender key
   lua_util.debugm(N, task, 'Sender: %s', replies_sender)
   local replies_sender_string = lua_util.maybe_obfuscate_string(tostring(replies_sender), settings,
-      settings.sender_prefix)
+      'reply_sender')
   local replies_sender_key = make_key_replies(replies_sender_string:lower(), 8)
 
   lua_util.debugm(N, task, 'Sender key: %s', replies_sender_key)
@@ -375,14 +382,20 @@ end
 
 local opts = rspamd_config:get_all_opt('known_senders')
 if opts then
-  settings = lua_util.override_defaults(settings, opts)
-  local res, err = settings_schema:transform(settings)
-  if not res then
-    rspamd_logger.errx(rspamd_config, 'invalid %s config: %s', N, err)
+  local dyn_settings, dyn_err = dynconf.register(N, {
+    defaults = settings,
+    opts = opts,
+    schema = validate_schema,
+    dynamic = {
+      'max_senders', 'max_ttl', 'max_recipients',
+    },
+  })
+  if not dyn_settings then
+    rspamd_logger.errx(rspamd_config, 'invalid %s config: %s', N, dyn_err)
     lua_util.disable_module(N, "config")
     return
   end
-  settings = res
+  settings = dyn_settings
 
   if not settings.domains then
     rspamd_logger.errx(rspamd_config, '%s requires "domains" map to be defined', N)

@@ -482,6 +482,15 @@ rspamd_symcache_item_stat(struct rspamd_symcache_item *item)
 	return real_item->st;
 }
 
+bool rspamd_symcache_skipped_by_result(struct rspamd_task *task)
+{
+	if (task == nullptr || task->symcache_runtime == nullptr) {
+		return false;
+	}
+
+	return C_API_SYMCACHE_RUNTIME(task->symcache_runtime)->skipped_by_result();
+}
+
 GString *
 rspamd_symcache_describe_inflight_symbols(struct rspamd_task *task)
 {
@@ -579,9 +588,9 @@ void rspamd_symcache_get_symbol_details(struct rspamd_symcache *cache,
 			{SYMBOL_TYPE_MIME_ONLY, "mime"},
 			{SYMBOL_TYPE_TRIVIAL, "trivial"},
 			{SYMBOL_TYPE_SKIPPED, "skip"},
-			{SYMBOL_TYPE_COMPOSITE, "composite"},
 			{SYMBOL_TYPE_GHOST, "ghost"},
 			{SYMBOL_TYPE_USE_CORO, "coro"},
+			{SYMBOL_TYPE_HANG_BLOCKED, "hang_blocked"},
 		};
 
 		auto *flags_ucl = ucl_object_typed_new(UCL_ARRAY);
@@ -864,6 +873,31 @@ void rspamd_symcache_enable_symbol_static(struct rspamd_symcache *cache,
 	real_cache->enable_symbol_delayed(symbol);
 }
 
+gboolean rspamd_symcache_set_symbol_enabled_runtime(struct rspamd_symcache *cache,
+													const char *symbol,
+													gboolean enabled)
+{
+	auto *real_cache = C_API_SYMCACHE(cache);
+
+	return real_cache->set_item_enabled(symbol, enabled);
+}
+
+gboolean rspamd_symcache_get_symbol_enabled_runtime(struct rspamd_symcache *cache,
+													const char *symbol)
+{
+	auto *real_cache = C_API_SYMCACHE(cache);
+
+	return real_cache->is_item_enabled(symbol);
+}
+
+gboolean rspamd_symcache_is_symbol_disabled_runtime(struct rspamd_symcache *cache,
+													const char *symbol)
+{
+	auto *real_cache = C_API_SYMCACHE(cache);
+
+	return real_cache->is_item_disabled(symbol);
+}
+
 /* A real structure to match C results without extra copying */
 struct rspamd_symcache_real_timeout_result {
 	struct rspamd_symcache_timeout_result c_api_result;
@@ -970,6 +1004,63 @@ rspamd_symcache_set_cur_item(struct rspamd_task *task, struct rspamd_symcache_dy
 	}
 
 	return (struct rspamd_symcache_dynamic_item *) cache_runtime->set_cur_item(real_dyn_item);
+}
+
+struct rspamd_symcache_dynamic_item *
+rspamd_symcache_set_cur_item_scoped(struct rspamd_task *task, struct rspamd_symcache_dynamic_item *item,
+									struct rspamd_worker_activity_scope *scope)
+{
+	auto *cache_runtime = C_API_SYMCACHE_RUNTIME(task->symcache_runtime);
+	auto *real_dyn_item = C_API_SYMCACHE_DYN_ITEM(item);
+
+	if (!cache_runtime || !real_dyn_item) {
+		return nullptr;
+	}
+
+	if (rspamd_worker_activity_slot != nullptr) {
+		auto *static_item = cache_runtime->get_item_by_dynamic_item(real_dyn_item);
+
+		if (static_item) {
+			rspamd_worker_activity_enter(scope, RSPAMD_WORKER_PHASE_SYMBOL_ASYNC, static_item->id,
+										 static_item->stage == rspamd::symcache::exec_stage::connfilters ? 0 : task->msg_fingerprint,
+										 task->task_pool->tag.uid, static_item->symbol.c_str());
+		}
+	}
+
+	return (struct rspamd_symcache_dynamic_item *) cache_runtime->set_cur_item(real_dyn_item);
+}
+
+void rspamd_symcache_add_profiled_symbol(struct rspamd_symcache *cache, const char *name)
+{
+	if (cache != nullptr && name != nullptr) {
+		C_API_SYMCACHE(cache)->add_profiled_symbol(name);
+	}
+}
+
+void rspamd_symcache_add_profiled_group(struct rspamd_symcache *cache, const char *name)
+{
+	if (cache != nullptr && name != nullptr) {
+		C_API_SYMCACHE(cache)->add_profiled_group(name);
+	}
+}
+
+unsigned int rspamd_symcache_profile_foreach(struct rspamd_task *task, gboolean all,
+											 rspamd_symcache_profile_cb cb, gpointer ud)
+{
+	auto *cache_runtime = C_API_SYMCACHE_RUNTIME(task->symcache_runtime);
+
+	if (cache_runtime == nullptr || cb == nullptr) {
+		return 0;
+	}
+
+	return cache_runtime->profile_foreach(task, all != FALSE, cb, ud);
+}
+
+gboolean rspamd_symcache_has_profile(struct rspamd_task *task)
+{
+	auto *cache_runtime = C_API_SYMCACHE_RUNTIME(task->symcache_runtime);
+
+	return cache_runtime != nullptr && cache_runtime->has_timings();
 }
 
 void rspamd_symcache_enable_profile(struct rspamd_task *task)

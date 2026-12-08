@@ -45,7 +45,6 @@
  */
 #define RSPAMD_MEMPOOL_HOSTNAME_GENERIC "hostname_generic"
 #define RSPAMD_MEMPOOL_PRINCIPAL_RECIPIENT "principal_recipient"
-#define RSPAMD_MEMPOOL_PROFILE "profile"
 #define RSPAMD_MEMPOOL_MILTER_REPLY "milter_reply"
 #define RSPAMD_MEMPOOL_DKIM_SIGNATURE "dkim-signature"
 #define RSPAMD_MEMPOOL_DMARC_CHECKS "dmarc_checks"
@@ -66,5 +65,7 @@
 #define RSPAMD_MEMPOOL_RE_MAPS_CACHE "re_maps_cache"
 #define RSPAMD_MEMPOOL_HTTP_STAT_BACKEND_RUNTIME "stat_http_runtime"
 #define RSPAMD_MEMPOOL_FUZZY_STAT "fuzzy_stat"
+/* Set once an url of the message is not taken, as it has max_urls of them */
+#define RSPAMD_MEMPOOL_URLS_LIMIT_REACHED "urls_limit_reached"
 
 #endif

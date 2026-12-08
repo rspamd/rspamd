@@ -9,8 +9,14 @@ cmake_minimum_required(VERSION 3.15 FATAL_ERROR)
 
 # Define version variables
 set(RSPAMD_VERSION_MAJOR 4)
-set(RSPAMD_VERSION_MINOR 2)
-set(RSPAMD_VERSION_PATCH 1)
+set(RSPAMD_VERSION_MINOR 3)
+set(RSPAMD_VERSION_PATCH 3)
+
+# The last release tag this tree descends from. It is set to X.Y.Z only in the
+# "Release X.Y.Z" commit; the post-release bump commit changes only
+# RSPAMD_VERSION_PATCH, so a version that differs from this value is a
+# development version.
+set(RSPAMD_RELEASE_BASE "4.3.1")
 
 # Keep two digits all the time
 set(RSPAMD_VERSION_MAJOR_NUM ${RSPAMD_VERSION_MAJOR}0)
@@ -165,7 +171,7 @@ if (ENABLE_LUAJIT)
             MODULES luajit)
     set(WITH_LUAJIT 1)
 else ()
-    # Try to find Lua (5.3, 5.4, 5.2, or 5.1 in that order)
+    # Try to find Lua (5.3, 5.4, 5.5, 5.2, or 5.1 in that order)
     ProcessPackage(LIBLUA LIBRARY "lua"
             "lua-5.3"
             LIB_SUFFIXES "lua5.3"
@@ -190,6 +196,19 @@ else ()
                 ROOT ${LUA_ROOT}
                 MODULES lua54
                 OPTIONAL)
+        if (NOT WITH_LIBLUA)
+            ProcessPackage(LIBLUA LIBRARY "lua"
+                    "lua-5.5"
+                    LIB_SUFFIXES "lua5.5"
+                    INCLUDE lua.h INCLUDE_SUFFIXES
+                    "include/lua-5.5"
+                    "include/lua5.5"
+                    "include/lua55"
+                    "include/lua"
+                    ROOT ${LUA_ROOT}
+                    MODULES lua55
+                    OPTIONAL)
+        endif ()
         if (NOT WITH_LIBLUA)
             ProcessPackage(LIBLUA LIBRARY "lua"
                     "lua-5.2"
@@ -317,8 +336,13 @@ AddDependencySubdirectories()
 
 ############################ TARGETS SECTION ###############################
 
+# Build identity (release base, describe, distance) and numeric version id
+include(BuildIdentity)
+
 # Generate config.h
 configure_file(config.h.in src/config.h)
+# Separate header so config.h does not change on every commit
+configure_file(rspamd_build_id.h.in src/rspamd_build_id.h)
 
 ##################### INSTALLATION ##########################################
 # Setup installation targets

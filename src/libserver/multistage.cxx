@@ -12,6 +12,7 @@
 #include "http/http_private.h"
 #include "cryptobox.h"
 #include "scan_finalization.h"
+#include "cfg_dynamic.h"
 #include "symcache/symcache_checkpoint.h"
 #include "lua/lua_common.h"
 #include "rspamd.h"
@@ -875,6 +876,10 @@ gboolean rspamd_multistage_start(struct rspamd_task *task, struct rspamd_http_me
 	task->timeout_ev.data = task;
 	ev_timer_init(&task->timeout_ev, data_scan_timeout, rspamd_multistage_timeout(task->cfg), 0);
 	ev_timer_start(task->event_loop, &task->timeout_ev);
+
+	/* A DATA scan never enters rspamd_task_process(), so it probes the dynamic
+	 * configuration itself: a single compare unless the trigger is armed. */
+	rspamd_dynconf_maybe_check(task->cfg, task->event_loop, task->task_timestamp);
 
 	data_scan_finish(task);
 

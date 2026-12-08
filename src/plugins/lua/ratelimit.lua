@@ -28,6 +28,7 @@ local lua_util = require "lua_util"
 local lua_verdict = require "lua_verdict"
 local rspamd_hash = require "rspamd_cryptobox_hash"
 local lua_selectors = require "lua_selectors"
+local dynconf = require "lua_dynconf"
 local ratelimit_common = require "plugins/ratelimit"
 -- A plugin that implements ratelimits using redis
 
@@ -202,6 +203,13 @@ local keywords = {
     end,
   },
 }
+
+-- The ttl of a bucket as Redis wants it: an integer. `expire` written as a
+-- time (`2d`) is a float, and plain Lua 5.3+ prints a whole float with a
+-- fraction (`172800.0`), which EXPIRE refuses
+local function expire_arg()
+  return tostring(math.floor(settings.expire))
+end
 
 local function gen_rate_key(task, rtype, bucket)
   local key_t = { tostring(lua_util.round(100000.0 / bucket.burst)) }
@@ -477,7 +485,7 @@ local function ratelimit_cb(task)
           { key = value.hash, task = task, is_write = true },
           gen_check_cb(pr, bucket, value.name, value.hash),
           { value.hash, tostring(now), tostring(rate), tostring(bucket.burst),
-            tostring(settings.expire), tostring(bincr), tostring(bucket.dyn_rate_enabled),
+            expire_arg(), tostring(bincr), tostring(bucket.dyn_rate_enabled),
             tostring(settings.lfb_cache_prefix), tostring(settings.lfb_max_cache_size) })
     end
   end
@@ -509,12 +517,12 @@ local function maybe_cleanup_pending(task)
         if bucket.skip_recipients then
           bincr = 1
         end
-        local now = task:get_timeval(true)
+        local now = rspamd_util.get_time()
         now = lua_util.round(now * 1000.0) -- Get milliseconds
         lua_redis.exec_redis_script(bucket_cleanup_id,
             { key = v.hash, task = task, is_write = true },
             cleanup_cb,
-            { v.hash, tostring(now), tostring(settings.expire), tostring(bincr) })
+            { v.hash, tostring(now), expire_arg(), tostring(bincr) })
       end
     end
   end
@@ -560,7 +568,7 @@ local function ratelimit_update_cb(task)
               data[1], data[2], data[3])
         end
       end
-      local now = task:get_timeval(true)
+      local now = rspamd_util.get_time()
       now = lua_util.round(now * 1000.0) -- Get milliseconds
       local mult_burst = 1.0
       local mult_rate = 1.0
@@ -593,7 +601,7 @@ local function ratelimit_update_cb(task)
           update_bucket_cb,
           { v.hash, tostring(now), tostring(mult_rate), tostring(mult_burst),
             tostring(bucket.max_rate_mult), tostring(bucket.max_bucket_mult),
-            tostring(settings.expire), tostring(bincr), tostring(bucket.dyn_rate_enabled) })
+            expire_arg(), tostring(bincr), tostring(bucket.dyn_rate_enabled) })
     end
   end
 end
@@ -601,7 +609,27 @@ end
 local opts = rspamd_config:get_all_opt(N)
 if opts then
 
-  settings = lua_util.override_defaults(settings, opts)
+  -- Derived objects (limits, maps, custom_keywords) are written into the live table below
+  local dyn_settings, dyn_err = dynconf.register(N, {
+    defaults = settings,
+    opts = opts,
+    -- Only plain values read from settings on every message; the per-bucket
+    -- factors/multipliers are cached in buckets at first use, so not listed
+    dynamic = {
+      'prefix',
+      'allow_local',
+      'expire',
+      'lfb_cache_prefix',
+      'lfb_max_cache_size',
+      'bounce_senders',
+    },
+  })
+  if not dyn_settings then
+    rspamd_logger.errx(rspamd_config, 'cannot register %s settings: %s', N, dyn_err)
+    lua_util.disable_module(N, 'config')
+    return
+  end
+  settings = dyn_settings
 
   if opts['limit'] then
     rspamd_logger.errx(rspamd_config, 'Legacy ratelimit config format no longer supported')

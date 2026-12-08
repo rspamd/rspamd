@@ -27,7 +27,7 @@ jobs:
           sudo mkdir -p ${GITHUB_WORKSPACE}
 
       - name: Check out source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: src
 
@@ -53,6 +53,8 @@ jobs:
 
       - name: Run unit tests
         if: "!(inputs.name == 'ubuntu-ci' && runner.arch == 'ARM64')"
+        env:
+          CTEST_OUTPUT_ON_FAILURE: "1"
         run: |
           cd ${GITHUB_WORKSPACE}/build
           make test

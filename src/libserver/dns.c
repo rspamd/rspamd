@@ -60,6 +60,11 @@ struct rspamd_dns_request_ud {
 	struct rspamd_symcache_dynamic_item *item;
 	struct rdns_request *req;
 	struct rdns_reply *reply;
+	/*
+	 * Set while rspamd_dns_callback() runs the callback: a session cleanup
+	 * from the inside of it reports itself here instead of freeing reqdata
+	 */
+	gboolean *finalised;
 };
 
 static const int8_t ascii_dns_table[128] = {
@@ -77,20 +82,29 @@ static const int8_t ascii_dns_table[128] = {
 	-1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1};
 
+/*
+ * Finaliser of the session event of a request, called exactly once:
+ * - by rspamd_session_remove_event() from rspamd_dns_callback(), after the
+ *   callback has been given the reply;
+ * - by a session cleanup (task timeout, task destruction), which comes before
+ *   the task is freed: a request without a reply is cancelled and the callback
+ *   gets a timeout; a cleanup run from the inside of rspamd_dns_callback()
+ *   finds the reply set and leaves reqdata to that function.
+ */
 static void
 rspamd_dns_fin_cb(gpointer arg)
 {
 	struct rspamd_dns_request_ud *reqdata = (struct rspamd_dns_request_ud *) arg;
 
-	if (reqdata->item) {
-		rspamd_symcache_set_cur_item(reqdata->task, reqdata->item);
-	}
-
-	if (reqdata->reply) {
-		reqdata->cb(reqdata->reply, reqdata->ud);
-	}
-	else {
+	if (reqdata->reply == NULL) {
 		struct rdns_reply fake_reply;
+
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
+		if (reqdata->item) {
+			rspamd_symcache_set_cur_item_scoped(reqdata->task, reqdata->item, &act_scope);
+		}
 
 		memset(&fake_reply, 0, sizeof(fake_reply));
 		fake_reply.code = RDNS_RC_TIMEOUT;
@@ -99,16 +113,24 @@ rspamd_dns_fin_cb(gpointer arg)
 		fake_reply.requested_name = reqdata->req->requested_names[0].name;
 
 		reqdata->cb(&fake_reply, reqdata->ud);
-	}
+		rspamd_worker_activity_leave(&act_scope);
 
-	rdns_request_release(reqdata->req);
+		/* The request is still in flight: dropping its only reference cancels it */
+		rdns_request_release(reqdata->req);
+	}
 
 	if (reqdata->item) {
-		rspamd_symcache_item_async_dec_check(reqdata->task,
-											 reqdata->item, M);
+		struct rspamd_symcache_dynamic_item *item = reqdata->item;
+
+		reqdata->item = NULL;
+		rspamd_symcache_item_async_dec_check(reqdata->task, item, M);
 	}
 
-	if (reqdata->pool == NULL) {
+	if (reqdata->finalised) {
+		/* Called from the inside of rspamd_dns_callback(), which frees reqdata */
+		*reqdata->finalised = TRUE;
+	}
+	else if (reqdata->pool == NULL) {
 		g_free(reqdata);
 	}
 }
@@ -117,26 +139,144 @@ static void
 rspamd_dns_callback(struct rdns_reply *reply, gpointer ud)
 {
 	struct rspamd_dns_request_ud *reqdata = ud;
+	/* Read before the callback: it can free the pool */
+	rspamd_mempool_t *pool = reqdata->pool;
 
 	reqdata->reply = reply;
 
-
 	if (reqdata->session) {
+		gboolean finalised = FALSE;
+
 		/*
-		 * Ref event to avoid double unref by
-		 * event removing
+		 * The event is removed last: while it is registered, the code run
+		 * here cannot finish the session, e.g. a coroutine resumed by the
+		 * callback that removes other events of the task. rdns keeps the
+		 * request and the reply alive until this function returns.
 		 */
-		rdns_request_retain(reply->request);
-		rspamd_session_remove_event(reqdata->session,
-									rspamd_dns_fin_cb, reqdata);
+		reqdata->finalised = &finalised;
+
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
+		if (reqdata->item) {
+			rspamd_symcache_set_cur_item_scoped(reqdata->task, reqdata->item, &act_scope);
+		}
+
+		reqdata->cb(reply, reqdata->ud);
+		rspamd_worker_activity_leave(&act_scope);
+
+		if (!finalised && reqdata->item) {
+			struct rspamd_symcache_dynamic_item *item = reqdata->item;
+
+			reqdata->item = NULL;
+			rspamd_symcache_item_async_dec_check(reqdata->task, item, M);
+		}
+
+		if (finalised) {
+			/*
+			 * The session has been cleaned up by the code run above: there is
+			 * no event, and reqdata is gone if it was allocated from the pool
+			 */
+			if (pool == NULL) {
+				g_free(reqdata);
+			}
+		}
+		else {
+			reqdata->finalised = NULL;
+			rspamd_session_remove_event(reqdata->session,
+										rspamd_dns_fin_cb, reqdata);
+		}
 	}
 	else {
 		reqdata->cb(reply, reqdata->ud);
 
-		if (reqdata->pool == NULL) {
+		if (pool == NULL) {
 			g_free(reqdata);
 		}
 	}
+}
+
+/* Name must be in ASCII only */
+static gboolean
+rspamd_dns_name_chars_valid(const char *name, gsize nlen)
+{
+	for (gsize i = 0; i < nlen; i++) {
+		if (ascii_dns_table[((unsigned int) name[i]) & 0x7F] == -1) {
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+gboolean
+rspamd_dns_resolver_name_is_valid(struct rspamd_dns_resolver *resolver,
+								  const char *name)
+{
+	unsigned int nlen;
+	char *real_name = NULL;
+	const char *p, *end, *label;
+	gboolean ret = TRUE;
+
+	if (name == NULL) {
+		return FALSE;
+	}
+
+	nlen = strlen(name);
+
+	/* The checks of rspamd_dns_resolver_request() */
+	if (nlen == 0 || nlen > DNS_D_MAXNAME) {
+		return FALSE;
+	}
+
+	if (rspamd_str_has_8bit((const unsigned char *) name, nlen)) {
+		real_name = rspamd_dns_resolver_idna_convert_utf8(resolver, NULL,
+														  name, nlen, &nlen);
+
+		if (real_name == NULL) {
+			return FALSE;
+		}
+
+		name = real_name;
+	}
+
+	if (!rspamd_dns_name_chars_valid(name, nlen)) {
+		ret = FALSE;
+	}
+	else {
+		/*
+		 * The checks that rdns does when it builds a query: dots around a
+		 * name are skipped, what is left must be labels of 1 to 63 octets
+		 */
+		p = name;
+		end = name + nlen;
+
+		while (p < end && *p == '.') {
+			p++;
+		}
+
+		while (end > p && *(end - 1) == '.') {
+			end--;
+		}
+
+		if (p == end) {
+			ret = FALSE;
+		}
+
+		for (label = p; ret && p <= end; p++) {
+			if (p == end || *p == '.') {
+				if (p == label || p - label > DNS_D_MAXLABEL) {
+					ret = FALSE;
+				}
+
+				label = p + 1;
+			}
+		}
+	}
+
+	g_free(real_name);
+
+	return ret;
 }
 
 struct rspamd_dns_request_ud *
@@ -180,16 +320,14 @@ rspamd_dns_resolver_request(struct rspamd_dns_resolver *resolver,
 	}
 
 	/* Name is now in ASCII only */
-	for (gsize i = 0; i < nlen; i++) {
-		if (ascii_dns_table[((unsigned int) name[i]) & 0x7F] == -1) {
-			/* Invalid DNS name requested */
+	if (!rspamd_dns_name_chars_valid(name, nlen)) {
+		/* Invalid DNS name requested */
 
-			if (!pool) {
-				g_free(real_name);
-			}
-
-			return NULL;
+		if (!pool) {
+			g_free(real_name);
 		}
+
+		return NULL;
 	}
 
 	if (pool != NULL) {
@@ -780,7 +918,11 @@ rspamd_dns_resolver_init(rspamd_logger_t *logger,
 
 	UErrorCode uc_err = U_ZERO_ERROR;
 
-	dns_resolver->uidna = uidna_openUTS46(UIDNA_DEFAULT, &uc_err);
+	/*
+	 * Non-transitional, as browsers and the url parser do it: sharp s and
+	 * final sigma are kept, so a name is looked up as it is clicked
+	 */
+	dns_resolver->uidna = uidna_openUTS46(UIDNA_NONTRANSITIONAL_TO_ASCII, &uc_err);
 	g_assert(!U_FAILURE(uc_err));
 	rdns_bind_libev(dns_resolver->r, dns_resolver->event_loop);
 

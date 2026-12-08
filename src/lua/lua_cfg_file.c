@@ -33,6 +33,7 @@ lua_process_metric(lua_State *L, const char *name, struct rspamd_config *cfg)
 	/* Now iterate through module table */
 	for (lua_pushnil(L); lua_next(L, -2); lua_pop(L, 1)) {
 		/* key - -2, value - -1 */
+		desc = NULL;
 		symbol = rspamd_mempool_strdup(cfg->cfg_pool, luaL_checkstring(L, -2));
 		if (symbol != NULL) {
 			if (lua_istable(L, -1)) {
@@ -45,6 +46,7 @@ lua_process_metric(lua_State *L, const char *name, struct rspamd_config *cfg)
 				}
 				else {
 					msg_warn_config("cannot get weight of symbol: %s", symbol);
+					lua_pop(L, 1); /* weight */
 					continue;
 				}
 				lua_pop(L, 1);
@@ -115,9 +117,12 @@ void rspamd_lua_post_load_config(struct rspamd_config *cfg)
 			}
 		}
 
+		int config_idx = lua_gettop(L);
+
 		PTR_ARRAY_FOREACH(names, i, name)
 		{
-			lua_getfield(L, -1, name);
+			/* Always look a section up in the `config` table itself */
+			lua_getfield(L, config_idx, name);
 
 			if (lua_istable(L, -1)) {
 				obj = ucl_object_lua_import(L, lua_gettop(L));
@@ -131,6 +136,9 @@ void rspamd_lua_post_load_config(struct rspamd_config *cfg)
 												 true);
 				}
 			}
+
+			/* The import leaves the section on the stack */
+			lua_pop(L, 1);
 		}
 
 		g_ptr_array_free(names, TRUE);

@@ -22,6 +22,7 @@
 #include "lua_thread_pool.h"
 #include "libstat/stat_api.h"
 #include "libserver/rspamd_control.h"
+#include "rspamd_build_id.h"
 
 #include <math.h>
 
@@ -406,7 +407,8 @@ void rspamd_lua_set_path(lua_State *L, const ucl_object_t *cfg_obj, GHashTable *
 	lua_pushstring(L, path_buf);
 	lua_setfield(L, -2, "cpath");
 
-	lua_pop(L, 1);
+	/* Both `package` tables (the first one is left from the path part) */
+	lua_pop(L, 2);
 }
 
 static int
@@ -503,6 +505,26 @@ rspamd_lua_rspamd_version_numeric(lua_State *L)
 	return 1;
 }
 
+/***
+ * @function rspamd_version([type])
+ * Returns rspamd version information. Without arguments returns the full
+ * version string. Selectors (case insensitive):
+ *
+ * - `short`: `major.minor`
+ * - `main`: `major.minor.patch`
+ * - `major`, `minor`, `patch`: the corresponding version component
+ * - `id`: the build id: the value of GIT_ID given at build time, or "release" when none was given
+ * - `num`: numeric version
+ * - `cmp`: compare the running version with a version string argument
+ * - `release_base`: the last release tag this tree descends from
+ * - `dev`: boolean, true for a development build (version differs from
+ *   `release_base` or the tree is ahead of the release tag)
+ * - `distance`: integer number of commits since the `release_base` tag, 0
+ *   for a release build without git information, or nil if unknown
+ * - `describe`: `<tag>-<n>-g<hash>` from `git describe`, or nil if unknown
+ * @param {string} type optional selector
+ * @return {string|number|boolean} requested value (nil if unknown or unsupported selector)
+ */
 static int
 rspamd_lua_rspamd_version(lua_State *L)
 {
@@ -533,6 +555,26 @@ rspamd_lua_rspamd_version(lua_State *L)
 		}
 		else if (g_ascii_strcasecmp(type, "id") == 0) {
 			result = RID;
+		}
+		else if (g_ascii_strcasecmp(type, "release_base") == 0) {
+			result = RSPAMD_RELEASE_BASE;
+		}
+		else if (g_ascii_strcasecmp(type, "dev") == 0) {
+			lua_pushboolean(L, RSPAMD_VERSION_DEV ? 1 : 0);
+			return 1;
+		}
+		else if (g_ascii_strcasecmp(type, "distance") == 0) {
+#ifdef RSPAMD_GIT_DISTANCE
+			lua_pushinteger(L, RSPAMD_GIT_DISTANCE);
+#else
+			lua_pushnil(L);
+#endif
+			return 1;
+		}
+		else if (g_ascii_strcasecmp(type, "describe") == 0) {
+#ifdef RSPAMD_GIT_DESCRIBE
+			result = RSPAMD_GIT_DESCRIBE;
+#endif
 		}
 		else if (g_ascii_strcasecmp(type, "num") == 0) {
 			return rspamd_lua_rspamd_version_numeric(L);
@@ -800,6 +842,9 @@ rspamd_lua_set_env(lua_State *L, GHashTable *vars, char **lua_env, GError **err)
 
 			for (int i = 0; i < lim; i++) {
 				if (!rspamd_lua_load_env(L, lua_env[i], lua_gettop(L), err)) {
+					lua_settop(L, orig_top);
+					g_strfreev(env);
+
 					return FALSE;
 				}
 			}
@@ -922,6 +967,44 @@ extern int luaopen_bit(lua_State *L);
 
 static unsigned int lua_initialized = 0;
 
+void rspamd_lua_seed_random(lua_State *L)
+{
+	int top = lua_gettop(L);
+
+	lua_getglobal(L, "math");
+
+	if (lua_istable(L, -1)) {
+		lua_getfield(L, -1, "randomseed");
+
+		if (lua_isfunction(L, -1)) {
+#if defined(WITH_LUAJIT) || LUA_VERSION_NUM < 504
+			/*
+			 * The seed is a double there (Lua 5.3 also reads only the first
+			 * argument and converts it through a double): take 53 bits that
+			 * it holds exactly
+			 */
+			lua_pushnumber(L, (lua_Number) (ottery_rand_uint64() >> 11));
+			if (lua_pcall(L, 1, 0, 0) != 0) {
+#else
+			/* Lua 5.4+: use both integer seeds in full */
+			lua_pushinteger(L, (lua_Integer) ottery_rand_uint64());
+			lua_pushinteger(L, (lua_Integer) ottery_rand_uint64());
+			if (lua_pcall(L, 2, 0, 0) != 0) {
+#endif
+				msg_err("cannot seed Lua PRNG: %s", lua_tostring(L, -1));
+			}
+		}
+		else {
+			msg_err("cannot seed Lua PRNG: no math.randomseed function");
+		}
+	}
+	else {
+		msg_err("cannot seed Lua PRNG: no math table");
+	}
+
+	lua_settop(L, top);
+}
+
 lua_State *
 rspamd_lua_init(bool wipe_mem)
 {
@@ -1017,12 +1100,7 @@ rspamd_lua_init(bool wipe_mem)
 	lua_setglobal(L, "rspamd_plugins");
 
 	/* Set PRNG */
-	lua_getglobal(L, "math");
-	lua_pushstring(L, "randomseed"); /* Push math.randomseed function on top of the stack */
-	lua_gettable(L, -2);
-	lua_pushinteger(L, ottery_rand_uint64());
-	g_assert(lua_pcall(L, 1, 0, 0) == 0);
-	lua_pop(L, 1); /* math table */
+	rspamd_lua_seed_random(L);
 
 	/* Modules state */
 	lua_newtable(L);
@@ -1361,7 +1439,40 @@ void rspamd_lua_add_preload(lua_State *L, const char *name, lua_CFunction func)
 	lua_pop(L, 2); /* preload key + global package */
 }
 
+/*
+ * An output of rspamd_lua_parse_table_arguments that holds a resource: a
+ * registry reference ('F') or an imported UCL object ('O')
+ */
+struct rspamd_lua_parse_owned_arg {
+	int *ref;
+	ucl_object_t **obj;
+};
 
+/*
+ * Gives back what the listed outputs hold and resets them to -1 or NULL: a
+ * caller that gets FALSE cannot tell which outputs have been filled
+ */
+static void
+rspamd_lua_parse_release_owned(lua_State *L,
+							   struct rspamd_lua_parse_owned_arg *owned,
+							   unsigned int nowned)
+{
+	for (unsigned int i = 0; i < nowned; i++) {
+		if (owned[i].ref != NULL) {
+			luaL_unref(L, LUA_REGISTRYINDEX, *owned[i].ref);
+			*owned[i].ref = -1;
+		}
+		else if (owned[i].obj != NULL) {
+			ucl_object_unref(*owned[i].obj);
+			*owned[i].obj = NULL;
+		}
+	}
+}
+
+/*
+ * On failure the function references and UCL objects taken by this call are
+ * released (their outputs are set to -1 and NULL) and the stack is restored
+ */
 gboolean
 rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								 GError **err,
@@ -1379,9 +1490,13 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 		read_semicolon
 	} state = read_key;
 	gsize keylen = 0, *valuelen, clslen;
-	int idx = 0, t, direct_userdata = 0;
+	int idx = 0, t, direct_userdata = 0, top;
+	struct rspamd_lua_parse_owned_arg *owned = NULL;
+	unsigned int nowned = 0, ntaken = 0;
 
 	g_assert(extraction_pattern != NULL);
+
+	top = lua_gettop(L);
 
 	if (pos < 0) {
 		/* Get absolute pos */
@@ -1399,6 +1514,17 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 	p = extraction_pattern;
 	end = p + strlen(extraction_pattern);
 
+	/* Room to note the outputs of the 'F' and 'O' keys */
+	for (const char *c = p; c < end; c++) {
+		if (c[0] == '=' && (c[1] == 'F' || c[1] == 'O')) {
+			nowned++;
+		}
+	}
+
+	if (nowned > 0) {
+		owned = g_newa(struct rspamd_lua_parse_owned_arg, nowned);
+	}
+
 	va_start(ap, extraction_pattern);
 
 	while (p <= end) {
@@ -1407,9 +1533,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 			if (*p == '=') {
 				if (key == NULL) {
 					g_set_error(err, lua_error_quark(), 1, "cannot read key");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				state = read_arg;
@@ -1458,9 +1583,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								(int) keylen,
 								key,
 								lua_typename(L, lua_type(L, idx)), "string");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				if (is_table) {
@@ -1491,9 +1615,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"int64");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 				if (is_table) {
 					lua_pop(L, 1);
@@ -1523,9 +1646,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"int64");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 				if (is_table) {
 					lua_pop(L, 1);
@@ -1534,11 +1656,17 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 
 			case 'F':
 				if (t == LUA_TFUNCTION) {
+					int *pref = va_arg(ap, int *);
+
 					if (!is_table) {
 						lua_pushvalue(L, idx);
 					}
 
-					*(va_arg(ap, int *)) = luaL_ref(L, LUA_REGISTRYINDEX);
+					*pref = luaL_ref(L, LUA_REGISTRYINDEX);
+					g_assert(ntaken < nowned);
+					owned[ntaken].ref = pref;
+					owned[ntaken].obj = NULL;
+					ntaken++;
 				}
 				else if (t == LUA_TNIL || t == LUA_TNONE) {
 					failed = TRUE;
@@ -1564,12 +1692,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"function");
-					va_end(ap);
-					if (is_table) {
-						lua_pop(L, 1);
-					}
 
-					return FALSE;
+					goto fail;
 				}
 
 				/* luaL_ref pops argument from the stack */
@@ -1585,6 +1709,9 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 					if (how != RSPAMD_LUA_PARSE_ARGUMENTS_IGNORE_MISSING) {
 						*(va_arg(ap, gboolean *)) = 0;
 					}
+					else {
+						(void) va_arg(ap, gboolean *);
+					}
 				}
 				else {
 					g_set_error(err,
@@ -1596,9 +1723,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"bool");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				if (is_table) {
@@ -1630,9 +1756,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"double");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				if (is_table) {
@@ -1664,9 +1789,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"double");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				if (is_table) {
@@ -1702,9 +1826,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"string");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				if (is_table) {
@@ -1713,8 +1836,13 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 				break;
 			case 'O':
 				if (t != LUA_TNONE) {
-					*(va_arg(ap, ucl_object_t **)) = ucl_object_lua_import(L,
-																		   idx);
+					ucl_object_t **pobj = va_arg(ap, ucl_object_t **);
+
+					*pobj = ucl_object_lua_import(L, idx);
+					g_assert(ntaken < nowned);
+					owned[ntaken].ref = NULL;
+					owned[ntaken].obj = pobj;
+					ntaken++;
 				}
 				else {
 					failed = TRUE;
@@ -1752,9 +1880,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"int64");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				state = read_class_start;
@@ -1784,9 +1911,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								key,
 								lua_typename(L, lua_type(L, idx)),
 								"int64");
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				state = read_class_start;
@@ -1804,9 +1930,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 				g_set_error(err, lua_error_quark(), 2, "required parameter "
 													   "%.*s is missing",
 							(int) keylen, key);
-				va_end(ap);
 
-				return FALSE;
+				goto fail;
 			}
 
 			if (!is_table) {
@@ -1828,16 +1953,11 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 				state = read_class;
 			}
 			else {
-				if (is_table) {
-					lua_pop(L, 1);
-				}
-
 				g_set_error(err, lua_error_quark(), 2, "missing classname for "
 													   "%.*s",
 							(int) keylen, key);
-				va_end(ap);
 
-				return FALSE;
+				goto fail;
 			}
 			p++;
 			break;
@@ -1846,10 +1966,6 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 			if (*p == '}') {
 				clslen = p - cls;
 				if (clslen == 0) {
-					if (is_table) {
-						lua_pop(L, 1);
-					}
-
 					g_set_error(err,
 								lua_error_quark(),
 								2,
@@ -1857,9 +1973,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								"%*.s",
 								(int) keylen,
 								key);
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				const char *static_cls = rspamd_lua_static_classname(cls, clslen);
@@ -1889,9 +2004,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 									key,
 									static_cls,
 									rspamd_lua_class_tostring_buf(L, FALSE, idx));
-						va_end(ap);
 
-						return FALSE;
+						goto fail;
 					}
 				}
 
@@ -1910,9 +2024,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 								"%.*s is missing",
 								(int) keylen,
 								key);
-					va_end(ap);
 
-					return FALSE;
+					goto fail;
 				}
 
 				/* Reset read params */
@@ -1936,9 +2049,8 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 				g_set_error(err, lua_error_quark(), 2, "bad format string: %s,"
 													   " at char %c, position %d",
 							extraction_pattern, *p, (int) (p - extraction_pattern));
-				va_end(ap);
 
-				return FALSE;
+				goto fail;
 			}
 
 			p++;
@@ -1949,6 +2061,14 @@ rspamd_lua_parse_table_arguments(lua_State *L, int pos,
 	va_end(ap);
 
 	return TRUE;
+
+fail:
+	va_end(ap);
+	rspamd_lua_parse_release_owned(L, owned, ntaken);
+	/* The value of the key being read can still be on the stack */
+	lua_settop(L, top);
+
+	return FALSE;
 }
 
 static void
@@ -1970,27 +2090,68 @@ rspamd_lua_traceback_string(lua_State *L, luaL_Buffer *buf)
 int rspamd_lua_traceback(lua_State *L)
 {
 	luaL_Buffer b;
+	/*
+	 * The message has to be taken before the buffer is initialised: since
+	 * Lua 5.4.3 luaL_buffinit pushes a placeholder, so the message is not
+	 * the top element any more
+	 */
+	const char *msg = lua_tostring(L, -1);
+	int msg_idx = lua_gettop(L);
 
 	luaL_buffinit(L, &b);
-	rspamd_lua_get_traceback_string(L, &b);
+	luaL_addstring(&b, msg ? msg : "unknown error");
+	luaL_addstring(&b, "; trace:");
+	rspamd_lua_traceback_string(L, &b);
 	luaL_pushresult(&b);
+
+	if (msg) {
+		/* The message is replaced with the result */
+		lua_remove(L, msg_idx);
+	}
 
 	return 1;
 }
 
-void rspamd_lua_get_traceback_string(lua_State *L, luaL_Buffer *buf)
+int rspamd_lua_describe_frame(lua_State *L, int level, char *buf, size_t buflen)
 {
-	const char *msg = lua_tostring(L, -1);
+	lua_Debug d;
+	glong r;
 
-	if (msg) {
-		luaL_addstring(buf, msg);
-		lua_pop(L, 1); /* Error string */
+	if (buflen == 0) {
+		return FALSE;
+	}
+
+	buf[0] = '\0';
+	memset(&d, 0, sizeof(d));
+
+	if (L == NULL || level < 0 || !lua_getstack(L, level, &d)) {
+		return FALSE;
+	}
+
+	lua_getinfo(L, "nSl", &d);
+
+	if (d.name != NULL) {
+		r = rspamd_snprintf(buf, buflen, "#%d %s:%d in function '%s' [%s]",
+							level, d.short_src, d.currentline, d.name, d.what);
 	}
 	else {
-		luaL_addstring(buf, "unknown error");
+		r = rspamd_snprintf(buf, buflen, "#%d %s:%d in function <%s:%d> [%s]",
+							level, d.short_src, d.currentline, d.short_src,
+							d.linedefined, d.what);
 	}
 
-	luaL_addstring(buf, "; trace:");
+	if (r < 0 || (size_t) r >= buflen) {
+		r = (glong) buflen - 1;
+	}
+
+	buf[r] = '\0';
+
+	return TRUE;
+}
+
+void rspamd_lua_get_traceback_string(lua_State *L, luaL_Buffer *buf)
+{
+	luaL_addstring(buf, "trace:");
 	rspamd_lua_traceback_string(L, buf);
 }
 
@@ -2118,9 +2279,7 @@ err:
 		for (i = 1; i <= nstack; i++) {
 			if (lua_type(L, i) == LUA_TUSERDATA) {
 				r = rspamd_snprintf(tmp, sizeof(tmp), "[%d: ud=%s] ", i,
-									stack_classnames[i - 1] ?
-										stack_classnames[i - 1] :
-										"unknown");
+									stack_classnames[i - 1] ? stack_classnames[i - 1] : "unknown");
 				luaL_addlstring(&buf, tmp, r);
 			}
 			else {
@@ -2169,6 +2328,13 @@ lua_check_ev_base(lua_State *L, int pos)
 
 static void rspamd_lua_run_postloads_error(struct thread_entry *thread, int ret, const char *msg);
 
+static void
+rspamd_lua_run_postloads_done(struct thread_entry *thread, int ret)
+{
+	/* Drop the script return values before the thread goes back to the pool */
+	lua_settop(thread->lua_state, 0);
+}
+
 void rspamd_lua_run_postloads(lua_State *L, struct rspamd_config *cfg,
 							  struct ev_loop *ev_base, struct rspamd_worker *w)
 {
@@ -2182,6 +2348,7 @@ void rspamd_lua_run_postloads(lua_State *L, struct rspamd_config *cfg,
 	{
 		struct thread_entry *thread = lua_thread_pool_get_for_config(cfg);
 		thread->error_callback = rspamd_lua_run_postloads_error;
+		thread->finish_callback = rspamd_lua_run_postloads_done;
 		L = thread->lua_state;
 
 		lua_rawgeti(L, LUA_REGISTRYINDEX, sc->cbref);
@@ -2427,7 +2594,7 @@ rspamd_lua_try_load_redis(lua_State *L, const ucl_object_t *obj,
 	/* Obtain function */
 	if (!rspamd_lua_require_function(L, "lua_redis", "try_load_redis_servers")) {
 		msg_err_config("cannot require lua_redis");
-		lua_pop(L, 2);
+		lua_settop(L, err_idx - 1);
 
 		return FALSE;
 	}
@@ -2442,7 +2609,7 @@ rspamd_lua_try_load_redis(lua_State *L, const ucl_object_t *obj,
 	if (lua_pcall(L, 3, 1, err_idx) != 0) {
 		msg_err_config("cannot call lua try_load_redis_servers script: %s",
 					   lua_tostring(L, -1));
-		lua_settop(L, 0);
+		lua_settop(L, err_idx - 1);
 
 		return FALSE;
 	}
@@ -2452,7 +2619,7 @@ rspamd_lua_try_load_redis(lua_State *L, const ucl_object_t *obj,
 			/* Ref table */
 			lua_pushvalue(L, -1);
 			*ref_id = luaL_ref(L, LUA_REGISTRYINDEX);
-			lua_settop(L, 0);
+			lua_settop(L, err_idx - 1);
 		}
 		else {
 			/* Leave it on the stack */
@@ -2463,7 +2630,7 @@ rspamd_lua_try_load_redis(lua_State *L, const ucl_object_t *obj,
 		return TRUE;
 	}
 	else {
-		lua_settop(L, 0);
+		lua_settop(L, err_idx - 1);
 	}
 
 	return FALSE;

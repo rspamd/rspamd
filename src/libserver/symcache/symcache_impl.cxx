@@ -267,6 +267,10 @@ auto symcache::init() -> bool
 							 (void *) this);
 	}
 
+	/* Requests normally arrive during the config load, before this point */
+	profiled_resolved = true;
+	resolve_profiled(true);
+
 	return res;
 }
 
@@ -410,7 +414,7 @@ bool symcache::save_items() const
 	}
 
 	auto file_sink = util::raii_file_sink::create(cfg->cache_filename,
-												  O_WRONLY | O_TRUNC, 00644);
+												  O_WRONLY, 00644);
 
 	if (!file_sink.has_value()) {
 		if (errno == EEXIST) {
@@ -423,16 +427,16 @@ bool symcache::save_items() const
 		return false;
 	}
 
+	/* Truncate only after acquiring the lock on the temporary file. */
+	if (ftruncate(file_sink->get_fd(), 0) == -1) {
+		msg_err_cache("cannot truncate temporary cache file for %s: %s",
+					  cfg->cache_filename, strerror(errno));
+		return false;
+	}
+
 	struct symcache_header hdr;
 	memset(&hdr, 0, sizeof(hdr));
 	memcpy(hdr.magic, symcache_magic, sizeof(symcache_magic));
-
-	if (write(file_sink->get_fd(), &hdr, sizeof(hdr)) == -1) {
-		msg_err_cache("cannot write to file %s, error %d, %s", cfg->cache_filename, errno,
-					  strerror(errno));
-
-		return false;
-	}
 
 	auto *top = ucl_object_typed_new(UCL_OBJECT);
 
@@ -460,14 +464,53 @@ bool symcache::save_items() const
 		ucl_object_insert_key(top, elt, it.first.data(), 0, true);
 	}
 
-	auto fp = fdopen(file_sink->get_fd(), "a");
-	auto *efunc = ucl_object_emit_file_funcs(fp);
-	auto ret = ucl_object_emit_full(top, UCL_EMIT_JSON_COMPACT, efunc, nullptr);
-	ucl_object_emit_funcs_free(efunc);
+	/* Keep the sink as the sole descriptor owner; no stdio buffering. */
+	size_t len = 0;
+	auto *data = ucl_object_emit_len(top, UCL_EMIT_JSON_COMPACT, &len);
 	ucl_object_unref(top);
-	fclose(fp);
 
-	return ret;
+	if (data == nullptr) {
+		msg_err_cache("cannot serialize symbols cache for %s", cfg->cache_filename);
+		return false;
+	}
+
+	auto write_all = [&](const void *buf, size_t remaining) -> bool {
+		auto *p = static_cast<const unsigned char *>(buf);
+
+		while (remaining > 0) {
+			auto written = write(file_sink->get_fd(), p, remaining);
+
+			if (written == -1 && errno == EINTR) {
+				continue;
+			}
+			if (written <= 0) {
+				auto err = written == 0 ? EIO : errno;
+				msg_err_cache("cannot write symbols cache %s: %s",
+							  cfg->cache_filename, strerror(err));
+				return false;
+			}
+
+			p += written;
+			remaining -= written;
+		}
+
+		return true;
+	};
+
+	auto ret = write_all(&hdr, sizeof(hdr)) && write_all(data, len);
+	free(data);
+
+	if (!ret) {
+		return false;
+	}
+
+	if (!file_sink->write_output()) {
+		msg_err_cache("cannot commit symbols cache %s: %s",
+					  cfg->cache_filename, strerror(errno));
+		return false;
+	}
+
+	return true;
 }
 
 auto symcache::metric_connect_cb(void *k, void *v, void *ud) -> void
@@ -484,6 +527,49 @@ auto symcache::metric_connect_cb(void *k, void *v, void *ud) -> void
 	}
 }
 
+
+auto symcache::set_item_enabled(std::string_view name, bool enabled) -> bool
+{
+	auto *item = get_item_by_name_mut(name, false);
+
+	if (item == nullptr) {
+		return false;
+	}
+
+	if (enabled) {
+		auto *sdef = reinterpret_cast<struct rspamd_symbol *>(g_hash_table_lookup(cfg->symbols,
+																				  item->symbol.c_str()));
+
+		if (sdef != nullptr && (sdef->flags & RSPAMD_SYMBOL_FLAG_DISABLED)) {
+			msg_debug_cache("symbol %s is disabled by its definition, keep it disabled",
+							item->symbol.c_str());
+			return true;
+		}
+
+		item->internal_flags |= cache_item::bit_enabled;
+	}
+	else {
+		item->internal_flags &= ~cache_item::bit_enabled;
+	}
+
+	msg_debug_cache("symbol %s is switched %s", item->symbol.c_str(), enabled ? "on" : "off");
+
+	return true;
+}
+
+auto symcache::is_item_enabled(std::string_view name) const -> bool
+{
+	const auto *item = get_item_by_name(name, false);
+
+	return item != nullptr && (item->internal_flags & cache_item::bit_enabled);
+}
+
+auto symcache::is_item_disabled(std::string_view name) const -> bool
+{
+	const auto *item = get_item_by_name(name, false);
+
+	return item != nullptr && !(item->internal_flags & cache_item::bit_enabled);
+}
 
 auto symcache::get_item_by_id(int id, bool resolve_parent) const -> const cache_item *
 {
@@ -1055,6 +1141,11 @@ auto symcache::resort() -> void
 	}
 	/* Finally set the current order */
 	std::swap(ord, items_by_order);
+
+	/* Cover the symbols registered after init (cheap and idempotent) */
+	if (profiled_resolved) {
+		resolve_profiled(false);
+	}
 }
 
 auto symcache::add_symbol_with_callback(std::string_view name,
@@ -1094,11 +1185,6 @@ auto symcache::add_symbol_with_callback(std::string_view name,
 	}
 	else {
 		static_string_name = name;
-	}
-
-	if (real_type_pair.first == symcache_item_type::IDEMPOTENT && priority != 0) {
-		msg_warn_cache("priority has been set for idempotent symbol %s: %d",
-					   static_string_name.c_str(), priority);
 	}
 
 	if ((real_type_pair.second & SYMBOL_TYPE_FINE) && priority == 0) {
@@ -1477,6 +1563,104 @@ auto symcache::maybe_resort() -> bool
 	}
 
 	return false;
+}
+
+auto symcache::resolve_profiled_symbol(std::string_view name) -> bool
+{
+	/* The const version also resolves the parent of a virtual symbol */
+	auto *item = const_cast<cache_item *>(get_item_by_name(name, true));
+
+	if (item == nullptr || item->is_virtual() ||
+		item->type == symcache_item_type::COMPOSITE ||
+		item->type == symcache_item_type::CLASSIFIER) {
+		return false;
+	}
+
+	if (!(item->internal_flags & cache_item::bit_profiled)) {
+		item->internal_flags |= cache_item::bit_profiled;
+		profiled_items++;
+	}
+
+	return true;
+}
+
+auto symcache::resolve_profiled_group(std::string_view name) -> bool
+{
+	if (cfg->groups == nullptr) {
+		return false;
+	}
+
+	std::string group_name{name};
+	/*
+	 * A symbol is listed in the `symbols` table of every group it belongs to
+	 * (the main one and the secondary ones), so this covers all of them
+	 */
+	auto *gr = (struct rspamd_symbols_group *) g_hash_table_lookup(cfg->groups, group_name.c_str());
+
+	if (gr == nullptr || gr->symbols == nullptr) {
+		return false;
+	}
+
+	auto found = false;
+	GHashTableIter it;
+	gpointer k, v;
+
+	g_hash_table_iter_init(&it, gr->symbols);
+
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		if (resolve_profiled_symbol((const char *) k)) {
+			found = true;
+		}
+	}
+
+	return found;
+}
+
+auto symcache::resolve_profiled(bool log_unresolved) -> void
+{
+	if (profiled_symbols.empty() && profiled_groups.empty()) {
+		return;
+	}
+
+	for (const auto &gr: profiled_groups) {
+		if (!resolve_profiled_group(gr) && log_unresolved) {
+			msg_warn_cache("profiled group %s has no executable symbols", gr.c_str());
+		}
+	}
+
+	for (const auto &sym: profiled_symbols) {
+		if (!resolve_profiled_symbol(sym) && log_unresolved) {
+			msg_warn_cache("profiled symbol %s is not an executable symbol", sym.c_str());
+		}
+	}
+
+	if (log_unresolved) {
+		msg_info_cache("%ud symbols are selected for precise profiling", profiled_items);
+	}
+}
+
+auto symcache::add_profiled_symbol(std::string_view name) -> void
+{
+	auto [_it, inserted] = profiled_symbols.emplace(name);
+
+	if (inserted && profiled_resolved) {
+		if (!resolve_profiled_symbol(name)) {
+			msg_warn_cache("profiled symbol %s is not an executable symbol",
+						   std::string(name).c_str());
+		}
+	}
+}
+
+auto symcache::add_profiled_group(std::string_view name) -> void
+{
+	auto [_it, inserted] = profiled_groups.emplace(name);
+
+	if (inserted && profiled_resolved) {
+		if (!resolve_profiled_group(name)) {
+			msg_warn_cache("profiled group %s has no executable symbols",
+						   std::string(name).c_str());
+		}
+	}
 }
 
 auto symcache::get_item_specific_vector(const cache_item &it) -> symcache::items_ptr_vec &

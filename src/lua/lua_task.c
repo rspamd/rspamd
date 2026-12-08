@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "lua_common.h"
+#include "lua_thread_pool.h"
 #include "lua_url.h"
 
 #include "message.h"
@@ -25,6 +26,7 @@
 #include "libserver/mempool_vars_internal.h"
 #include "libserver/dkim.h"
 #include "libserver/task.h"
+#include "libserver/worker_activity.h"
 #include "libserver/cfg_file_private.h"
 #include "libserver/settings_merge.h"
 #include "libserver/symcache/symcache_checkpoint.h"
@@ -141,6 +143,9 @@ LUA_FUNCTION_DEF(task, get_worker);
  * @method task:insert_result([enforce_symbol,]symbol, weight[, option1, ...])
  * Insert specific symbol to the tasks scanning results assigning the initial
  * weight to it.
+ * Options are stored as is; invalid and non-printable characters become U+FFFD.
+ * Exporters that join options into a comma-separated text form escape the
+ * delimiters themselves (see lua_util.symbol_options_to_string).
  * @param {boolean} enforce_symbol if represented and true, then insert symbol even if it is not registered in the metric
  * @param {string} symbol symbol to insert
  * @param {number} weight initial weight (this weight is multiplied by the metric weight)
@@ -208,7 +213,7 @@ LUA_FUNCTION_DEF(task, remove_result);
  * - message: string
  * - module: string
  * - score: number
- * - priority: integer
+ * - priority: integer, 0 (low) to 3 (critical), the default is 1 (normal)
  * - flags: flags string
  * - result: named result if needed
  *
@@ -216,8 +221,8 @@ LUA_FUNCTION_DEF(task, remove_result);
  * @param {string} message action message
  * @param {string} module optional module name
  * @param {number/nil} score optional explicit score
- * @param {number/nil} priority optional explicit priority
- * @param {string/nil} flags optional flags (e.g. 'least' for least action)
+ * @param {number/nil} priority optional explicit priority, 1 (normal) by default
+ * @param {string/nil} flags optional comma separated flags: 'least', 'process_all', 'no_smtp_message'
 @example
 local function cb(task)
 	local gr = task:get_header('Greylist')
@@ -229,12 +234,16 @@ end
 LUA_FUNCTION_DEF(task, set_pre_result);
 
 /***
- * @method task:has_pre_result()
+ * @method task:has_pre_result([selected])
  * Returns true if task has some pre-result being set.
- * If result has been set this function also returns pre result action,
- * message and module as strings in this order.
+ * If result has been set this function also returns pre result action name,
+ * message, module and flags (comma separated, as for `set_pre_result`) as
+ * strings in this order. These are of the pre-result with the highest priority,
+ * or, if `selected` is true, of the one that selects the action and the reply:
+ * then it returns false when the score selects the action.
  *
- * @return {boolean,[string,string,string]} true if task has some pre-result being set
+ * @param {boolean} selected return the pre-result that selects the action
+ * @return {boolean,[string,string,string,string]} true if task has some pre-result being set
  */
 LUA_FUNCTION_DEF(task, has_pre_result);
 /***
@@ -506,6 +515,18 @@ LUA_FUNCTION_DEF(task, get_uid);
  */
 LUA_FUNCTION_DEF(task, get_uuid);
 /***
+ * @method task:get_hang_fingerprint()
+ * Returns the fingerprint of the raw message that the hang blacklist uses (and
+ * that worker hang events and the controller `/hangblacklist` endpoint show) as
+ * a string of 16 lower case hex digits. It is computed from the raw message
+ * before parsing when the hang blacklist is enabled (`hang_blacklist_strikes` > 0)
+ * and the task has a message; otherwise, or when called before the task started
+ * processing, it returns nil. A message blocked by the blacklist has the
+ * `HANG_BLACKLISTED` symbol (use `task:has_symbol`).
+ * @return {string} 16 hex digits or nil
+ */
+LUA_FUNCTION_DEF(task, get_hang_fingerprint);
+/***
  * @method task:get_resolver()
  * Returns ready to use rspamd_resolver object suitable for making asynchronous DNS requests.
  * @return {rspamd_resolver} resolver object associated with the task's session
@@ -756,8 +777,13 @@ LUA_FUNCTION_DEF(task, get_images);
  * Returns list of all archives found in a task as a table of `rspamd_archive`.
  * Each archive has the following methods available:
  *
- * * `get_files` - return list of strings with filenames inside archive
- * * `get_files_full` - return list of tables with all information about files
+ * * `get_files` - return list of strings with filenames inside archive; with
+ *   a number `n`, those of the first `n` files of its directory and of its
+ *   local headers, each with the other names it is listed with (Unicode Path)
+ * * `get_files_full` - return list of tables with all information about files,
+ *   limited as `get_files`; `alias` is true for another name of a file listed
+ *   already (the name of its local header, its Unicode Path), which counts of
+ *   files skip
  * * `is_encrypted` - return true if an archive is encrypted
  * * `is_truncated` - return true if the archive file list hit the task limit
  * * `get_type` - return string representation of image's type (e.g. 'zip')
@@ -844,6 +870,39 @@ LUA_FUNCTION_DEF(task, get_symbols);
  * @return {table, number} a map [group -> group_score]
  */
 LUA_FUNCTION_DEF(task, get_groups);
+
+/***
+ * @method task:get_symbols_profile([opts])
+ * Returns precise run times of the symcache items of this task. Items selected
+ * with `rspamd_config:register_profiled_symbols` are timed on every scan, all
+ * items are timed on a task with the `profile` flag.
+ *
+ * Times are wall time in float milliseconds measured with a monotonic clock:
+ * for a synchronous item it is the run time of its callback; for an asynchronous
+ * one it is the time from the start of its call to the release of its last async
+ * event (network waits and time the event loop was busy with other rules are
+ * included), and `sync_times` holds the synchronous part of its own call. Virtual
+ * symbols are accounted to their parent item, conditions and dependencies are
+ * not included. The table is not cached: it grows as the task proceeds. An
+ * idempotent symbol sees all items of earlier stages but not itself or items of
+ * its own stage that are still running. An item of an earlier stage that has
+ * started but has not finished (hangs) is reported with the unfinished flag and
+ * the time so far.
+ *
+ * Options (all optional):
+ *
+ * - `all` (boolean, default false): report every timed item and not only the
+ *   registered ones
+ * - `min_time` (number, milliseconds): return nil unless at least one reported
+ *   item took this time or more
+ *
+ * @param {table} opts options
+ * @return {table|nil} nil if the task has no precise timings (or `min_time`
+ * is not reached), otherwise `{names = {...}, times = {...}, sync_times = {...},
+ * flags = {...}}`: four parallel arrays (possibly empty); `flags` is a bit mask:
+ * 1 asynchronous, 2 unfinished, 4 aborted by the forced session cleanup
+ */
+LUA_FUNCTION_DEF(task, get_symbols_profile);
 
 /***
  * @method task:get_symbols_numeric()
@@ -1438,8 +1497,15 @@ LUA_FUNCTION_DEF(task, get_dns_req);
 
 /***
  * @method task:add_timer(timeout, callback)
- * Creates a delayed execution task for the specific callback at given timeout (in seconds)
- *
+ * Creates a delayed execution task for the specific callback at given timeout (in seconds).
+ * The callback is called as `callback(task)`; if it returns a number, it is called
+ * again after that many seconds. A pending timer holds the task; it is cancelled
+ * without calling the callback when the task times out or is destroyed.
+ * @param {number} timeout timeout in seconds
+ * @param {function} callback function to call
+ * @return nothing if the timer has been scheduled; `false` and an error message
+ * if the task is finishing (its session is being cleaned up or destroyed) and
+ * accepts no new asynchronous events, in which case the callback is never called
  */
 LUA_FUNCTION_DEF(task, add_timer);
 
@@ -1447,6 +1513,10 @@ LUA_FUNCTION_DEF(task, add_timer);
  * @method task:rewrite_html_urls(callback)
  * Rewrites URLs in HTML parts using the specified Lua callback function.
  * The callback receives (task, url) and should return the replacement URL or nil.
+ * The url is the attribute value as browsers read it, the one the replacement
+ * takes the place of: it may differ from the text of task:get_urls(), e.g. an
+ * unquoted value with a quote in it (`href=http://x.example/a"b`), so compare
+ * hosts or parsed URLs rather than text.
  * @param {function} callback Lua function to call for each URL
  * @return {table|nil} table of rewritten HTML parts indexed by part number, or nil on error
  */
@@ -1456,6 +1526,7 @@ LUA_FUNCTION_DEF(task, rewrite_html_urls);
  * @method task:get_html_urls()
  * Extracts all URLs from HTML parts without rewriting.
  * Useful for async URL checking workflows where URLs need to be batched.
+ * Each url is the one task:rewrite_html_urls() gives to its callback.
  * @return {table|nil} table indexed by part number, each containing an array of URL info tables with keys: url, attr, tag
  */
 /* Implemented in lua_html_url_rewrite.cxx as C++ binding */
@@ -1513,6 +1584,7 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_queue_id),
 	LUA_INTERFACE_DEF(task, get_uid),
 	LUA_INTERFACE_DEF(task, get_uuid),
+	LUA_INTERFACE_DEF(task, get_hang_fingerprint),
 	LUA_INTERFACE_DEF(task, get_resolver),
 	LUA_INTERFACE_DEF(task, set_resolver),
 	LUA_INTERFACE_DEF(task, inc_dns_req),
@@ -1551,6 +1623,7 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, get_symbols_numeric),
 	LUA_INTERFACE_DEF(task, get_symbols_tokens),
 	LUA_INTERFACE_DEF(task, get_groups),
+	LUA_INTERFACE_DEF(task, get_symbols_profile),
 	LUA_INTERFACE_DEF(task, process_ann_tokens),
 	LUA_INTERFACE_DEF(task, has_symbol),
 	LUA_INTERFACE_DEF(task, has_symbol_regexp),
@@ -1802,16 +1875,45 @@ lua_task_get_cfg(lua_State *L)
 	return 1;
 }
 
+static void
+lua_task_release_cfg_dtor(gpointer p)
+{
+	struct rspamd_config *cfg = (struct rspamd_config *) p;
+
+	CFG_REF_RELEASE(cfg);
+}
+
 static int
 lua_task_set_cfg(lua_State *L)
 {
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
 	void *ud = rspamd_lua_check_udata(L, 2, rspamd_config_classname);
+	struct rspamd_config *cfg;
 
 	if (task) {
-		luaL_argcheck(L, ud != NULL, 1, "'config' expected");
-		task->cfg = ud ? *((struct rspamd_config **) ud) : NULL;
+		luaL_argcheck(L, ud != NULL && *((struct rspamd_config **) ud) != NULL,
+					  2, "'config' expected");
+		cfg = *((struct rspamd_config **) ud);
+
+		if (cfg != task->cfg) {
+			/*
+			 * The task holds a reference of the config it points to, and
+			 * rspamd_task_free() releases that one after the task pool. The
+			 * previous config stays referenced until the pool is destroyed:
+			 * what the task has made with it can use it in the destructors
+			 * of the pool, and the largest priority makes this one the last.
+			 */
+			CFG_REF_RETAIN(cfg);
+
+			if (task->cfg) {
+				rspamd_mempool_add_destructor_priority(task->task_pool,
+													   lua_task_release_cfg_dtor,
+													   task->cfg, G_MAXUINT);
+			}
+
+			task->cfg = cfg;
+		}
 	}
 	else {
 		return luaL_error(L, "invalid arguments");
@@ -1930,12 +2032,12 @@ lua_task_set_message(lua_State *L)
 			if (lua_type(L, 2) == LUA_TSTRING) {
 				const char *s;
 
-				s = lua_tolstring(L, -1, &final_len);
+				s = lua_tolstring(L, 2, &final_len);
 				buf = rspamd_mempool_alloc(task->task_pool, final_len);
 				memcpy(buf, s, final_len);
 			}
 			else {
-				t = lua_check_text(L, -1);
+				t = lua_check_text(L, 2);
 
 				if (t) {
 					final_len = t->len;
@@ -2380,9 +2482,11 @@ lua_task_insert_result_common(lua_State *L, struct rspamd_scan_result *result,
 															  t->len);
 							}
 							else {
+								const char *tname = lua_typename(L, lua_type(L, -1));
+
 								return luaL_error(L, "not rspamd_text option in a table "
 													 "when adding symbol  %s: %s type",
-												  s->name);
+												  s->name, tname);
 							}
 						}
 						else {
@@ -2598,14 +2702,16 @@ lua_task_set_pre_result(lua_State *L)
 		if (lua_type(L, 2) == LUA_TTABLE) {
 			GError *err = NULL;
 
+			/* Missing keys keep their defaults, so the priority stays normal */
 			if (!rspamd_lua_parse_table_arguments(L, 2, &err,
-												  RSPAMD_LUA_PARSE_ARGUMENTS_DEFAULT,
+												  RSPAMD_LUA_PARSE_ARGUMENTS_IGNORE_MISSING,
 												  "*action=S;message=S;module=S;score=D;priority=i;flags=S;result=S",
 												  &act_str, &message, &module, &score, &priority, &fl_str, &res_name)) {
-				int ret = luaL_error(L, "invalid arguments: %s", err->message);
+				/* lua_error() does not return: the message is copied first */
+				lua_pushfstring(L, "invalid arguments: %s", err->message);
 				g_error_free(err);
 
-				return ret;
+				return lua_error(L);
 			}
 		}
 		else {
@@ -2671,10 +2777,10 @@ lua_task_set_pre_result(lua_State *L)
 			if (strstr(fl_str, "least") != NULL) {
 				flags |= RSPAMD_PASSTHROUGH_LEAST;
 			}
-			else if (strstr(fl_str, "no_smtp_message") != NULL) {
+			if (strstr(fl_str, "no_smtp_message") != NULL) {
 				flags |= RSPAMD_PASSTHROUGH_NO_SMTP_MESSAGE;
 			}
-			else if (strstr(fl_str, "process_all") != NULL) {
+			if (strstr(fl_str, "process_all") != NULL) {
 				flags |= RSPAMD_PASSTHROUGH_PROCESS_ALL;
 			}
 		}
@@ -2715,15 +2821,39 @@ lua_task_has_pre_result(lua_State *L)
 	int nret = 1;
 
 	if (task) {
-		if (task->result->passthrough_result) {
-			struct rspamd_passthrough_result *pr = task->result->passthrough_result;
+		struct rspamd_passthrough_result *pr = task->result->passthrough_result;
+
+		if (pr && lua_toboolean(L, 2)) {
+			/*
+			 * The one that selects the action and the reply, if any. Selecting
+			 * may raise the score to a least threshold: leave it to the caller
+			 */
+			double saved_score = task->result->score;
+
+			pr = NULL;
+			rspamd_check_action_metric(task, &pr, NULL);
+			task->result->score = saved_score;
+		}
+
+		if (pr) {
+			static const struct {
+				int flag;
+				const char *name;
+			} pr_flags[] = {
+				{RSPAMD_PASSTHROUGH_LEAST, "least"},
+				{RSPAMD_PASSTHROUGH_NO_SMTP_MESSAGE, "no_smtp_message"},
+				{RSPAMD_PASSTHROUGH_PROCESS_ALL, "process_all"},
+			};
+			char flags_buf[64];
+			size_t flags_len = 0;
 
 			lua_pushboolean(L, true);
-			nret = 4;
-			/* bool, action, message, module */
+			nret = 5;
+			/* bool, action, message, module, flags */
 
 			if (pr->action) {
-				lua_pushstring(L, rspamd_action_to_str(pr->action->action_type));
+				/* All custom actions share one type, so use the name */
+				lua_pushstring(L, pr->action->name);
 			}
 			else {
 				lua_pushnil(L);
@@ -2741,6 +2871,16 @@ lua_task_has_pre_result(lua_State *L)
 			else {
 				lua_pushnil(L);
 			}
+
+			/* In the format that set_pre_result accepts */
+			for (unsigned int i = 0; i < G_N_ELEMENTS(pr_flags); i++) {
+				if (pr->flags & pr_flags[i].flag) {
+					flags_len += rspamd_snprintf(flags_buf + flags_len, sizeof(flags_buf) - flags_len,
+												 "%s%s", flags_len > 0 ? "," : "", pr_flags[i].name);
+				}
+			}
+
+			lua_pushlstring(L, flags_buf, flags_len);
 		}
 		else {
 			lua_pushboolean(L, false);
@@ -2781,16 +2921,66 @@ lua_task_append_message(lua_State *L)
 }
 
 
+/*
+ * Pushes a table with the urls of the task that pass the filter in `cb`.
+ * The sampling is driven by the number of the urls that pass the filter,
+ * not by the size of the whole set.
+ */
+static void
+lua_task_push_filtered_urls(lua_State *L, struct rspamd_task *task,
+							struct lua_tree_cb_data *cb)
+{
+	struct rspamd_url *u;
+	gsize matched = 0, sz;
+
+	kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
+		if (lua_url_cbdata_match(cb, u)) {
+			matched++;
+		}
+	});
+
+	sz = lua_url_adjust_skip_prob(task->task_timestamp,
+								  MESSAGE_FIELD(task, digest), cb, matched);
+
+	lua_createtable(L, sz, 0);
+
+	if (cb->sort) {
+		struct rspamd_url **urls_sorted;
+		gsize i = 0;
+
+		urls_sorted = g_new0(struct rspamd_url *, sz > 0 ? sz : 1);
+
+		kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
+			if (i < sz && lua_url_cbdata_match(cb, u) &&
+				lua_url_cbdata_sample_take(cb)) {
+				urls_sorted[i++] = u;
+			}
+		});
+
+		qsort(urls_sorted, i, sizeof(struct rspamd_url *), rspamd_url_cmp_qsort);
+
+		for (gsize j = 0; j < i; j++) {
+			lua_url_cbdata_push(cb, urls_sorted[j]);
+		}
+
+		g_free(urls_sorted);
+	}
+	else {
+		kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
+			lua_tree_url_callback(u, u, cb);
+		});
+	}
+}
+
 static int
 lua_task_get_urls(lua_State *L)
 {
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
 	struct lua_tree_cb_data cb;
-	struct rspamd_url *u;
 	static const int default_protocols_mask = PROTOCOL_HTTP | PROTOCOL_HTTPS |
 											  PROTOCOL_FILE | PROTOCOL_FTP;
-	gsize sz, max_urls = 0;
+	gsize max_urls = 0;
 
 	if (task) {
 		if (task->cfg) {
@@ -2818,39 +3008,7 @@ lua_task_get_urls(lua_State *L)
 			return luaL_error(L, "invalid arguments");
 		}
 
-		sz = kh_size(MESSAGE_FIELD(task, urls));
-		sz = lua_url_adjust_skip_prob(task->task_timestamp,
-									  MESSAGE_FIELD(task, digest), &cb, sz);
-
-		lua_createtable(L, sz, 0);
-
-		if (cb.sort) {
-			struct rspamd_url **urls_sorted;
-			int i = 0;
-
-			urls_sorted = g_new0(struct rspamd_url *, sz);
-
-			kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
-				if (i < sz) {
-					urls_sorted[i] = u;
-					i++;
-				}
-			});
-
-			qsort(urls_sorted, i, sizeof(struct rspamd_url *), rspamd_url_cmp_qsort);
-
-			for (int j = 0; j < i; j++) {
-				lua_tree_url_callback(urls_sorted[j], urls_sorted[j], &cb);
-			}
-
-			g_free(urls_sorted);
-		}
-		else {
-			kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
-				lua_tree_url_callback(u, u, &cb);
-			});
-		}
-
+		lua_task_push_filtered_urls(L, task, &cb);
 		lua_url_cbdata_dtor(&cb);
 	}
 	else {
@@ -2866,10 +3024,9 @@ lua_task_get_urls_filtered(lua_State *L)
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
 	struct lua_tree_cb_data cb;
-	struct rspamd_url *u;
 	static const int default_protocols_mask = PROTOCOL_HTTP | PROTOCOL_HTTPS |
 											  PROTOCOL_FILE | PROTOCOL_FTP;
-	gsize sz, max_urls = 0;
+	gsize max_urls = 0;
 
 	if (task) {
 		if (task->cfg) {
@@ -2886,39 +3043,7 @@ lua_task_get_urls_filtered(lua_State *L)
 			return luaL_error(L, "invalid arguments");
 		}
 
-		sz = kh_size(MESSAGE_FIELD(task, urls));
-		sz = lua_url_adjust_skip_prob(task->task_timestamp,
-									  MESSAGE_FIELD(task, digest), &cb, sz);
-
-		lua_createtable(L, sz, 0);
-
-		if (cb.sort) {
-			struct rspamd_url **urls_sorted;
-			int i = 0;
-
-			urls_sorted = g_new0(struct rspamd_url *, sz);
-
-			kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
-				if (i < sz) {
-					urls_sorted[i] = u;
-					i++;
-				}
-			});
-
-			qsort(urls_sorted, i, sizeof(struct rspamd_url *), rspamd_url_cmp_qsort);
-
-			for (int j = 0; j < i; j++) {
-				lua_tree_url_callback(urls_sorted[j], urls_sorted[j], &cb);
-			}
-
-			g_free(urls_sorted);
-		}
-		else {
-			kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
-				lua_tree_url_callback(u, u, &cb);
-			});
-		}
-
+		lua_task_push_filtered_urls(L, task, &cb);
 		lua_url_cbdata_dtor(&cb);
 	}
 	else {
@@ -3179,8 +3304,15 @@ lua_task_inject_url(lua_State *L)
 
 	if (lua_isuserdata(L, 3)) {
 		/* We also have a mime part there */
-		mpart = *((struct rspamd_mime_part **)
-					  rspamd_lua_check_udata_maybe(L, 3, rspamd_mimepart_classname));
+		struct rspamd_mime_part **pmpart =
+			rspamd_lua_check_udata_maybe(L, 3, rspamd_mimepart_classname);
+
+		if (pmpart == NULL) {
+			return luaL_error(L, "invalid arguments: a mime part is expected "
+								 "as the third argument");
+		}
+
+		mpart = *pmpart;
 	}
 	if (task && task->message && url && url->url) {
 		rspamd_url_set_add_or_increase(MESSAGE_FIELD(task, urls), url->url, false,
@@ -3294,8 +3426,7 @@ lua_task_get_emails(lua_State *L)
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
 	struct lua_tree_cb_data cb;
-	struct rspamd_url *u;
-	gsize max_urls = 0, sz;
+	gsize max_urls = 0;
 
 	if (task) {
 		if (task->message) {
@@ -3318,16 +3449,7 @@ lua_task_get_emails(lua_State *L)
 				return luaL_error(L, "invalid arguments");
 			}
 
-			sz = kh_size(MESSAGE_FIELD(task, urls));
-			sz = lua_url_adjust_skip_prob(task->task_timestamp,
-										  MESSAGE_FIELD(task, digest), &cb, sz);
-
-			lua_createtable(L, sz, 0);
-
-			kh_foreach_key(MESSAGE_FIELD(task, urls), u, {
-				lua_tree_url_callback(u, u, &cb);
-			});
-
+			lua_task_push_filtered_urls(L, task, &cb);
 			lua_url_cbdata_dtor(&cb);
 		}
 		else {
@@ -3861,6 +3983,30 @@ lua_task_get_uuid(lua_State *L)
 }
 
 static int
+lua_task_get_hang_fingerprint(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task) {
+		if (task->msg_fingerprint != 0) {
+			char hex[RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN];
+
+			rspamd_message_fingerprint_hex(task->msg_fingerprint, hex);
+			lua_pushlstring(L, hex, RSPAMD_MESSAGE_FINGERPRINT_HEX_LEN - 1);
+		}
+		else {
+			lua_pushnil(L);
+		}
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
 lua_task_get_resolver(lua_State *L)
 {
 	LUA_TRACE_POINT;
@@ -4224,7 +4370,8 @@ lua_import_email_address(lua_State *L, struct rspamd_task *task,
 	}
 	else {
 		/* Construct addr */
-		len = addr->domain_len + addr->user_len + 1;
+		/* '@' and the terminating zero written by rspamd_snprintf */
+		len = addr->domain_len + addr->user_len + 2;
 		addr->addr = (const char *) rspamd_mempool_alloc(task->task_pool, len);
 		addr->addr_len = rspamd_snprintf((char *) addr->addr, len, "%*s@%*s",
 										 (int) addr->user_len, addr->user,
@@ -4387,7 +4534,7 @@ lua_task_set_recipients(lua_State *L)
 				/* Clear old addresses */
 				PTR_ARRAY_FOREACH(ptrs, i, tmp)
 				{
-					rspamd_email_address_free(addr);
+					rspamd_email_address_free(tmp);
 				}
 
 				g_ptr_array_set_size(ptrs, 0);
@@ -4695,7 +4842,14 @@ lua_task_set_from(lua_State *L)
 		else if (paddr) {
 			/* SMTP from case */
 			if (lua_import_email_address(L, task, 3, &addr)) {
-				task->from_envelope_orig = *paddr;
+				if (task->from_envelope_orig) {
+					/* Keep the original sender, free the previous rewrite */
+					rspamd_email_address_free(*paddr);
+				}
+				else {
+					task->from_envelope_orig = *paddr;
+				}
+
 				task->from_envelope = addr;
 				lua_pushboolean(L, true);
 			}
@@ -5480,9 +5634,10 @@ lua_task_resolve_shadow_result(lua_State *L,
 	return TRUE;
 }
 
-/* Push a name+info pair into the map table currently at top of stack. */
+/* Push a name+info pair into the map table at absolute index map_idx. */
 static inline void
 lua_task_symbol_push_into_map(lua_State *L,
+							  int map_idx,
 							  struct rspamd_task *task,
 							  const char *name,
 							  struct rspamd_symbol_result *s,
@@ -5490,7 +5645,7 @@ lua_task_symbol_push_into_map(lua_State *L,
 							  unsigned int *count)
 {
 	if (rspamd_lua_push_symbol_result(L, task, name, s, sres, FALSE, FALSE)) {
-		lua_setfield(L, -2, name);
+		lua_setfield(L, map_idx, name);
 		(*count)++;
 	}
 }
@@ -5515,12 +5670,13 @@ lua_task_get_symbol(lua_State *L)
 		}
 
 		lua_createtable(L, 0, 4);
+		int map_idx = lua_gettop(L);
 
 		lua_pushnil(L);
 		while (lua_next(L, 2) != 0) {
 			if (lua_type(L, -1) == LUA_TSTRING) {
 				const char *name = lua_tostring(L, -1);
-				lua_task_symbol_push_into_map(L, task, name, NULL, sres, &count);
+				lua_task_symbol_push_into_map(L, map_idx, task, name, NULL, sres, &count);
 			}
 			lua_pop(L, 1);
 		}
@@ -5588,11 +5744,12 @@ lua_task_get_symbol_regexp(lua_State *L)
 	}
 
 	lua_createtable(L, 0, 4);
+	int map_idx = lua_gettop(L);
 
 	kh_foreach_value(sres->symbols, s, {
 		if (!(s->flags & RSPAMD_SYMBOL_RESULT_IGNORED) && s->name) {
 			if (rspamd_regexp_match(re->re, s->name, strlen(s->name), FALSE)) {
-				lua_task_symbol_push_into_map(L, task, s->name, s, sres, &count);
+				lua_task_symbol_push_into_map(L, map_idx, task, s->name, s, sres, &count);
 			}
 		}
 	});
@@ -5895,6 +6052,129 @@ lua_task_get_symbols_numeric(lua_State *L)
 	}
 
 	return 2;
+}
+
+struct lua_profile_count_ctx {
+	unsigned int n;
+	unsigned int hit;
+	double min_time;
+};
+
+static void
+lua_task_profile_count_cb(struct rspamd_task *task,
+						  const struct rspamd_symcache_profile_entry *entry,
+						  gpointer ud)
+{
+	struct lua_profile_count_ctx *ctx = (struct lua_profile_count_ctx *) ud;
+
+	ctx->n++;
+
+	if (entry->time_ms >= ctx->min_time) {
+		ctx->hit++;
+	}
+}
+
+struct lua_profile_fill_ctx {
+	lua_State *L;
+	int names, times, sync_times, flags;
+	int idx;
+};
+
+static void
+lua_task_profile_fill_cb(struct rspamd_task *task,
+						 const struct rspamd_symcache_profile_entry *entry,
+						 gpointer ud)
+{
+	struct lua_profile_fill_ctx *ctx = (struct lua_profile_fill_ctx *) ud;
+	lua_State *L = ctx->L;
+
+	ctx->idx++;
+	lua_pushstring(L, entry->symbol);
+	lua_rawseti(L, ctx->names, ctx->idx);
+	lua_pushnumber(L, entry->time_ms);
+	lua_rawseti(L, ctx->times, ctx->idx);
+	lua_pushnumber(L, entry->sync_time_ms);
+	lua_rawseti(L, ctx->sync_times, ctx->idx);
+	lua_pushinteger(L, entry->flags);
+	lua_rawseti(L, ctx->flags, ctx->idx);
+}
+
+static int
+lua_task_get_symbols_profile(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	gboolean all = FALSE, have_min = FALSE;
+	double min_time = 0;
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	/* Validate options before anything is allocated */
+	if (!lua_isnoneornil(L, 2)) {
+		if (lua_type(L, 2) != LUA_TTABLE) {
+			return luaL_error(L, "invalid arguments: options must be a table");
+		}
+
+		lua_getfield(L, 2, "all");
+		if (!lua_isnil(L, -1)) {
+			if (lua_type(L, -1) != LUA_TBOOLEAN) {
+				return luaL_error(L, "invalid arguments: `all` must be a boolean");
+			}
+			all = lua_toboolean(L, -1);
+		}
+		lua_pop(L, 1);
+
+		lua_getfield(L, 2, "min_time");
+		if (!lua_isnil(L, -1)) {
+			if (lua_type(L, -1) != LUA_TNUMBER) {
+				return luaL_error(L, "invalid arguments: `min_time` must be a number");
+			}
+			min_time = lua_tonumber(L, -1);
+			have_min = TRUE;
+		}
+		lua_pop(L, 1);
+	}
+
+	if (!rspamd_symcache_has_profile(task)) {
+		lua_pushnil(L);
+		return 1;
+	}
+
+	if (have_min) {
+		struct lua_profile_count_ctx cctx = {0, 0, min_time};
+
+		rspamd_symcache_profile_foreach(task, all, lua_task_profile_count_cb, &cctx);
+
+		if (cctx.hit == 0) {
+			lua_pushnil(L);
+			return 1;
+		}
+	}
+
+	struct lua_profile_fill_ctx fctx;
+
+	lua_createtable(L, 0, 4);
+	lua_createtable(L, 4, 0);
+	fctx.names = lua_gettop(L);
+	lua_createtable(L, 4, 0);
+	fctx.times = lua_gettop(L);
+	lua_createtable(L, 4, 0);
+	fctx.sync_times = lua_gettop(L);
+	lua_createtable(L, 4, 0);
+	fctx.flags = lua_gettop(L);
+	fctx.L = L;
+	fctx.idx = 0;
+
+	rspamd_symcache_profile_foreach(task, all, lua_task_profile_fill_cb, &fctx);
+
+	lua_setfield(L, -5, "flags");
+	lua_setfield(L, -4, "sync_times");
+	lua_setfield(L, -3, "times");
+	lua_setfield(L, -2, "names");
+
+	return 1;
 }
 
 static int
@@ -6435,6 +6715,12 @@ lua_task_has_flag(lua_State *L)
 						  RSPAMD_TASK_FLAG_MESSAGE_REWRITE);
 		LUA_TASK_GET_PROTOCOL_FLAG(flag, "milter",
 								   RSPAMD_TASK_PROTOCOL_FLAG_MILTER);
+
+		if (!found && strcmp(flag, "hang_blocked") == 0) {
+			/* Not a flag bit: soft rejected by the hang blacklist, not parsed */
+			lua_pushboolean(L, task->hang_blocked);
+			found = TRUE;
+		}
 
 		if (!found) {
 			msg_warn_task("unknown flag requested: %s", flag);
@@ -7367,15 +7653,16 @@ lua_task_store_in_file(lua_State *L)
 	gboolean force_new = FALSE, keep = FALSE;
 	char fpath[PATH_MAX];
 	const char *tmpmask = NULL, *fname = NULL;
-	unsigned int mode = 00600;
+	int64_t mode = 00600;
 	int fd;
 	struct lua_file_cbdata *cbdata;
 	GError *err = NULL;
 
 	if (task) {
 		if (lua_istable(L, 2)) {
+			/* Keep the defaults above for missing keys (mode must stay 0600) */
 			if (!rspamd_lua_parse_table_arguments(L, 2, &err,
-												  RSPAMD_LUA_PARSE_ARGUMENTS_DEFAULT,
+												  RSPAMD_LUA_PARSE_ARGUMENTS_IGNORE_MISSING,
 												  "filename=S;tmpmask=S;mode=I;force_new=B;keep=B",
 												  &fname, &tmpmask, &mode, &force_new, &keep)) {
 				msg_err_task("cannot get parameters list: %e", err);
@@ -7423,14 +7710,30 @@ lua_task_store_in_file(lua_State *L)
 				lua_pushnil(L);
 			}
 			else {
-				if (write(fd, task->msg.begin, task->msg.len) == -1) {
-					msg_err_task("cannot write file %s: %s", fpath,
-								 strerror(errno));
-					unlink(fname);
-					close(fd);
-					lua_pushnil(L);
+				const char *wpos = task->msg.begin;
+				gsize wremain = task->msg.len;
 
-					return 1;
+				while (wremain > 0) {
+					gssize w = write(fd, wpos, wremain);
+
+					if (w == -1 && errno == EINTR) {
+						continue;
+					}
+
+					if (w <= 0) {
+						int saved_errno = w == 0 ? EIO : errno;
+
+						msg_err_task("cannot write file %s: %s", fname,
+									 strerror(saved_errno));
+						unlink(fname);
+						close(fd);
+						lua_pushnil(L);
+
+						return 1;
+					}
+
+					wpos += w;
+					wremain -= w;
 				}
 
 				cbdata = rspamd_mempool_alloc(task->task_pool, sizeof(*cbdata));
@@ -7762,6 +8065,7 @@ lua_task_disable_action(lua_State *L)
 	action_name = luaL_checkstring(L, 2);
 
 	if (task && action_name) {
+		bool found = false;
 
 		for (unsigned int i = 0; i < task->result->nactions; i++) {
 			action_res = &task->result->actions_config[i];
@@ -7775,8 +8079,13 @@ lua_task_disable_action(lua_State *L)
 					lua_pushboolean(L, true);
 				}
 
+				found = true;
 				break;
 			}
+		}
+
+		if (!found) {
+			lua_pushboolean(L, false);
 		}
 	}
 	else {
@@ -8518,30 +8827,65 @@ lua_archive_get_type(lua_State *L)
 	return 1;
 }
 
+/*
+ * A read of the first files of an archive, entry after entry. Readers go by
+ * one of two listings, the directory or the local headers (whose names are
+ * aliases), so each listing is read up to its first `max_files` files. The
+ * other names of a file listed right after it come with it. So names cannot
+ * crowd the files after them out of a limited read, and the read is bounded
+ */
+struct lua_archive_files_read {
+	unsigned int max_files;
+	unsigned int nfiles[2]; /* Of the directory, of the local headers */
+	gboolean taking;
+};
+
+static void
+lua_archive_files_read_init(lua_State *L, int pos, struct lua_archive_files_read *rd)
+{
+	memset(rd, 0, sizeof(*rd));
+	/* As before: a negative limit reads all */
+	rd->max_files = lua_isnumber(L, pos) ? (unsigned int) lua_tointeger(L, pos) : G_MAXUINT;
+}
+
+static gboolean
+lua_archive_files_read_takes(struct lua_archive_files_read *rd, const struct rspamd_archive_file *f)
+{
+	if (!(f->flags & RSPAMD_ARCHIVE_FILE_SAME_ENTRY)) {
+		unsigned int listing = (f->flags & RSPAMD_ARCHIVE_FILE_ALIAS) ? 1 : 0;
+
+		rd->taking = rd->nfiles[listing] < rd->max_files;
+
+		if (rd->taking) {
+			rd->nfiles[listing]++;
+		}
+	}
+
+	return rd->taking;
+}
+
 static int
 lua_archive_get_files(lua_State *L)
 {
 	LUA_TRACE_POINT;
 	struct rspamd_archive *arch = lua_check_archive(L);
-	unsigned int i, max_files = 0;
+	struct lua_archive_files_read rd;
+	unsigned int i, n = 0;
 	struct rspamd_archive_file *f;
 
 	if (arch != NULL) {
-		if (lua_isnumber(L, 2)) {
-			max_files = lua_tointeger(L, 2);
-			max_files = MIN(arch->files->len, max_files);
-		}
-		else {
-			max_files = arch->files->len;
-		}
+		lua_archive_files_read_init(L, 2, &rd);
+		lua_newtable(L);
 
-		lua_createtable(L, max_files, 0);
-
-		for (i = 0; i < max_files; i++) {
+		for (i = 0; i < arch->files->len; i++) {
 			f = g_ptr_array_index(arch->files, i);
 
+			if (!lua_archive_files_read_takes(&rd, f)) {
+				continue;
+			}
+
 			lua_pushlstring(L, f->fname->str, f->fname->len);
-			lua_rawseti(L, -2, i + 1);
+			lua_rawseti(L, -2, ++n);
 		}
 	}
 	else {
@@ -8556,24 +8900,22 @@ lua_archive_get_files_full(lua_State *L)
 {
 	LUA_TRACE_POINT;
 	struct rspamd_archive *arch = lua_check_archive(L);
-	unsigned int i, max_files = 0;
+	struct lua_archive_files_read rd;
+	unsigned int i, n = 0;
 	struct rspamd_archive_file *f;
 
 	if (arch != NULL) {
-		if (lua_isnumber(L, 2)) {
-			max_files = lua_tointeger(L, 2);
-			max_files = MIN(arch->files->len, max_files);
-		}
-		else {
-			max_files = arch->files->len;
-		}
+		lua_archive_files_read_init(L, 2, &rd);
+		lua_newtable(L);
 
-		lua_createtable(L, max_files, 0);
-
-		for (i = 0; i < max_files; i++) {
+		for (i = 0; i < arch->files->len; i++) {
 			f = g_ptr_array_index(arch->files, i);
 
-			lua_createtable(L, 0, 4);
+			if (!lua_archive_files_read_takes(&rd, f)) {
+				continue;
+			}
+
+			lua_createtable(L, 0, 5);
 
 			lua_pushstring(L, "name");
 			lua_pushlstring(L, f->fname->str, f->fname->len);
@@ -8591,7 +8933,11 @@ lua_archive_get_files_full(lua_State *L)
 			lua_pushboolean(L, (f->flags & RSPAMD_ARCHIVE_FILE_ENCRYPTED) ? true : false);
 			lua_settable(L, -3);
 
-			lua_rawseti(L, -2, i + 1);
+			lua_pushstring(L, "alias");
+			lua_pushboolean(L, (f->flags & RSPAMD_ARCHIVE_FILE_ALIAS) ? true : false);
+			lua_settable(L, -3);
+
+			lua_rawseti(L, -2, ++n);
 		}
 	}
 	else {
@@ -8699,7 +9045,6 @@ lua_archive_get_filename(lua_State *L)
 }
 
 struct rspamd_task_timer_cbdata {
-	lua_State *L;
 	struct rspamd_task *task;
 	struct rspamd_symcache_dynamic_item *item;
 	struct rspamd_async_event *async_ev;
@@ -8713,17 +9058,24 @@ lua_timer_fin(gpointer arg)
 	struct rspamd_task_timer_cbdata *cbdata = (struct rspamd_task_timer_cbdata *) arg;
 
 	ev_timer_stop(cbdata->task->event_loop, &cbdata->ev);
-	luaL_unref(cbdata->L, LUA_REGISTRYINDEX, cbdata->cbref);
+	luaL_unref(cbdata->task->cfg->lua_state, LUA_REGISTRYINDEX, cbdata->cbref);
 }
 
 static void
 lua_task_timer_cb(struct ev_loop *loop, struct ev_timer *t, int events)
 {
 	struct rspamd_task_timer_cbdata *cbdata = (struct rspamd_task_timer_cbdata *) t->data;
+	struct lua_callback_state cbs;
 	lua_State *L;
 	bool schedule_more = false;
 
-	L = cbdata->L;
+	/*
+	 * Not the state that has added the timer: that one can be a pooled thread
+	 * which is a suspended coroutine of somebody else by now, and a call on it
+	 * would break that coroutine
+	 */
+	lua_thread_pool_prepare_callback(cbdata->task->cfg->lua_thread_pool, &cbs);
+	L = cbs.L;
 
 	lua_pushcfunction(L, &rspamd_lua_traceback);
 	int err_idx = lua_gettop(L);
@@ -8742,8 +9094,17 @@ lua_task_timer_cb(struct ev_loop *loop, struct ev_timer *t, int events)
 		}
 	}
 
+	/* Drop the traceback handler and the result/error */
+	lua_settop(L, err_idx - 1);
+	lua_thread_pool_restore_callback(&cbs);
+
 	if (schedule_more) {
-		ev_timer_again(loop, t);
+		/*
+		 * The timer is a one shot one and it has been stopped before this callback:
+		 * ev_timer_again does nothing for a timer without repeat that is not active,
+		 * so it has to be started
+		 */
+		ev_timer_start(loop, t);
 	}
 	else {
 		/* Cleanup */
@@ -8762,6 +9123,11 @@ lua_task_add_timer(lua_State *L)
 	struct rspamd_task *task;
 
 	task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments: task expected");
+	}
+
 	ev_base = task->event_loop;
 	if (!lua_isfunction(L, 3)) {
 		return luaL_error(L, "invalid arguments: callback expected");
@@ -8771,8 +9137,24 @@ lua_task_add_timer(lua_State *L)
 		return luaL_error(L, "invalid arguments: timeout expected");
 	}
 
+	if (task->s == NULL) {
+		return luaL_error(L, "invalid arguments: task has no session");
+	}
+
+	/*
+	 * A session that is being cleaned up or destroyed (e.g. a finaliser has
+	 * called a Lua callback that schedules a retry) refuses new events. A timer
+	 * armed without its event would never be stopped and would fire after the
+	 * task and this cbdata are freed
+	 */
+	if (rspamd_session_blocked(task->s)) {
+		lua_pushboolean(L, false);
+		lua_pushstring(L, "task is finishing");
+
+		return 2;
+	}
+
 	struct rspamd_task_timer_cbdata *cbdata = rspamd_mempool_alloc(task->task_pool, sizeof(*cbdata));
-	cbdata->L = L;
 	lua_pushvalue(L, 3);
 	cbdata->ev.data = cbdata;
 	cbdata->cbref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -8787,6 +9169,10 @@ lua_task_add_timer(lua_State *L)
 	ev_timer_init(&cbdata->ev, lua_task_timer_cb, lua_tonumber(L, 2), 0.0);
 	ev_timer_start(ev_base, &cbdata->ev);
 
+	/*
+	 * Nothing on success: `return task:add_timer(...)` at the end of a symbol
+	 * callback must not become a symbol result
+	 */
 	return 0;
 }
 

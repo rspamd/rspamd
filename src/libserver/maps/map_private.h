@@ -115,6 +115,7 @@ struct http_map_data {
 	rspamd_fstring_t *etag;
 	time_t last_modified;
 	time_t last_checked;
+	time_t next_check;
 	gboolean request_sent;
 	uint64_t gen;
 	uint16_t port;
@@ -167,6 +168,26 @@ struct rspamd_map_backend {
 
 struct map_periodic_cbdata;
 
+enum rspamd_map_periodic_opts {
+	RSPAMD_MAP_SCHEDULE_NORMAL = 0,
+	RSPAMD_MAP_SCHEDULE_ERROR = (1u << 0u),
+	RSPAMD_MAP_SCHEDULE_LOCKED = (1u << 1u),
+	RSPAMD_MAP_SCHEDULE_INIT = (1u << 2u),
+	/* The map file has just been truncated: an editor is likely rewriting it */
+	RSPAMD_MAP_SCHEDULE_TRUNCATED = (1u << 3u),
+};
+
+/*
+ * Why a map update has failed; it decides how soon we try again
+ */
+enum rspamd_map_error_class {
+	RSPAMD_MAP_ERROR_NONE = 0,
+	/* The source can recover by itself: DNS, connect, IO, HTTP 5xx */
+	RSPAMD_MAP_ERROR_TRANSIENT,
+	/* The source has answered with something unusable: HTTP 4xx, bad content */
+	RSPAMD_MAP_ERROR_PERMANENT,
+};
+
 /*
  * Shared between workers
  */
@@ -203,6 +224,12 @@ struct rspamd_map {
 	ev_tstamp timeout;
 	double poll_timeout;
 	time_t next_check;
+	/* Consecutive failed updates of the same class, reset by a successful one */
+	enum rspamd_map_error_class error_class;
+	unsigned int error_streak;
+	/* Retry-After of the last failure; zero is a valid value */
+	bool error_has_retry_after;
+	double error_retry_after;
 	bool active_http;
 	bool non_trivial;          /* E.g. has http backends in active mode */
 	bool file_only;            /* No HTTP backends found */
@@ -210,6 +237,7 @@ struct rspamd_map {
 	bool no_file_read;         /* Do not read files, pass filename to consumer */
 	bool seen;                 /* This map has already been watched or pre-loaded */
 	bool has_data;             /* Map data has been delivered to the consumer in this process */
+	bool rebuild_pending;      /* A backend has changed but the reread has failed: reread when the check passes */
 	gsize no_file_read_offset; /* Payload offset when consumer mmaps the file (0 for file, 4096 for HTTP cache) */
 	/* Shared lock for temporary disabling of map reading (e.g. when this map is written by UI) */
 	struct rspamd_map_shared_data *shared;
@@ -227,8 +255,13 @@ struct map_periodic_cbdata {
 	struct rspamd_map *map;
 	struct map_cb_data cbdata;
 	ev_timer ev;
+	/* Some backend has reported new data while the backends are checked */
+	gboolean changed;
+	/* All backends are checked, now they are being read */
 	gboolean need_modify;
-	gboolean errored;
+	enum rspamd_map_error_class errored;
+	bool has_retry_after;
+	double retry_after;
 	unsigned int cur_backend;
 	ref_entry_t ref;
 };
@@ -275,6 +308,46 @@ struct http_callback_data {
 
 	ref_entry_t ref;
 };
+
+/**
+ * Classifies a failed HTTP reply of a map source
+ * @param code HTTP status code
+ * @param has_retry_after whether the reply carries a usable Retry-After
+ */
+enum rspamd_map_error_class rspamd_map_http_error_class(int code,
+														bool has_retry_after);
+
+/**
+ * Returns the delay before the next try of a map that has failed to update
+ * @param poll_timeout normal poll interval of the map
+ * @param cls class of the failure
+ * @param streak number of consecutive failures of this class, this one included
+ * @param has_data whether the map has any data to serve meanwhile
+ * @param has_retry_after whether the source has requested a delay
+ * @param retry_after delay requested by the source, zero meaning at once
+ */
+double rspamd_map_error_delay(double poll_timeout,
+							  enum rspamd_map_error_class cls,
+							  unsigned int streak,
+							  bool has_data,
+							  bool has_retry_after,
+							  double retry_after);
+
+/**
+ * Parses a Retry-After header value (delta-seconds or an HTTP-date)
+ * @param hdr header value, NULL if there is no header
+ * @param now time the delay is counted from
+ * @param delay output: delay in seconds, zero meaning at once
+ * @return FALSE if the header is missing or malformed
+ */
+gboolean rspamd_map_parse_retry_after(const rspamd_ftok_t *hdr, time_t now,
+									  double *delay);
+
+/**
+ * Arms the timer of the next update check of a map
+ * @param how a combination of `enum rspamd_map_periodic_opts`
+ */
+void rspamd_map_schedule_periodic(struct rspamd_map *map, int how);
 
 #ifdef __cplusplus
 }

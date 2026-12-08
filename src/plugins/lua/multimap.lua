@@ -1291,7 +1291,7 @@ local function multimap_query_redis(key, task, value, callback)
     srch[#srch + 1] = tostring(value)
     -- IPv6 case
     local maxbits = 128
-    local minbits = 64
+    local minbits = 7
     if value:get_version() == 4 then
       maxbits = 32
       minbits = 8
@@ -1782,7 +1782,9 @@ local function multimap_callback(task, rule)
           end
         end
 
-        return p:is_archive() and det_type == 'archive' and not rule.skip_archives
+        -- A self-extracting archive is a program with files in it
+        return p:is_archive() and (det_type == 'archive' or det_type == 'executable')
+            and not rule.skip_archives
       end
 
       for _, p in fun.iter(fun.filter(filter_parts, parts)) do
@@ -2360,6 +2362,7 @@ end
 
 -- Registration
 local opts = rspamd_config:get_all_opt(N)
+require("lua_dynconf").register_static(N, opts)
 if opts and type(opts) == 'table' then
   redis_params = rspamd_parse_redis_server(N)
 

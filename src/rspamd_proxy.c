@@ -242,6 +242,7 @@ struct rspamd_proxy_session {
 	struct rspamd_proxy_ctx *ctx;
 	rspamd_inet_addr_t *client_addr;
 	struct rspamd_http_connection *client_conn;
+	/* Borrowed from the milter library; only valid until its close callback. */
 	struct rspamd_milter_session *client_milter_conn;
 	struct rspamd_http_upstream *backend;
 	gpointer map;
@@ -262,6 +263,7 @@ struct rspamd_proxy_session {
 	 */
 	gboolean allow_file_shm;
 	gboolean local_client;
+	gboolean conn_counted;
 	/* Key in ctx->conns_per_source, owned by the session, NULL if not counted */
 	char *source_key;
 
@@ -279,6 +281,7 @@ struct rspamd_proxy_session {
 };
 
 static gboolean proxy_send_master_message(struct rspamd_proxy_session *session);
+static void proxy_close_follow_master_mirrors(struct rspamd_proxy_session *session);
 static void proxy_multistage_complete(struct rspamd_proxy_session *session, const char *wire, gsize len);
 static void proxy_multistage_cancel(struct rspamd_proxy_session *session);
 static gboolean proxy_multistage_self_scan(struct rspamd_proxy_session *session);
@@ -409,7 +412,7 @@ rspamd_proxy_parse_lua_parser(lua_State *L, const ucl_object_t *obj,
 {
 	const char *lua_script;
 	gsize slen;
-	int err_idx, ref_idx;
+	int err_idx, ref_idx, old_top;
 	gboolean has_ref = FALSE;
 
 	g_assert(obj != NULL);
@@ -420,6 +423,7 @@ rspamd_proxy_parse_lua_parser(lua_State *L, const ucl_object_t *obj,
 	*ref_to = -1;
 
 	lua_script = ucl_object_tolstring(obj, &slen);
+	old_top = lua_gettop(L);
 	lua_pushcfunction(L, &rspamd_lua_traceback);
 	err_idx = lua_gettop(L);
 
@@ -430,7 +434,7 @@ rspamd_proxy_parse_lua_parser(lua_State *L, const ucl_object_t *obj,
 					EINVAL,
 					"cannot load lua parser script: %s",
 					lua_tostring(L, -1));
-		lua_settop(L, 0); /* Error function */
+		lua_settop(L, old_top); /* Error function */
 
 		return FALSE;
 	}
@@ -442,7 +446,7 @@ rspamd_proxy_parse_lua_parser(lua_State *L, const ucl_object_t *obj,
 					EINVAL,
 					"cannot init lua parser script: %s",
 					lua_tostring(L, -1));
-		lua_settop(L, 0);
+		lua_settop(L, old_top);
 
 		return FALSE;
 	}
@@ -456,23 +460,31 @@ rspamd_proxy_parse_lua_parser(lua_State *L, const ucl_object_t *obj,
 		 * From converts parent request to a client one
 		 * To converts client request to a parent one
 		 */
-		lua_pushstring(L, "from");
-		lua_gettable(L, -2);
+		int tbl_idx = lua_gettop(L);
+
+		lua_getfield(L, tbl_idx, "from");
 
 		if (lua_isfunction(L, -1)) {
 			ref_idx = luaL_ref(L, LUA_REGISTRYINDEX);
 			*ref_from = ref_idx;
 			has_ref = TRUE;
 		}
+		else {
+			lua_pop(L, 1);
+		}
 
-		lua_pushstring(L, "to");
-		lua_gettable(L, -2);
+		lua_getfield(L, tbl_idx, "to");
 
 		if (lua_isfunction(L, -1)) {
 			ref_idx = luaL_ref(L, LUA_REGISTRYINDEX);
 			*ref_to = ref_idx;
 			has_ref = TRUE;
 		}
+		else {
+			lua_pop(L, 1);
+		}
+
+		lua_settop(L, old_top);
 	}
 	else if (!lua_isfunction(L, -1)) {
 		g_set_error(err,
@@ -480,7 +492,7 @@ rspamd_proxy_parse_lua_parser(lua_State *L, const ucl_object_t *obj,
 					EINVAL,
 					"cannot init lua parser script: "
 					"must return function");
-		lua_settop(L, 0);
+		lua_settop(L, old_top);
 
 		return FALSE;
 	}
@@ -488,7 +500,7 @@ rspamd_proxy_parse_lua_parser(lua_State *L, const ucl_object_t *obj,
 		/* Just parser from protocol */
 		ref_idx = luaL_ref(L, LUA_REGISTRYINDEX);
 		*ref_from = ref_idx;
-		lua_settop(L, 0);
+		lua_settop(L, old_top);
 		has_ref = TRUE;
 	}
 
@@ -1614,6 +1626,10 @@ proxy_source_conn_reserve(struct rspamd_proxy_ctx *ctx, const char *key)
 static void
 proxy_conn_release(struct rspamd_proxy_session *session)
 {
+	if (!session->conn_counted) {
+		return;
+	}
+	session->conn_counted = FALSE;
 	session->worker->nconns--;
 
 	if (session->source_key) {
@@ -1657,10 +1673,7 @@ proxy_session_dtor(struct rspamd_proxy_session *session)
 		proxy_backend_close_connection(session->master_conn);
 	}
 
-	if (session->client_milter_conn) {
-		rspamd_milter_session_unref(session->client_milter_conn);
-	}
-	else if (session->client_conn) {
+	if (session->client_conn) {
 		rspamd_http_connection_reset(session->client_conn);
 		rspamd_http_connection_unref(session->client_conn);
 	}
@@ -1712,13 +1725,7 @@ proxy_session_dtor(struct rspamd_proxy_session *session)
 		rspamd_mempool_delete(session->pool);
 	}
 
-	/* For milter sessions nconns is decremented explicitly when the MTA TCP
-	 * connection closes (proxy_milter_finish_handler / proxy_milter_error_handler)
-	 * because proxy_session_refresh creates a new session per message — each
-	 * intermediate session would otherwise decrement nconns prematurely. */
-	if (!session->ctx->milter) {
-		proxy_conn_release(session);
-	}
+	proxy_conn_release(session);
 
 	g_free(session->source_key);
 	g_free(session);
@@ -1867,6 +1874,8 @@ proxy_session_refresh(struct rspamd_proxy_session *session)
 	nsession->local_client = session->local_client;
 	nsession->source_key = session->source_key;
 	session->source_key = NULL;
+	nsession->conn_counted = session->conn_counted;
+	session->conn_counted = FALSE;
 	nsession->ctx = session->ctx;
 	nsession->worker = session->worker;
 	nsession->pool = rspamd_mempool_new_short_lived("proxy");
@@ -1921,32 +1930,157 @@ static const char *proxy_privileged_file_args[] = {"File", "Path"};
 static const char *proxy_privileged_shm_args[] = {"Shm", "Shm-Offset",
 												  "Shm-Length"};
 
+/*
+ * Tells whether a query segment ("key", "key=value" or "key=") names one of
+ * the arguments. The key is url-decoded and compared ignoring case, and it
+ * ends at the first NUL byte: an older upstream turns each key into a header
+ * name with strlen(), so `File%00x` is the header `File` there. The decoder
+ * writes nothing for a malformed escape, so a raw key can be much longer
+ * than the name it decodes to and has to be decoded in full.
+ */
 static gboolean
-proxy_has_query_arg(GHashTable *query_args, const char *name)
+proxy_query_segment_matches(const char *seg, gsize seg_len,
+							const char **names, unsigned int nnames)
 {
-	rspamd_ftok_t srch;
+	/* A key never starts with '=' here, as in the query parser */
+	const char *eq = seg_len > 1 ? memchr(seg + 1, '=', seg_len - 1) : NULL;
+	gsize klen = eq ? (gsize) (eq - seg) : seg_len;
+	char kbuf[64], *key = kbuf;
+	gboolean found = FALSE;
+	const char *nul;
+	gsize dlen;
+	unsigned int i;
 
-	srch.begin = name;
-	srch.len = strlen(name);
+	if (seg_len == 0) {
+		return FALSE;
+	}
 
-	return g_hash_table_lookup(query_args, &srch) != NULL;
+	if (klen > sizeof(kbuf)) {
+		/* The decoder never makes the key longer */
+		key = g_malloc(klen);
+	}
+
+	dlen = rspamd_url_decode(key, seg, klen);
+	nul = memchr(key, '\0', dlen);
+
+	if (nul != NULL) {
+		dlen = nul - key;
+	}
+
+	for (i = 0; i < nnames; i++) {
+		if (strlen(names[i]) == dlen &&
+			g_ascii_strncasecmp(key, names[i], dlen) == 0) {
+			found = TRUE;
+			break;
+		}
+	}
+
+	if (key != kbuf) {
+		g_free(key);
+	}
+
+	return found;
+}
+
+/* Same matching as above over a whole query string */
+static gboolean
+proxy_query_has_arg(const char *seg, const char *end,
+					const char **names, unsigned int nnames)
+{
+	while (seg < end) {
+		const char *amp = memchr(seg, '&', end - seg);
+		const char *seg_end = amp ? amp : end;
+
+		if (proxy_query_segment_matches(seg, seg_end - seg, names, nnames)) {
+			return TRUE;
+		}
+
+		seg = amp ? amp + 1 : end;
+	}
+
+	return FALSE;
 }
 
 /*
- * Rebuilds msg->url without the listed query arguments. Does nothing at all
- * unless at least one of them is really there.
+ * Removes the named query arguments from msg->url. Names are matched by
+ * proxy_query_segment_matches(): the key is url-decoded, cut at the first NUL
+ * and compared ignoring case. Everything that stays is copied byte for byte
+ * from the original URL. The decoded values must never be written back: a
+ * decoded '&',
+ * '=', space or CR/LF would turn into a new argument, or into a new header
+ * line, at the upstream. Does nothing at all unless one of the arguments is
+ * really there. The URL has to be parsed by the caller (with is_connect = 0).
  */
+static void
+proxy_drop_query_args(struct rspamd_http_message *msg,
+					  const struct http_parser_url *u,
+					  const char **names, unsigned int nnames)
+{
+	const char *url, *seg, *end;
+	rspamd_fstring_t *new_url;
+	gboolean dropped = FALSE, kept = FALSE;
+
+	if (!(u->field_set & (1 << UF_QUERY)) || u->field_data[UF_QUERY].off == 0) {
+		return;
+	}
+
+	url = RSPAMD_FSTRING_DATA(msg->url);
+	seg = url + u->field_data[UF_QUERY].off;
+	end = seg + u->field_data[UF_QUERY].len;
+
+	/*
+	 * UF_QUERY.off addresses the first byte *after* the '?', so the prefix has
+	 * to stop one byte short of it: copying up to `off` would keep the original
+	 * delimiter and the one appended below would produce a second one.
+	 */
+	new_url = rspamd_fstring_new_init(url, u->field_data[UF_QUERY].off - 1);
+	new_url = rspamd_fstring_append(new_url, "?", 1);
+
+	while (seg < end) {
+		const char *amp = memchr(seg, '&', end - seg);
+		const char *seg_end = amp ? amp : end;
+		gsize seg_len = seg_end - seg;
+		gboolean skip = FALSE;
+
+		if (seg_len > 0) {
+			skip = proxy_query_segment_matches(seg, seg_len, names, nnames);
+
+			if (skip) {
+				dropped = TRUE;
+			}
+			else {
+				if (kept) {
+					new_url = rspamd_fstring_append(new_url, "&", 1);
+				}
+
+				new_url = rspamd_fstring_append(new_url, seg, seg_len);
+				kept = TRUE;
+			}
+		}
+
+		seg = amp ? amp + 1 : end;
+	}
+
+	if (!dropped) {
+		rspamd_fstring_free(new_url);
+
+		return;
+	}
+
+	if (!kept) {
+		/* Nothing is left, so the '?' goes as well */
+		rspamd_fstring_erase(new_url, new_url->len - 1, 1);
+	}
+
+	rspamd_fstring_free(msg->url);
+	msg->url = new_url;
+}
+
 static void
 proxy_strip_query_args(struct rspamd_http_message *msg,
 					   const char **names, unsigned int nnames)
 {
 	struct http_parser_url u;
-	GHashTable *query_args;
-	GHashTableIter it;
-	gpointer k, v;
-	rspamd_fstring_t *new_url;
-	unsigned int i;
-	gboolean found = FALSE;
 
 	if (msg->url == NULL || msg->url->len == 0) {
 		return;
@@ -1957,71 +2091,7 @@ proxy_strip_query_args(struct rspamd_http_message *msg,
 		return;
 	}
 
-	if (!(u.field_set & (1 << UF_QUERY))) {
-		return;
-	}
-
-	query_args = rspamd_http_message_parse_query(msg);
-
-	for (i = 0; i < nnames; i++) {
-		if (proxy_has_query_arg(query_args, names[i])) {
-			found = TRUE;
-			break;
-		}
-	}
-
-	if (!found) {
-		g_hash_table_unref(query_args);
-
-		return;
-	}
-
-	if (u.field_data[UF_QUERY].off == 0) {
-		/* A query always follows a '?', so this cannot happen; be defensive */
-		g_hash_table_unref(query_args);
-
-		return;
-	}
-
-	/*
-	 * UF_QUERY.off addresses the first byte *after* the '?', so the prefix has
-	 * to stop one byte short of it: copying up to `off` would keep the original
-	 * delimiter and the one appended below would produce a second one.
-	 */
-	new_url = rspamd_fstring_new_init(RSPAMD_FSTRING_DATA(msg->url),
-									  u.field_data[UF_QUERY].off - 1);
-	new_url = rspamd_fstring_append(new_url, "?", 1);
-
-	g_hash_table_iter_init(&it, query_args);
-
-	while (g_hash_table_iter_next(&it, &k, &v)) {
-		const rspamd_ftok_t *key_tok = k, *tok = v;
-		gboolean skip = FALSE;
-
-		for (i = 0; i < nnames; i++) {
-			rspamd_ftok_t srch;
-
-			srch.begin = names[i];
-			srch.len = strlen(names[i]);
-
-			if (rspamd_ftok_icase_equal(key_tok, &srch)) {
-				skip = TRUE;
-				break;
-			}
-		}
-
-		if (!skip) {
-			rspamd_printf_fstring(&new_url, "%T=%T&", key_tok, tok);
-		}
-	}
-
-	/* Erase last character (might be either & or ?) */
-	rspamd_fstring_erase(new_url, new_url->len - 1, 1);
-
-	rspamd_fstring_free(msg->url);
-	msg->url = new_url;
-
-	g_hash_table_unref(query_args);
+	proxy_drop_query_args(msg, &u, names, nnames);
 }
 
 /*
@@ -2044,7 +2114,6 @@ proxy_sanitize_privileged_inputs(struct rspamd_http_message *msg,
 								 int *err_code, const char **err_status)
 {
 	unsigned int i;
-	GHashTable *query_args = NULL;
 	struct http_parser_url u;
 	gboolean has_file_arg = FALSE;
 
@@ -2079,16 +2148,13 @@ proxy_sanitize_privileged_inputs(struct rspamd_http_message *msg,
 		http_parser_parse_url(RSPAMD_FSTRING_DATA(msg->url),
 							  RSPAMD_FSTRING_LEN(msg->url), 0, &u) == 0 &&
 		(u.field_set & (1 << UF_QUERY))) {
-		query_args = rspamd_http_message_parse_query(msg);
+		const char *query = RSPAMD_FSTRING_DATA(msg->url) +
+							u.field_data[UF_QUERY].off;
 
-		for (i = 0; i < G_N_ELEMENTS(proxy_privileged_file_args); i++) {
-			if (proxy_has_query_arg(query_args, proxy_privileged_file_args[i])) {
-				has_file_arg = TRUE;
-				break;
-			}
-		}
-
-		g_hash_table_unref(query_args);
+		has_file_arg = proxy_query_has_arg(query,
+										   query + u.field_data[UF_QUERY].len,
+										   proxy_privileged_file_args,
+										   G_N_ELEMENTS(proxy_privileged_file_args));
 	}
 
 	if (has_file_arg) {
@@ -2110,14 +2176,12 @@ static gboolean
 proxy_check_file(struct rspamd_http_message *msg,
 				 struct rspamd_proxy_session *session)
 {
-	const rspamd_ftok_t *tok, *key_tok;
+	const rspamd_ftok_t *tok;
 	rspamd_ftok_t srch;
 	char *file_str;
 	GHashTable *query_args;
-	GHashTableIter it;
-	gpointer k, v;
 	struct http_parser_url u;
-	rspamd_fstring_t *new_url;
+	static const char *proxy_file_arg[] = {"File"};
 
 	if (!session->allow_file_shm) {
 		/*
@@ -2180,27 +2244,7 @@ proxy_check_file(struct rspamd_http_message *msg,
 				}
 
 				/* We need to create a new URL with file attribute removed */
-				new_url = rspamd_fstring_new_init(RSPAMD_FSTRING_DATA(msg->url),
-												  u.field_data[UF_QUERY].off);
-				new_url = rspamd_fstring_append(new_url, "?", 1);
-
-				g_hash_table_iter_init(&it, query_args);
-
-				while (g_hash_table_iter_next(&it, &k, &v)) {
-					key_tok = k;
-					tok = v;
-
-					if (!rspamd_ftok_icase_equal(key_tok, &srch)) {
-						rspamd_printf_fstring(&new_url, "%T=%T&",
-											  key_tok, tok);
-					}
-				}
-
-				/* Erase last character (might be either & or ?) */
-				rspamd_fstring_erase(new_url, new_url->len - 1, 1);
-
-				rspamd_fstring_free(msg->url);
-				msg->url = new_url;
+				proxy_drop_query_args(msg, &u, proxy_file_arg, 1);
 				session->fname = file_str;
 			}
 
@@ -2447,6 +2491,9 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 							if (err) {
 								g_error_free(err);
 							}
+							/* Taken from the pool for nothing: it is ours to close */
+							rspamd_http_connection_unref(conn);
+							bk_conn->backend_conn = NULL;
 							continue;
 						}
 
@@ -2504,7 +2551,6 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 								rspamd_http_message_add_header(msg, "File", session->fname);
 							}
 
-							msg->method = HTTP_GET;
 							rspamd_http_connection_write_message_shared(conn,
 																		msg, up_name,
 																		NULL, bk_conn,
@@ -2515,8 +2561,6 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 								rspamd_http_message_drop_shared_body(msg);
 								rspamd_http_message_set_body(msg, session->map, session->map_len);
 							}
-
-							msg->method = HTTP_POST;
 
 							if (m->compress) {
 								proxy_request_compress(msg);
@@ -2677,6 +2721,16 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			http_opts,
 			bk_conn->backend_sock);
 
+		if (bk_conn->backend_conn &&
+			(session->flags & RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE)) {
+			/*
+			 * With keepalive nobody closes the socket by hand: the
+			 * connection may be in the pool, which only drops its
+			 * reference. The connection closes it when it is freed
+			 */
+			rspamd_http_connection_own_socket(bk_conn->backend_conn);
+		}
+
 		if (m->key) {
 			msg->peer_key = rspamd_pubkey_ref(m->key);
 		}
@@ -2687,7 +2741,6 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 				rspamd_http_message_add_header(msg, "File", session->fname);
 			}
 
-			msg->method = HTTP_GET;
 			rspamd_http_connection_write_message_shared(bk_conn->backend_conn,
 														msg, rspamd_upstream_name(bk_conn->up), NULL, bk_conn,
 														bk_conn->timeout);
@@ -2697,8 +2750,6 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 				rspamd_http_message_drop_shared_body(msg);
 				rspamd_http_message_set_body(msg, session->map, session->map_len);
 			}
-
-			msg->method = HTTP_POST;
 
 			if (m->compress) {
 				proxy_request_compress(msg);
@@ -2733,8 +2784,11 @@ proxy_client_write_error(struct rspamd_proxy_session *session, int code,
 	struct rspamd_http_message *reply;
 
 	if (session->client_milter_conn) {
-		rspamd_milter_send_action(session->client_milter_conn,
-								  RSPAMD_MILTER_TEMPFAIL);
+		/* Complete this message just like a successful scan: move the transport
+		 * to a fresh session before retiring this message and its mirrors. */
+		struct rspamd_proxy_session *nsession = proxy_session_refresh(session);
+		rspamd_milter_send_tempfail(nsession->client_milter_conn);
+		proxy_close_follow_master_mirrors(session);
 		REF_RELEASE(session);
 	}
 	else {
@@ -2844,15 +2898,9 @@ proxy_backend_master_error_handler(struct rspamd_http_connection *conn, GError *
 		}
 	}
 	else {
-		if (!proxy_send_master_message(session)) {
-			if (err) {
-				proxy_client_write_error(session, err->code, err->message);
-			}
-			else {
-				proxy_client_write_error(session, 503, "Unknown error on write");
-			}
-		}
-		else {
+		/* proxy_send_master_message owns terminal error completion. It can
+		 * retire session, so do not touch it again when it returns FALSE. */
+		if (proxy_send_master_message(session)) {
 			msg_info_session("retry connection to: %s"
 							 " retries left: %d",
 							 session->master_conn->up ? rspamd_inet_address_to_string(
@@ -2881,6 +2929,7 @@ proxy_backend_master_finish_handler(struct rspamd_http_connection *conn,
 	if (session->early_pending) {
 		gsize len;
 		const char *wire = rspamd_http_message_get_body(msg, &len);
+
 		rspamd_upstream_ok(bk_conn->up);
 		proxy_backend_close_connection(bk_conn);
 		proxy_multistage_complete(session, msg->code == 200 ? wire : NULL, len);
@@ -2899,6 +2948,13 @@ proxy_backend_master_finish_handler(struct rspamd_http_connection *conn,
 	rspamd_http_message_remove_header(msg, "Date");
 	rspamd_http_message_remove_header(msg, "Server");
 	rspamd_http_message_remove_header(msg, "Key");
+	/* The body is already de-chunked and the framing is ours */
+	rspamd_http_message_remove_header(msg, "Transfer-Encoding");
+	rspamd_http_message_remove_header(msg, "Trailer");
+	rspamd_http_message_remove_header(msg, "TE");
+	rspamd_http_message_remove_header(msg, "Upgrade");
+	rspamd_http_message_remove_header(msg, "HTTP2-Settings");
+	rspamd_http_message_remove_header(msg, "Proxy-Connection");
 	orig_ct = rspamd_http_message_find_header(msg, "Content-Type");
 
 	/* Check if we can use keepalive */
@@ -3054,6 +3110,10 @@ rspamd_proxy_scan_self_reply(struct rspamd_task *task)
 	const rspamd_ftok_t *accept_hdr = rspamd_task_get_request_header(task, "Accept");
 	rspamd_fstring_t *output;
 	struct rspamd_stat stat_copy;
+
+	if (session->ctx->milter && session->client_milter_conn == NULL) {
+		return;
+	}
 
 	if (accept_hdr && rspamd_substring_search(accept_hdr->begin, accept_hdr->len,
 											  "application/msgpack", sizeof("application/msgpack") - 1) != -1) {
@@ -3333,12 +3393,19 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 	/* Remove the original `Connection` header */
 	rspamd_http_message_remove_header(session->client_message, "Connection");
 
-	/* Set keepalive flag based on backend configuration */
-	if (backend && backend->keepalive && !session->early_pending) {
-		session->flags |= RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE;
-	}
-	else {
-		session->flags &= ~RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE;
+	/*
+	 * Set keepalive flag based on backend configuration. A DATA request is
+	 * never pooled, but it keeps the flag: the flag decides who closes the
+	 * sockets, and the mirrors of the EOM request are opened before the EOM
+	 * request sets it again
+	 */
+	if (!session->early_pending) {
+		if (backend && backend->keepalive) {
+			session->flags |= RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE;
+		}
+		else {
+			session->flags &= ~RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE;
+		}
 	}
 
 	if (backend == NULL) {
@@ -3490,6 +3557,13 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 			proxy_backend_master_finish_handler,
 			http_opts,
 			session->master_conn->backend_sock);
+
+		if (session->master_conn->backend_conn &&
+			(session->flags & RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE)) {
+			/* See the mirror connections: nobody else closes this socket */
+			rspamd_http_connection_own_socket(session->master_conn->backend_conn);
+		}
+
 		session->master_conn->flags &= ~RSPAMD_BACKEND_CLOSED;
 
 		if (session->early_pending) {
@@ -3538,8 +3612,6 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 				rspamd_http_message_add_header(msg, "File", session->fname);
 			}
 
-			msg->method = HTTP_GET;
-
 			rspamd_http_connection_write_message_shared(
 				session->master_conn->backend_conn,
 				msg, rspamd_upstream_name(session->master_conn->up),
@@ -3552,8 +3624,6 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 				rspamd_http_message_set_body(msg,
 											 session->map, session->map_len);
 			}
-
-			msg->method = HTTP_POST;
 
 			if (backend->compress && !session->early_pending) {
 				proxy_request_compress(msg);
@@ -3588,9 +3658,7 @@ err:
 	}
 
 	if (session->client_milter_conn) {
-		rspamd_milter_send_action(session->client_milter_conn,
-								  RSPAMD_MILTER_TEMPFAIL);
-		REF_RELEASE(session);
+		proxy_client_write_error(session, err_code, err_status);
 	}
 	else {
 		rspamd_http_connection_steal_msg(session->client_conn);
@@ -3620,6 +3688,7 @@ proxy_client_finish_handler(struct rspamd_http_connection *conn,
 	struct rspamd_proxy_session *session = conn->ud;
 	int err_code = 404;
 	const char *err_status = "Backend not found";
+	struct rspamd_http_message *req;
 
 	if (!session->master_conn) {
 		session->master_conn = rspamd_mempool_alloc0(session->pool,
@@ -3647,6 +3716,21 @@ proxy_client_finish_handler(struct rspamd_http_connection *conn,
 		}
 
 		/*
+		 * A backend of another version may parse a URL that this proxy
+		 * cannot, so a URL the privileged-input filter could not check is
+		 * never forwarded
+		 */
+		struct http_parser_url url_parsed;
+
+		if (http_parser_parse_url(RSPAMD_FSTRING_DATA(msg->url),
+								  RSPAMD_FSTRING_LEN(msg->url), 0, &url_parsed) != 0) {
+			msg_info_session("cannot parse the request URL, refusing the request");
+			err_code = 400;
+			err_status = "Request URL cannot be parsed";
+			goto err;
+		}
+
+		/*
 		 * Ingress sanitising: this happens before proxy_check_file() may open
 		 * anything and before the message is forwarded or self scanned, so a
 		 * client supplied File/Path/Shm* can neither be acted upon nor be
@@ -3658,6 +3742,16 @@ proxy_client_finish_handler(struct rspamd_http_connection *conn,
 		}
 
 		if (!proxy_check_file(msg, session)) {
+			goto err;
+		}
+
+		/* Whatever was rebuilt above has to be a URL that can be parsed */
+		if (http_parser_parse_url(RSPAMD_FSTRING_DATA(msg->url),
+								  RSPAMD_FSTRING_LEN(msg->url), 0, &url_parsed) != 0) {
+			msg_info_session("cannot parse the sanitised request URL, "
+							 "refusing the request");
+			err_code = 400;
+			err_status = "Request URL cannot be parsed";
 			goto err;
 		}
 
@@ -3697,6 +3791,11 @@ proxy_client_finish_handler(struct rspamd_http_connection *conn,
 		rspamd_http_message_remove_header(msg, "Transfer-Encoding");
 		rspamd_http_message_remove_header(msg, "Keep-Alive");
 		rspamd_http_message_remove_header(msg, "Connection");
+		rspamd_http_message_remove_header(msg, "Upgrade");
+		rspamd_http_message_remove_header(msg, "HTTP2-Settings");
+		rspamd_http_message_remove_header(msg, "Proxy-Connection");
+		rspamd_http_message_remove_header(msg, "TE");
+		rspamd_http_message_remove_header(msg, "Trailer");
 		rspamd_http_message_remove_header(msg, "Key");
 
 		proxy_open_mirror_connections(session);
@@ -3717,7 +3816,8 @@ proxy_client_finish_handler(struct rspamd_http_connection *conn,
 	return 0;
 
 err:
-	rspamd_http_connection_steal_msg(session->client_conn);
+	/* The request is not handed over to the session, so it is ours to free */
+	req = rspamd_http_connection_steal_msg(session->client_conn);
 	rspamd_http_message_remove_header(msg, "Content-Length");
 	rspamd_http_message_remove_header(msg, "Key");
 	rspamd_http_message_remove_header(msg, "Transfer-Encoding");
@@ -3725,6 +3825,10 @@ err:
 	rspamd_http_message_remove_header(msg, "Connection");
 	rspamd_http_connection_reset(session->client_conn);
 	proxy_client_write_error(session, err_code, err_status);
+
+	if (req) {
+		rspamd_http_message_unref(req);
+	}
 
 	return 0;
 }
@@ -3936,47 +4040,48 @@ proxy_milter_finish_handler(int fd,
 		return;
 	}
 
-	if (event == RSPAMD_MILTER_EVENT_CLOSE) {
-		msg_info_session("finished milter connection");
-		proxy_backend_close_connection(session->master_conn);
-		/* MTA TCP connection is closing: this is the one authoritative
-		 * decrement for nconns.  proxy_session_dtor skips nconns-- for milter
-		 * because proxy_session_refresh creates a new session per message and
-		 * each intermediate session destruction must not touch the counter. */
-		proxy_conn_release(session);
-		REF_RELEASE(session);
+	/* End of message; the connection close arrives at the error handler */
+	if (!session->master_conn) {
+		session->master_conn = rspamd_mempool_alloc0(session->pool,
+													 sizeof(*session->master_conn));
 	}
-	else {
-		if (!session->master_conn) {
-			session->master_conn = rspamd_mempool_alloc0(session->pool,
-														 sizeof(*session->master_conn));
-		}
 
-		msg = rspamd_milter_to_http(rms);
-		session->master_conn->s = session;
-		session->master_conn->name = "master";
-		session->client_message = msg;
+	msg = rspamd_milter_to_http(rms);
+	session->master_conn->s = session;
+	session->master_conn->name = "master";
+	session->client_message = msg;
 
-		/* Store ESMTP arguments from milter session */
-		if (rms->mail_esmtp_args) {
-			session->mail_esmtp_args = rms->mail_esmtp_args;
-		}
-		if (rms->rcpt_esmtp_args) {
-			session->rcpt_esmtp_args = rms->rcpt_esmtp_args;
-		}
+	/*
+	 * Store ESMTP arguments from milter session. The milter session frees
+	 * them on abort or on the next MAIL, possibly before this message is
+	 * done, so keep references; arguments of a previous message must not
+	 * be kept either.
+	 */
+	session->mail_esmtp_args = NULL;
+	session->rcpt_esmtp_args = NULL;
 
-		/* Milter protocol doesn't support compression, so no need to set compression flag */
-
-		proxy_open_mirror_connections(session);
-
-		if (session->early_record) {
-			ucl_object_t *metadata = rspamd_milter_to_ucl_metadata(rms, session->backend->settings_id);
-			rspamd_multistage_attach_record(msg, metadata, session->early_record);
-			ucl_object_unref(metadata);
-		}
-
-		proxy_send_master_message(session);
+	if (rms->mail_esmtp_args) {
+		session->mail_esmtp_args = g_hash_table_ref(rms->mail_esmtp_args);
+		rspamd_mempool_add_destructor(session->pool,
+									  (rspamd_mempool_destruct_t) g_hash_table_unref,
+									  session->mail_esmtp_args);
 	}
+	if (rms->rcpt_esmtp_args) {
+		session->rcpt_esmtp_args = proxy_rcpt_esmtp_args_dup(rms->rcpt_esmtp_args);
+		rspamd_mempool_add_destructor(session->pool,
+									  (rspamd_mempool_destruct_t) proxy_rcpt_esmtp_args_free,
+									  session->rcpt_esmtp_args);
+	}
+
+	proxy_open_mirror_connections(session);
+
+	if (session->early_record) {
+		ucl_object_t *metadata = rspamd_milter_to_ucl_metadata(rms, session->backend->settings_id);
+		rspamd_multistage_attach_record(msg, metadata, session->early_record);
+		ucl_object_unref(metadata);
+	}
+
+	proxy_send_master_message(session);
 }
 
 static void
@@ -3986,26 +4091,39 @@ proxy_milter_error_handler(int fd,
 {
 	struct rspamd_proxy_session *session = ud;
 
+	/* All transport exits, including QUIT, arrive here exactly once. Keep the
+	 * connection's base reference until backend and mirror work is cancelled. */
+	session->client_milter_conn = NULL;
+
 	if (err && err->code != 0) {
 		msg_info_session("abnormally closing milter connection from: %s, "
 						 "error: %e",
 						 rspamd_inet_address_to_string_pretty(session->client_addr),
 						 err);
-		/* Terminate session immediately */
-		proxy_backend_close_connection(session->master_conn);
-		proxy_conn_release(session);
-		REF_RELEASE(session);
 	}
 	else {
-		msg_info_session("normally closing milter connection from: %s, "
-						 "%e",
-						 rspamd_inet_address_to_string_pretty(session->client_addr),
-						 err);
-		/* Terminate session immediately */
-		proxy_backend_close_connection(session->master_conn);
-		proxy_conn_release(session);
-		REF_RELEASE(session);
+		msg_info_session("normally closing milter connection from: %s",
+						 rspamd_inet_address_to_string_pretty(session->client_addr));
 	}
+
+	/* A DATA checkpoint in flight has nobody left to reply to */
+	proxy_multistage_cancel(session);
+	proxy_backend_close_connection(session->master_conn);
+	if (session->master_conn && session->master_conn->task) {
+		struct rspamd_task *task = session->master_conn->task;
+		session->master_conn->task = NULL;
+		rspamd_session_destroy(task->s);
+	}
+	for (unsigned int i = 0; i < session->mirror_conns->len; i++) {
+		struct rspamd_proxy_backend_connection *conn =
+			g_ptr_array_index(session->mirror_conns, i);
+		if (!(conn->flags & RSPAMD_BACKEND_CLOSED)) {
+			proxy_backend_close_connection(conn);
+			REF_RELEASE(session);
+		}
+	}
+	proxy_conn_release(session);
+	REF_RELEASE(session);
 }
 
 static void
@@ -4065,6 +4183,7 @@ proxy_accept_socket(EV_P_ ev_io *w, int revents)
 
 	session = g_malloc0(sizeof(*session));
 	REF_INIT_RETAIN(session, proxy_session_dtor);
+	session->conn_counted = TRUE;
 	session->client_sock = nfd;
 	session->client_addr = addr;
 	session->source_key = source_key;
@@ -4306,8 +4425,16 @@ start_rspamd_proxy(struct rspamd_worker *worker)
 		rspamd_controller_on_terminate(worker, NULL);
 	}
 
+	/*
+	 * Keep DNS available to config unload hooks and destructors. Save the
+	 * worker-owned pointer before releasing cfg, which can also free ctx.
+	 * The loop and logger remain alive for resolver cleanup below.
+	 */
+	struct rspamd_dns_resolver *resolver = ctx->resolver;
+
 	CFG_REF_RELEASE(ctx->cfg);
 	CFG_REF_RELEASE(ctx->cfg);
+	rspamd_dns_resolver_deinit(resolver);
 	rspamd_log_close(worker->srv->logger);
 	rspamd_unset_crash_handler(worker->srv);
 

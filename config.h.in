@@ -29,6 +29,9 @@
 #cmakedefine HAVE_FLOCK          1
 #cmakedefine HAVE_FPATHCONF      1
 #cmakedefine HAVE_GETPAGESIZE    1
+#cmakedefine HAVE_GETRANDOM      1
+#cmakedefine HAVE_GETENTROPY     1
+#cmakedefine HAVE_GETENTROPY_SYS_RANDOM 1
 #cmakedefine HAVE_GLOB_H         1
 #cmakedefine HAVE_GRP_H          1
 #cmakedefine HAVE_INTTYPES_H     1
@@ -103,6 +106,7 @@
 #cmakedefine HAVE_TIME_H         1
 #cmakedefine HAVE_UCONTEXT_H     1
 #cmakedefine HAVE_UNISTD_H       1
+#cmakedefine HAVE_USELOCALE      1
 #cmakedefine PARAM_H_HAS_BITSET  1
 #cmakedefine WITH_GPERF_TOOLS    1
 #cmakedefine WITH_HYPERSCAN      1
@@ -198,7 +202,7 @@
 # define RVERSION         "${RSPAMD_VERSION}"
 # define RSPAMD_VERSION_FULL         "${RSPAMD_VERSION}_${RSPAMD_ID}"
 # define RID              "${RSPAMD_ID}"
-# define RSPAMD_VERSION_NUM 0x${RSPAMD_VERSION_MAJOR_NUM}${RSPAMD_VERSION_MINOR_NUM}00${RSPAMD_ID}ULL
+# define RSPAMD_VERSION_NUM 0x${RSPAMD_VERSION_MAJOR_NUM}${RSPAMD_VERSION_MINOR_NUM}00${RSPAMD_ID_NUM}ULL
 #else
 # define RSPAMD_VERSION_FULL         "${RSPAMD_VERSION}"
 # define RVERSION          "${RSPAMD_VERSION}"

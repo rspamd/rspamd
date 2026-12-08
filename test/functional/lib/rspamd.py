@@ -272,6 +272,32 @@ def HTTPS_With_Headers(method, host, port, path, data=None, headers={}):
     return [s, t, h]
 
 
+def HTTPS_Post_Single_Record(host, port, path, body_size, timeout=5):
+    """POST over TLS with the headers and the body in a single write.
+
+    http.client sends the headers and the body separately, so each TLS record
+    fits into the 8 KiB buffer Rspamd reads the headers into. One write of up
+    to 16 KiB goes out as one record instead: Rspamd has to take the part it
+    could not read at once from OpenSSL rather than wait for the socket to
+    become readable again. Returns the status code.
+    """
+    body = b"x" * int(body_size)
+    req = ("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n"
+           "Connection: close\r\n\r\n" % (path, host, len(body))).encode() + body
+    assert 8192 < len(req) <= 16384, \
+        "request must exceed 8 KiB and fit into one TLS record"
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, int(port)), timeout=float(timeout)) as raw:
+        with ctx.wrap_socket(raw) as s:
+            s.sendall(req)
+            r = http.client.HTTPResponse(s)
+            r.begin()
+            r.read()
+            return r.status
+
+
 def generate_ssl_cert(tmpdir):
     """Generate a self-signed EC certificate and key in tmpdir.
     Returns (cert_path, key_path).
@@ -354,6 +380,75 @@ def Scan_File(filename, **headers):
     c.close()
     BuiltIn().set_test_variable("${SCAN_RESULT}", d)
     return
+
+
+def Apply_Milter_Reply(filename, outfile):
+    """Write `filename` to `outfile` with the header changes from the milter
+    block of ${SCAN_RESULT} applied as rspamd's milter asks an MTA to do it:
+    removals first, then additions, where `order` -1 (or none) appends the
+    header and `order` N >= 0 inserts it at position N of the header block.
+    DKIM signatures returned outside of the milter block go to position 1"""
+    result = BuiltIn().get_variable_value("${SCAN_RESULT}")
+    milter = result.get("milter", {})
+    data = open(filename, 'rb').read().decode('utf-8')
+    nl = '\r\n' if '\r\n' in data else '\n'
+    head, body = data.split(nl + nl, 1)
+
+    headers = []
+    for line in head.split(nl):
+        if line[:1] in (' ', '\t') and headers:
+            headers[-1] += nl + line
+        else:
+            headers.append(line)
+
+    def positions(name):
+        return [i for i, h in enumerate(headers)
+                if h.split(':', 1)[0].strip().lower() == name.lower()]
+
+    for name, nums in milter.get('remove_headers', {}).items():
+        for num in (nums if isinstance(nums, list) else [nums]):
+            pos = positions(name)
+            if num == 0:
+                drop = pos
+            elif 0 < num <= len(pos):
+                drop = [pos[num - 1]]
+            elif num < 0 and -num <= len(pos):
+                drop = [pos[num]]
+            else:
+                drop = []
+            for i in reversed(drop):
+                del headers[i]
+
+    for name, values in milter.get('add_headers', {}).items():
+        for v in (values if isinstance(values, list) else [values]):
+            if isinstance(v, dict):
+                value, order = v['value'], v.get('order', -1)
+            else:
+                value, order = v, -1
+            hdr = '%s: %s' % (name, value)
+            if order < 0:
+                headers.insert(max(0, len(headers) + order + 1), hdr)
+            else:
+                headers.insert(order, hdr)
+
+    sigs = result.get('dkim-signature', [])
+    for sig in (sigs if isinstance(sigs, list) else [sigs]):
+        headers.insert(1, 'DKIM-Signature: %s' % sig)
+
+    with open(outfile, 'wb') as f:
+        f.write((nl.join(headers) + nl + nl + body).encode('utf-8'))
+
+    return outfile
+
+
+def Get_DKIM_Signed_Headers(filename):
+    """Lowercased names in the h= tag of the first DKIM-Signature of a message"""
+    msg = email.message_from_bytes(open(filename, 'rb').read())
+    sig = re.sub(r'\s+', '', msg.get('DKIM-Signature', ''))
+    for tag in sig.split(';'):
+        if tag.startswith('h='):
+            return [h.lower() for h in tag[2:].split(':')]
+    return []
 
 
 def Scan_File_Expect_Error(filename, expected_status, port=None, **headers):
@@ -1439,3 +1534,116 @@ def validate_attachments_have_content_type(data):
         if 'content_type' in att and att['content_type']:
             count += 1
     return count
+
+
+def _smtp_status_message(status_text):
+    lines = status_text.splitlines()
+    try:
+        idx = lines.index('MESSAGE')
+    except ValueError:
+        raise Exception('No MESSAGE marker found in SMTP status file')
+    return '\n'.join(lines[idx + 1:])
+
+
+def decode_email_header(status_text, name):
+    """Return the RFC 2047-decoded value of a top-level header of the message
+    captured in a dummy_smtp 'sink' status file, or None if it is absent.
+
+    Example:
+    | ${subject} = | Decode Email Header | ${smtp_status} | Subject |
+    """
+    import email
+    import email.policy
+    from email.header import decode_header, make_header
+
+    msg = email.message_from_bytes(
+        _smtp_status_message(status_text).encode('utf-8'),
+        policy=email.policy.compat32)
+    value = msg.get(name)
+    if value is None:
+        return None
+    # RFC 5322 unfolding removes the line breaks only, keeping whitespace
+    value = value.replace('\r\n', '').replace('\n', '')
+    return str(make_header(decode_header(value)))
+
+
+def validate_multipart_email(status_text):
+    """Parse the DATA portion of a dummy_smtp 'sink' status file as a MIME
+    message and summarize its top-level multipart structure for assertions.
+
+    Returns a dict: is_multipart, content_type, subtype, part_count,
+    mime_version, message_id, and parts (list of dicts with content_type,
+    cte, disposition, filename - RFC 2231 parameters are decoded by email).
+    A nested multipart part (e.g. a multipart/alternative group inside a
+    multipart/mixed message) is summarized as {content_type, subtype,
+    subparts: [...]} instead of decoded_text/decoded_length/decoded_sha256.
+    For a single-part message, cte and decoded_text describe its body;
+    has_8bit/headers_8bit tell whether any 8-bit data was transmitted at all
+    or within the top-level header block.
+
+    Example:
+    | ${info} = | Validate Multipart Email | ${smtp_status} |
+    """
+    import email
+    import email.policy
+    import hashlib
+
+    def summarize_part(part):
+        if part.is_multipart():
+            subparts = [summarize_part(p) for p in part.get_payload()]
+            return {
+                'content_type': part.get_content_type(),
+                'subtype': part.get_content_subtype(),
+                'part_count': len(subparts),
+                'subparts': subparts,
+            }
+        decoded = part.get_payload(decode=True) or b''
+        decoded_text = ''
+        if part.get_content_maintype() == 'text':
+            decoded_text = decoded.decode(part.get_content_charset() or 'utf-8')
+        return {
+            'content_type': part.get_content_type(),
+            'cte': part.get('Content-Transfer-Encoding', ''),
+            'disposition': part.get('Content-Disposition', ''),
+            'filename': part.get_filename(),
+            'decoded_text': decoded_text,
+            'decoded_length': len(decoded),
+            'decoded_sha256': hashlib.sha256(decoded).hexdigest(),
+        }
+
+    raw_message = _smtp_status_message(status_text)
+    msg = email.message_from_bytes(
+        raw_message.encode('utf-8'), policy=email.policy.compat32)
+
+    parts = []
+    if msg.is_multipart():
+        for part in msg.get_payload():
+            parts.append(summarize_part(part))
+    top = summarize_part(msg)
+    header_block = raw_message.split('\n\n', 1)[0]
+
+    return {
+        'is_multipart': msg.is_multipart(),
+        'content_type': msg.get_content_type(),
+        'subtype': msg.get_content_subtype(),
+        'part_count': len(parts),
+        'parts': parts,
+        # Single-part messages only; a multipart summary has no body of its own
+        'cte': top.get('cte', ''),
+        'decoded_text': top.get('decoded_text', ''),
+        # The sink decodes DATA as UTF-8, so any 8-bit octet sent shows up as
+        # a non-ASCII character (raw UTF-8 or a replacement character)
+        'has_8bit': any(ord(ch) > 127 for ch in raw_message),
+        'headers_8bit': any(ord(ch) > 127 for ch in header_block),
+        'mime_version': msg.get('MIME-Version'),
+        'message_id': msg.get('Message-Id'),
+        # Only the wrapper's own Content-Type belongs at top level; the
+        # template's Content-Type, if any, moves onto its own part instead
+        'content_type_header_count': len(msg.get_all('Content-Type') or []),
+        'cte_header_count': len(
+            msg.get_all('Content-Transfer-Encoding') or []),
+        # RFC 5322 caps a line at 998 octets; long parameters must be folded
+        'max_line_length': max(
+            (len(line.encode('utf-8')) for line in raw_message.splitlines()),
+            default=0),
+    }

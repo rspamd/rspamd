@@ -22,6 +22,7 @@ local rspamd_logger = require 'rspamd_logger'
 local hash = require 'rspamd_cryptobox_hash'
 local lua_util = require 'lua_util'
 local lua_redis = require 'lua_redis'
+local dynconf = require 'lua_dynconf'
 local fun = require "fun"
 
 -- A plugin that implements replies check using redis
@@ -167,7 +168,7 @@ local function replies_check(task)
     -- making params out of recipients list for replies set
     local task_time_str = tostring(task_time)
 
-    local sender_string = lua_util.maybe_obfuscate_string(tostring(sender), settings, settings.sender_prefix)
+    local sender_string = lua_util.maybe_obfuscate_string(tostring(sender), settings, 'reply_sender')
     local sender_key = make_key(sender_string:lower(), 8)
 
     local params = recipients
@@ -362,7 +363,19 @@ if not (opts and type(opts) == 'table') then
   return
 end
 if opts then
-  settings = lua_util.override_defaults(settings, opts)
+  local dyn_settings, dyn_err = dynconf.register(N, {
+    defaults = settings,
+    opts = opts,
+    dynamic = {
+      'message', 'use_auth', 'use_local', 'min_message_id',
+    },
+  })
+  if not dyn_settings then
+    rspamd_logger.errx(rspamd_config, 'plugin %s is misconfigured: %s', N, dyn_err)
+    lua_util.disable_module(N, 'config', tostring(dyn_err))
+    return
+  end
+  settings = dyn_settings
   redis_params = lua_redis.parse_redis_server('replies')
   if not redis_params then
     if not (settings.cookie and settings.cookie_key) then
@@ -385,7 +398,15 @@ if opts then
       end
 
       if settings.cookie_valid_time then
-        settings.cookie_valid_time = lua_util.parse_time_interval(settings.cookie_valid_time)
+        local valid_time = lua_util.parse_time_interval(settings.cookie_valid_time)
+        if not valid_time then
+          rspamd_logger.errx(rspamd_config,
+              'invalid cookie_valid_time: %s', settings.cookie_valid_time)
+          lua_util.disable_module(N, "config")
+
+          return
+        end
+        settings.cookie_valid_time = valid_time
       end
 
       lua_redis.register_prefix(settings.sender_prefix, N,

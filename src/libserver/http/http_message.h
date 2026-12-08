@@ -106,12 +106,13 @@ gboolean rspamd_http_message_set_body(struct rspamd_http_message *msg,
 									  const char *data, gsize len);
 
 /**
- * Set message's method by name
+ * Set message's method by name, an HTTP one: not the legacy SYMBOLS or CHECK
  * @param msg
  * @param method
+ * @return FALSE if the method is unknown, the message's method is unchanged then
  */
-void rspamd_http_message_set_method(struct rspamd_http_message *msg,
-									const char *method);
+gboolean rspamd_http_message_set_method(struct rspamd_http_message *msg,
+										const char *method);
 
 /**
  * Maps fd as message's body
@@ -209,6 +210,12 @@ GPtrArray *rspamd_http_message_find_header_multiple(
  */
 gboolean rspamd_http_message_remove_header(struct rspamd_http_message *msg,
 										   const char *name);
+
+/**
+ * Drop all headers of a message, leaving it usable
+ * @param msg
+ */
+void rspamd_http_message_clear_headers(struct rspamd_http_message *msg);
 
 /**
  * Free HTTP message

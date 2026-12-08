@@ -23,6 +23,8 @@ function exports.get_terminal_metadata(task)
   event.rcpt = event.recipients
   event.score = event.partial_score
   event.scan_time = math.floor(event.early_time * 1000)
+  -- The connect time, under the name full scans export it
+  event.unix_time = event.timestamp
 
   for _, field in ipairs({ 'size', 'subject', 'message_id', 'header_from',
                            'header_to', 'header_subject', 'header_date' }) do

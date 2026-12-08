@@ -54,6 +54,11 @@ enum rspamd_http_priv_flags {
 	RSPAMD_HTTP_CONN_FLAG_PROXY_REQUEST = 1u << 6u,
 	RSPAMD_HTTP_CONN_OWN_SOCKET = 1u << 7u,
 	RSPAMD_HTTP_CONN_FLAG_EARLY_RESPONSE = 1u << 8u, /* Server sent early response during write */
+	RSPAMD_HTTP_CONN_FLAG_INNER_COMPLETE = 1u << 9u, /* Decrypted inner message was completed */
+	/* Bytes of a message arrived when no message was expected: after a reply */
+	RSPAMD_HTTP_CONN_FLAG_UNSOLICITED = 1u << 10u,
+	/* An interim (1xx) reply is being read: the final one follows it */
+	RSPAMD_HTTP_CONN_FLAG_INTERIM = 1u << 11u,
 };
 
 #define IS_CONN_ENCRYPTED(c) ((c)->flags & RSPAMD_HTTP_CONN_FLAG_ENCRYPTED)
@@ -83,6 +88,8 @@ struct rspamd_http_connection_private {
 	ev_tstamp write_timeout;
 	ev_tstamp read_timeout;
 	struct rspamd_http_message *msg;
+	/* How many messages were given to the finish handler on this connection */
+	unsigned int completed;
 	struct iovec *out;
 	unsigned int outlen;
 	enum rspamd_http_priv_flags flags;
@@ -163,7 +170,7 @@ rspamd_http_parse_key(rspamd_ftok_t *data, struct rspamd_http_connection *conn,
 {
 	unsigned char *decoded_id;
 	const char *eq_pos;
-	gsize id_len;
+	gsize id_len, pk_len;
 	struct rspamd_cryptobox_pubkey *pk;
 
 	if (priv->local_key == NULL) {
@@ -177,12 +184,26 @@ rspamd_http_parse_key(rspamd_ftok_t *data, struct rspamd_http_connection *conn,
 			decoded_id = rspamd_decode_base32(data->begin, eq_pos - data->begin,
 											  &id_len, RSPAMD_BASE32_DEFAULT);
 
-			if (decoded_id != NULL && id_len >= RSPAMD_KEYPAIR_SHORT_ID_LEN) {
-				pk = rspamd_pubkey_from_base32(eq_pos + 1,
-											   data->begin + data->len - eq_pos - 1,
+			/*
+			 * The key is the rest of the value, and an empty one must not reach
+			 * rspamd_pubkey_from_base32: it takes a length of 0 for a
+			 * NUL-terminated string, which a header value is not.
+			 */
+			pk_len = data->begin + data->len - eq_pos - 1;
+
+			if (decoded_id != NULL && id_len >= RSPAMD_KEYPAIR_SHORT_ID_LEN &&
+				pk_len > 0) {
+				pk = rspamd_pubkey_from_base32(eq_pos + 1, pk_len,
 											   RSPAMD_KEYPAIR_KEX);
 				if (pk != NULL) {
-					if (memcmp(rspamd_keypair_get_id(priv->local_key),
+					/*
+					 * Keep a peer key that is already set: a client has
+					 * its server key moved in before the reply is read,
+					 * and an unauthenticated header must not replace it.
+					 * A repeated Key header is ignored the same way.
+					 */
+					if (priv->msg->peer_key == NULL &&
+						memcmp(rspamd_keypair_get_id(priv->local_key),
 							   decoded_id,
 							   RSPAMD_KEYPAIR_SHORT_ID_LEN) == 0) {
 						priv->msg->peer_key = pk;
@@ -223,6 +244,25 @@ rspamd_http_check_special_header(struct rspamd_http_connection *conn,
 	}
 }
 
+/*
+ * Whether the parser delivers bytes that belong to no message in progress.
+ * Completing a message runs application code, and the parser goes on over the
+ * rest of the same read: with keepalive it is ready for another message, and
+ * a synchronous reply re-arms it through rspamd_http_connection_reset. Such
+ * bytes must never reach the message that was handed over, or the reply being
+ * written, so they are ignored and the connection is not kept alive.
+ */
+static inline gboolean
+rspamd_http_input_after_message(struct rspamd_http_connection *conn)
+{
+	if (conn->priv->msg == NULL || conn->finished) {
+		conn->priv->flags |= RSPAMD_HTTP_CONN_FLAG_UNSOLICITED;
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
 static int
 rspamd_http_on_url(http_parser *parser, const char *at, size_t length)
 {
@@ -231,6 +271,10 @@ rspamd_http_on_url(http_parser *parser, const char *at, size_t length)
 	struct rspamd_http_connection_private *priv;
 
 	priv = conn->priv;
+
+	if (rspamd_http_input_after_message(conn)) {
+		return 0;
+	}
 
 	priv->msg->url = rspamd_fstring_append(priv->msg->url, at, length);
 
@@ -246,6 +290,10 @@ rspamd_http_on_status(http_parser *parser, const char *at, size_t length)
 
 	priv = conn->priv;
 
+	if (rspamd_http_input_after_message(conn)) {
+		return 0;
+	}
+
 	if (parser->status_code != 200) {
 		if (priv->msg->status == NULL) {
 			priv->msg->status = rspamd_fstring_new();
@@ -257,6 +305,8 @@ rspamd_http_on_status(http_parser *parser, const char *at, size_t length)
 	return 0;
 }
 
+static void rspamd_http_drop_header(struct rspamd_http_connection_private *priv);
+
 static void
 rspamd_http_finish_header(struct rspamd_http_connection *conn,
 						  struct rspamd_http_connection_private *priv)
@@ -264,6 +314,17 @@ rspamd_http_finish_header(struct rspamd_http_connection *conn,
 	struct rspamd_http_header *hdr;
 	khiter_t k;
 	int r;
+
+	if (!(priv->flags & RSPAMD_HTTP_CONN_FLAG_NEW_HEADER)) {
+		/*
+		 * The field never got a value. The parser refuses a line without
+		 * ':', but should a field still end this way, it is not a header,
+		 * and without the ": " separator the value length below would wrap
+		 */
+		rspamd_http_drop_header(priv);
+
+		return;
+	}
 
 	priv->header->combined = rspamd_fstring_append(priv->header->combined,
 												   "\r\n", 2);
@@ -307,6 +368,10 @@ rspamd_http_on_header_field(http_parser *parser,
 
 	priv = conn->priv;
 
+	if (rspamd_http_input_after_message(conn)) {
+		return 0;
+	}
+
 	if (priv->header == NULL) {
 		rspamd_http_init_header(priv);
 	}
@@ -333,6 +398,10 @@ rspamd_http_on_header_value(http_parser *parser,
 
 	priv = conn->priv;
 
+	if (rspamd_http_input_after_message(conn)) {
+		return 0;
+	}
+
 	if (priv->header == NULL) {
 		/* Should not happen */
 		return -1;
@@ -351,6 +420,105 @@ rspamd_http_on_header_value(http_parser *parser,
 	return 0;
 }
 
+/*
+ * Cap on the body storage that a peer's own declaration may pre-allocate when
+ * no message limit is configured to bound it. The declared length is only ever
+ * a hint for the initial size and the storage grows geometrically afterwards,
+ * so a low cap costs at most a few reallocations on a genuinely large body.
+ */
+#define RSPAMD_HTTP_BODY_PREALLOC_MAX ((uint64_t) 1024 * 1024)
+
+/*
+ * How much body the peer has announced but not sent yet: what is left of
+ * `Content-Length` for identity encoding, and what is left of the *current
+ * chunk* for chunked encoding. Nothing has been received to back it up, so it
+ * may only be used as a hint. ULLONG_MAX is the parser's "not announced" value.
+ */
+static inline uint64_t
+rspamd_http_body_announced(http_parser *parser)
+{
+	if (parser->content_length == ULLONG_MAX) {
+		return 0;
+	}
+
+	return parser->content_length;
+}
+
+/*
+ * Enforces `max_size` over what has been received plus what is still announced.
+ * Counting the announcement refuses an oversized body as early as its first
+ * fragment, before anything has been read or allocated for it, which is what
+ * `on_headers_complete` already does when the length is known up front.
+ */
+static gboolean
+rspamd_http_body_within_limit(struct rspamd_http_connection *conn,
+							  struct rspamd_http_message *msg,
+							  http_parser *parser,
+							  size_t length)
+{
+	uint64_t received;
+
+	if (conn->max_size == 0) {
+		return TRUE;
+	}
+
+	received = (uint64_t) msg->body_buf.len + length;
+
+	if (received > conn->max_size) {
+		return FALSE;
+	}
+
+	if (rspamd_http_body_announced(parser) > conn->max_size - received) {
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * Initial size for the body storage. Deliberately not the announced length on
+ * its own: with chunked encoding that is a chunk size the peer picked, so using
+ * it unbounded lets a peer of its choosing size an allocation here.
+ */
+static gsize
+rspamd_http_body_prealloc(struct rspamd_http_connection *conn,
+						  http_parser *parser,
+						  size_t length)
+{
+	uint64_t hint = rspamd_http_body_announced(parser);
+
+	if (conn->max_size > 0 && hint > conn->max_size) {
+		hint = conn->max_size;
+	}
+
+	if (hint > RSPAMD_HTTP_BODY_PREALLOC_MAX) {
+		hint = RSPAMD_HTTP_BODY_PREALLOC_MAX;
+	}
+
+	/* Whatever is already in hand has to fit regardless of the cap */
+	if (hint < length) {
+		hint = length;
+	}
+
+	return (gsize) hint;
+}
+
+/*
+ * Releases a header that is still being parsed. Ownership of a header moves to
+ * the message only in `rspamd_http_finish_header`, so one that never got there
+ * -- an unterminated trailer, a connection torn down mid-header -- is ours to
+ * free and would otherwise be leaked per message.
+ */
+static void
+rspamd_http_drop_header(struct rspamd_http_connection_private *priv)
+{
+	if (priv->header != NULL) {
+		rspamd_fstring_free(priv->header->combined);
+		g_free(priv->header);
+		priv->header = NULL;
+	}
+}
+
 static int
 rspamd_http_on_headers_complete(http_parser *parser)
 {
@@ -363,11 +531,27 @@ rspamd_http_on_headers_complete(http_parser *parser)
 	priv = conn->priv;
 	msg = priv->msg;
 
+	if (rspamd_http_input_after_message(conn)) {
+		return 0;
+	}
+
 	if (priv->header != NULL) {
 		rspamd_http_finish_header(conn, priv);
 
 		priv->header = NULL;
 		priv->flags &= ~RSPAMD_HTTP_CONN_FLAG_NEW_HEADER;
+	}
+
+	if (conn->type == RSPAMD_HTTP_CLIENT && parser->type == HTTP_RESPONSE &&
+		parser->status_code >= 100 && parser->status_code < 200 &&
+		parser->status_code != 101) {
+		/*
+		 * An interim reply (100 Continue, 103 Early Hints): it is not the
+		 * answer to the request, which follows it on this connection
+		 */
+		priv->flags |= RSPAMD_HTTP_CONN_FLAG_INTERIM;
+
+		return 0;
 	}
 
 	if (msg->method == HTTP_HEAD) {
@@ -376,12 +560,17 @@ rspamd_http_on_headers_complete(http_parser *parser)
 
 		msg->code = parser->status_code;
 		rspamd_http_connection_ref(conn);
+		priv->completed++;
 		ret = conn->finish_handler(conn, msg);
 
 		if (conn->opts & RSPAMD_HTTP_CLIENT_KEEP_ALIVE) {
 			rspamd_http_context_push_keepalive(conn->priv->ctx, conn,
 											   msg, conn->priv->ctx->event_loop);
-			rspamd_http_connection_reset(conn);
+
+			/* push_keepalive() may decline pooling and leave conn->finished == TRUE */
+			if (!conn->finished) {
+				rspamd_http_connection_reset(conn);
+			}
 		}
 		else {
 			conn->finished = TRUE;
@@ -399,7 +588,13 @@ rspamd_http_on_headers_complete(http_parser *parser)
 	 * Hence, we skip body setup here
 	 */
 	if (parser->content_length != ULLONG_MAX && parser->content_length != 0 &&
-		msg->method != HTTP_HEAD) {
+		msg->method != HTTP_HEAD &&
+		!(parser->type == HTTP_RESPONSE &&
+		  (parser->status_code / 100 == 1 || parser->status_code == 304))) {
+		/*
+		 * Not for 1xx and 304: the parser completes them at the end of the
+		 * headers, whatever Content-Length says, so there is no body to size
+		 */
 		if (conn->max_size > 0 &&
 			parser->content_length > conn->max_size) {
 			/* Too large message */
@@ -407,7 +602,14 @@ rspamd_http_on_headers_complete(http_parser *parser)
 			return -1;
 		}
 
-		if (!rspamd_http_message_set_body(msg, NULL, parser->content_length)) {
+		/*
+		 * The announced length is bounded here exactly as it is in the body
+		 * callback: nothing of the body has arrived yet, so this is still only
+		 * the peer's word for how much room to make.
+		 */
+		if (!rspamd_http_message_set_body(msg, NULL,
+										  rspamd_http_body_prealloc(conn, parser,
+																	0))) {
 			return -1;
 		}
 	}
@@ -425,8 +627,11 @@ rspamd_http_on_headers_complete(http_parser *parser)
 
 static void
 rspamd_http_switch_zc(struct _rspamd_http_privbuf *pbuf,
-					  struct rspamd_http_message *msg)
+					  struct rspamd_http_message *msg,
+					  http_parser *parser)
 {
+	gsize window;
+
 	if (msg->body_buf.begin == NULL ||
 		msg->body_buf.allocated_len <= msg->body_buf.len) {
 		/*
@@ -439,8 +644,42 @@ rspamd_http_switch_zc(struct _rspamd_http_privbuf *pbuf,
 		return;
 	}
 
+	window = msg->body_buf.allocated_len - msg->body_buf.len;
+
+	/*
+	 * A zero-copy read lands inside the message's own body storage, which means
+	 * the parser is then handed memory the message owns. That is only safe
+	 * while every byte in the window is still body: a callback that completes
+	 * the message may replace its body, freeing exactly this storage, and the
+	 * parser would walk into the bytes that followed the message inside it.
+	 *
+	 * So the window never reaches past what the peer has announced is still to
+	 * come -- the rest of the current chunk under chunked framing, the rest of
+	 * Content-Length otherwise. The parser then has nothing left to look at by
+	 * the time a message completes, so it does not matter what the callback
+	 * does with the storage. With nothing announced there is nothing safe to
+	 * read into here, and reads go back to the private buffer, which the event
+	 * handler holds across the parse. ULLONG_MAX means the body runs to EOF, so
+	 * nothing can follow it and the whole window is body.
+	 *
+	 * Holding the message instead would not do: it is not reliably refcounted,
+	 * rspamd_proxy frees one outright from its finish handler.
+	 */
+	if (parser->content_length != ULLONG_MAX) {
+		if (parser->content_length == 0) {
+			pbuf->zc_buf = NULL;
+			pbuf->zc_remain = 0;
+
+			return;
+		}
+
+		if (parser->content_length < window) {
+			window = parser->content_length;
+		}
+	}
+
 	pbuf->zc_buf = msg->body_buf.begin + msg->body_buf.len;
-	pbuf->zc_remain = msg->body_buf.allocated_len - msg->body_buf.len;
+	pbuf->zc_remain = window;
 }
 
 static int
@@ -458,21 +697,22 @@ rspamd_http_on_body(http_parser *parser, const char *at, size_t length)
 	pbuf = priv->buf;
 	p = at;
 
-	if (!(msg->flags & RSPAMD_HTTP_FLAG_HAS_BODY)) {
-		if (!rspamd_http_message_set_body(msg, NULL, parser->content_length)) {
-			return -1;
-		}
-	}
-
-	if (conn->finished) {
+	if (rspamd_http_input_after_message(conn)) {
 		return 0;
 	}
 
-	if (conn->max_size > 0 &&
-		msg->body_buf.len + length > conn->max_size) {
+	if (!rspamd_http_body_within_limit(conn, msg, parser, length)) {
 		/* Body length overflow */
 		priv->flags |= RSPAMD_HTTP_CONN_FLAG_TOO_LARGE;
 		return -1;
+	}
+
+	if (!(msg->flags & RSPAMD_HTTP_FLAG_HAS_BODY)) {
+		if (!rspamd_http_message_set_body(msg, NULL,
+										  rspamd_http_body_prealloc(conn, parser,
+																	length))) {
+			return -1;
+		}
 	}
 
 	if (!pbuf->zc_buf) {
@@ -483,7 +723,7 @@ rspamd_http_on_body(http_parser *parser, const char *at, size_t length)
 		/* We might have some leftover in our private buffer */
 		if (pbuf->data->len == length) {
 			/* Switch to zero-copy mode */
-			rspamd_http_switch_zc(pbuf, msg);
+			rspamd_http_switch_zc(pbuf, msg, parser);
 		}
 	}
 	else {
@@ -511,8 +751,11 @@ rspamd_http_on_body(http_parser *parser, const char *at, size_t length)
 			msg->body_buf.c.normal->len += length;
 		}
 
-		pbuf->zc_buf = msg->body_buf.begin + msg->body_buf.len;
-		pbuf->zc_remain = msg->body_buf.allocated_len - msg->body_buf.len;
+		/*
+		 * Re-armed through the same bound as the initial switch, so that the
+		 * window cannot creep past the end of the body as the body grows
+		 */
+		rspamd_http_switch_zc(pbuf, msg, parser);
 	}
 
 	if ((conn->opts & RSPAMD_HTTP_BODY_PARTIAL) && !IS_CONN_ENCRYPTED(priv)) {
@@ -547,8 +790,58 @@ rspamd_http_on_body_decrypted(http_parser *parser, const char *at, size_t length
 		priv->msg->method = parser->method;
 		priv->msg->code = parser->status_code;
 	}
+	else if (priv->msg->body_buf.begin + priv->msg->body_buf.len != at) {
+		/*
+		 * Chunked encoding inside the encrypted message: the fragments are
+		 * separated by the chunk framing, so the body is not contiguous as it
+		 * lies. Only `begin` and `len` are reported to the caller, hence the
+		 * fragments are packed together here, exactly as the plaintext path
+		 * does. The plaintext buffer is ours and the destination is always
+		 * behind the fragment being moved.
+		 */
+		memmove((char *) priv->msg->body_buf.begin + priv->msg->body_buf.len,
+				at, length);
+	}
 
 	priv->msg->body_buf.len += length;
+
+	return 0;
+}
+
+/*
+ * The inner message needs an explicit completion callback: without one, an
+ * inner body that stops in the middle of its framing consumes every byte of
+ * the plaintext without the parser ever reporting an error, and would pass
+ * for a complete message.
+ *
+ * The parser is stopped here as well, so that the caller can tell where the
+ * inner message ended. One encrypted envelope carries exactly one message;
+ * without the stop, a second message in the same plaintext would keep parsing
+ * into the very same `priv->msg`, and an incomplete one would consume the rest
+ * of the plaintext while the completion of the first still vouched for it. The
+ * parser is a local one, used for this plaintext only, so stopping it affects
+ * nothing else.
+ */
+static int
+rspamd_http_on_message_complete_decrypted(http_parser *parser)
+{
+	struct rspamd_http_connection *conn =
+		(struct rspamd_http_connection *) parser->data;
+	struct rspamd_http_connection_private *priv = conn->priv;
+
+	if (priv->msg == NULL) {
+		/* Arrived after the message was released, see rspamd_http_on_url */
+		conn->priv->flags |= RSPAMD_HTTP_CONN_FLAG_UNSOLICITED;
+		return 0;
+	}
+
+	if (priv->header != NULL) {
+		rspamd_http_finish_header(conn, priv);
+		priv->header = NULL;
+	}
+
+	priv->flags |= RSPAMD_HTTP_CONN_FLAG_INNER_COMPLETE;
+	http_parser_pause(parser, 1);
 
 	return 0;
 }
@@ -560,10 +853,15 @@ rspamd_http_on_headers_complete_decrypted(http_parser *parser)
 		(struct rspamd_http_connection *) parser->data;
 	struct rspamd_http_connection_private *priv;
 	struct rspamd_http_message *msg;
-	int ret;
 
 	priv = conn->priv;
 	msg = priv->msg;
+
+	if (msg == NULL) {
+		/* Arrived after the message was released, see rspamd_http_on_url */
+		conn->priv->flags |= RSPAMD_HTTP_CONN_FLAG_UNSOLICITED;
+		return 0;
+	}
 
 	if (priv->header != NULL) {
 		rspamd_http_finish_header(conn, priv);
@@ -576,27 +874,12 @@ rspamd_http_on_headers_complete_decrypted(http_parser *parser)
 		priv->msg->flags |= RSPAMD_HTTP_FLAG_SPAMC;
 	}
 
-	if (msg->method == HTTP_HEAD) {
-		/* We don't care about the rest */
-		rspamd_ev_watcher_stop(priv->ctx->event_loop, &priv->ev);
-		msg->code = parser->status_code;
-		rspamd_http_connection_ref(conn);
-		ret = conn->finish_handler(conn, msg);
-
-		if (conn->opts & RSPAMD_HTTP_CLIENT_KEEP_ALIVE) {
-			rspamd_http_context_push_keepalive(conn->priv->ctx, conn,
-											   msg, conn->priv->ctx->event_loop);
-			rspamd_http_connection_reset(conn);
-		}
-		else {
-			conn->finished = TRUE;
-		}
-
-		rspamd_http_connection_unref(conn);
-
-		return ret;
-	}
-
+	/*
+	 * No HEAD shortcut here: this runs inside the decryption of a message
+	 * that is not finished yet, and the method of the outer request line,
+	 * which is not authenticated, would decide whether to finish it. The
+	 * outer headers handler has already dealt with a HEAD reply of a client.
+	 */
 	priv->msg->method = parser->method;
 	priv->msg->code = parser->status_code;
 
@@ -612,9 +895,9 @@ rspamd_http_decrypt_message(struct rspamd_http_connection *conn,
 	const unsigned char *nm;
 	gsize dec_len;
 	struct rspamd_http_message *msg = priv->msg;
-	struct rspamd_http_header *hdr, *hcur, *hcurtmp;
 	struct http_parser decrypted_parser;
 	struct http_parser_settings decrypted_cb;
+	size_t nparsed;
 
 	nonce = msg->body_buf.str;
 	m = msg->body_buf.str + crypto_box_noncebytes() +
@@ -633,19 +916,11 @@ rspamd_http_decrypt_message(struct rspamd_http_connection *conn,
 	}
 
 	/* Cleanup message */
-	kh_foreach_value (msg->headers, hdr, {
-		DL_FOREACH_SAFE (hdr, hcur, hcurtmp) {
-			rspamd_fstring_free (hcur->combined);
-			g_free (hcur);
-}
-});
+	rspamd_http_message_clear_headers(msg);
 
-kh_destroy(rspamd_http_headers_hash, msg->headers);
-msg->headers = kh_init(rspamd_http_headers_hash);
-
-if (msg->url != NULL) {
-	msg->url = rspamd_fstring_assign(msg->url, "", 0);
-}
+	if (msg->url != NULL) {
+		msg->url = rspamd_fstring_assign(msg->url, "", 0);
+	}
 
 msg->body_buf.len = 0;
 
@@ -660,13 +935,38 @@ decrypted_cb.on_header_field = rspamd_http_on_header_field;
 decrypted_cb.on_header_value = rspamd_http_on_header_value;
 decrypted_cb.on_headers_complete = rspamd_http_on_headers_complete_decrypted;
 decrypted_cb.on_body = rspamd_http_on_body_decrypted;
+decrypted_cb.on_message_complete = rspamd_http_on_message_complete_decrypted;
 decrypted_parser.data = conn;
 decrypted_parser.content_length = dec_len;
+priv->flags &= ~RSPAMD_HTTP_CONN_FLAG_INNER_COMPLETE;
 
-if (http_parser_execute(&decrypted_parser, &decrypted_cb, m,
-						dec_len) != (size_t) dec_len) {
+nparsed = http_parser_execute(&decrypted_parser, &decrypted_cb, m, dec_len);
+
+if (decrypted_parser.http_errno == HPE_PAUSED) {
+	/* Stopped by us at the end of the inner message, not an error */
+	http_parser_pause(&decrypted_parser, 0);
+}
+
+if (decrypted_parser.http_errno != HPE_OK) {
 	msg_err("HTTP parser error: %s when parsing encrypted request",
 			http_errno_description(decrypted_parser.http_errno));
+	return -1;
+}
+
+if (!(priv->flags & RSPAMD_HTTP_CONN_FLAG_INNER_COMPLETE)) {
+	msg_err("incomplete encrypted request: the inner message ends in the "
+			"middle of its framing");
+	return -1;
+}
+
+/*
+ * The parser stops on the last byte of the inner message, so this is also
+ * what says that the message ended exactly where the plaintext does, with
+ * no second message behind it
+ */
+if (nparsed != (size_t) dec_len) {
+	msg_err("encrypted request has %z trailing bytes after the inner message",
+			(size_t) (dec_len - nparsed));
 	return -1;
 }
 
@@ -686,6 +986,46 @@ rspamd_http_on_message_complete(http_parser *parser)
 	}
 
 	priv = conn->priv;
+
+	if (priv->msg == NULL) {
+		/* Arrived after the message was released, see rspamd_http_on_url */
+		conn->priv->flags |= RSPAMD_HTTP_CONN_FLAG_UNSOLICITED;
+		return 0;
+	}
+
+	/*
+	 * Trailers use the ordinary header callbacks, but the end of the trailer
+	 * section arrives here instead of at `on_headers_complete`: the last
+	 * trailer has to be finished explicitly or it is both lost and leaked.
+	 */
+	if (priv->header != NULL) {
+		rspamd_http_finish_header(conn, priv);
+		priv->header = NULL;
+	}
+
+	if (priv->flags & RSPAMD_HTTP_CONN_FLAG_INTERIM) {
+		/*
+		 * The end of an interim reply: go on reading the final one. The
+		 * parser is started anew: it takes a reply with no keep-alive in it
+		 * for the last message of its connection, and an interim one says
+		 * nothing of that
+		 */
+		priv->flags &= ~RSPAMD_HTTP_CONN_FLAG_INTERIM;
+
+		/* The final reply has its own reason phrase and headers */
+		if (priv->msg->status != NULL) {
+			rspamd_fstring_free(priv->msg->status);
+			priv->msg->status = NULL;
+		}
+
+		rspamd_http_message_clear_headers(priv->msg);
+		priv->msg->date = 0;
+		priv->msg->last_modified = 0;
+
+		http_parser_init(parser, HTTP_RESPONSE);
+
+		return 0;
+	}
 
 	if ((conn->opts & RSPAMD_HTTP_REQUIRE_ENCRYPTION) && !IS_CONN_ENCRYPTED(priv)) {
 		priv->flags |= RSPAMD_HTTP_CONN_FLAG_ENCRYPTION_NEEDED;
@@ -707,6 +1047,11 @@ rspamd_http_on_message_complete(http_parser *parser)
 
 		if (ret != 0) {
 			return ret;
+		}
+
+		/* A message that was handed over already is not handed over twice */
+		if (conn->finished || priv->msg == NULL) {
+			return 0;
 		}
 
 		if (conn->body_handler != NULL) {
@@ -731,12 +1076,17 @@ rspamd_http_on_message_complete(http_parser *parser)
 	if (ret == 0) {
 		rspamd_ev_watcher_stop(priv->ctx->event_loop, &priv->ev);
 		rspamd_http_connection_ref(conn);
+		priv->completed++;
 		ret = conn->finish_handler(conn, priv->msg);
 
 		if (conn->opts & RSPAMD_HTTP_CLIENT_KEEP_ALIVE) {
 			rspamd_http_context_push_keepalive(conn->priv->ctx, conn,
 											   priv->msg, conn->priv->ctx->event_loop);
-			rspamd_http_connection_reset(conn);
+
+			/* push_keepalive() may decline pooling and leave conn->finished == TRUE */
+			if (!conn->finished) {
+				rspamd_http_connection_reset(conn);
+			}
 		}
 		else {
 			conn->finished = TRUE;
@@ -973,7 +1323,7 @@ rspamd_http_try_read(int fd,
 		if (len == 0) {
 			if (rspamd_http_message_grow_body(priv->msg,
 											  priv->buf->data->allocated)) {
-				rspamd_http_switch_zc(pbuf, msg);
+				rspamd_http_switch_zc(pbuf, msg, &priv->parser);
 				data = (char *) pbuf->zc_buf;
 				len = pbuf->zc_remain;
 			}
@@ -1055,6 +1405,8 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 	pbuf = priv->buf;
 	REF_RETAIN(pbuf);
 	rspamd_http_connection_ref(conn);
+	/* To tell if a message is completed by what is read here */
+	const unsigned int completed = priv->completed;
 
 	if (what & EV_READ) {
 		/* Check for early response while still sending request (client only) */
@@ -1087,12 +1439,30 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 			priv->flags |= RSPAMD_HTTP_CONN_FLAG_EARLY_RESPONSE;
 		}
 
+	read_again:
 		r = rspamd_http_try_read(fd, conn, priv, pbuf, &d);
 
 		if (r > 0) {
+			priv->flags &= ~RSPAMD_HTTP_CONN_FLAG_UNSOLICITED;
+
 			if (http_parser_execute(&priv->parser, &priv->parser_cb,
 									d, r) != (size_t) r ||
 				priv->parser.http_errno != 0) {
+				if (priv->completed != completed) {
+					/*
+					 * The message was read and given to its owner, who is
+					 * done with this exchange: what follows the message is
+					 * not an error of that request. Such a connection is
+					 * not one to reuse
+					 */
+					msg_info("got garbage after the end of a message, close the connection");
+					rspamd_http_context_drop_keepalive(priv->ctx, conn);
+					REF_RELEASE(pbuf);
+					rspamd_http_connection_unref(conn);
+
+					return;
+				}
+
 				if (priv->flags & RSPAMD_HTTP_CONN_FLAG_TOO_LARGE) {
 					err = g_error_new(HTTP_ERROR, 413,
 									  "Request entity too large: %zu",
@@ -1138,10 +1508,47 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 
 				return;
 			}
+
+			/*
+			 * SSL_read returns at most the room left in our buffer and keeps
+			 * the rest of the TLS record decrypted inside OpenSSL: the socket
+			 * will not become readable for it again, so drain it now. Parser
+			 * callbacks can finish or reset the connection and replace its
+			 * read buffer, stop then.
+			 */
+			if (priv->completed != completed &&
+				(priv->flags & RSPAMD_HTTP_CONN_FLAG_UNSOLICITED)) {
+				/* Bytes of something else after the message, in the same read */
+				msg_info("got data after the end of a message, close the connection");
+				rspamd_http_context_drop_keepalive(priv->ctx, conn);
+				REF_RELEASE(pbuf);
+				rspamd_http_connection_unref(conn);
+
+				return;
+			}
+
+			if (priv->ssl && !conn->finished && !IS_CONN_RESETED(priv) &&
+				priv->buf == pbuf && priv->msg != NULL &&
+				rspamd_ssl_pending(priv->ssl) > 0) {
+				goto read_again;
+			}
 		}
 		else if (r == 0) {
 			/* We can still call http parser */
 			http_parser_execute(&priv->parser, &priv->parser_cb, d, r);
+
+			if (priv->completed != completed) {
+				/*
+				 * A message that ends where the stream ends is complete, and
+				 * its owner has it. The connection is over, whatever its
+				 * headers said about keeping it
+				 */
+				rspamd_http_context_drop_keepalive(priv->ctx, conn);
+				REF_RELEASE(pbuf);
+				rspamd_http_connection_unref(conn);
+
+				return;
+			}
 
 			if (!conn->finished) {
 				err = g_error_new(HTTP_ERROR,
@@ -1158,13 +1565,19 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 		}
 		else {
 			if (!priv->ssl) {
-				err = g_error_new(HTTP_ERROR,
-								  500,
-								  "HTTP IO read error: %s",
-								  strerror(errno));
-				rspamd_http_connection_stop_watcher(priv);
-				conn->error_handler(conn, err);
-				g_error_free(err);
+				if (!conn->finished) {
+					err = g_error_new(HTTP_ERROR,
+									  500,
+									  "HTTP IO read error: %s",
+									  strerror(errno));
+					rspamd_http_connection_stop_watcher(priv);
+					conn->error_handler(conn, err);
+					g_error_free(err);
+				}
+				else {
+					msg_err("got error after HTTP request is finished: %s",
+							strerror(errno));
+				}
 			}
 
 			REF_RELEASE(pbuf);
@@ -1242,6 +1655,13 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 		}
 	}
 	else if (what & EV_WRITE) {
+		/* The socket is connected (and TLS handshaking has finished). Switch
+		 * to the write deadline once, without extending it on later writes.
+		 * Keep the existing deadline when only a single timeout is used. */
+		if (priv->ev.timeout != priv->timeout) {
+			rspamd_ev_watcher_stop(priv->ctx->event_loop, &priv->ev);
+			rspamd_ev_watcher_start(priv->ctx->event_loop, &priv->ev, priv->timeout);
+		}
 		rspamd_http_write_helper(conn);
 	}
 
@@ -1444,10 +1864,37 @@ rspamd_http_connection_new_client_keepalive(struct rspamd_http_context *ctx,
 		ctx = rspamd_http_context_default();
 	}
 
-	conn = rspamd_http_context_check_keepalive(ctx, addr, host,
-											   opts & RSPAMD_HTTP_CLIENT_SSL);
+	unsigned int ssl_flags = 0;
+
+	if (opts & RSPAMD_HTTP_CLIENT_SSL) {
+		ssl_flags |= RSPAMD_HTTP_KEEPALIVE_SSL;
+
+		if (opts & RSPAMD_HTTP_CLIENT_SSL_NOVERIFY) {
+			ssl_flags |= RSPAMD_HTTP_KEEPALIVE_SSL_NOVERIFY;
+		}
+	}
+
+	conn = rspamd_http_context_check_keepalive(ctx, addr, host, ssl_flags);
 
 	if (conn) {
+		struct rspamd_http_connection_private *priv = conn->priv;
+
+		/*
+		 * What the request before set for itself does not go on to this
+		 * one: its limits, its timeouts, the key of its peer
+		 */
+		if (priv->peer_key) {
+			rspamd_pubkey_unref(priv->peer_key);
+			priv->peer_key = NULL;
+		}
+
+		priv->connect_timeout = 0;
+		priv->ssl_timeout = 0;
+		priv->write_timeout = 0;
+		priv->read_timeout = 0;
+		priv->flags &= ~(RSPAMD_HTTP_CONN_FLAG_UNSOLICITED | RSPAMD_HTTP_CONN_FLAG_INTERIM);
+		conn->max_size = 0;
+
 		return conn;
 	}
 
@@ -1457,8 +1904,7 @@ rspamd_http_connection_new_client_keepalive(struct rspamd_http_context *ctx,
 											 addr);
 
 	if (conn) {
-		rspamd_http_context_prepare_keepalive(ctx, conn, addr, host,
-											  opts & RSPAMD_HTTP_CLIENT_SSL);
+		rspamd_http_context_prepare_keepalive(ctx, conn, addr, host, ssl_flags);
 	}
 
 	return conn;
@@ -1484,6 +1930,7 @@ void rspamd_http_connection_reset(struct rspamd_http_connection *conn)
 
 	conn->finished = FALSE;
 	/* Clear priv */
+	rspamd_http_drop_header(priv);
 	rspamd_ev_watcher_stop(priv->ctx->event_loop, &priv->ev);
 
 	if (!(priv->flags & RSPAMD_HTTP_CONN_FLAG_RESETED)) {
@@ -1713,6 +2160,11 @@ void rspamd_http_connection_free(struct rspamd_http_connection *conn)
 			close(conn->fd);
 		}
 
+		if (conn->keepalive_addr) {
+			rspamd_inet_address_free(conn->keepalive_addr);
+			conn->keepalive_addr = NULL;
+		}
+
 		g_free(priv);
 	}
 
@@ -1745,7 +2197,7 @@ rspamd_http_connection_read_message_common(struct rspamd_http_connection *conn,
 
 	/* Use read-stage timeout override if set; else fallback */
 	priv->timeout = (priv->read_timeout > 0 ? priv->read_timeout : timeout);
-	priv->header = NULL;
+	rspamd_http_drop_header(priv);
 	priv->buf = g_malloc0(sizeof(*priv->buf));
 	REF_INIT_RETAIN(priv->buf, rspamd_http_privbuf_dtor);
 	priv->buf->data = rspamd_fstring_sized_new(8192);
@@ -1761,7 +2213,7 @@ rspamd_http_connection_read_message_common(struct rspamd_http_connection *conn,
 											   rspamd_http_event_handler,
 											   rspamd_http_ssl_err_handler,
 											   conn,
-											   EV_READ);
+											   EV_READ, priv->timeout);
 	}
 
 	priv->flags &= ~RSPAMD_HTTP_CONN_FLAG_RESETED;
@@ -1953,6 +2405,45 @@ rspamd_http_detach_shared(struct rspamd_http_message *msg)
 	rspamd_http_message_set_body_from_fstring_steal(msg, cpy_str);
 }
 
+/*
+ * RFC 9110 8.6: a user agent should not send Content-Length when a request has
+ * no content and its method does not anticipate any
+ */
+static inline gboolean
+rspamd_http_request_needs_content_length(const struct rspamd_http_message *msg,
+										 gsize bodylen)
+{
+	return bodylen > 0 || msg->method == HTTP_POST ||
+		   msg->method == HTTP_PUT || msg->method == HTTP_PATCH ||
+		   msg->method == HTTP_QUERY;
+}
+
+/*
+ * A Host set by the caller on a plain HTTP/1.1 request: the prelude writes it,
+ * so that it is the first field (RFC 9112 3.2), and the header loops skip it
+ */
+static struct rspamd_http_header *
+rspamd_http_request_prelude_host(struct rspamd_http_connection *conn,
+								 struct rspamd_http_message *msg,
+								 const char *host,
+								 gboolean encrypted)
+{
+	rspamd_ftok_t srch;
+	khiter_t k;
+
+	if (conn->type != RSPAMD_HTTP_CLIENT || encrypted ||
+		msg->method >= HTTP_SYMBOLS ||
+		!(msg->flags & RSPAMD_HTTP_FLAG_HAS_HOST_HEADER) ||
+		(host == NULL && msg->host == NULL)) {
+		return NULL;
+	}
+
+	RSPAMD_FTOK_ASSIGN(&srch, "Host");
+	k = kh_get(rspamd_http_headers_hash, msg->headers, &srch);
+
+	return k != kh_end(msg->headers) ? kh_value(msg->headers, k) : NULL;
+}
+
 int rspamd_http_message_write_header(const char *mime_type, gboolean encrypted,
 									 char *repbuf, gsize replen, gsize bodylen, gsize enclen, const char *host,
 									 struct rspamd_http_connection *conn, struct rspamd_http_message *msg,
@@ -1963,6 +2454,7 @@ int rspamd_http_message_write_header(const char *mime_type, gboolean encrypted,
 	char datebuf[64];
 	int meth_len = 0;
 	const char *server_conn_header, *client_conn_header;
+	struct rspamd_http_header *host_hdr;
 
 	/* Set up connection header strings based on flags and connection type */
 	if (msg->flags & RSPAMD_HTTP_FLAG_HAS_CONNECTION_HEADER) {
@@ -2009,6 +2501,18 @@ int rspamd_http_message_write_header(const char *mime_type, gboolean encrypted,
 				}
 			}
 			else {
+				/*
+				 * The reader refuses control bytes in a reason phrase, other
+				 * than HT, which it accepts
+				 */
+				for (gsize i = 0; i < msg->status->len; i++) {
+					unsigned char c = (unsigned char) msg->status->str[i];
+
+					if ((c < 0x20 && c != '\t') || c == 0x7f) {
+						msg->status->str[i] = ' ';
+					}
+				}
+
 				status.begin = msg->status->str;
 				status.len = msg->status->len;
 			}
@@ -2140,12 +2644,14 @@ int rspamd_http_message_write_header(const char *mime_type, gboolean encrypted,
 			else {
 				rspamd_printf_fstring(buf,
 									  "%s %V HTTP/1.0\r\n"
-									  "Content-Length: %z\r\n"
 									  "%s",
 									  http_method_str(msg->method),
 									  msg->url,
-									  bodylen,
 									  client_conn_header);
+
+				if (rspamd_http_request_needs_content_length(msg, bodylen)) {
+					rspamd_printf_fstring(buf, "Content-Length: %z\r\n", bodylen);
+				}
 
 				if (bodylen > 0) {
 					if (mime_type == NULL) {
@@ -2169,120 +2675,65 @@ int rspamd_http_message_write_header(const char *mime_type, gboolean encrypted,
 				if (rspamd_http_message_is_standard_port(msg)) {
 					rspamd_printf_fstring(buf,
 										  "%s %s HTTP/1.1\r\n"
-										  "%s"
 										  "Host: %s\r\n"
+										  "%s"
 										  "Content-Length: %z\r\n"
 										  "Content-Type: application/octet-stream\r\n",
 										  "POST",
 										  "/post",
-										  client_conn_header,
 										  host,
+										  client_conn_header,
 										  enclen);
 				}
 				else {
 					rspamd_printf_fstring(buf,
 										  "%s %s HTTP/1.1\r\n"
-										  "%s"
 										  "Host: %s:%d\r\n"
+										  "%s"
 										  "Content-Length: %z\r\n"
 										  "Content-Type: application/octet-stream\r\n",
 										  "POST",
 										  "/post",
-										  client_conn_header,
 										  host,
 										  msg->port,
+										  client_conn_header,
 										  enclen);
 				}
 			}
 			else {
 				if (conn->priv->flags & RSPAMD_HTTP_CONN_FLAG_PROXY) {
-					/* Write proxied request */
-					if ((msg->flags & RSPAMD_HTTP_FLAG_HAS_HOST_HEADER)) {
-						rspamd_printf_fstring(buf,
-											  "%s %s://%s:%d/%V HTTP/1.1\r\n"
-											  "%s"
-											  "Content-Length: %z\r\n",
-											  http_method_str(msg->method),
-											  (conn->opts & RSPAMD_HTTP_CLIENT_SSL) ? "https" : "http",
-											  host,
-											  msg->port,
-											  msg->url,
-											  client_conn_header,
-											  bodylen);
-					}
-					else {
-						if (rspamd_http_message_is_standard_port(msg)) {
-							rspamd_printf_fstring(buf,
-												  "%s %s://%s:%d/%V HTTP/1.1\r\n"
-												  "%s"
-												  "Host: %s\r\n"
-												  "Content-Length: %z\r\n",
-												  http_method_str(msg->method),
-												  (conn->opts & RSPAMD_HTTP_CLIENT_SSL) ? "https" : "http",
-												  host,
-												  msg->port,
-												  msg->url,
-												  client_conn_header,
-												  host,
-												  bodylen);
-						}
-						else {
-							rspamd_printf_fstring(buf,
-												  "%s %s://%s:%d/%V HTTP/1.1\r\n"
-												  "%s"
-												  "Host: %s:%d\r\n"
-												  "Content-Length: %z\r\n",
-												  http_method_str(msg->method),
-												  (conn->opts & RSPAMD_HTTP_CLIENT_SSL) ? "https" : "http",
-												  host,
-												  msg->port,
-												  msg->url,
-												  client_conn_header,
-												  host,
-												  msg->port,
-												  bodylen);
-						}
-					}
+					rspamd_printf_fstring(buf,
+										  "%s %s://%s:%d/%V HTTP/1.1\r\n",
+										  http_method_str(msg->method),
+										  (conn->opts & RSPAMD_HTTP_CLIENT_SSL) ? "https" : "http",
+										  host,
+										  msg->port,
+										  msg->url);
 				}
 				else {
-					/* Unproxied version */
-					if ((msg->flags & RSPAMD_HTTP_FLAG_HAS_HOST_HEADER)) {
-						rspamd_printf_fstring(buf,
-											  "%s %V HTTP/1.1\r\n"
-											  "%s"
-											  "Content-Length: %z\r\n",
-											  http_method_str(msg->method),
-											  msg->url,
-											  client_conn_header,
-											  bodylen);
-					}
-					else {
-						if (rspamd_http_message_is_standard_port(msg)) {
-							rspamd_printf_fstring(buf,
-												  "%s %V HTTP/1.1\r\n"
-												  "%s"
-												  "Host: %s\r\n"
-												  "Content-Length: %z\r\n",
-												  http_method_str(msg->method),
-												  msg->url,
-												  client_conn_header,
-												  host,
-												  bodylen);
-						}
-						else {
-							rspamd_printf_fstring(buf,
-												  "%s %V HTTP/1.1\r\n"
-												  "%s"
-												  "Host: %s:%d\r\n"
-												  "Content-Length: %z\r\n",
-												  http_method_str(msg->method),
-												  msg->url,
-												  client_conn_header,
-												  host,
-												  msg->port,
-												  bodylen);
-						}
-					}
+					rspamd_printf_fstring(buf,
+										  "%s %V HTTP/1.1\r\n",
+										  http_method_str(msg->method),
+										  msg->url);
+				}
+
+				/* RFC 9112 3.2: Host goes first after the request line */
+				host_hdr = rspamd_http_request_prelude_host(conn, msg, host, encrypted);
+
+				if (host_hdr != NULL) {
+					rspamd_printf_fstring(buf, "Host: %T\r\n", &host_hdr->value);
+				}
+				else if (rspamd_http_message_is_standard_port(msg)) {
+					rspamd_printf_fstring(buf, "Host: %s\r\n", host);
+				}
+				else {
+					rspamd_printf_fstring(buf, "Host: %s:%d\r\n", host, msg->port);
+				}
+
+				rspamd_printf_fstring(buf, "%s", client_conn_header);
+
+				if (rspamd_http_request_needs_content_length(msg, bodylen)) {
+					rspamd_printf_fstring(buf, "Content-Length: %z\r\n", bodylen);
 				}
 
 				if (bodylen > 0) {
@@ -2324,7 +2775,7 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 											gboolean allow_shared)
 {
 	struct rspamd_http_connection_private *priv = conn->priv;
-	struct rspamd_http_header *hdr, *hcur;
+	struct rspamd_http_header *hdr, *hcur, *host_hdr;
 	char repbuf[512], *pbody;
 	int i, hdrcount, meth_len = 0, preludelen = 0;
 	gsize bodylen, enclen = 0;
@@ -2340,7 +2791,7 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 	/* Use write-stage timeout override if set */
 	priv->timeout = (priv->write_timeout > 0 ? priv->write_timeout : timeout);
 
-	priv->header = NULL;
+	rspamd_http_drop_header(priv);
 	priv->buf = g_malloc0(sizeof(*priv->buf));
 	REF_INIT_RETAIN(priv->buf, rspamd_http_privbuf_dtor);
 	priv->buf->data = rspamd_fstring_sized_new(512);
@@ -2357,7 +2808,14 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 	}
 
 	if (priv->peer_key && priv->local_key) {
-		priv->msg->peer_key = priv->peer_key;
+		if (priv->msg->peer_key != NULL) {
+			/* The message has a key of its own: that is the one to use */
+			rspamd_pubkey_unref(priv->peer_key);
+		}
+		else {
+			priv->msg->peer_key = priv->peer_key;
+		}
+
 		priv->peer_key = NULL;
 		priv->flags |= RSPAMD_HTTP_CONN_FLAG_ENCRYPTED;
 	}
@@ -2369,6 +2827,12 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 		}
 
 		encrypted = TRUE;
+		/*
+		 * The reply to an encrypted request must be encrypted as well. The
+		 * read path sets this for a reply read after the request is sent, but
+		 * a client also parses a reply that comes while it is still writing
+		 */
+		priv->flags |= RSPAMD_HTTP_CONN_FLAG_ENCRYPTED;
 
 		if (priv->cache) {
 			rspamd_keypair_cache_process(priv->cache,
@@ -2452,20 +2916,33 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 	}
 
 	if (encrypted) {
+		/* A request keeps its method, one without a method gets the default */
+		gboolean keep_method = conn->type == RSPAMD_HTTP_CLIENT &&
+							   msg->method != HTTP_INVALID;
+
 		if (msg->body_iov_count > 0) {
 			pbody = NULL;
 			bodylen = msg->body_buf.len;
-			msg->method = HTTP_POST;
+
+			if (!keep_method) {
+				msg->method = HTTP_POST;
+			}
 		}
 		else if (msg->body_buf.len == 0) {
 			pbody = NULL;
 			bodylen = 0;
-			msg->method = HTTP_GET;
+
+			if (!keep_method) {
+				msg->method = HTTP_GET;
+			}
 		}
 		else {
 			pbody = (char *) msg->body_buf.begin;
 			bodylen = msg->body_buf.len;
-			msg->method = HTTP_POST;
+
+			if (!keep_method) {
+				msg->method = HTTP_POST;
+			}
 		}
 
 		if (conn->type == RSPAMD_HTTP_SERVER) {
@@ -2586,10 +3063,14 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 	priv->wr_total = bodylen + 2;
 
 	hdrcount = 0;
+	host_hdr = rspamd_http_request_prelude_host(conn, msg, host, encrypted);
 
 	if (msg->method < HTTP_SYMBOLS) {
 		kh_foreach_value (msg->headers, hdr, {
 			DL_FOREACH (hdr, hcur) {
+				if (hcur == host_hdr) {
+					continue;
+				}
 				/* <name: value\r\n> */
 				priv->wr_total += hcur->combined->len;
 				enclen += hcur->combined->len;
@@ -2671,7 +3152,9 @@ else {
 
 			kh_foreach_value (msg->headers, hdr, {
 				DL_FOREACH (hdr, hcur) {
-					hdrs_sorted[nhdrs++] = hcur;
+					if (hcur != host_hdr) {
+						hdrs_sorted[nhdrs++] = hcur;
+					}
 		}
 	});
 
@@ -2689,6 +3172,9 @@ else
 {
 			kh_foreach_value (msg->headers, hdr, {
 				DL_FOREACH (hdr, hcur) {
+					if (hcur == host_hdr) {
+						continue;
+					}
 					priv->out[i].iov_base = hcur->combined->str;
 					priv->out[i++].iov_len = hcur->combined->len;
 }
@@ -2772,7 +3258,7 @@ if (conn->opts & RSPAMD_HTTP_CLIENT_SSL) {
 												   rspamd_http_event_handler,
 												   rspamd_http_ssl_err_handler,
 												   conn,
-												   EV_WRITE | EV_READ);
+												   EV_WRITE | EV_READ, priv->timeout);
 		}
 	}
 }
@@ -2782,7 +3268,7 @@ else if (priv->ssl) {
 										   rspamd_http_event_handler,
 										   rspamd_http_ssl_err_handler,
 										   conn,
-										   EV_WRITE);
+										   EV_WRITE, priv->timeout);
 }
 else {
 	/* Watch for READ too on client to detect early server responses */

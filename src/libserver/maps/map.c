@@ -34,6 +34,7 @@
 #include <worker_util.h>
 
 #include "libutil/compression.h"
+#include "worker_activity.h"
 
 #undef MAP_DEBUG_REFS
 #ifdef MAP_DEBUG_REFS
@@ -53,21 +54,38 @@
 #define MAP_RELEASE(x, t) REF_RELEASE(x)
 #endif
 
-enum rspamd_map_periodic_opts {
-	RSPAMD_MAP_SCHEDULE_NORMAL = 0,
-	RSPAMD_MAP_SCHEDULE_ERROR = (1u << 0u),
-	RSPAMD_MAP_SCHEDULE_LOCKED = (1u << 1u),
-	RSPAMD_MAP_SCHEDULE_INIT = (1u << 2u),
-	/* The map file has just been truncated: an editor is likely rewriting it */
-	RSPAMD_MAP_SCHEDULE_TRUNCATED = (1u << 3u),
-};
-
 static void free_http_cbdata_common(struct http_callback_data *cbd,
 									gboolean plan_new);
 static void free_http_cbdata_dtor(gpointer p);
 static void free_http_cbdata(struct http_callback_data *cbd);
 static void rspamd_map_process_periodic(struct map_periodic_cbdata *cbd);
-static void rspamd_map_schedule_periodic(struct rspamd_map *map, int how);
+
+/* Map data callbacks are stamped in the worker activity slot (see worker_activity.h) */
+static char *
+rspamd_map_call_read(struct rspamd_map *map, char *chunk, int len,
+					 struct map_cb_data *data, gboolean final)
+{
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+	char *ret;
+
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, 0, NULL, map->name);
+	ret = map->read_callback(chunk, len, data, final);
+	rspamd_worker_activity_leave(&act_scope);
+
+	return ret;
+}
+
+static void
+rspamd_map_call_fin(struct rspamd_map *map, struct map_cb_data *data)
+{
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_MAP, -1, 0, NULL, map->name);
+	map->fin_callback(data, map->user_data);
+	rspamd_worker_activity_leave(&act_scope);
+}
 static gboolean read_map_file_chunks(struct rspamd_map *map,
 									 struct map_cb_data *cbdata,
 									 const char *fname,
@@ -81,6 +99,21 @@ static gboolean rspamd_map_save_http_cached_file(struct rspamd_map *map,
 static gboolean rspamd_map_update_http_cached_file(struct rspamd_map *map,
 												   struct rspamd_map_backend *bk,
 												   struct http_map_data *htdata);
+
+/*
+ * A backend has new data. The map is reread only when the rest of the
+ * backends has been checked as well: a backend that is due and is skipped
+ * here would be read from its cache with an expiry that has already passed,
+ * so the map would be scheduled again at once, over and over if an earlier
+ * backend reports a change on every check.
+ */
+static void
+rspamd_map_periodic_backend_changed(struct map_periodic_cbdata *periodic)
+{
+	periodic->changed = TRUE;
+	periodic->cur_backend++;
+	rspamd_map_process_periodic(periodic);
+}
 
 static inline void
 rspamd_map_cache_file_path(struct rspamd_map_backend *bk,
@@ -235,7 +268,11 @@ http_map_error(struct rspamd_http_connection *conn,
 	map = cbd->map;
 
 	if (cbd->periodic) {
-		cbd->periodic->errored = TRUE;
+		/*
+		 * A reply over the size limit comes back the same way next time;
+		 * anything else here (timeouts, resets, TLS) can go away by itself
+		 */
+		cbd->periodic->errored = (err && err->code == 413) ? RSPAMD_MAP_ERROR_PERMANENT : RSPAMD_MAP_ERROR_TRANSIENT;
 		msg_err_map("error reading %s(%s): "
 					"connection with http server terminated incorrectly: %e",
 					cbd->bk->uri_log,
@@ -312,6 +349,105 @@ rspamd_map_cache_cb(struct ev_loop *loop, ev_timer *w, int revents)
 		ev_timer_stop(loop, &cache_cbd->timeout);
 		g_free(cache_cbd);
 	}
+}
+
+/*
+ * Zero and a date in the past are valid and ask to retry at once, so the
+ * validity is returned apart from the value
+ */
+gboolean
+rspamd_map_parse_retry_after(const rspamd_ftok_t *hdr, time_t now, double *delay)
+{
+	gulong delta;
+	time_t hdate;
+
+	if (hdr == NULL || hdr->len == 0) {
+		return FALSE;
+	}
+
+	if (rspamd_strtoul(hdr->begin, hdr->len, &delta)) {
+		*delay = delta;
+
+		return TRUE;
+	}
+
+	hdate = rspamd_http_parse_date(hdr->begin, hdr->len);
+
+	if (hdate != (time_t) -1) {
+		*delay = hdate > now ? hdate - now : 0;
+
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+enum rspamd_map_error_class
+rspamd_map_http_error_class(int code, bool has_retry_after)
+{
+	if (code == 429) {
+		/* Rate limited: the source asks us to slow down either way */
+		return has_retry_after ? RSPAMD_MAP_ERROR_TRANSIENT : RSPAMD_MAP_ERROR_PERMANENT;
+	}
+
+	if (code == 408 || code >= 500) {
+		/* Overloaded or broken server, gateway problems */
+		return RSPAMD_MAP_ERROR_TRANSIENT;
+	}
+
+	/* Missing, forbidden, redirected elsewhere or otherwise refused */
+	return RSPAMD_MAP_ERROR_PERMANENT;
+}
+
+double
+rspamd_map_error_delay(double poll_timeout,
+					   enum rspamd_map_error_class cls,
+					   unsigned int streak,
+					   bool has_data,
+					   bool has_retry_after,
+					   double retry_after)
+{
+	/*
+	 * Failures that the source reports itself back off hard to keep the load
+	 * off it. Network failures of a map that has nothing to serve are retried
+	 * soon and never slower than the normal poll, which is the load a healthy
+	 * source gets anyway; with data at hand they back off up to the same limit
+	 * as the source failures, as there is no hurry.
+	 */
+	const double error_mult = 20.0, transient_initial = 10.0, min_delay = 2.0;
+	double max_delay = MAX(poll_timeout * error_mult, min_delay);
+	double delay, cap;
+
+	if (has_retry_after) {
+		return MIN(MAX(retry_after, min_delay), max_delay);
+	}
+
+	if (cls == RSPAMD_MAP_ERROR_PERMANENT) {
+		/*
+		 * Try once more at the normal pace: the source may be published a
+		 * moment after we have started
+		 */
+		if (!has_data && streak <= 1) {
+			return poll_timeout;
+		}
+
+		return max_delay;
+	}
+
+	if (has_data) {
+		delay = poll_timeout;
+		cap = max_delay;
+	}
+	else {
+		delay = MIN(transient_initial, poll_timeout);
+		cap = poll_timeout;
+	}
+
+	for (unsigned int i = 1; i < streak && delay < cap; i++) {
+		delay *= 2.0;
+	}
+
+	return MIN(delay, cap);
 }
 
 /**
@@ -634,6 +770,18 @@ http_map_finish(struct rspamd_http_connection *conn,
 	char next_check_date[128];
 	unsigned char *in = NULL;
 	gsize dlen = 0;
+	/*
+	 * Validators of the data we have: a new response updates them before it
+	 * is decoded and cached, so they are restored if that fails, otherwise
+	 * the next conditional request would skip the update we never applied
+	 */
+	time_t saved_last_modified = 0, saved_last_checked = 0, saved_next_check = 0;
+	rspamd_fstring_t *saved_etag = NULL;
+	gboolean validators_saved = FALSE;
+	/* Bad content stays bad until the source changes; local failures may not */
+	enum rspamd_map_error_class err_class = RSPAMD_MAP_ERROR_PERMANENT;
+	gboolean has_retry_after = FALSE;
+	double retry_after = 0;
 
 	map = cbd->map;
 	bk = cbd->bk;
@@ -645,21 +793,23 @@ http_map_finish(struct rspamd_http_connection *conn,
 			msg_info_map("need to reread map from %s (reply code 200); "
 						 "date timestamp: %z, last modified: %z",
 						 cbd->bk->uri, (size_t) msg->date, (size_t) msg->last_modified);
-			cbd->periodic->need_modify = TRUE;
-			/* Reset the whole chain */
-			cbd->periodic->cur_backend = 0;
 			/* Reset cache, old cached data will be cleaned on timeout */
 			g_atomic_int_set(&data->cache->available, 0);
 			g_atomic_int_set(&map->shared->loaded, 0);
 			data->cur_cache_cbd = NULL;
 
-			rspamd_map_process_periodic(cbd->periodic);
+			rspamd_map_periodic_backend_changed(cbd->periodic);
 			MAP_RELEASE(cbd, "http_callback_data");
 
 			return 0;
 		}
 
 		/* This code is executed when we are actually reading a map */
+		saved_last_checked = cbd->data->last_checked;
+		saved_next_check = cbd->data->next_check;
+		saved_last_modified = cbd->data->last_modified;
+		saved_etag = cbd->data->etag ? rspamd_fstring_new_init(cbd->data->etag->str, cbd->data->etag->len) : NULL;
+		validators_saved = TRUE;
 		cbd->data->last_checked = msg->date;
 
 		if (msg->last_modified) {
@@ -687,6 +837,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 			msg_err_map("cannot read tempfile %s: %s",
 						cbd->shmem_data->shm_name,
 						strerror(errno));
+			err_class = RSPAMD_MAP_ERROR_TRANSIENT;
 			goto err;
 		}
 
@@ -702,8 +853,11 @@ http_map_finish(struct rspamd_http_connection *conn,
 			msg_err_map("cannot read tempfile %s: truncated length %z, %z expected",
 						cbd->shmem_data->shm_name,
 						dlen, cbd->data_len);
+			err_class = RSPAMD_MAP_ERROR_TRANSIENT;
 			goto err;
 		}
+
+		cbd->data->next_check = 0;
 
 		/* Check for expires + etag */
 		double cached_timeout = map->poll_timeout * 2;
@@ -717,27 +871,27 @@ http_map_finish(struct rspamd_http_connection *conn,
 			hdate = rspamd_http_parse_date(expires_hdr->begin, expires_hdr->len);
 
 			if (hdate != (time_t) -1 && hdate > msg->date) {
-				map->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, hdate,
-																	 (time_t) map->poll_timeout,
-																	 etag_hdr != NULL,
-																	 msg->last_modified != 0);
-				cached_timeout = map->next_check - msg->date;
+				cbd->data->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, hdate,
+																		   (time_t) map->poll_timeout,
+																		   etag_hdr != NULL,
+																		   msg->last_modified != 0);
+				cached_timeout = cbd->data->next_check - msg->date;
 			}
 			else {
 				msg_info_map("invalid expires header: %T, ignore it", expires_hdr);
 				/* Treat invalid expires as no expires header */
-				map->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
-																	 (time_t) map->poll_timeout,
-																	 etag_hdr != NULL,
-																	 msg->last_modified != 0);
+				cbd->data->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
+																		   (time_t) map->poll_timeout,
+																		   etag_hdr != NULL,
+																		   msg->last_modified != 0);
 			}
 		}
 		else if (etag_hdr != NULL || msg->last_modified != 0) {
 			/* No expires header, but we have ETag or Last-Modified */
-			map->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
-																 (time_t) map->poll_timeout,
-																 etag_hdr != NULL,
-																 msg->last_modified != 0);
+			cbd->data->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
+																	   (time_t) map->poll_timeout,
+																	   etag_hdr != NULL,
+																	   msg->last_modified != 0);
 		}
 
 		if (etag_hdr) {
@@ -782,9 +936,9 @@ http_map_finish(struct rspamd_http_connection *conn,
 		cache_cbd->timeout.data = cache_cbd;
 		data->cur_cache_cbd = cache_cbd;
 
-		if (map->next_check) {
+		if (cbd->data->next_check) {
 			rspamd_http_date_format(next_check_date, sizeof(next_check_date),
-									map->next_check);
+									cbd->data->next_check);
 		}
 		else {
 			rspamd_http_date_format(next_check_date, sizeof(next_check_date),
@@ -816,8 +970,8 @@ http_map_finish(struct rspamd_http_connection *conn,
 			GError *derr = NULL;
 			rspamd_fstring_t *decompressed;
 
-			decompressed = rspamd_zstd_decompress_bounded(NULL, payload, payload_len,
-														  max_size, &derr);
+			decompressed = rspamd_zstd_decompress_complete(NULL, payload, payload_len,
+														   max_size, &derr);
 
 			if (decompressed == NULL) {
 				msg_err_map("%s(%s): cannot decompress data: %s",
@@ -844,6 +998,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 				msg_err_map("%s: failed to save cache file", bk->uri_log);
 				rspamd_fstring_free(decompressed);
 				MAP_RELEASE(cbd->shmem_data, "shmem_data");
+				err_class = RSPAMD_MAP_ERROR_TRANSIENT;
 				goto err;
 			}
 
@@ -853,12 +1008,12 @@ http_map_finish(struct rspamd_http_connection *conn,
 				rspamd_map_cache_file_path(bk, map->cfg->maps_cache_dir,
 										   cache_path, sizeof(cache_path));
 				map->no_file_read_offset = RSPAMD_MAP_CACHE_HEADER_SIZE;
-				map->read_callback(cache_path, strlen(cache_path),
-								   &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, cache_path, strlen(cache_path),
+									 &cbd->periodic->cbdata, TRUE);
 			}
 			else {
-				map->read_callback(decompressed->str, decompressed->len,
-								   &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, decompressed->str, decompressed->len,
+									 &cbd->periodic->cbdata, TRUE);
 			}
 			rspamd_fstring_free(decompressed);
 		}
@@ -871,6 +1026,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 			if (!rspamd_map_save_http_cached_file(map, bk, cbd->data, payload, payload_len)) {
 				msg_err_map("%s: failed to save cache file", bk->uri_log);
 				MAP_RELEASE(cbd->shmem_data, "shmem_data");
+				err_class = RSPAMD_MAP_ERROR_TRANSIENT;
 				goto err;
 			}
 
@@ -880,11 +1036,11 @@ http_map_finish(struct rspamd_http_connection *conn,
 				rspamd_map_cache_file_path(bk, map->cfg->maps_cache_dir,
 										   cache_path, sizeof(cache_path));
 				map->no_file_read_offset = RSPAMD_MAP_CACHE_HEADER_SIZE;
-				map->read_callback(cache_path, strlen(cache_path),
-								   &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, cache_path, strlen(cache_path),
+									 &cbd->periodic->cbdata, TRUE);
 			}
 			else {
-				map->read_callback(payload, payload_len, &cbd->periodic->cbdata, TRUE);
+				rspamd_map_call_read(map, payload, payload_len, &cbd->periodic->cbdata, TRUE);
 			}
 		}
 
@@ -902,10 +1058,16 @@ http_map_finish(struct rspamd_http_connection *conn,
 		g_atomic_int_set(&map->shared->loaded, 1);
 		g_atomic_int_set(&map->shared->cached, 1);
 
+		/* The new validators describe the data we have now */
+		if (saved_etag) {
+			rspamd_fstring_free(saved_etag);
+		}
+
 		rspamd_map_process_periodic(cbd->periodic);
 	}
 	else if (msg->code == 304 && cbd->check) {
 		cbd->data->last_checked = msg->date;
+		cbd->data->next_check = 0;
 
 		if (msg->last_modified) {
 			cbd->data->last_modified = msg->last_modified;
@@ -922,27 +1084,27 @@ http_map_finish(struct rspamd_http_connection *conn,
 
 			hdate = rspamd_http_parse_date(expires_hdr->begin, expires_hdr->len);
 			if (hdate != (time_t) -1 && hdate > msg->date) {
-				map->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, hdate,
-																	 (time_t) map->poll_timeout,
-																	 cbd->data->etag != NULL,
-																	 msg->last_modified != 0);
+				cbd->data->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, hdate,
+																		   (time_t) map->poll_timeout,
+																		   cbd->data->etag != NULL,
+																		   msg->last_modified != 0);
 			}
 			else {
 				msg_info_map("invalid expires header: %T, ignore it", expires_hdr);
 				/* Treat invalid expires as no expires header */
-				map->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
-																	 (time_t) map->poll_timeout,
-																	 cbd->data->etag != NULL,
-																	 msg->last_modified != 0);
+				cbd->data->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
+																		   (time_t) map->poll_timeout,
+																		   cbd->data->etag != NULL,
+																		   msg->last_modified != 0);
 				has_expires = false;
 			}
 		}
 		else if (cbd->data->etag != NULL || msg->last_modified != 0) {
 			/* No expires header, but we have ETag or Last-Modified */
-			map->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
-																 (time_t) map->poll_timeout,
-																 cbd->data->etag != NULL,
-																 msg->last_modified != 0);
+			cbd->data->next_check = rspamd_http_map_process_next_check(map, bk, msg->date, 0,
+																	   (time_t) map->poll_timeout,
+																	   cbd->data->etag != NULL,
+																	   msg->last_modified != 0);
 		}
 
 		etag_hdr = rspamd_http_message_find_header(msg, "ETag");
@@ -958,7 +1120,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 
 		if (has_expires) {
 			rspamd_http_date_format(next_check_date, sizeof(next_check_date),
-									map->next_check);
+									cbd->data->next_check);
 			msg_info_map("data is not modified for server %s (%s), next check at %s "
 						 "(http cache based: %T)",
 						 cbd->data->host,
@@ -968,7 +1130,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 		}
 		else {
 			rspamd_http_date_format(next_check_date, sizeof(next_check_date),
-									map->next_check);
+									cbd->data->next_check);
 			msg_info_map("data is not modified for server %s (%s), next check at %s "
 						 "(timer based)",
 						 cbd->data->host,
@@ -981,8 +1143,31 @@ http_map_finish(struct rspamd_http_connection *conn,
 		rspamd_map_process_periodic(cbd->periodic);
 	}
 	else {
-		msg_info_map("cannot load map %s from %s: HTTP error %d",
-					 bk->uri, cbd->data->host, msg->code);
+		has_retry_after = rspamd_map_parse_retry_after(
+			rspamd_http_message_find_header(msg, "Retry-After"),
+			msg->date ? msg->date : (time_t) rspamd_get_calendar_ticks(),
+			&retry_after);
+		err_class = rspamd_map_http_error_class(msg->code, has_retry_after);
+
+		if (msg->code != 429 && msg->code != 503) {
+			/* Only these replies ask a client to come back at a given time */
+			has_retry_after = FALSE;
+			retry_after = 0;
+		}
+
+		if (has_retry_after) {
+			msg_info_map("cannot load map %s from %s: HTTP error %d (%s, "
+						 "retry after %.0f seconds requested)",
+						 bk->uri, cbd->data->host, msg->code,
+						 err_class == RSPAMD_MAP_ERROR_PERMANENT ? "permanent" : "transient",
+						 retry_after);
+		}
+		else {
+			msg_info_map("cannot load map %s from %s: HTTP error %d (%s)",
+						 bk->uri, cbd->data->host, msg->code,
+						 err_class == RSPAMD_MAP_ERROR_PERMANENT ? "permanent" : "transient");
+		}
+
 		goto err;
 	}
 
@@ -995,7 +1180,21 @@ err:
 		munmap(in, dlen);
 	}
 
-	cbd->periodic->errored = 1;
+	if (validators_saved) {
+		cbd->data->last_checked = saved_last_checked;
+		cbd->data->next_check = saved_next_check;
+		cbd->data->last_modified = saved_last_modified;
+
+		if (cbd->data->etag) {
+			rspamd_fstring_free(cbd->data->etag);
+		}
+
+		cbd->data->etag = saved_etag;
+	}
+
+	cbd->periodic->errored = err_class;
+	cbd->periodic->has_retry_after = has_retry_after;
+	cbd->periodic->retry_after = retry_after;
 	rspamd_map_process_periodic(cbd->periodic);
 	MAP_RELEASE(cbd, "http_callback_data");
 
@@ -1036,7 +1235,7 @@ read_map_file_chunks(struct rspamd_map *map, struct map_cb_data *cbdata,
 		char *end = bytes + (pos - bytes) + r;
 		msg_debug_map("%s: read map chunk, %z bytes", fname,
 					  r);
-		pos = map->read_callback(bytes, end - bytes, cbdata, r == len);
+		pos = rspamd_map_call_read(map, bytes, end - bytes, cbdata, r == len);
 
 		if (pos && pos > bytes && pos < end) {
 			unsigned int remain = end - pos;
@@ -1246,9 +1445,10 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 
 	if (len > 0) {
 		if (map->no_file_read) {
-			/* We just call read callback with backend name */
-			map->read_callback(data->filename, strlen(data->filename),
-							   &periodic->cbdata, TRUE);
+			/* We just call read callback with backend name, a plain file */
+			map->no_file_read_offset = 0;
+			rspamd_map_call_read(map, data->filename, strlen(data->filename),
+								 &periodic->cbdata, TRUE);
 		}
 		else {
 			if (bk->is_compressed || bk->is_encrypted) {
@@ -1281,9 +1481,9 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 					GError *derr = NULL;
 					rspamd_fstring_t *decompressed;
 
-					decompressed = rspamd_zstd_decompress_bounded(NULL, payload, payload_len,
-																  map->cfg ? map->cfg->max_map_size : 0,
-																  &derr);
+					decompressed = rspamd_zstd_decompress_complete(NULL, payload, payload_len,
+																   map->cfg ? map->cfg->max_map_size : 0,
+																   &derr);
 
 					if (decompressed == NULL) {
 						msg_err_map("%s: cannot decompress data: %s",
@@ -1302,8 +1502,8 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 								 "%z uncompressed)",
 								 data->filename,
 								 payload_len, decompressed->len);
-					map->read_callback(decompressed->str, decompressed->len,
-									   &periodic->cbdata, TRUE);
+					rspamd_map_call_read(map, decompressed->str, decompressed->len,
+										 &periodic->cbdata, TRUE);
 					rspamd_fstring_free(decompressed);
 
 					if (dec) {
@@ -1316,7 +1516,7 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 					/* Already decrypted, pass through */
 					msg_info_map("%s: read map data, %z bytes (decrypted)",
 								 data->filename, payload_len);
-					map->read_callback(payload, payload_len, &periodic->cbdata, TRUE);
+					rspamd_map_call_read(map, payload, payload_len, &periodic->cbdata, TRUE);
 					rspamd_explicit_memzero(payload, payload_len);
 					g_free(payload);
 					munmap(bytes, len);
@@ -1341,7 +1541,7 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 	}
 	else {
 		/* Empty map */
-		map->read_callback(NULL, 0, &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, NULL, 0, &periodic->cbdata, TRUE);
 	}
 
 	g_atomic_int_set(&map->shared->loaded, 1);
@@ -1370,9 +1570,9 @@ read_map_static(struct rspamd_map *map, struct static_map_data *data,
 			GError *derr = NULL;
 			rspamd_fstring_t *decompressed;
 
-			decompressed = rspamd_zstd_decompress_bounded(NULL, bytes, len,
-														  map->cfg ? map->cfg->max_map_size : 0,
-														  &derr);
+			decompressed = rspamd_zstd_decompress_complete(NULL, bytes, len,
+														   map->cfg ? map->cfg->max_map_size : 0,
+														   &derr);
 
 			if (decompressed == NULL) {
 				msg_err_map("%s: cannot decompress data: %s",
@@ -1387,18 +1587,18 @@ read_map_static(struct rspamd_map *map, struct static_map_data *data,
 						 "%z uncompressed)",
 						 map->name,
 						 len, decompressed->len);
-			map->read_callback(decompressed->str, decompressed->len,
-							   &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, decompressed->str, decompressed->len,
+								 &periodic->cbdata, TRUE);
 			rspamd_fstring_free(decompressed);
 		}
 		else {
 			msg_info_map("%s: read map data, %z bytes",
 						 map->name, len);
-			map->read_callback(bytes, len, &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, bytes, len, &periodic->cbdata, TRUE);
 		}
 	}
 	else {
-		map->read_callback(NULL, 0, &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, NULL, 0, &periodic->cbdata, TRUE);
 	}
 
 	data->processed = TRUE;
@@ -1413,13 +1613,27 @@ rspamd_map_periodic_dtor(struct map_periodic_cbdata *periodic)
 	struct rspamd_map *map = periodic->map;
 	msg_debug_map("periodic dtor %p; need_modify=%d", periodic, periodic->need_modify);
 
+	if (!periodic->errored && map->error_class != RSPAMD_MAP_ERROR_NONE) {
+		msg_info_map("%s: map source has recovered after %ud failed updates",
+					 map->name, map->error_streak);
+		map->error_class = RSPAMD_MAP_ERROR_NONE;
+		map->error_streak = 0;
+		map->error_has_retry_after = false;
+		map->error_retry_after = 0;
+	}
+
 	if (periodic->need_modify || periodic->cbdata.errored) {
 		/* Need to notify the real data structure */
-		periodic->map->fin_callback(&periodic->cbdata, periodic->map->user_data);
+		rspamd_map_call_fin(periodic->map, &periodic->cbdata);
 
 		if (periodic->need_modify && !periodic->cbdata.errored &&
 			periodic->cbdata.cur_data != NULL) {
 			map->has_data = true;
+		}
+
+		if (periodic->need_modify && !periodic->cbdata.errored) {
+			/* Everything the backends have reported is delivered now */
+			map->rebuild_pending = false;
 		}
 
 		if (map->on_load_function) {
@@ -1469,15 +1683,43 @@ rspamd_map_periodic_callback(struct ev_loop *loop, ev_timer *w, int revents)
 	MAP_RELEASE(cbd, "periodic");
 }
 
-static void
-rspamd_map_schedule_periodic(struct rspamd_map *map, int how)
+static time_t
+rspamd_map_next_check(struct rspamd_map *map, gboolean *needs_poll)
 {
-	const double error_mult = 20.0, lock_mult = 0.1;
+	struct rspamd_map_backend *bk;
+	unsigned int i;
+	time_t next_check = 0;
+
+	*needs_poll = FALSE;
+
+	if (!map->has_data) {
+		return 0;
+	}
+
+	PTR_ARRAY_FOREACH(map->backends, i, bk)
+	{
+		if (bk->protocol == MAP_PROTO_HTTP || bk->protocol == MAP_PROTO_HTTPS) {
+			if (bk->data.hd->next_check == 0) {
+				*needs_poll = TRUE;
+			}
+			else if (next_check == 0 || bk->data.hd->next_check < next_check) {
+				next_check = bk->data.hd->next_check;
+			}
+		}
+	}
+
+	return next_check;
+}
+
+void rspamd_map_schedule_periodic(struct rspamd_map *map, int how)
+{
+	const double lock_mult = 0.1;
 	static const double min_timer_interval = 2.0;
 	const char *reason = "unknown reason";
 	double jittered_sec;
-	double timeout;
+	double timeout, error_delay = 0;
 	struct map_periodic_cbdata *cbd;
+	gboolean needs_poll = FALSE;
 
 	if (map->scheduled_check || (map->wrk &&
 								 map->wrk->state != rspamd_worker_state_running)) {
@@ -1495,7 +1737,28 @@ rspamd_map_schedule_periodic(struct rspamd_map *map, int how)
 
 	map->seen = true;
 
-	if (map->non_trivial && map->next_check != 0) {
+	/* File changes use INIT to bypass HTTP expiry. */
+	if (map->non_trivial &&
+		!(how & (RSPAMD_MAP_SCHEDULE_ERROR | RSPAMD_MAP_SCHEDULE_INIT))) {
+		map->next_check = rspamd_map_next_check(map, &needs_poll);
+	}
+
+	if (how & RSPAMD_MAP_SCHEDULE_ERROR) {
+		/*
+		 * The failure decides when to try again. The expiry may come from
+		 * another backend of this map that has replied fine before this one
+		 * failed, and must not postpone the retry, nor hasten it past what
+		 * the failure (e.g. Retry-After) asks for
+		 */
+		map->next_check = 0;
+		error_delay = rspamd_map_error_delay(map->poll_timeout, map->error_class,
+											 map->error_streak, map->has_data,
+											 map->error_has_retry_after,
+											 map->error_retry_after);
+		jittered_sec = rspamd_time_jitter(error_delay, 0);
+		reason = "errored scheduled check";
+	}
+	else if (map->non_trivial && map->next_check != 0) {
 		timeout = map->next_check - rspamd_get_calendar_ticks();
 		map->next_check = 0;
 
@@ -1503,11 +1766,7 @@ rspamd_map_schedule_periodic(struct rspamd_map *map, int how)
 			/* Early check case, jitter */
 			double poll_timeout = map->poll_timeout;
 
-			if (how & RSPAMD_MAP_SCHEDULE_ERROR) {
-				poll_timeout = map->poll_timeout * error_mult;
-				reason = "early active non-trivial check (after error)";
-			}
-			else if (how & RSPAMD_MAP_SCHEDULE_LOCKED) {
+			if (how & RSPAMD_MAP_SCHEDULE_LOCKED) {
 				poll_timeout = map->poll_timeout * lock_mult;
 				reason = "early active non-trivial check (after being locked)";
 			}
@@ -1519,20 +1778,23 @@ rspamd_map_schedule_periodic(struct rspamd_map *map, int how)
 		}
 		else if (timeout <= 0) {
 			/* Data is already expired, need to check */
-			if (how & RSPAMD_MAP_SCHEDULE_ERROR) {
-				/* In case of error we still need to increase delay */
-				jittered_sec = map->poll_timeout * error_mult;
-				reason = "expired non-trivial data (after error)";
-			}
-			else {
-				jittered_sec = 0.0;
-				reason = "expired non-trivial data";
-			}
+			jittered_sec = 0.0;
+			reason = "expired non-trivial data";
 		}
 		else {
 			/* No need to check now, wait till next_check */
 			jittered_sec = timeout;
 			reason = "valid non-trivial data";
+		}
+
+		if (needs_poll) {
+			double poll_timeout = map->poll_timeout;
+
+			if (how & RSPAMD_MAP_SCHEDULE_LOCKED) {
+				poll_timeout *= lock_mult;
+			}
+			double poll_delay = rspamd_time_jitter(poll_timeout, 0);
+			jittered_sec = MIN(jittered_sec, poll_delay);
 		}
 	}
 	else {
@@ -1561,11 +1823,7 @@ rspamd_map_schedule_periodic(struct rspamd_map *map, int how)
 			}
 		}
 		else {
-			if (how & RSPAMD_MAP_SCHEDULE_ERROR) {
-				timeout = map->poll_timeout * error_mult;
-				reason = "errored scheduled check";
-			}
-			else if (how & RSPAMD_MAP_SCHEDULE_LOCKED) {
+			if (how & RSPAMD_MAP_SCHEDULE_LOCKED) {
 				timeout = map->poll_timeout * lock_mult;
 				reason = "locked scheduled check";
 			}
@@ -1618,6 +1876,15 @@ rspamd_map_schedule_periodic(struct rspamd_map *map, int how)
 	cbd->ev.data = cbd;
 	ev_timer_init(&cbd->ev, rspamd_map_periodic_callback, jittered_sec, 0.0);
 	ev_timer_start(map->event_loop, &cbd->ev);
+
+	if (how & RSPAMD_MAP_SCHEDULE_ERROR) {
+		msg_info_map("%s: %s failure #%ud%s, next try in %.1f seconds",
+					 map->name,
+					 map->error_class == RSPAMD_MAP_ERROR_PERMANENT ? "permanent" : "transient",
+					 map->error_streak,
+					 map->has_data ? "" : " with no data loaded",
+					 jittered_sec);
+	}
 
 	msg_debug_map("schedule new periodic event %p in %.3f seconds for %s; reason: %s",
 				  cbd, jittered_sec, map->name, reason);
@@ -1704,7 +1971,11 @@ rspamd_map_dns_callback(struct rdns_reply *reply, void *arg)
 			/* We could not resolve host, so cowardly fail here */
 			msg_err_map("cannot resolve %s: %s", cbd->data->host,
 						rdns_strerror(reply->code));
-			cbd->periodic->errored = 1;
+			/*
+			 * Even NXDOMAIN: the name of a service that starts along with us
+			 * is commonly not registered in DNS yet
+			 */
+			cbd->periodic->errored = RSPAMD_MAP_ERROR_TRANSIENT;
 			rspamd_map_process_periodic(cbd->periodic);
 		}
 		else {
@@ -1782,7 +2053,7 @@ rspamd_map_dns_callback(struct rdns_reply *reply, void *arg)
 			}
 			else {
 				/* Nothing else left */
-				cbd->periodic->errored = TRUE;
+				cbd->periodic->errored = RSPAMD_MAP_ERROR_TRANSIENT;
 				msg_err_map("error reading %s(%s): "
 							"connection with http server terminated incorrectly: %s",
 							cbd->bk->uri_log,
@@ -1835,8 +2106,8 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 					 bk->uri, cache_path,
 					 (gsize) (st.st_size - RSPAMD_MAP_CACHE_HEADER_SIZE),
 					 RSPAMD_MAP_CACHE_HEADER_SIZE);
-		map->read_callback(cache_path, strlen(cache_path),
-						   &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, cache_path, strlen(cache_path),
+							 &periodic->cbdata, TRUE);
 		return TRUE;
 	}
 
@@ -1866,7 +2137,12 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 	 */
 	len = data->cache->len;
 
-	if (bk->is_encrypted || bk->is_compressed) {
+	/*
+	 * Detect zstd without the compressed flag too, as the fetching process
+	 * does: otherwise the other workers would parse compressed bytes
+	 */
+	if (bk->is_encrypted || bk->is_compressed ||
+		rspamd_map_payload_is_zstd((const unsigned char *) in, len)) {
 		unsigned char *payload = (unsigned char *) in;
 		gsize payload_len = len;
 		unsigned char *dec = NULL;
@@ -1886,9 +2162,9 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 			GError *derr = NULL;
 			rspamd_fstring_t *decompressed;
 
-			decompressed = rspamd_zstd_decompress_bounded(NULL, payload, payload_len,
-														  map->cfg ? map->cfg->max_map_size : 0,
-														  &derr);
+			decompressed = rspamd_zstd_decompress_complete(NULL, payload, payload_len,
+														   map->cfg ? map->cfg->max_map_size : 0,
+														   &derr);
 
 			if (decompressed == NULL) {
 				msg_err_map("%s: cannot decompress data: %s",
@@ -1907,8 +2183,8 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 						 "%z uncompressed",
 						 bk->uri,
 						 payload_len, decompressed->len);
-			map->read_callback(decompressed->str, decompressed->len,
-							   &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, decompressed->str, decompressed->len,
+								 &periodic->cbdata, TRUE);
 			rspamd_fstring_free(decompressed);
 			if (dec) {
 				rspamd_explicit_memzero(dec, declen);
@@ -1918,7 +2194,7 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 		else {
 			msg_info_map("%s: read map data cached %z bytes%s", bk->uri, payload_len,
 						 bk->is_encrypted ? " (decrypted)" : "");
-			map->read_callback(payload, payload_len, &periodic->cbdata, TRUE);
+			rspamd_map_call_read(map, payload, payload_len, &periodic->cbdata, TRUE);
 			if (dec) {
 				rspamd_explicit_memzero(dec, declen);
 				g_free(dec);
@@ -1932,7 +2208,7 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 	else {
 		/* Neither encrypted nor compressed: pass cached bytes as-is */
 		msg_info_map("%s: read map data cached %z bytes", bk->uri, len);
-		map->read_callback(in, len, &periodic->cbdata, TRUE);
+		rspamd_map_call_read(map, in, len, &periodic->cbdata, TRUE);
 		munmap(in, mmap_len);
 		return TRUE;
 	}
@@ -1998,7 +2274,7 @@ rspamd_map_save_http_cached_file(struct rspamd_map *map,
 	memset(&header, 0, sizeof(header));
 	memcpy(header.magic, rspamd_http_file_magic, sizeof(rspamd_http_file_magic));
 	header.mtime = htdata->last_modified;
-	header.next_check = map->next_check;
+	header.next_check = htdata->next_check;
 	header.data_off = RSPAMD_MAP_CACHE_HEADER_SIZE;
 
 	if (htdata->etag) {
@@ -2099,7 +2375,7 @@ rspamd_map_update_http_cached_file(struct rspamd_map *map,
 	memset(&header, 0, sizeof(header));
 	memcpy(header.magic, rspamd_http_file_magic, sizeof(rspamd_http_file_magic));
 	header.mtime = htdata->last_modified;
-	header.next_check = map->next_check;
+	header.next_check = htdata->next_check;
 	header.data_off = RSPAMD_MAP_CACHE_HEADER_SIZE;
 
 	if (htdata->etag) {
@@ -2252,13 +2528,13 @@ rspamd_map_read_http_cached_file(struct rspamd_map *map,
 
 	if (header.next_check > now) {
 		/* We assume that we have this data inside the cached file */
-		map->next_check = rspamd_http_map_process_next_check(map, bk, now, header.next_check,
-															 map->poll_timeout,
-															 header.etag_len > 0,
-															 true);
+		htdata->next_check = rspamd_http_map_process_next_check(map, bk, now, header.next_check,
+																map->poll_timeout,
+																header.etag_len > 0,
+																true);
 	}
 	else {
-		map->next_check = now;
+		htdata->next_check = now;
 	}
 
 	htdata->last_modified = header.mtime;
@@ -2315,7 +2591,7 @@ rspamd_map_read_http_cached_file(struct rspamd_map *map,
 		map->no_file_read_offset = header.data_off;
 		msg_info_map("%s: passing cached file %s for no_file_read (offset %z)",
 					 bk->uri, path, (gsize) header.data_off);
-		map->read_callback(path, strlen(path), cbdata, TRUE);
+		rspamd_map_call_read(map, path, strlen(path), cbdata, TRUE);
 	}
 	else {
 		if (!read_map_file_chunks(map, cbdata, path,
@@ -2330,7 +2606,7 @@ rspamd_map_read_http_cached_file(struct rspamd_map *map,
 	g_atomic_int_set(&map->shared->loaded, 1);
 	g_atomic_int_set(&map->shared->cached, 1);
 
-	rspamd_localtime(map->next_check, &tm);
+	rspamd_localtime(htdata->next_check, &tm);
 	strftime(ncheck_buf, sizeof(ncheck_buf) - 1, "%Y-%m-%d %H:%M:%S", &tm);
 	rspamd_localtime(htdata->last_modified, &tm);
 	strftime(lm_buf, sizeof(lm_buf) - 1, "%Y-%m-%d %H:%M:%S", &tm);
@@ -2362,6 +2638,40 @@ rspamd_map_common_http_callback(struct rspamd_map *map,
 
 	data = bk->data.hd;
 
+	/*
+	 * The check is scheduled for the expiry itself and the timer may fire a
+	 * moment before it, so a backend that expires within a second is due:
+	 * otherwise this wake-up is wasted and the check comes late.
+	 */
+	static const double expiry_slack = 1.0;
+
+	if (map->active_http &&
+		data->next_check > rspamd_get_calendar_ticks() + expiry_slack) {
+		if (check) {
+			if (!map->has_data) {
+				/* Nothing is served yet, so load what the cache has */
+				rspamd_map_periodic_backend_changed(periodic);
+			}
+			else {
+				periodic->cur_backend++;
+				rspamd_map_process_periodic(periodic);
+			}
+
+			return;
+		}
+
+		/* A different backend changed; keep this one's unexpired data. */
+		if ((g_atomic_int_get(&data->cache->available) == 1 &&
+			 rspamd_map_read_cached(map, bk, periodic, data->host)) ||
+			rspamd_map_read_http_cached_file(map, bk, data, &periodic->cbdata)) {
+			periodic->cur_backend++;
+			rspamd_map_process_periodic(periodic);
+			return;
+		}
+
+		data->next_check = 0;
+	}
+
 	if (g_atomic_int_get(&data->cache->available) == 1) {
 		/* Read cached data */
 		if (check) {
@@ -2372,9 +2682,7 @@ rspamd_map_common_http_callback(struct rspamd_map *map,
 							 bk->uri,
 							 (int) data->last_modified,
 							 (int) data->cache->last_modified);
-				periodic->need_modify = TRUE;
-				periodic->cur_backend = 0;
-				rspamd_map_process_periodic(periodic);
+				rspamd_map_periodic_backend_changed(periodic);
 			}
 			else {
 				if (map->active_http) {
@@ -2417,9 +2725,7 @@ rspamd_map_common_http_callback(struct rspamd_map *map,
 				msg_info_map("%s: has no data but the map is saved in the "
 							 "cache file; schedule loading from that file",
 							 bk->uri);
-				periodic->need_modify = TRUE;
-				periodic->cur_backend = 0;
-				rspamd_map_process_periodic(periodic);
+				rspamd_map_periodic_backend_changed(periodic);
 
 				return;
 			}
@@ -2506,6 +2812,9 @@ check:
 		else {
 			msg_warn_map("cannot load map: cannot connect to %s: %s",
 						 data->host, strerror(errno));
+			/* Must reach the scheduler, or the map is never polled again */
+			periodic->errored = RSPAMD_MAP_ERROR_TRANSIENT;
+			rspamd_map_process_periodic(periodic);
 			MAP_RELEASE(cbd, "http_callback_data");
 		}
 
@@ -2534,13 +2843,23 @@ check:
 		else if (nreq == 1) {
 			cbd->stage = http_map_resolve_host1;
 		}
+		else {
+			msg_err_map("cannot load map: cannot send DNS requests for %s",
+						data->host);
+			periodic->errored = RSPAMD_MAP_ERROR_TRANSIENT;
+			rspamd_map_process_periodic(periodic);
+			MAP_RELEASE(cbd, "http_callback_data");
+
+			return;
+		}
 
 		map->tmp_dtor = free_http_cbdata_dtor;
 		map->tmp_dtor_data = cbd;
 	}
 	else {
 		msg_warn_map("cannot load map: DNS resolver is not initialized");
-		cbd->periodic->errored = TRUE;
+		periodic->errored = RSPAMD_MAP_ERROR_PERMANENT;
+		rspamd_map_process_periodic(periodic);
 	}
 
 	MAP_RELEASE(cbd, "http_callback_data");
@@ -2581,11 +2900,8 @@ rspamd_map_file_check_callback(struct map_periodic_cbdata *periodic)
 	data = bk->data.fd;
 
 	if (data->need_modify) {
-		periodic->need_modify = TRUE;
-		periodic->cur_backend = 0;
 		data->need_modify = FALSE;
-
-		rspamd_map_process_periodic(periodic);
+		rspamd_map_periodic_backend_changed(periodic);
 
 		return;
 	}
@@ -2608,10 +2924,7 @@ rspamd_map_static_check_callback(struct map_periodic_cbdata *periodic)
 	data = bk->data.sd;
 
 	if (!data->processed) {
-		periodic->need_modify = TRUE;
-		periodic->cur_backend = 0;
-
-		rspamd_map_process_periodic(periodic);
+		rspamd_map_periodic_backend_changed(periodic);
 
 		return;
 	}
@@ -2636,7 +2949,8 @@ rspamd_map_file_read_callback(struct map_periodic_cbdata *periodic)
 	msg_info_map("rereading map file %s", data->filename);
 
 	if (!read_map_file(map, data, bk, periodic)) {
-		periodic->errored = TRUE;
+		/* The stat watcher rereads the file as soon as it changes */
+		periodic->errored = RSPAMD_MAP_ERROR_PERMANENT;
 	}
 
 	/* Switch to the next backend */
@@ -2659,7 +2973,7 @@ rspamd_map_static_read_callback(struct map_periodic_cbdata *periodic)
 	msg_info_map("rereading static map");
 
 	if (!read_map_static(map, data, bk, periodic)) {
-		periodic->errored = TRUE;
+		periodic->errored = RSPAMD_MAP_ERROR_PERMANENT;
 	}
 
 	/* Switch to the next backend */
@@ -2676,19 +2990,31 @@ rspamd_map_process_periodic(struct map_periodic_cbdata *cbd)
 	map = cbd->map;
 	map->scheduled_check = NULL;
 
-	/* For each backend we need to check for modifications */
-	if (cbd->cur_backend >= cbd->map->backends->len) {
-		/* Last backend */
-		msg_debug_map("finished map: %d of %d", cbd->cur_backend,
-					  cbd->map->backends->len);
-		MAP_RELEASE(cbd, "periodic");
-
-		return;
-	}
-
-	bk = g_ptr_array_index(map->backends, cbd->cur_backend);
-
+	/*
+	 * Check for an error first: a failure of the last backend must reach the
+	 * consumer too, or it would install partial data in place of the map
+	 */
 	if (cbd->errored) {
+		/* The retry delay grows with consecutive failures of the same kind */
+		if (map->error_class != cbd->errored) {
+			map->error_class = cbd->errored;
+			map->error_streak = 0;
+		}
+
+		map->error_streak++;
+		map->error_has_retry_after = cbd->has_retry_after;
+		map->error_retry_after = cbd->retry_after;
+
+		if (cbd->changed || cbd->need_modify) {
+			/*
+			 * A change that has been reported is not reported again: a file
+			 * is flagged once, and an HTTP backend that has been read fine
+			 * before this failure replies 304 from now on. Remember that the
+			 * map still has to be reread once the backends are fine.
+			 */
+			map->rebuild_pending = true;
+		}
+
 		/* We should not check other backends if some backend has failed*/
 		rspamd_map_schedule_periodic(cbd->map, RSPAMD_MAP_SCHEDULE_ERROR);
 
@@ -2701,6 +3027,29 @@ rspamd_map_process_periodic(struct map_periodic_cbdata *cbd)
 
 		return;
 	}
+
+	/* For each backend we need to check for modifications */
+	if (cbd->cur_backend >= cbd->map->backends->len) {
+		if (!cbd->need_modify && (cbd->changed || map->rebuild_pending) &&
+			cbd->map->backends->len > 0) {
+			/* All backends are checked, now read them from the first one */
+			msg_debug_map("checked %d backends of map %s, reread it%s",
+						  cbd->map->backends->len, cbd->map->name,
+						  cbd->changed ? "" : " (pending after a failure)");
+			cbd->need_modify = TRUE;
+			cbd->cur_backend = 0;
+		}
+		else {
+			/* Last backend */
+			msg_debug_map("finished map: %d of %d", cbd->cur_backend,
+						  cbd->map->backends->len);
+			MAP_RELEASE(cbd, "periodic");
+
+			return;
+		}
+	}
+
+	bk = g_ptr_array_index(map->backends, cbd->cur_backend);
 
 	if (cbd->map->wrk && cbd->map->wrk->state == rspamd_worker_state_running) {
 
@@ -2868,6 +3217,14 @@ void rspamd_map_watch(struct rspamd_config *cfg,
 			}
 		}
 
+		if (map->active_http) {
+			gboolean needs_poll;
+
+			map->next_check = rspamd_map_next_check(map, &needs_poll);
+			if (needs_poll) {
+				map->next_check = 0;
+			}
+		}
 		rspamd_map_schedule_periodic(map, RSPAMD_MAP_SCHEDULE_INIT);
 
 		cur = g_list_next(cur);
@@ -2941,6 +3298,8 @@ void rspamd_map_preload(struct rspamd_config *cfg)
 						 bk->protocol == MAP_PROTO_HTTPS) {
 					if (!rspamd_map_read_http_cached_file(map, bk, bk->data.hd,
 														  &fake_cbd.cbdata)) {
+
+						bk->data.hd->next_check = 0;
 
 						if (map->fallback_backend) {
 							/* Try fallback */
@@ -4033,6 +4392,14 @@ void rspamd_map_set_on_load_function(struct rspamd_map *map, rspamd_map_on_load_
 									 gpointer cbdata, GDestroyNotify dtor)
 {
 	if (map) {
+		/*
+		 * The callback being replaced can be the one running now: map code
+		 * does not touch its data after the callback returns
+		 */
+		if (map->on_load_ud_dtor && map->on_load_ud != cbdata) {
+			map->on_load_ud_dtor(map->on_load_ud);
+		}
+
 		map->on_load_function = cb;
 		map->on_load_ud = cbdata;
 		map->on_load_ud_dtor = dtor;

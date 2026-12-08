@@ -23,6 +23,7 @@
 #include "libmime/scan_result.h"
 #include "utlist.h"
 #include "libserver/worker_util.h"
+#include "libserver/worker_activity.h"
 #include <limits>
 #include <cmath>
 
@@ -57,6 +58,7 @@ auto symcache_runtime::create(struct rspamd_task *task, symcache &cache) -> symc
 	checkpoint->cur_stage = exec_stage::none;
 	checkpoint->order = std::move(cur_order);
 	checkpoint->slow_status = slow_status::none;
+	checkpoint->items_skipped_by_result = false;
 	/* Calculate profile probability */
 	ev_now_update_if_cheap(task->event_loop);
 	ev_tstamp now = ev_now(task->event_loop);
@@ -77,9 +79,111 @@ auto symcache_runtime::create(struct rspamd_task *task, symcache &cache) -> symc
 		cache.set_last_profile(now);
 	}
 
+	/* Precise timings are allocated only if some item is going to be timed */
+	checkpoint->profile_all = RSPAMD_TASK_IS_PROFILING(task);
+
+	if (checkpoint->profile_all || cache.has_profiled_items()) {
+		checkpoint->timings = (cache_item_timing *) rspamd_mempool_alloc0(task->task_pool,
+																		  sizeof(cache_item_timing) * checkpoint->order->size());
+		checkpoint->timing_start_ns = rspamd_get_monotonic_ns();
+	}
+
 	task->symcache_runtime = (void *) checkpoint;
 
 	return checkpoint;
+}
+
+auto symcache_runtime::timing_now_us() const -> std::uint32_t
+{
+	auto now_ns = rspamd_get_monotonic_ns();
+
+	if (now_ns <= timing_start_ns) {
+		return 0;
+	}
+
+	auto us = (now_ns - timing_start_ns) / 1000u;
+
+	return us > std::numeric_limits<std::uint32_t>::max() ? std::numeric_limits<std::uint32_t>::max()
+														  : static_cast<std::uint32_t>(us);
+}
+
+auto symcache_runtime::get_item_timing(const cache_item *item, const cache_dynamic_item *dyn_item) -> cache_item_timing *
+{
+	if (timings == nullptr || !(profile_all || (item->internal_flags & cache_item::bit_profiled))) {
+		return nullptr;
+	}
+
+	return &timings[dyn_item - dynamic_items];
+}
+
+auto symcache_runtime::profile_foreach(struct rspamd_task *task, bool all,
+									   rspamd_symcache_profile_cb cb, gpointer ud) const -> unsigned int
+{
+	/* The order is dropped with the runtime */
+	if (timings == nullptr || !order) {
+		return 0;
+	}
+
+	unsigned int nreported = 0;
+	std::uint32_t now_us = 0;
+	auto have_now = false;
+
+	for (const auto [i, item]: rspamd::enumerate(order->d)) {
+		const auto &tm = timings[i];
+
+		if (!(tm.flags & cache_item_timing::started)) {
+			continue;
+		}
+
+		if (!all && !(item->internal_flags & cache_item::bit_profiled)) {
+			continue;
+		}
+
+		struct rspamd_symcache_profile_entry entry;
+		entry.symbol = item->symbol.c_str();
+		entry.flags = 0;
+
+		if (tm.flags & cache_item_timing::finished) {
+			entry.time_ms = tm.elapsed_us / 1e3;
+			entry.sync_time_ms = tm.sync_us / 1e3;
+
+			if (tm.flags & cache_item_timing::async) {
+				entry.flags |= RSPAMD_SYMCACHE_PROFILE_ASYNC;
+			}
+			if (tm.flags & cache_item_timing::aborted) {
+				entry.flags |= RSPAMD_SYMCACHE_PROFILE_ABORTED;
+			}
+		}
+		else {
+			/*
+			 * Items of the current stage are in flight legitimately; a checkpoint
+			 * runs the input-ready items of every stage at once (cur_stage stays
+			 * `none`), so all of its items belong to the current step
+			 */
+			if (checkpoint_mode || item->get_stage() >= cur_stage) {
+				continue;
+			}
+
+			if (!have_now) {
+				now_us = timing_now_us();
+				have_now = true;
+			}
+
+			auto so_far = now_us > tm.start_us ? now_us - tm.start_us : 0u;
+			entry.time_ms = so_far / 1e3;
+			entry.sync_time_ms = (tm.flags & cache_item_timing::async) ? tm.sync_us / 1e3 : entry.time_ms;
+			entry.flags |= RSPAMD_SYMCACHE_PROFILE_UNFINISHED;
+
+			if (tm.flags & cache_item_timing::async) {
+				entry.flags |= RSPAMD_SYMCACHE_PROFILE_ASYNC;
+			}
+		}
+
+		cb(task, &entry, ud);
+		nreported++;
+	}
+
+	return nreported;
 }
 
 auto symcache_runtime::process_settings(struct rspamd_task *task, const symcache &cache) -> bool
@@ -248,8 +352,9 @@ auto symcache_runtime::disable_all_symbols(int skip_mask) -> void
 
 		/*
 		 * The mask is checked against the flags and the type: the type bit is
-		 * stripped from the flags at registration, so `SYMBOL_TYPE_IDEMPOTENT`
-		 * in the mask spares the idempotent symbols as intended
+		 * stripped from the flags at registration (only composites keep theirs),
+		 * so `SYMBOL_TYPE_IDEMPOTENT` in the mask spares the idempotent symbols as
+		 * intended
 		 */
 		if (item->get_execution_flags() & skip_mask) {
 			continue;
@@ -474,11 +579,19 @@ auto symcache_runtime::process_symbols(struct rspamd_task *task, symcache &cache
 		}
 	}
 
-	if (RSPAMD_TASK_IS_SKIPPED(task)) {
+	auto st = exec_stage_from_task_stage(stage);
+	/*
+	 * A skipped task runs nothing, except that a task soft rejected by the hang
+	 * blacklist still runs the idempotent symbols that opted in
+	 * (`hang_blocked`): exporters must see it. Skipping for any other reason
+	 * (e.g. a whitelist by settings) is unchanged.
+	 */
+	const auto hang_blocked_run = RSPAMD_TASK_IS_SKIPPED(task) && task->hang_blocked &&
+								  st == exec_stage::idempotent;
+
+	if (RSPAMD_TASK_IS_SKIPPED(task) && !hang_blocked_run) {
 		return true;
 	}
-
-	auto st = exec_stage_from_task_stage(stage);
 
 	if (st != cur_stage) {
 		/*
@@ -490,7 +603,32 @@ auto symcache_runtime::process_symbols(struct rspamd_task *task, symcache &cache
 		cur_stage = st;
 	}
 
+	if (hang_blocked_run) {
+		skip_unflagged_idempotent(task);
+	}
+
 	return process_stage(task, cache, st);
+}
+
+auto symcache_runtime::skip_unflagged_idempotent(struct rspamd_task *task) -> void
+{
+	const auto [first_bucket, last_bucket] = order->stage_buckets[static_cast<unsigned int>(exec_stage::idempotent)];
+
+	for (auto b = first_bucket; b < last_bucket; b++) {
+		const auto &bucket = order->buckets[b];
+
+		for (auto idx = bucket.first; idx < bucket.first + bucket.count; idx++) {
+			auto *dyn_item = &dynamic_items[idx];
+
+			if (dyn_item->status == cache_item_status::not_started &&
+				!(order->d[idx]->get_flags() & SYMBOL_TYPE_HANG_BLOCKED)) {
+				msg_debug_cache_task("skip %s(%d): the message is blocked by the hang blacklist and "
+									 "the symbol does not have the hang_blocked flag",
+									 order->d[idx]->symbol.c_str(), order->d[idx]->id);
+				set_status(dyn_item, cache_item_status::skipped);
+			}
+		}
+	}
 }
 
 auto symcache_runtime::sweep_earlier_stages(struct rspamd_task *task, exec_stage stage) -> void
@@ -723,6 +861,8 @@ auto symcache_runtime::process_stage(struct rspamd_task *task, symcache &cache, 
 	 * awaited by the task processing via the session events
 	 */
 	auto all_done = true;
+	/* Only the idempotent stage of a task blocked by the hang blacklist runs while the task is skipped */
+	const auto run_skipped = task->hang_blocked && stage == exec_stage::idempotent;
 
 	for (auto b = first_bucket; b < last_bucket; b++) {
 		const auto &bucket = order->buckets[b];
@@ -738,7 +878,7 @@ auto symcache_runtime::process_stage(struct rspamd_task *task, symcache &cache, 
 		}
 
 		for (auto idx = bucket.first; idx < bucket.first + bucket.count; idx++) {
-			if (RSPAMD_TASK_IS_SKIPPED(task)) {
+			if (RSPAMD_TASK_IS_SKIPPED(task) && !run_skipped) {
 				/* E.g. whitelisted by settings */
 				return true;
 			}
@@ -756,6 +896,7 @@ auto symcache_runtime::process_stage(struct rspamd_task *task, symcache &cache, 
 				msg_debug_cache_task_lambda("skip %s(%d): task has %s",
 											item->symbol.c_str(), item->id,
 											check_result == check_status::passthrough ? "the passthrough result" : "reached the score limit");
+				items_skipped_by_result = true;
 				set_status(dyn_item, cache_item_status::skipped);
 				continue;
 			}
@@ -892,10 +1033,21 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 		 * dependencies and score/passthrough checks. Do not profile a callback
 		 * that did not run, or expose its facts before this point. */
 		if (!checkpoint_mode) {
-			if (auto *store = checkpoint_store::get(task)) {
+			/* The store also holds the facts of an ordinary scan: only an imported record replays */
+			if (auto *store = checkpoint_store::get(task); store && store->has_import()) {
 				auto *saved = cur_item;
 				cur_item = dyn_item;
-				auto replayed = store->replay(task, *item);
+				/*
+				 * A replay may run the Lua replay callback of the item, so the
+				 * worker activity names the item as for a real call; nothing
+				 * is timed, as the callback of the item itself does not run
+				 */
+				bool replayed = [&]() {
+					worker_activity_guard act_guard(RSPAMD_WORKER_PHASE_SYMBOL, item->id,
+													item->stage == exec_stage::connfilters ? 0 : task->msg_fingerprint,
+													task->task_pool->tag.uid, item->symbol.c_str());
+					return store->replay(task, *item);
+				}();
 				cur_item = saved;
 
 				if (replayed) {
@@ -912,23 +1064,36 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 							 exec_stage_to_str(item->get_stage()), item->get_level());
 
 		/*
-		 * Stamp the start under the SAME condition finalize_item measures
-		 * with (profile || bit_slow). Stamping under `profile` alone left
-		 * start_msec at 0 on every non-profiled task once an item had been
-		 * flagged slow: finalize then computed diff from the TASK start, so
-		 * any DNS-bound or deadline-hitting scan was logged as a multi-second
-		 * "slow synchronous rule" against that item — phantom slowness that
-		 * also shifted pending items' start corrections by whole-scan
-		 * amounts. One genuinely slow profiled call was enough to make the
-		 * flagged rule blamed for every slow scan thereafter.
+		 * Decide once, here, whether this call is timed (profile mode or the
+		 * item has been seen slow) and record the decision in the dynamic
+		 * item. finalize_item must use the recorded value: bit_slow lives on
+		 * the cache_item shared by all tasks, so another task may set or
+		 * clear it while an asynchronous call is in flight, and re-reading
+		 * it at the end would measure from an unset start_msec (the task
+		 * start), producing phantom slow-rule notices and bogus samples.
 		 */
-		if (profile || (item->flags & cache_item::bit_slow)) {
+		if (profile || (item->internal_flags & cache_item::bit_slow)) {
 			ev_now_update_if_cheap(task->event_loop);
 			dyn_item->start_msec = (ev_now(task->event_loop) -
 									profile_start) *
 								   1e3;
+			dyn_item->timed = 1;
+		}
+		else {
+			dyn_item->start_msec = 0;
+			dyn_item->timed = 0;
 		}
 		dyn_item->async_events = 0;
+
+		/* Precise timing is independent of the coarse one above */
+		auto *timing = get_item_timing(item, dyn_item);
+
+		if (timing) {
+			timing->start_us = timing_now_us();
+			timing->elapsed_us = 0;
+			timing->sync_us = 0;
+			timing->flags = cache_item_timing::started;
+		}
 		/* Nested starts (from finalisation of another item) must not clobber the caller's item */
 		auto *saved_cur_item = cur_item;
 		cur_item = dyn_item;
@@ -938,8 +1103,28 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 			checkpoint_store::get(task, true)->start(*item);
 		}
 
-		if (item->call(task, dyn_item)) {
+		/* Tell the main process what this worker runs now (restored on exit) */
+		bool call_res = [&]() {
+			worker_activity_guard act_guard(RSPAMD_WORKER_PHASE_SYMBOL, item->id,
+											/* connection level work does not depend on the message */
+											item->stage == exec_stage::connfilters ? 0 : task->msg_fingerprint,
+											task->task_pool->tag.uid, item->symbol.c_str());
+			return item->call(task, dyn_item);
+		}();
+
+		if (call_res) {
 			cur_item = saved_cur_item;
+
+			if (timing && !(timing->flags & cache_item_timing::finished)) {
+				/*
+				 * A synchronous item is finalised inside its call, so this item
+				 * is asynchronous: this is the end of its synchronous part
+				 */
+				auto now_us = timing_now_us();
+
+				timing->sync_us = now_us > timing->start_us ? now_us - timing->start_us : 0;
+				timing->flags |= cache_item_timing::async;
+			}
 
 			if (is_item_done(dyn_item->status)) {
 				/* Finalised synchronously */
@@ -973,6 +1158,12 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 			cur_item = saved_cur_item;
 			items_inflight--;
 			set_status(dyn_item, cache_item_status::finished);
+
+			if (timing) {
+				/* Nothing has been executed */
+				timing->flags = 0;
+			}
+
 			return true;
 		}
 	}
@@ -1238,9 +1429,40 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 
 	msg_debug_cache_task("process finalize for item %s(%d)", item->symbol.c_str(), item->id);
 
+	/* Precise timing: raw wall time, recorded once and independent of the coarse timing */
+	if (auto *timing = get_item_timing(item, dyn_item);
+		timing && (timing->flags & cache_item_timing::started) &&
+		!(timing->flags & cache_item_timing::finished)) {
+		auto now_us = timing_now_us();
+
+		timing->elapsed_us = now_us > timing->start_us ? now_us - timing->start_us : 0;
+
+		if (!(timing->flags & cache_item_timing::async)) {
+			timing->sync_us = timing->elapsed_us;
+		}
+
+		timing->flags |= cache_item_timing::finished;
+
+		if (task->s != nullptr && rspamd_session_blocked(task->s)) {
+			/* Finished by the forced cleanup of the session (e.g. after a task timeout) */
+			timing->flags |= cache_item_timing::aborted;
+		}
+	}
+
 	if (checkpoint_mode) {
 		if (auto *store = checkpoint_store::get(task)) {
-			store->finish(*item);
+			if (task->s != nullptr && rspamd_session_blocked(task->s)) {
+				/*
+				 * Finished by the forced cleanup of the session (the same
+				 * condition as for the `aborted` timing above): the events of
+				 * the check were cancelled, so its journal is truncated and
+				 * must never be exported as a completed check
+				 */
+				store->discard(*item);
+			}
+			else {
+				store->finish(*item);
+			}
 		}
 	}
 
@@ -1282,15 +1504,11 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 		return true;
 	};
 
-	/* Check if we need to profile symbol (always profile when we have seen this item to be slow */
-	if (profile || item->flags & cache_item::bit_slow) {
+	/* Use the decision recorded when the item started, not the shared bit_slow */
+	if (dyn_item->timed) {
 		ev_now_update_if_cheap(task->event_loop);
 		auto diff = ((ev_now(task->event_loop) - profile_start) * 1e3 -
 					 dyn_item->start_msec);
-
-		if (G_UNLIKELY(RSPAMD_TASK_IS_PROFILING(task))) {
-			rspamd_task_profile_set(task, item->symbol.c_str(), diff);
-		}
 
 		if (rspamd_worker_is_scanner(task->worker)) {
 			rspamd_set_counter(item->cd, diff);
@@ -1312,15 +1530,21 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 				for (const auto &[i, other_item]: rspamd::enumerate(order->d)) {
 					auto *other_dyn_item = &dynamic_items[i];
 
-					if (other_dyn_item->status == cache_item_status::pending && other_dyn_item->start_msec <= dyn_item->start_msec) {
-						other_dyn_item->start_msec += diff;
+					if (other_dyn_item->status == cache_item_status::pending && (!other_dyn_item->timed || other_dyn_item->start_msec <= dyn_item->start_msec)) {
+						/*
+						 * An untimed pending item has no start stamp, so there
+						 * is nothing to shift, but it still needs the idle timer.
+						 */
+						if (other_dyn_item->timed) {
+							other_dyn_item->start_msec += diff;
 
-						msg_debug_cache_task("slow sync rule %s(%d); adjust start time for pending rule %s(%d) by %.2fms to %dms",
-											 item->symbol.c_str(), item->id,
-											 other_item->symbol.c_str(),
-											 other_item->id,
-											 diff,
-											 (int) other_dyn_item->start_msec);
+							msg_debug_cache_task("slow sync rule %s(%d); adjust start time for pending rule %s(%d) by %.2fms to %dms",
+												 item->symbol.c_str(), item->id,
+												 other_item->symbol.c_str(),
+												 other_item->id,
+												 diff,
+												 (int) other_dyn_item->start_msec);
+						}
 						/* We have something pending, so we need to enable slow timer */
 						need_slow = true;
 					}
@@ -1404,6 +1628,7 @@ auto symcache_runtime::process_item_rdeps(struct rspamd_task *task, cache_item *
 					/* The same rule as in the stage loop: e.g. the score limit has been reached */
 					msg_debug_cache_task("skip %d(%s) rdep of %s: passthrough or limit",
 										 rdep.item->id, rdep.item->symbol.c_str(), item->symbol.c_str());
+					items_skipped_by_result = true;
 					set_status(dyn_item, cache_item_status::skipped);
 					continue;
 				}
@@ -1467,7 +1692,7 @@ auto symcache_runtime::describe_inflight_symbols() const -> GString *
 		}
 
 		const auto &name = item->get_name();
-		if (dyn_item->start_msec > 0) {
+		if (dyn_item->timed && dyn_item->start_msec > 0) {
 			rspamd_printf_gstring(out, "%*s (async=%ud, started=%ud ms)",
 								  (int) name.size(), name.data(),
 								  (unsigned int) dyn_item->async_events,

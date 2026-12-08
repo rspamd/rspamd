@@ -324,6 +324,26 @@ int rspamd_read_passphrase_with_prompt(const char *prompt, char *buf, int size, 
 double rspamd_get_ticks(gboolean rdtsc_ok);
 
 /**
+ * Precise monotonic time in nanoseconds since an arbitrary epoch.
+ *
+ * Unlike rspamd_get_ticks(), which deliberately reads the coarse (1-4 ms
+ * resolution) monotonic clock where one exists, this uses the precise
+ * CLOCK_MONOTONIC (vDSO on Linux) and is suitable for timing short
+ * intervals. It never uses rdtsc.
+ * @return nanoseconds, non-decreasing
+ */
+uint64_t rspamd_get_monotonic_ns(void);
+
+typedef uint64_t (*rspamd_monotonic_clock_fn)(void);
+
+/**
+ * Tests only: override the source of rspamd_get_monotonic_ns().
+ * Pass NULL to restore the real clock.
+ * @return the previous override (NULL if the real clock was in use)
+ */
+rspamd_monotonic_clock_fn rspamd_set_monotonic_clock(rspamd_monotonic_clock_fn fn);
+
+/**
  * Portably return the current virtual clock ticks as seconds
  * @return
  */
@@ -371,6 +391,14 @@ void rspamd_gstring_free_soft(gpointer p);
  * @return hash seed
  */
 uint64_t rspamd_hash_seed(void);
+
+/**
+ * Returns a hash seed that is random for each process and never zero. It is
+ * meant for tables keyed by untrusted input; hashes made with it must not be
+ * stored or shared with other processes
+ * @return hash seed
+ */
+uint64_t rspamd_hash_seed_secure(void);
 
 /**
  * Returns random hex string of the specified length
@@ -427,7 +455,9 @@ uint64_t rspamd_random_uint64_fast_seed(uint64_t *seed);
 uint64_t rspamd_random_uint64_fast(void);
 
 /**
- * Seed fast rng
+ * Reseed the fast rng from the CSPRNG unconditionally. Call it in a forked
+ * child after ottery has been re-initialised; the state is otherwise seeded
+ * lazily on first use, so a state inherited from the parent would be shared.
  */
 void rspamd_random_seed_fast(void);
 
@@ -445,6 +475,15 @@ gboolean rspamd_constant_memcmp(const void *a, const void *b, gsize len);
  */
 int rspamd_file_xopen(const char *fname, int oflags, unsigned int mode,
 					  gboolean allow_symlink);
+
+/**
+ * Write the whole buffer to fd, retrying short and interrupted writes
+ * @param fd file descriptor
+ * @param buf data to write
+ * @param len length of data
+ * @return TRUE if all data has been written, FALSE otherwise (errno is set)
+ */
+gboolean rspamd_write_all(int fd, const void *buf, gsize len);
 
 /**
  * Map file without following symlinks or special stuff

@@ -56,6 +56,7 @@ local default_options = {
   ['default_no_ip'] = false,
   ['default_dkim_match_from'] = false,
   ['default_selector_flatten'] = true,
+  ['default_merge_checks'] = true,
 }
 
 local return_codes_schema = T.table({}, {
@@ -119,8 +120,8 @@ local rule_schema_tbl = {
       :doc({ summary = "Check the sending IP address (from SMTP envelope) against this RBL" }),
   hash = T.enum({ "sha1", "sha256", "sha384", "sha512", "md5", "blake2" }):optional()
       :doc({ summary = "Hash algorithm to use for RBL queries (for hash-based RBLs)" }),
-  hash_format = T.enum({ "hex", "base32", "base64" }):optional()
-      :doc({ summary = "Encoding format for hashed RBL queries" }),
+  hash_format = T.enum({ "hex", "base32", "rbase32", "base64" }):optional()
+      :doc({ summary = "Encoding of hashed RBL queries: hex, base32 (zbase32), rbase32 (RFC 4648, unpadded) or base64" }),
   hash_len = T.one_of({ T.integer(), T.transform(T.string(), tonumber) }):optional()
       :doc({ summary = "Truncate hash to this many characters" }),
   helo = T.boolean():optional()
@@ -145,6 +146,10 @@ local rule_schema_tbl = {
       :doc({ summary = "Treat this RBL as a whitelist (positive result means whitelisted)" }),
   local_exclude_ip_map = T.string():optional()
       :doc({ summary = "Path to map file containing IPs to exclude from this RBL check" }),
+  max_dns_requests = T.integer({ min = 1 }):optional()
+      :doc({ summary = "Hard cap on DNS requests this rule submits per message (opt-in); truncation adds <SYMBOL>_LIMIT" }),
+  merge_checks = T.boolean():optional()
+      :doc({ summary = "Insert the symbol once with a combined option when several checks yield the same DNS query" }),
   monitored_address = T.string():optional()
       :doc({ summary = "Specific address to use for RBL health monitoring queries" }),
   no_ip = T.boolean():optional()
@@ -194,6 +199,9 @@ local rule_schema_tbl = {
       :doc({ summary = "Selector expression to extract custom data for RBL lookup" }),
   selector_flatten = T.boolean():optional()
       :doc({ summary = "Flatten selector results into individual lookups" }),
+  selector_hash = T.boolean():optional()
+      :doc({ summary = "Set to false to use selector results as they are (already encoded hashes) instead of hashing them with `hash`; " ..
+          "`hash_format` and `hash_len` then do not apply to them" }),
   symbol = T.string():optional()
       :doc({ summary = "Symbol name to register for this RBL rule" }),
   symbols_prefixes = T.table({}, { open = true, extra = T.string() }):optional()
@@ -293,9 +301,12 @@ local function convert_checks(rule, name)
 end
 
 
--- Add default boolean flags to the schema
+-- Add default boolean flags to the schema, keeping any explicitly documented entry
 for def_k, _ in pairs(default_options) do
-  rule_schema_tbl[def_k:sub(#('default_') + 1)] = T.boolean():optional()
+  local rule_k = def_k:sub(#('default_') + 1)
+  if not rule_schema_tbl[rule_k] then
+    rule_schema_tbl[rule_k] = T.boolean():optional()
+  end
 end
 
 local rule_schema = T.table(rule_schema_tbl):doc({ summary = "RBL rule configuration schema" })
@@ -329,6 +340,8 @@ local plugin_schema = T.table({
       :doc({ summary = "Default value for dkim_match_from option in rules" }),
   default_selector_flatten = T.boolean():optional()
       :doc({ summary = "Default value for selector_flatten option in rules" }),
+  default_merge_checks = T.boolean():optional()
+      :doc({ summary = "Default value for merge_checks option in rules" }),
   default_received_flags = T.array(T.string()):optional()
       :doc({ summary = "Default received flags for all rules" }),
   default_received_nflags = T.array(T.string()):optional()
@@ -361,20 +374,114 @@ local function rule_phases(rule)
   return envelope, message, not (rule.process_script or rule.require_symbols)
 end
 
+-- Store a check fact; false if the value is not portable. Facts are bounded
+-- (key length, size, depth) and `task:set_check_fact` raises on a value that
+-- does not fit, e.g. one keyed by an oversized HELO: the check itself must
+-- still run then, it is merely not replayed.
+local function set_fact(task, key, value)
+  local ok, stored = pcall(task.set_check_fact, task, key, value)
+
+  return ok and stored ~= false
+end
+
+-- The record of an answer is shared by the parts of a rule. `inserted` names
+-- the symbols that have been scored for it, per kind of request, so that a
+-- request of the other part for the same query adds its options to them
+-- instead of scoring the same answer again.
+local mark_kinds = { all = true, direct = true, final = true }
+
+local function answer_marks(answer, kind)
+  local marks = answer.inserted
+
+  if not marks then
+    marks = {}
+    answer.inserted = marks
+  end
+
+  if not marks[kind] then
+    marks[kind] = {}
+  end
+
+  return marks[kind]
+end
+
+-- nil unless something has been inserted: an empty table is not kept as a
+-- table by every fact encoding
+local function export_marks(marks)
+  local exported
+
+  for kind, symbols in pairs(marks or {}) do
+    if next(symbols) then
+      exported = exported or {}
+      exported[kind] = symbols
+    end
+  end
+
+  return exported
+end
+
+-- false for a malformed fact
+local function decode_marks(marks)
+  if marks == nil then
+    return nil
+  end
+
+  if type(marks) ~= 'table' then
+    return false
+  end
+
+  local decoded = {}
+
+  for kind, symbols in pairs(marks) do
+    if not mark_kinds[kind] or type(symbols) ~= 'table' then
+      return false
+    end
+
+    local set = {}
+
+    for symbol, inserted in pairs(symbols) do
+      if type(symbol) ~= 'string' or inserted ~= true then
+        return false
+      end
+
+      set[symbol] = true
+    end
+
+    decoded[kind] = set
+  end
+
+  return decoded
+end
+
 -- Keep DNS accounting and the per-rule answer cache shared by both phases.
 -- An incomplete submission cannot become a reusable negative result.
 local function dns_session(task, cache_key, replayable)
   local resolver = task:get_resolver()
   local answers = task:cache_get(cache_key) or {}
-  local exported_answers, waiting = {}, {}
+  -- `own`: names this session has asked itself; any other cached answer
+  -- comes from the other part of the rule, executed or replayed
+  local exported_answers, waiting, own = {}, {}, {}
   local pending, emitted, complete = 0, false, true
+  local on_complete
 
   task:cache_set(cache_key, answers)
 
   local function save_completion()
     if replayable and emitted and pending == 0 then
-      task:set_check_fact('answers', exported_answers)
-      task:set_check_fact('complete', complete)
+      for name, exported in pairs(exported_answers) do
+        exported.inserted = export_marks(answers[name].inserted)
+      end
+
+      -- Every fact has to be stored for the check to be replayed
+      if on_complete and not on_complete() then
+        complete = false
+      end
+
+      if not set_fact(task, 'answers', exported_answers) then
+        complete = false
+      end
+
+      set_fact(task, 'complete', complete)
     end
   end
 
@@ -398,19 +505,22 @@ local function dns_session(task, cache_key, replayable)
     return true
   end
 
+  -- callback(results, err, answer, foreign): `answer` is the shared record of
+  -- the name, `foreign` tells that the other part of the rule has asked it.
+  -- Returns false if the resolver has refused the request (no callback then).
   local function query(name, forced, callback)
     local cached = answers[name]
 
     if cached then
-      callback(cached.results, cached.error or nil)
+      callback(cached.results, cached.error or nil, cached, not own[name])
 
-      return
+      return true
     end
 
     if waiting[name] then
       table.insert(waiting[name], callback)
 
-      return
+      return true
     end
 
     waiting[name] = { callback }
@@ -426,28 +536,42 @@ local function dns_session(task, cache_key, replayable)
           strings[#strings + 1] = tostring(ip)
         end
 
+        local answer = { results = results or {}, error = err or false }
+
         exported_answers[name] = { results = strings, error = err or false }
-        answers[name] = { results = results or {}, error = err or false }
+        answers[name] = answer
+        own[name] = true
 
         for _, cb in ipairs(waiting[name]) do
-          cb(results, err)
+          cb(results, err, answer, false)
         end
 
         waiting[name] = nil
       end,
     }) then
       waiting[name] = nil
+
+      return false
     end
+
+    return true
   end
 
   return {
     resolve = resolve,
     query = query,
+    -- No resolver request is needed for this name: answered or in flight
+    known = function(name)
+      return answers[name] ~= nil or waiting[name] ~= nil
+    end,
     invalidate = function()
       complete = false
     end,
-    finish = function()
+    -- `export` (optional) is called once everything has been answered, to
+    -- store the facts of the caller; false if they could not be stored
+    finish = function(export)
       emitted = true
+      on_complete = export
       save_completion()
     end,
   }
@@ -495,7 +619,13 @@ local function decode_answers(answers)
       ips[i] = ip
     end
 
-    decoded[name] = { results = ips, error = answer.error }
+    local marks = decode_marks(answer.inserted)
+
+    if marks == false then
+      return nil
+    end
+
+    decoded[name] = { results = ips, error = answer.error, inserted = marks }
   end
 
   return decoded
@@ -504,6 +634,8 @@ end
 return {
   rule_phases = rule_phases,
   dns_session = dns_session,
+  set_fact = set_fact,
+  answer_marks = answer_marks,
   matcher_digests = matcher_digests,
   decode_answers = decode_answers,
   check_types = check_types,

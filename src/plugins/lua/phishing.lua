@@ -22,29 +22,34 @@ local rspamd_logger = require "rspamd_logger"
 local util = require "rspamd_util"
 local lua_util = require "lua_util"
 local lua_maps = require "lua_maps"
+local dynconf = require "lua_dynconf"
 
 -- Phishing detection interface for selecting phished urls and inserting corresponding symbol
 --
 --
 local N = 'phishing'
-local symbol = 'PHISHED_URL'
-local phishing_feed_exclusion_symbol = 'PHISHED_EXCLUDED'
-local generic_service_symbol = 'PHISHED_GENERIC_SERVICE'
 local openphish_symbol = 'PHISHED_OPENPHISH'
 local phishtank_symbol = 'PHISHED_PHISHTANK'
-local generic_service_name = 'generic service'
 local domains = nil
 local phishing_exceptions_maps = {}
 local anchor_exceptions_maps = {}
 local strict_domains_maps = {}
-local phishing_feed_exclusion_map = nil
-local generic_service_map = nil
-local openphish_map = 'https://raw.githubusercontent.com/openphish/public_feed/refs/heads/main/feed.txt'
-local phishtank_suffix = 'phishtank.rspamd.com'
--- Not enabled by default as their feed is quite large
-local openphish_premium = false
--- Published via DNS
-local phishtank_enabled = false
+local settings = {
+  symbol = 'PHISHED_URL',
+  mismatch_symbol = 'URL_DISPLAY_MISMATCH',
+  query_symbol = 'PHISHING_QUERY',
+  rewrite_symbol = 'PHISHING_REWRITE_ALLOWED',
+  own_domain_symbol = 'PHISHING_OWN_DOMAIN',
+  phishing_feed_exclusion_symbol = 'PHISHED_EXCLUDED',
+  generic_service_symbol = 'PHISHED_GENERIC_SERVICE',
+  generic_service_name = 'generic service',
+  openphish_map = 'https://raw.githubusercontent.com/openphish/public_feed/refs/heads/main/feed.txt',
+  phishtank_suffix = 'phishtank.rspamd.com',
+  -- Not enabled by default as their feed is quite large
+  openphish_premium = false,
+  -- Published via DNS
+  phishtank_enabled = false,
+}
 local phishing_feed_exclusion_hash
 local generic_service_hash
 local openphish_hash
@@ -58,6 +63,69 @@ if not (opts and type(opts) == 'table') then
   return
 end
 
+-- Aliases take precedence over the corresponding map options
+do
+  local aliased = {}
+  for k, v in pairs(opts) do
+    aliased[k] = v
+  end
+  if aliased['generic_service_url'] then
+    aliased['generic_service_map'] = aliased['generic_service_url']
+  end
+  if aliased['openphish_url'] then
+    aliased['openphish_map'] = aliased['openphish_url']
+  end
+  local dyn_settings, dyn_err = dynconf.register(N, {
+    defaults = settings,
+    opts = aliased,
+    dynamic = { 'phishtank_enabled', 'phishtank_suffix', 'generic_service_name' },
+  })
+  if not dyn_settings then
+    rspamd_logger.errx(rspamd_config, 'cannot register settings for %s: %s', N, dyn_err)
+    lua_util.disable_module(N, 'config')
+    return
+  end
+  settings = dyn_settings
+end
+
+local maps = {
+  trusted_redirectors = opts.trusted_redirectors,
+  rewrite_domains = opts.rewrite_domains,
+  rewrite_redirectors = opts.rewrite_redirectors,
+  legacy_redirectors = opts.legacy_redirectors,
+  shared_domains = opts.shared_domains,
+}
+if not lua_maps.fill_config_maps(N, maps, {
+  trusted_redirectors = {
+    type = 'glob',
+    description = 'Phishing trusted wrapper hosts',
+    optional = true,
+  },
+  rewrite_domains = {
+    type = 'hash',
+    description = 'Phishing displayed domains and allowed wrappers',
+    optional = true,
+  },
+  rewrite_redirectors = {
+    type = 'hash',
+    description = 'Phishing wrappers and allowed displayed domains',
+    optional = true,
+  },
+  legacy_redirectors = {
+    type = 'set',
+    description = 'Phishing legacy redirectors map',
+    optional = true,
+  },
+  shared_domains = {
+    type = 'set',
+    description = 'Domains with unrelated mailbox owners (e.g. freemail)',
+    optional = true,
+  },
+}) then
+  lua_util.disable_module(N, 'config')
+  return
+end
+
 local function is_host_excluded(exclusion_map, host)
   if exclusion_map and host then
     local excluded = exclusion_map[host]
@@ -65,6 +133,75 @@ local function is_host_excluded(exclusion_map, host)
       return true
     end
     return false
+  end
+end
+
+local function query_target_matches(task, url, displayed_tld)
+  local pool = task:get_mempool()
+  local target = url:get_query_target(pool)
+  local target_tld = target and target:get_tld()
+  if not target_tld then
+    return false
+  end
+  if target_tld == displayed_tld then
+    return true
+  end
+
+  -- Compare Unicode and punycode spellings of the same domain consistently.
+  local resolver = task:get_resolver()
+  target_tld = resolver:idna_convert_utf8(target_tld)
+  return target_tld and target_tld == resolver:idna_convert_utf8(displayed_tld)
+end
+
+local function canonical_domain(task, domain)
+  if not domain then
+    return nil
+  end
+  local name = task:get_resolver():idna_convert_utf8(domain)
+  return name and (name:lower():gsub('%.$', ''))
+end
+
+local function pair_map_allows(task, map, key_host, key_tld, value_host, value_tld)
+  if not map then
+    return false
+  end
+  for _, key in ipairs({ key_host, key_tld }) do
+    local values = map:get_key(key)
+    if type(values) == 'string' then
+      for _, value in ipairs(lua_util.str_split(values, ', \t')) do
+        local domain = canonical_domain(task, value)
+        if domain and (domain == value_host or domain == value_tld) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function allowed_rewrite(task, url, displayed)
+  if not (maps.trusted_redirectors or maps.rewrite_domains or maps.rewrite_redirectors) then
+    return nil
+  end
+  local host = canonical_domain(task, url:get_host())
+  if host and maps.trusted_redirectors
+      and maps.trusted_redirectors:get_key(host) then
+    return 'trusted_redirector'
+  end
+
+  local tld = canonical_domain(task, url:get_tld())
+  local displayed_host = canonical_domain(task, displayed:get_host())
+  local displayed_tld = canonical_domain(task, displayed:get_tld())
+  if not (host and tld and displayed_host and displayed_tld) then
+    return nil
+  end
+  if pair_map_allows(task, maps.rewrite_domains,
+      displayed_host, displayed_tld, host, tld) then
+    return 'rewrite_domains'
+  end
+  if pair_map_allows(task, maps.rewrite_redirectors,
+      host, tld, displayed_host, displayed_tld) then
+    return 'rewrite_redirectors'
   end
 end
 
@@ -222,6 +359,8 @@ local function phishing_cb(task)
 
   -- Process all urls
   local dmarc_dom
+  -- Set when a DMARC pass names the mailbox provider and not the author
+  local dmarc_shared = false
   local dsym = task:get_symbol('DMARC_POLICY_ALLOW')
   if dsym then
     dsym = dsym[1] -- legacy stuff, need to take the first element
@@ -229,6 +368,14 @@ local function phishing_cb(task)
       -- DMARC reports the raw From domain (possibly a subdomain),
       -- normalise it to eSLD to allow comparison with url:get_tld()
       dmarc_dom = util.get_tld(dsym.options[1])
+
+      if maps.shared_domains then
+        local raw_dom = dsym.options[1]:lower()
+        if maps.shared_domains:get_key(raw_dom)
+            or (dmarc_dom and maps.shared_domains:get_key(dmarc_dom:lower())) then
+          dmarc_shared = true
+        end
+      end
     end
   end
 
@@ -240,10 +387,10 @@ local function phishing_cb(task)
       local phishing_data = {}
       phishing_data.url = url
       phishing_data.exclusion_map = phishing_feed_exclusion_data
-      phishing_data.excl_symbol = phishing_feed_exclusion_symbol
+      phishing_data.excl_symbol = settings.phishing_feed_exclusion_symbol
       if generic_service_hash then
         phishing_data.map = generic_service_data
-        phishing_data.phish_symbol = generic_service_symbol
+        phishing_data.phish_symbol = settings.generic_service_symbol
         check_phishing_map(phishing_data)
       end
 
@@ -253,19 +400,21 @@ local function phishing_cb(task)
         check_phishing_map(phishing_data)
       end
 
-      if phishtank_enabled then
-        phishing_data.dns_suffix = phishtank_suffix
+      if settings.phishtank_enabled then
+        phishing_data.dns_suffix = settings.phishtank_suffix
         phishing_data.phish_symbol = phishtank_symbol
         check_phishing_dns(phishing_data)
       end
 
       if url:is_phished() then
         local surl = tostring(url)
+        local href_tld = url:get_tld()
+        local redirected = url:is_redirected()
         local purl
         lua_util.debugm(N, task, 'found phished url: %s',
             surl)
 
-        if url:is_redirected() then
+        if redirected then
           lua_util.debugm(N, task, 'url %s is also been redirected',
               surl)
           local rspamd_url = require "rspamd_url"
@@ -293,6 +442,12 @@ local function phishing_cb(task)
         local tld = url:get_tld()
         local ptld = purl:get_tld()
 
+        -- Record the parser signal even when an authenticated sender, known
+        -- wrapper or resolved redirect makes it harmless for scoring.
+        if href_tld and ptld and href_tld ~= ptld then
+          task:insert_result(settings.mismatch_symbol, 1.0, ptld .. '->' .. href_tld)
+        end
+
         if not ptld or not tld then
           return
         end
@@ -301,6 +456,23 @@ local function phishing_cb(task)
           lua_util.debugm(N, 'exclude phishing from %s -> %s by dmarc domain', tld,
               ptld)
           return
+        end
+
+        -- A sender showing its own DMARC-authenticated domain over a link elsewhere
+        -- (usually its newsletter provider's click tracking) impersonates no one.
+        -- That holds only when the domain owner is the author: any mailbox of a
+        -- shared domain passes DMARC for it, and "outlook.com" over a foreign
+        -- link from an outlook.com account is ordinary credential phishing.
+        local own_domain = dmarc_dom and ptld == dmarc_dom and not dmarc_shared
+
+        if not redirected then
+          local allowed = allowed_rewrite(task, url, purl)
+          if allowed then
+            -- Explicit rewrite permissions also apply to strictly protected
+            -- displayed domains. Feed checks and the raw mismatch remain.
+            task:insert_result(settings.rewrite_symbol, 1.0, ptld .. '->' .. tld .. ':' .. allowed)
+            return
+          end
         end
 
         -- Compare merely the registrable labels: the first label of an eSLD is
@@ -396,12 +568,23 @@ local function phishing_cb(task)
         if weight > 0 then
           if not found_in_map(anchor_exceptions_maps) then
             if not found_in_map(phishing_exceptions_maps, purl, 1.0) then
-              if domains then
-                if is_url_in_map(domains, purl) then
-                  task:insert_result(symbol, weight, ptld .. '->' .. tld)
+              if not domains or is_url_in_map(domains, purl) then
+                if own_domain then
+                  -- Strict domains and exception maps were consulted above,
+                  -- merely the generic score is replaced by this marker
+                  lua_util.debugm(N, task, 'exclude phishing from %s -> %s by dmarc displayed domain',
+                      ptld, tld)
+                  task:insert_result(settings.own_domain_symbol, 1.0, ptld .. '->' .. tld)
+                elseif not redirected and query_target_matches(task, url, ptld) then
+                  -- A matching embedded target is common in legitimate
+                  -- wrappers, but the outer server can ignore it entirely.
+                  -- Keep this ambiguous case separate from ordinary phishing.
+                  task:insert_result(settings.query_symbol, 1.0, ptld .. '->' .. tld)
+                else
+                  -- An observed redirect destination takes precedence over
+                  -- query parameters that merely claim a destination.
+                  task:insert_result(settings.symbol, weight, ptld .. '->' .. tld)
                 end
-              else
-                task:insert_result(symbol, weight, ptld .. '->' .. tld)
               end
             end
           end
@@ -507,7 +690,7 @@ local function generic_service_plain_cb(string)
 
   generic_service_data = new_data
   rspamd_logger.infox(generic_service_hash, "parsed %s elements from %s feed",
-      nelts, generic_service_name)
+      nelts, settings.generic_service_name)
   pool:destroy()
 end
 
@@ -573,70 +756,70 @@ end
 if opts then
   local id
   if opts['symbol'] then
-    symbol = opts['symbol']
     -- Register symbol's callback
     id = rspamd_config:register_symbol({
-      name = symbol,
+      name = settings.symbol,
       callback = phishing_cb
     })
 
     -- To exclude from domains for dmarc verified messages
-    rspamd_config:register_dependency(symbol, 'DMARC_CHECK')
+    rspamd_config:register_dependency(settings.symbol, 'DMARC_CHECK')
 
-    if opts['phishing_feed_exclusion_symbol'] then
-      phishing_feed_exclusion_symbol = opts['phishing_feed_exclusion_symbol']
-    end
-    if opts['phishing_feed_exclusion_map'] then
-      phishing_feed_exclusion_map = opts['phishing_feed_exclusion_map']
-    end
+    rspamd_config:register_symbol({
+      type = 'virtual',
+      parent = id,
+      name = settings.mismatch_symbol,
+      score = 0.0,
+      group = N,
+    })
 
-    if opts['phishing_feed_exclusion_enabled'] then
+    rspamd_config:register_symbol({
+      type = 'virtual',
+      parent = id,
+      name = settings.query_symbol,
+      score = 0.0,
+      group = N,
+    })
+
+    rspamd_config:register_symbol({
+      type = 'virtual',
+      parent = id,
+      name = settings.rewrite_symbol,
+      score = 0.0,
+      group = N,
+    })
+
+    rspamd_config:register_symbol({
+      type = 'virtual',
+      parent = id,
+      name = settings.own_domain_symbol,
+      score = 0.0,
+      group = N,
+    })
+
+    if settings.phishing_feed_exclusion_enabled then
       phishing_feed_exclusion_hash = rspamd_config:add_map({
         type = 'callback',
-        url = phishing_feed_exclusion_map,
+        url = settings.phishing_feed_exclusion_map,
         callback = phishing_feed_exclusion_plain_cb,
         description = 'Phishing feed exclusions'
       })
     end
 
-    if opts['generic_service_symbol'] then
-      generic_service_symbol = opts['generic_service_symbol']
-    end
-    if opts['generic_service_map'] then
-      generic_service_map = opts['generic_service_map']
-    end
-    if opts['generic_service_url'] then
-      generic_service_map = opts['generic_service_url']
-    end
-    if opts['generic_service_name'] then
-      generic_service_name = opts['generic_service_name']
-    end
-
-    if opts['generic_service_enabled'] then
+    if settings.generic_service_enabled then
       generic_service_hash = rspamd_config:add_map({
         type = 'callback',
-        url = generic_service_map,
+        url = settings.generic_service_map,
         callback = generic_service_plain_cb,
         description = 'Generic feed'
       })
     end
 
-    if opts['openphish_map'] then
-      openphish_map = opts['openphish_map']
-    end
-    if opts['openphish_url'] then
-      openphish_map = opts['openphish_url']
-    end
-
-    if opts['openphish_premium'] then
-      openphish_premium = true
-    end
-
-    if opts['openphish_enabled'] then
-      if not openphish_premium then
+    if settings.openphish_enabled then
+      if not settings.openphish_premium then
         openphish_hash = rspamd_config:add_map({
           type = 'callback',
-          url = openphish_map,
+          url = settings.openphish_map,
           callback = openphish_plain_cb,
           description = 'Open phishing feed map (see https://www.openphish.com for details)',
           opaque_data = true,
@@ -644,7 +827,7 @@ if opts then
       else
         openphish_hash = rspamd_config:add_map({
           type = 'callback',
-          url = openphish_map,
+          url = settings.openphish_map,
           callback = openphish_json_cb,
           opaque_data = true,
           description = 'Open phishing premium feed map (see https://www.openphish.com for details)'
@@ -652,23 +835,16 @@ if opts then
       end
     end
 
-    if opts['phishtank_enabled'] then
-      phishtank_enabled = true
-      if opts['phishtank_suffix'] then
-        phishtank_suffix = opts['phishtank_suffix']
-      end
-    end
-
     rspamd_config:register_symbol({
       type = 'virtual',
       parent = id,
-      name = generic_service_symbol,
+      name = settings.generic_service_symbol,
     })
 
     rspamd_config:register_symbol({
       type = 'virtual',
       parent = id,
-      name = phishing_feed_exclusion_symbol,
+      name = settings.phishing_feed_exclusion_symbol,
     })
 
     rspamd_config:register_symbol({
@@ -683,11 +859,23 @@ if opts then
       name = phishtank_symbol,
     })
   end
-  if opts['domains'] and type(opts['domains']) == 'string' then
-    domains = lua_maps.map_add_from_ucl(opts['domains'], 'set',
+  if settings.domains and type(settings.domains) == 'string' then
+    domains = lua_maps.map_add_from_ucl(settings.domains, 'set',
         'Phishing domains')
   end
   phishing_map('phishing_exceptions', phishing_exceptions_maps, id)
   phishing_map('exceptions', anchor_exceptions_maps, id)
   phishing_map('strict_domains', strict_domains_maps, id)
+  -- Preserve the historical exemption while operators migrate to explicit
+  -- trust maps. Redirector discovery alone does not establish trust.
+  if maps.legacy_redirectors then
+    rspamd_config:register_symbol({
+      type = 'virtual',
+      parent = id,
+      name = 'REDIRECTOR_FALSE',
+      score = 0.0,
+      group = N,
+    })
+    table.insert(anchor_exceptions_maps, { symbol = 'REDIRECTOR_FALSE', map = maps.legacy_redirectors })
+  end
 end

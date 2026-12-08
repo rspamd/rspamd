@@ -39,7 +39,7 @@ def start_export_collector(host, port):
                     assert len(fields) == len(values), (fields, values)
                     _rows.append(dict(zip(fields, values)))
             elif b'SELECT' in body:
-                reply = b'{"v":13}\n'
+                reply = b'{"v":14}\n'
 
             self.send_response(code)
             self.send_header('Content-Length', str(len(reply)))

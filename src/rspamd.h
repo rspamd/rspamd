@@ -32,6 +32,7 @@
 #include "libserver/roll_history.h"
 #include "libserver/task.h"
 #include "libserver/multistage.h"
+#include "libserver/worker_activity.h"
 
 #include <openssl/ssl.h>
 
@@ -88,6 +89,9 @@ struct rspamd_worker_heartbeat {
 	ev_tstamp last_event;  /**< last heartbeat received timestamp */
 	int64_t nbeats;        /**< positive for beats received, negative for beats missed */
 	gboolean is_busy;
+	gboolean abort_strike_done;  /**< the strike for this worker's kill has been recorded (main only) */
+	gboolean received_heartbeat; /**< at least one heartbeat has been received from the worker (main only) */
+	gboolean term_requested;     /**< main has signalled the worker to terminate for lost heartbeats (main only) */
 	char busy_reason[32];
 };
 
@@ -130,6 +134,7 @@ struct rspamd_worker {
 	ev_child cld_ev;                                  /**< to allow reaping								*/
 	rspamd_worker_term_cb term_handler;               /**< custom term handler						*/
 	void *control_events_pending;                     /**< khash of pending control requests by id	*/
+	struct rspamd_worker_activity *activity;          /**< shared "current activity" slot (see worker_activity.h) */
 };
 
 struct rspamd_abstract_worker_ctx {
@@ -319,12 +324,13 @@ struct rspamd_main {
 	GHashTable *workers;               /**< workers pool indexed by pid                    */
 	GHashTable *spairs;                /**< socket pairs requested by workers				*/
 	rspamd_logger_t *logger;
-	uid_t workers_uid;            /**< worker's uid running to                        */
-	gid_t workers_gid;            /**< worker's gid running to						*/
-	gboolean is_privileged;       /**< true if run in privileged mode                 */
-	gboolean wanna_die;           /**< no respawn of processes						*/
-	gboolean cores_throttling;    /**< turn off cores when limits are exceeded		*/
-	struct roll_history *history; /**< rolling history								*/
+	rspamd_mempool_t *logger_pool; /**< reclaimed when the configured logger is replaced */
+	uid_t workers_uid;             /**< worker's uid running to                        */
+	gid_t workers_gid;             /**< worker's gid running to						*/
+	gboolean is_privileged;        /**< true if run in privileged mode                 */
+	gboolean wanna_die;            /**< no respawn of processes						*/
+	gboolean cores_throttling;     /**< turn off cores when limits are exceeded		*/
+	struct roll_history *history;  /**< rolling history								*/
 	struct ev_loop *event_loop;
 	ev_signal term_ev, int_ev, hup_ev, usr1_ev; /**< signals 										*/
 	ev_tstamp start_time;

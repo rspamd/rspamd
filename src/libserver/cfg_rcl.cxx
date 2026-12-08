@@ -787,9 +787,27 @@ rspamd_rcl_worker_handler(rspamd_mempool_t *pool, const ucl_object_t *obj,
 	g_assert(key != nullptr);
 	const auto *worker_type = key;
 
+#ifndef WITH_HYPERSCAN
+	if (strcmp(worker_type, "hs_helper") == 0) {
+		/*
+		 * This worker exists only in a build with hyperscan. Its section is
+		 * part of the stock configuration, which can be read from a source
+		 * tree or shared with a build that has it, so it is not an error
+		 */
+		msg_info_config("worker %s is not available without hyperscan support, "
+						"skip its configuration",
+						worker_type);
+		return TRUE;
+	}
+#endif
+
 	auto qtype = g_quark_try_string(worker_type);
 	if (qtype == 0) {
-		msg_err_config("unknown worker type: %s", worker_type);
+		g_set_error(err,
+					CFG_RCL_ERROR,
+					EINVAL,
+					"unknown worker type: %s",
+					worker_type);
 		return FALSE;
 	}
 
@@ -930,6 +948,8 @@ rspamd_rcl_lua_handler(rspamd_mempool_t *pool, const ucl_object_t *obj,
 							"cannot load lua file %s: %s",
 							lua_src.c_str(),
 							lua_tostring(L, -1));
+				lua_settop(L, err_idx - 1);
+
 				if (::chdir(cur_dir.c_str()) == -1) {
 					msg_err_config("cannot chdir to %s: %s", cur_dir.c_str(),
 								   strerror(errno));
@@ -946,7 +966,7 @@ rspamd_rcl_lua_handler(rspamd_mempool_t *pool, const ucl_object_t *obj,
 							"cannot init lua file %s: %s",
 							lua_src.c_str(),
 							lua_tostring(L, -1));
-				lua_settop(L, 0);
+				lua_settop(L, err_idx - 1);
 
 				if (::chdir(cur_dir.c_str()) == -1) {
 					msg_err_config("cannot chdir to %s: %s", cur_dir.c_str(),
@@ -2103,7 +2123,8 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
 									   rspamd_rcl_parse_struct_string,
 									   G_STRUCT_OFFSET(struct rspamd_config, dynamic_conf),
 									   0,
-									   "Path to the dynamic configuration");
+									   "Deprecated: path of the legacy dynamic configuration file, "
+									   "it is imported once into the dynamic configuration (dynconf) and renamed");
 		rspamd_rcl_add_default_handler(sub,
 									   "rrd",
 									   rspamd_rcl_parse_struct_string,
@@ -2216,7 +2237,7 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
 		rspamd_rcl_add_default_handler(sub,
 									   "max_html_len",
 									   rspamd_rcl_parse_struct_integer,
-									   G_STRUCT_OFFSET(struct rspamd_config, max_word_len),
+									   G_STRUCT_OFFSET(struct rspamd_config, max_html_len),
 									   RSPAMD_CL_FLAG_INT_SIZE,
 									   "Maximum length of the html part to be parsed");
 		rspamd_rcl_add_default_handler(sub,
@@ -2429,7 +2450,34 @@ rspamd_rcl_config_init(struct rspamd_config *cfg, GHashTable *skip_sections)
 									   G_STRUCT_OFFSET(struct rspamd_config, heartbeats_loss_max),
 									   RSPAMD_CL_FLAG_INT_32,
 									   "Maximum count of heartbeats to be lost before trying to "
-									   "terminate a worker (default: 0 - disabled)");
+									   "terminate a worker (default: 12, 0 - disabled)");
+		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_strikes",
+									   rspamd_rcl_parse_struct_integer,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_strikes),
+									   RSPAMD_CL_FLAG_INT_32,
+									   "Number of worker kills (lost heartbeats) caused by the same message "
+									   "after which it is soft rejected without scanning (default: 2, 0 - disabled)");
+		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_window",
+									   rspamd_rcl_parse_struct_time,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_window),
+									   RSPAMD_CL_FLAG_TIME_FLOAT,
+									   "Worker kills caused by a message further apart than this do not add up (default: 1h)");
+		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_ttl",
+									   rspamd_rcl_parse_struct_time,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_ttl),
+									   RSPAMD_CL_FLAG_TIME_FLOAT,
+									   "How long a message that hung workers is soft rejected (default: 1d)");
+		rspamd_rcl_add_default_handler(sub,
+									   "hang_blacklist_probe_interval",
+									   rspamd_rcl_parse_struct_time,
+									   G_STRUCT_OFFSET(struct rspamd_config, hang_blacklist_probe_interval),
+									   RSPAMD_CL_FLAG_TIME_FLOAT,
+									   "Wait this long before one scan of a blacklisted message is let through as a probe; "
+									   "the wait doubles after each probe that hangs again (default: 10min, "
+									   "0 - never probe, a positive value below 1s counts as 1s)");
 		rspamd_rcl_add_default_handler(sub,
 									   "max_lua_urls",
 									   rspamd_rcl_parse_struct_integer,
@@ -3757,10 +3805,13 @@ void rspamd_rcl_maybe_apply_lua_transform(struct rspamd_config *cfg)
 
 	g_assert(L != nullptr);
 
+	/* The stack below belongs to the caller: the config can be read from Lua */
+	auto old_top = lua_gettop(L);
+
 	if (!rspamd_lua_require_function(L, transform_script, nullptr)) {
 		/* No function defined */
-		msg_warn_config("cannot execute lua script %s: %s",
-						transform_script, lua_tostring(L, -1));
+		msg_warn_config("cannot execute lua script %s",
+						transform_script);
 
 		return;
 	}
@@ -3777,7 +3828,7 @@ void rspamd_rcl_maybe_apply_lua_transform(struct rspamd_config *cfg)
 	if (auto ret = lua_pcall(L, 1, 2, err_idx); ret != 0) {
 		msg_err("call to rspamadm lua script failed (%d): %s", ret,
 				lua_tostring(L, -1));
-		lua_settop(L, 0);
+		lua_settop(L, old_top);
 
 		return;
 	}
@@ -3786,8 +3837,7 @@ void rspamd_rcl_maybe_apply_lua_transform(struct rspamd_config *cfg)
 		msg_info_config("configuration has been transformed in Lua");
 	}
 
-	/* Clear stack completely */
-	lua_settop(L, 0);
+	lua_settop(L, old_top);
 }
 
 static bool

@@ -34,7 +34,7 @@ jobs:
             label: latest
     steps:
       - name: Check out source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: src
 
@@ -42,7 +42,7 @@ jobs:
         run: echo "PREFIX=${GITHUB_WORKSPACE}/install" >> "$GITHUB_ENV"
 
       - name: Download rspamd binary from build job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: rspamd-binary-${{ inputs.name }}
           path: ${{ env.PREFIX }}
@@ -63,6 +63,26 @@ jobs:
           EOF
           cat > ${PREFIX}/etc/rspamd/local.d/history_redis.conf << 'EOF'
           servers = "127.0.0.1";
+          EOF
+          # A deterministic writable map for the maps editor test: "first row
+          # with a Writable badge" is not stable, since absent local.d override
+          # backends are writable too (create-override UX) but open an empty
+          # editor.
+          mkdir -p ${PREFIX}/etc/rspamd/local.d/maps.d
+          cat > ${PREFIX}/etc/rspamd/local.d/maps.d/e2e_map.inc << 'EOF'
+          # E2E fixture: a small writable map with known content
+          example.com
+          example.org
+          example.net
+          EOF
+          cat > ${PREFIX}/etc/rspamd/local.d/multimap.conf << 'EOF'
+          E2E_WRITABLE_MAP {
+              type = "from";
+              filter = "email:domain";
+              map = "$LOCAL_CONFDIR/local.d/maps.d/e2e_map.inc";
+              description = "E2E writable map fixture";
+              score = 0.0;
+          }
           EOF
           chmod +x ${PREFIX}/bin/rspamd
           mkdir -p /var/run/rspamd /var/lib/rspamd
@@ -98,7 +118,7 @@ jobs:
           fi
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version || 'lts/*' }}
 
@@ -116,7 +136,7 @@ jobs:
 
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .cache/ms-playwright-${{ matrix.label }}
           key: ${{ steps.browsers-key.outputs.key }}
@@ -161,7 +181,7 @@ jobs:
 
       - name: Upload Playwright reports (${{ matrix.label }})
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report-${{ matrix.label }}
           path: ${{ github.workspace }}/playwright-report-${{ matrix.label }}
@@ -169,7 +189,7 @@ jobs:
 
       - name: Upload Playwright artifacts on failure (${{ matrix.label }})
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-artifacts-${{ matrix.label }}
           path: ${{ github.workspace }}/playwright-artifacts-${{ matrix.label }}

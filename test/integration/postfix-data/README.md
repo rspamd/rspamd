@@ -33,7 +33,7 @@ used as a machine-dependent pass threshold.
 `clickhouse.py` uses a real ClickHouse server on loopback port 8123. Run the
 Rspamd image with `--network container:<clickhouse-container>` and entrypoint
 `python3 -u /opt/postfix-data/clickhouse.py`. The test creates fresh and populated
-v12 databases, checks the v13 migration, unchanged numeric column types, DATA
+v12 databases, checks the v14 migration, unchanged numeric column types, DATA
 availability flags, EOM values and exactly one row per terminal scan. The
 frozen `schema12.sql` fixture intentionally does not follow the current schema.
 

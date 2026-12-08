@@ -19,6 +19,7 @@
 #include "config.h"
 #include "ucl.h"
 #include "cfg_file.h"
+#include "worker_activity.h"
 #include "contrib/libev/ev.h"
 
 /* Lua headers do not have __cplusplus guards, so keep their C linkage
@@ -164,6 +165,7 @@ enum rspamd_symbol_type {
 	SYMBOL_TYPE_IGNORE_PASSTHROUGH = (1u << 17u), /* Symbol ignores passthrough result */
 	SYMBOL_TYPE_EXPLICIT_ENABLE = (1u << 18u),    /* Symbol should be enabled explicitly only */
 	SYMBOL_TYPE_USE_CORO = (1u << 19u),           /* Symbol uses lua coroutines */
+	SYMBOL_TYPE_HANG_BLOCKED = (1u << 20u),       /* Idempotent symbol also runs for a message soft rejected by the hang blacklist (not parsed) */
 };
 
 /**
@@ -499,6 +501,32 @@ void rspamd_symcache_enable_symbol_static(struct rspamd_symcache *cache,
 										  const char *symbol);
 
 /**
+ * Switches a symbol on or off for all the tasks that start from now on. This works
+ * after the cache has been initialised (unlike the static variants above): a
+ * disabled symbol is not executed and its results are not inserted. A symbol that
+ * is disabled by its own definition (`enabled = false`) stays disabled.
+ * @param cache
+ * @param symbol
+ * @param enabled
+ * @return FALSE if the symbol is unknown
+ */
+gboolean rspamd_symcache_set_symbol_enabled_runtime(struct rspamd_symcache *cache,
+													const char *symbol,
+													gboolean enabled);
+
+/**
+ * Returns FALSE if the symbol is switched off (statically or at runtime) or unknown
+ */
+gboolean rspamd_symcache_get_symbol_enabled_runtime(struct rspamd_symcache *cache,
+													const char *symbol);
+
+/**
+ * Returns TRUE only for a known symbol that is switched off (statically or at runtime)
+ */
+gboolean rspamd_symcache_is_symbol_disabled_runtime(struct rspamd_symcache *cache,
+													const char *symbol);
+
+/**
  * Process specific function for each cache element (in order they are added)
  * @param cache
  * @param func
@@ -525,6 +553,16 @@ struct rspamd_symcache_dynamic_item *rspamd_symcache_get_cur_item(struct rspamd_
 struct rspamd_symcache_dynamic_item *rspamd_symcache_set_cur_item(struct rspamd_task *task,
 																  struct rspamd_symcache_dynamic_item *item);
 
+/**
+ * Like rspamd_symcache_set_cur_item, but also stamps the worker activity slot
+ * (async callback of the symbol). The caller must call
+ * rspamd_worker_activity_leave(scope) when the callback returns: leave touches
+ * only the slot, so it is safe even if the task has been destroyed meanwhile.
+ * scope must be initialised with rspamd_worker_activity_scope_init().
+ */
+struct rspamd_symcache_dynamic_item *rspamd_symcache_set_cur_item_scoped(struct rspamd_task *task,
+																		 struct rspamd_symcache_dynamic_item *item,
+																		 struct rspamd_worker_activity_scope *scope);
 
 /**
  * Finalize the current async element potentially calling its deps
@@ -691,6 +729,85 @@ rspamd_symcache_item_stat(struct rspamd_symcache_item *item);
 void rspamd_symcache_enable_profile(struct rspamd_task *task);
 
 /**
+ * Selects symbols whose precise execution times are recorded on every scan.
+ * The name of a virtual symbol selects its parent (the executable item); names
+ * of composites, classifiers and unknown symbols select nothing. May be called
+ * before or after the cache is initialised: names are resolved when the cache
+ * is initialised, and again whenever new symbols are registered.
+ * @param cache
+ * @param name symbol name
+ */
+void rspamd_symcache_add_profiled_symbol(struct rspamd_symcache *cache, const char *name);
+
+/**
+ * Selects all symbols of a group (see `rspamd_symcache_add_profiled_symbol`)
+ * @param cache
+ * @param name group name
+ */
+void rspamd_symcache_add_profiled_group(struct rspamd_symcache *cache, const char *name);
+
+enum rspamd_symcache_profile_flags {
+	/** The item is asynchronous: it still had events pending when its call returned */
+	RSPAMD_SYMCACHE_PROFILE_ASYNC = 1u << 0u,
+	/** The item has started but has not finished (it hangs); the time is the time so far */
+	RSPAMD_SYMCACHE_PROFILE_UNFINISHED = 1u << 1u,
+	/** The item was finished by the forced cleanup of the session (e.g. a task timeout) */
+	RSPAMD_SYMCACHE_PROFILE_ABORTED = 1u << 2u,
+};
+
+struct rspamd_symcache_profile_entry {
+	const char *symbol;  /**< executed item name, owned by the cache */
+	double time_ms;      /**< total time of the item */
+	double sync_time_ms; /**< synchronous part of the item call */
+	unsigned int flags;  /**< enum rspamd_symcache_profile_flags */
+};
+
+typedef void (*rspamd_symcache_profile_cb)(struct rspamd_task *task,
+										   const struct rspamd_symcache_profile_entry *entry,
+										   gpointer ud);
+
+/**
+ * Passes the precise timings of the task items to a callback, in the order of
+ * the execution plan.
+ *
+ * Items are timed on every scan when they are selected with
+ * `rspamd_symcache_add_profiled_symbol/group`, and all items are timed on a task
+ * with RSPAMD_TASK_FLAG_PROFILE. With `all == FALSE` only the selected items are
+ * reported, with `all == TRUE` every timed item is reported.
+ *
+ * The numbers are raw wall time measured with the monotonic clock:
+ * - a synchronous item: the run time of its callback;
+ * - an asynchronous item: the wall time from the start of the call to the release
+ *   of its last async event, including network waits and the time other rules kept
+ *   the event loop busy; `sync_time_ms` is the synchronous part of its own call;
+ * - virtual symbols are accounted to their parent item;
+ * - conditions and dependencies are not included.
+ *
+ * An item that has started but not finished is reported with
+ * RSPAMD_SYMCACHE_PROFILE_UNFINISHED and the time so far, but only if it belongs
+ * to a stage earlier than the current one of the task (it hangs, e.g. after a task
+ * timeout); unfinished items of the current stage (including the caller itself)
+ * are skipped. A DATA checkpoint counts as one current stage for all its items.
+ * @param task
+ * @param all report every timed item and not only the selected ones
+ * @param cb callback, the entry is valid during the call only
+ * @param ud
+ * @return the number of entries passed to the callback; 0 when the task has no
+ * symcache runtime or no timings
+ */
+unsigned int rspamd_symcache_profile_foreach(struct rspamd_task *task, gboolean all,
+											 rspamd_symcache_profile_cb cb, gpointer ud);
+
+/**
+ * Tells whether the task records precise timings at all: there is a symcache
+ * runtime with a timings array (the task has the profile flag or the cache has
+ * selected items). Allows to tell "no timings" from "nothing was reported".
+ * @param task
+ * @return TRUE if `rspamd_symcache_profile_foreach` has anything to look at
+ */
+gboolean rspamd_symcache_has_profile(struct rspamd_task *task);
+
+/**
  * Builds a human-readable description of symbols that have been started but
  * have not yet finished (i.e. are blocked on async events). Intended for use
  * from timeout handlers so operators can see which rules stalled the task.
@@ -700,6 +817,12 @@ void rspamd_symcache_enable_profile(struct rspamd_task *task);
  * @return
  */
 GString *rspamd_symcache_describe_inflight_symbols(struct rspamd_task *task);
+
+/**
+ * True if any symcache item of the task was not run because of a passthrough
+ * result or the score limit. False if there is no runtime.
+ */
+bool rspamd_symcache_skipped_by_result(struct rspamd_task *task);
 
 struct rspamd_symcache_timeout_item {
 	double timeout;

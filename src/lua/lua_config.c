@@ -18,11 +18,13 @@
 #include "libutil/expression.h"
 #include "src/libserver/composites/composites.h"
 #include "libserver/cfg_file_private.h"
+#include "libserver/cfg_dynamic.h"
 #include "libmime/lang_detection.h"
 #include "libserver/re_cache.h"
 #include "libserver/symcache/symcache_checkpoint.h"
 #include "lua/lua_map.h"
 #include "lua/lua_thread_pool.h"
+#include "libserver/worker_activity.h"
 #include "utlist.h"
 #include <math.h>
 
@@ -237,6 +239,11 @@ LUA_FUNCTION_DEF(config, get_classifier);
  *   + `trivial` symbol is trivial (e.g. no network requests)
  *   + `explicit_disable` requires explicit disabling (e.g. via settings)
  *   + `ignore_passthrough` executed even if passthrough result has been set
+ *   + `hang_blocked` (idempotent symbols only) also executed for a message that was
+ *     soft rejected by the hang blacklist (the `HANG_BLACKLISTED` symbol is set on such
+ *     a task). The message of such a task is NOT parsed and nothing else runs: use it
+ *     only for pure exporters that do not need MIME parts or headers and must not update
+ *     any state from the content (ratelimit, reputation, learning...)
  * - `parent`: id of parent symbol (useful for virtual symbols)
  * - `execution_parent`: public callback id owning this independently scheduled
  *   part; inherits admission and external dependencies, and waits for all parts
@@ -375,7 +382,8 @@ LUA_FUNCTION_DEF(config, set_metric_symbol);
  * - `action`: name of action (string)
  * - `score`: score for action (number)
  * - `metric`: name of metric (string, optional)
- * - `priority`: priority of action's definition
+ * - `priority`: priority of action's definition: a definition replaces the one that is stored with a
+ *   lower or the same priority (the main file has 0, `local.d` 1, `override.d` 10, a dynamic threshold 3)
  */
 LUA_FUNCTION_DEF(config, set_metric_action);
 
@@ -518,6 +526,17 @@ LUA_FUNCTION_DEF(config, get_group_symbols);
  * @return {list|table} list of all groups
  */
 LUA_FUNCTION_DEF(config, get_groups);
+
+/***
+ * @method rspamd_config:register_profiled_symbols({groups = {...}, symbols = {...}})
+ * Selects symbols and groups whose precise execution times are recorded on every
+ * scan (see `task:get_symbols_profile`). Both `groups` and `symbols` are optional
+ * arrays of strings. A virtual symbol selects its parent (executable) item; unknown
+ * names select nothing and are reported in the log. Can be called at any time.
+ * @param {table} tbl `{groups = {'g1'}, symbols = {'SYM'}}`
+ * @return {boolean} true
+ */
+LUA_FUNCTION_DEF(config, register_profiled_symbols);
 
 /***
  * @method rspamd_config:promote_symbols_cache_resort()
@@ -757,8 +776,62 @@ end)
 LUA_FUNCTION_DEF(config, add_on_load);
 
 /***
+ * @method rspamd_config:dynconf_arm(next_check, [function(cfg, ev_base) ... end])
+ * Arms or disarms the per-task trigger of the dynamic configuration registry.
+ * When armed, the first task that starts after `next_check` calls the function
+ * once (in the main Lua state, not in a coroutine, so it must not yield or wait:
+ * it should start an asynchronous check and return). Rspamd postpones the trigger by one second
+ * before the call; the function is expected to call `dynconf_arm` again to schedule the next call.
+ * This is a part of the internal API of `lua_dynconf`.
+ * @param {number} next_check absolute time (as `rspamd_util.get_time()`), `0` disarms the trigger
+ * @param {function} fn the function to call; if omitted, the function that was set before is kept
+ */
+LUA_FUNCTION_DEF(config, dynconf_arm);
+
+/***
+ * @method rspamd_config:dynconf_notify(module, values, [opts])
+ * Delivers the effective values of the dynamic options of a C module to its subscriber
+ * (see `rspamd_dynconf_register_module`). This is a part of the internal API of `lua_dynconf`.
+ * @param {string} module module name
+ * @param {table} values nested table with the effective values of the dynamic paths
+ * @param {table} opts optional: `lenient` (boolean) makes the subscriber skip the entries that it cannot
+ * apply because of the state of the configuration (an unknown symbol) instead of rejecting the update;
+ * `strict` is an array of the keys of the entries that are validated strictly nevertheless; `quiet`
+ * does not log the entries that are skipped (they are still returned)
+ * @return {boolean,string,table} `true`, nil and the array of the reasons of the skipped entries (nil if
+ * there are none) if the subscriber accepted the values, `false` and an error otherwise
+ */
+LUA_FUNCTION_DEF(config, dynconf_notify);
+
+/***
+ * @method rspamd_config:dynconf_bump_generation()
+ * Increases the dynamic configuration generation counter that is visible for C code.
+ * This is a part of the internal API of `lua_dynconf`.
+ */
+LUA_FUNCTION_DEF(config, dynconf_bump_generation);
+
+/***
+ * @method rspamd_config:dynconf_baseline(module, key)
+ * Returns the static state of an action threshold (`module` is `actions`), of a symbol score
+ * (`scores`) or of a symbol (`symbols`), the one that was in effect before any dynamic override
+ * was applied.
+ * This is a part of the internal API of `lua_dynconf`.
+ * @param {string} module `actions`, `scores` or `symbols`
+ * @param {string} key action or symbol name
+ * @return {number|nil, boolean, boolean, boolean} static value (nil if the entry is unknown, the action is
+ * disabled, or for `symbols`), a flag: whether an override is applied to the entry now, a flag:
+ * whether the entry exists at all, and a flag: whether it is defined with a priority that is higher than
+ * the dynamic one (`override.d`), so that no override can change it
+ */
+LUA_FUNCTION_DEF(config, dynconf_baseline);
+
+/***
  * @method rspamd_config:add_periodic(event_base, timeout, function(cfg, ev_base) ... end, [jitter = false])
  * Registers function to be periodically executed by Rspamd
+ * The function returns `true` to be called again in `timeout` seconds, a number to be called
+ * again in that many seconds, or `false`/nothing to stop. A call that fails with an error is
+ * planned again with the interval used last (`timeout`, or the number returned last); a periodic
+ * that has no such interval (`timeout` is 0 and no number has been returned yet) stops.
  * @param {ev_base} event_base event base that is needed for async events
  * @param {number} timeout time in seconds (could be fractional)
  * @param {function} script function to be executed
@@ -1118,6 +1191,10 @@ static const struct luaL_reg configlib_m[] = {
 	LUA_INTERFACE_DEF(config, register_worker_script),
 	LUA_INTERFACE_DEF(config, register_re_selector),
 	LUA_INTERFACE_DEF(config, add_on_load),
+	LUA_INTERFACE_DEF(config, dynconf_arm),
+	LUA_INTERFACE_DEF(config, dynconf_notify),
+	LUA_INTERFACE_DEF(config, dynconf_bump_generation),
+	LUA_INTERFACE_DEF(config, dynconf_baseline),
 	LUA_INTERFACE_DEF(config, add_periodic),
 	LUA_INTERFACE_DEF(config, add_post_init),
 	LUA_INTERFACE_DEF(config, add_config_unload),
@@ -1128,6 +1205,7 @@ static const struct luaL_reg configlib_m[] = {
 	LUA_INTERFACE_DEF(config, get_symbols),
 	LUA_INTERFACE_DEF(config, get_symbol),
 	LUA_INTERFACE_DEF(config, get_groups),
+	LUA_INTERFACE_DEF(config, register_profiled_symbols),
 	LUA_INTERFACE_DEF(config, get_symbol_callback),
 	LUA_INTERFACE_DEF(config, set_symbol_callback),
 	LUA_INTERFACE_DEF(config, get_symbol_stat),
@@ -1409,6 +1487,7 @@ lua_config_get_classifier(lua_State *L)
 
 struct lua_callback_data {
 	uint64_t magic;
+	/* State that has registered the symbol: runs it if the config has no thread pool */
 	lua_State *L;
 	struct rspamd_config *cfg;
 	char *symbol;
@@ -1419,10 +1498,18 @@ struct lua_callback_data {
 	} callback;
 	gboolean cb_is_ref;
 
-	/* Dynamic data */
-	int stack_level;
 	int order;
+};
+
+/*
+ * One run of a coroutine symbol. The callback data above is shared by every
+ * task that runs the symbol, and other tasks can enter the same symbol while
+ * this run is suspended, so the per-run state must not be kept there.
+ */
+struct lua_coro_call_ctx {
+	struct lua_callback_data *cd;
 	struct rspamd_symcache_dynamic_item *item;
+	int stack_level;
 };
 
 /*
@@ -1456,6 +1543,127 @@ rspamd_compare_order_func(gconstpointer a, gconstpointer b)
 	return cb2->order - cb1->order;
 }
 
+/*
+ * Adds a symbol option returned as a userdata, which must be a text. The
+ * results of a symbol callback are read outside of any protected call, so
+ * another userdata is logged and skipped instead of raising a Lua error.
+ */
+static void
+lua_metric_symbol_add_text_option(struct rspamd_task *task,
+								  struct rspamd_symbol_result *s,
+								  const char *symbol,
+								  lua_State *L,
+								  int pos)
+{
+	struct rspamd_lua_text *t = rspamd_lua_check_udata_maybe(L, pos,
+															 rspamd_text_classname);
+
+	if (t) {
+		rspamd_task_add_result_option(task, s, t->start, t->len);
+	}
+	else {
+		msg_err_task("invalid option for %s: userdata that is not a text, ignored",
+					 symbol);
+	}
+}
+
+/*
+ * Inserts the symbol as the values returned by its callback say; they are at
+ * base + 1 ... top of L and are left there. The first value decides: true or
+ * a finite number that is not zero (it is the weight then) inserts the symbol,
+ * false, nil and zero do not. A number that follows the first value is the
+ * weight, and the values after them are the options.
+ */
+static void
+lua_metric_symbol_insert_results(struct rspamd_task *task,
+								 struct lua_callback_data *cd,
+								 lua_State *L,
+								 int base)
+{
+	struct rspamd_symbol_result *s;
+	double flag = 1.0;
+	int type, i, first_opt = 2, last_pos = lua_gettop(L);
+
+	if (last_pos <= base) {
+		return;
+	}
+
+	type = lua_type(L, base + 1);
+
+	if (type == LUA_TBOOLEAN) {
+		if (!lua_toboolean(L, base + 1)) {
+			return;
+		}
+	}
+	else if (type == LUA_TNUMBER) {
+		flag = lua_tonumber(L, base + 1);
+
+		if (!isfinite(flag)) {
+			msg_err_task("invalid return value for %s: %f, ignored",
+						 cd->symbol, flag);
+			return;
+		}
+
+		if (flag == 0) {
+			return;
+		}
+	}
+	else if (type == LUA_TNIL) {
+		/* Can happen sometimes... */
+		return;
+	}
+	else {
+		/* Something bogus has been returned, so we should log it */
+		msg_err_task("invalid return value for %s: %s",
+					 cd->symbol, lua_typename(L, type));
+		return;
+	}
+
+	if (lua_type(L, base + 2) == LUA_TNUMBER) {
+		flag = lua_tonumber(L, base + 2);
+		/* Shift opt index */
+		first_opt = 3;
+	}
+
+	s = rspamd_task_insert_result(task, cd->symbol, flag, NULL);
+
+	if (s == NULL) {
+		return;
+	}
+
+	for (i = base + first_opt; i <= last_pos; i++) {
+		if (lua_type(L, i) == LUA_TSTRING) {
+			gsize optlen;
+			const char *opt = lua_tolstring(L, i, &optlen);
+
+			rspamd_task_add_result_option(task, s, opt, optlen);
+		}
+		else if (lua_type(L, i) == LUA_TUSERDATA) {
+			lua_metric_symbol_add_text_option(task, s, cd->symbol, L, i);
+		}
+		else if (lua_type(L, i) == LUA_TTABLE) {
+			gsize objlen = rspamd_lua_table_size(L, i);
+
+			for (unsigned int j = 1; j <= objlen; j++) {
+				lua_rawgeti(L, i, j);
+
+				if (lua_type(L, -1) == LUA_TSTRING) {
+					gsize optlen;
+					const char *opt = lua_tolstring(L, -1, &optlen);
+
+					rspamd_task_add_result_option(task, s, opt, optlen);
+				}
+				else if (lua_type(L, -1) == LUA_TUSERDATA) {
+					lua_metric_symbol_add_text_option(task, s, cd->symbol,
+													  L, -1);
+				}
+
+				lua_pop(L, 1);
+			}
+		}
+	}
+}
+
 static void
 lua_metric_symbol_callback(struct rspamd_task *task,
 						   struct rspamd_symcache_dynamic_item *item,
@@ -1463,12 +1671,27 @@ lua_metric_symbol_callback(struct rspamd_task *task,
 {
 	struct lua_callback_data *cd = ud;
 	struct rspamd_task **ptask;
-	int level = lua_gettop(cd->L), nresults, err_idx, ret;
-	lua_State *L = cd->L;
-	struct rspamd_symbol_result *s;
+	struct lua_thread_pool *pool = cd->cfg->lua_thread_pool;
+	struct lua_callback_state cbs;
+	int level, nresults, err_idx, ret;
+	lua_State *L;
 
-	cd->item = item;
 	rspamd_symcache_item_async_inc(task, item, "lua symbol");
+
+	/*
+	 * The state that has registered the symbol is used only by a config
+	 * without a thread pool: it can be a pooled thread, which is collected,
+	 * reused or suspended by the time the symbol runs
+	 */
+	if (pool != NULL) {
+		lua_thread_pool_prepare_callback(pool, &cbs);
+		L = cbs.L;
+	}
+	else {
+		L = cd->L;
+	}
+
+	level = lua_gettop(L);
 	lua_pushcfunction(L, &rspamd_lua_traceback);
 	err_idx = lua_gettop(L);
 
@@ -1495,98 +1718,19 @@ lua_metric_symbol_callback(struct rspamd_task *task,
 		nresults = lua_gettop(L) - level;
 
 		if (nresults >= 1) {
-			/* Function returned boolean, so maybe we need to insert result? */
-			int res = 0;
-			int i;
-			double flag = 1.0;
-			int type;
-
-			type = lua_type(cd->L, level + 1);
-
-			if (type == LUA_TBOOLEAN) {
-				res = lua_toboolean(L, level + 1);
-			}
-			else if (type == LUA_TNUMBER) {
-				res = lua_tonumber(L, level + 1);
-			}
-			else if (type == LUA_TNIL) {
-				/* Can happen sometimes... */
-				res = FALSE;
-			}
-			else {
-				/* Something bogus has been returned, so we should log it */
-				msg_err_task("invalid return value for %s: %s",
-							 cd->symbol, lua_typename(L, type));
-				res = FALSE;
-			}
-
-			if (res) {
-				int first_opt = 2;
-
-				if (lua_type(L, level + 2) == LUA_TNUMBER) {
-					flag = lua_tonumber(L, level + 2);
-					/* Shift opt index */
-					first_opt = 3;
-				}
-				else {
-					flag = res;
-				}
-
-				s = rspamd_task_insert_result(task, cd->symbol, flag, NULL);
-
-				if (s) {
-					unsigned int last_pos = lua_gettop(L);
-
-					for (i = level + first_opt; i <= last_pos; i++) {
-						if (lua_type(L, i) == LUA_TSTRING) {
-							gsize optlen;
-							const char *opt = lua_tolstring(L, i, &optlen);
-
-							rspamd_task_add_result_option(task, s, opt, optlen);
-						}
-						else if (lua_type(L, i) == LUA_TUSERDATA) {
-							struct rspamd_lua_text *t = lua_check_text(L, i);
-
-							if (t) {
-								rspamd_task_add_result_option(task, s, t->start,
-															  t->len);
-							}
-						}
-						else if (lua_type(L, i) == LUA_TTABLE) {
-							gsize objlen = rspamd_lua_table_size(L, i);
-
-							for (unsigned int j = 1; j <= objlen; j++) {
-								lua_rawgeti(L, i, j);
-
-								if (lua_type(L, -1) == LUA_TSTRING) {
-									gsize optlen;
-									const char *opt = lua_tolstring(L, -1, &optlen);
-
-									rspamd_task_add_result_option(task, s, opt, optlen);
-								}
-								else if (lua_type(L, -1) == LUA_TUSERDATA) {
-									struct rspamd_lua_text *t = lua_check_text(L, -1);
-
-									if (t) {
-										rspamd_task_add_result_option(task, s, t->start,
-																	  t->len);
-									}
-								}
-
-								lua_pop(L, 1);
-							}
-						}
-					}
-				}
-			}
-
+			lua_metric_symbol_insert_results(task, cd, L, level);
 			lua_pop(L, nresults);
 		}
 	}
 
 	lua_pop(L, 1); /* Error function */
-	rspamd_symcache_item_async_dec_check(task, cd->item, "lua symbol");
 	g_assert(lua_gettop(L) == level - 1);
+
+	if (pool != NULL) {
+		lua_thread_pool_restore_callback(&cbs);
+	}
+
+	rspamd_symcache_item_async_dec_check(task, item, "lua symbol");
 }
 
 static void lua_metric_symbol_callback_return(struct thread_entry *thread_entry,
@@ -1596,24 +1740,42 @@ static void lua_metric_symbol_callback_error(struct thread_entry *thread_entry,
 											 int ret,
 											 const char *msg);
 
+static void lua_metric_symbol_callback_terminate(struct thread_entry *thread_entry);
+
 static void
 lua_metric_symbol_callback_coro(struct rspamd_task *task,
 								struct rspamd_symcache_dynamic_item *item,
 								gpointer ud)
 {
 	struct lua_callback_data *cd = ud;
+	struct lua_coro_call_ctx *ctx;
 	struct rspamd_task **ptask;
 	struct thread_entry *thread_entry;
 
-	cd->item = item;
+	if (task->cfg->lua_thread_pool == NULL) {
+		/*
+		 * A config made without Lua (rspamd_util.config_from_ucl or
+		 * load_rspamd_config) has no thread pool, so nothing can be suspended:
+		 * the symbol runs as a plain one, and a sync call in it fails
+		 */
+		lua_metric_symbol_callback(task, item, ud);
+
+		return;
+	}
+
 	rspamd_symcache_item_async_inc(task, item, "lua coro symbol");
 	thread_entry = lua_thread_pool_get_for_task(task);
+	/* Code that runs after a yield must be accounted to this symbol again */
+	thread_entry->item = item;
 
 	g_assert(thread_entry->cd == NULL);
-	thread_entry->cd = cd;
+	ctx = rspamd_mempool_alloc_type(task->task_pool, struct lua_coro_call_ctx);
+	ctx->cd = cd;
+	ctx->item = item;
+	thread_entry->cd = ctx;
 
 	lua_State *thread = thread_entry->lua_state;
-	cd->stack_level = lua_gettop(thread);
+	ctx->stack_level = lua_gettop(thread);
 
 	if (cd->cb_is_ref) {
 		lua_rawgeti(thread, LUA_REGISTRYINDEX, cd->callback.ref);
@@ -1628,6 +1790,7 @@ lua_metric_symbol_callback_coro(struct rspamd_task *task,
 
 	thread_entry->finish_callback = lua_metric_symbol_callback_return;
 	thread_entry->error_callback = lua_metric_symbol_callback_error;
+	thread_entry->terminate_callback = lua_metric_symbol_callback_terminate;
 
 	lua_thread_call(thread_entry, 1);
 }
@@ -1637,114 +1800,70 @@ lua_metric_symbol_callback_error(struct thread_entry *thread_entry,
 								 int ret,
 								 const char *msg)
 {
-	struct lua_callback_data *cd = thread_entry->cd;
+	struct lua_coro_call_ctx *ctx = thread_entry->cd;
 	struct rspamd_task *task = thread_entry->task;
-	msg_err_task("call to coroutine (%s) failed (%d): %s", cd->symbol, ret, msg);
+	msg_err_task("call to coroutine (%s) failed (%d): %s", ctx->cd->symbol, ret, msg);
 	rspamd_symcache_checkpoint_invalidate(task);
 
-	rspamd_symcache_item_async_dec_check(task, cd->item, "lua coro symbol");
+	rspamd_symcache_item_async_dec_check(task, ctx->item, "lua coro symbol");
+}
+
+/*
+ * The coroutine is terminated while it is suspended: the operation it waits
+ * for has been cancelled (e.g. by the cleanup of the task session on a
+ * timeout), so it never returns and inserts nothing. The counter is given back
+ * as on a return; the task is alive, as its destruction calls no callback
+ */
+static void
+lua_metric_symbol_callback_terminate(struct thread_entry *thread_entry)
+{
+	struct lua_coro_call_ctx *ctx = thread_entry->cd;
+	struct rspamd_task *task = thread_entry->task;
+
+	msg_info_task("coroutine of symbol %s is terminated: the operation it waits "
+				  "for is cancelled",
+				  ctx->cd->symbol);
+
+	/*
+	 * A terminated producer has a truncated journal, exactly as a failed one,
+	 * and the session is not always blocked here (another owner can close the
+	 * connection it waits for), so the item would be finished as a complete
+	 * check. Whoever terminates us is not this symbol: the checkpoint is told
+	 * which check is poisoned, and the item of the caller is put back.
+	 */
+	struct rspamd_symcache_dynamic_item *prev_item = rspamd_symcache_set_cur_item(task, ctx->item);
+
+	rspamd_symcache_checkpoint_invalidate(task);
+
+	if (prev_item != NULL) {
+		rspamd_symcache_set_cur_item(task, prev_item);
+	}
+
+	rspamd_symcache_item_async_dec_check(task, ctx->item, "lua coro symbol");
 }
 
 static void
 lua_metric_symbol_callback_return(struct thread_entry *thread_entry, int ret)
 {
-	struct lua_callback_data *cd = thread_entry->cd;
+	struct lua_coro_call_ctx *ctx = thread_entry->cd;
+	struct lua_callback_data *cd = ctx->cd;
 	struct rspamd_task *task = thread_entry->task;
-	int nresults;
-	struct rspamd_symbol_result *s;
+	int nresults, stack_level = ctx->stack_level;
 
 	(void) ret;
 
 	lua_State *L = thread_entry->lua_state;
 
-	nresults = lua_gettop(L) - cd->stack_level;
+	nresults = lua_gettop(L) - stack_level;
 
 	if (nresults >= 1) {
-		/* Function returned boolean, so maybe we need to insert result? */
-		int res = 0;
-		int i;
-		double flag = 1.0;
-		int type;
-
-		type = lua_type(L, cd->stack_level + 1);
-
-		if (type == LUA_TBOOLEAN) {
-			res = lua_toboolean(L, cd->stack_level + 1);
-		}
-		else if (type == LUA_TFUNCTION) {
-			g_assert_not_reached();
-		}
-		else {
-			res = lua_tonumber(L, cd->stack_level + 1);
-		}
-
-		if (res) {
-			int first_opt = 2;
-
-			if (lua_type(L, cd->stack_level + 2) == LUA_TNUMBER) {
-				flag = lua_tonumber(L, cd->stack_level + 2);
-				/* Shift opt index */
-				first_opt = 3;
-			}
-			else {
-				flag = res;
-			}
-
-			s = rspamd_task_insert_result(task, cd->symbol, flag, NULL);
-
-			if (s) {
-				unsigned int last_pos = lua_gettop(L);
-
-				for (i = cd->stack_level + first_opt; i <= last_pos; i++) {
-					if (lua_type(L, i) == LUA_TSTRING) {
-						gsize optlen;
-						const char *opt = lua_tolstring(L, i, &optlen);
-
-						rspamd_task_add_result_option(task, s, opt, optlen);
-					}
-					else if (lua_type(L, i) == LUA_TUSERDATA) {
-						struct rspamd_lua_text *t = lua_check_text(L, i);
-
-						if (t) {
-							rspamd_task_add_result_option(task, s, t->start,
-														  t->len);
-						}
-					}
-					else if (lua_type(L, i) == LUA_TTABLE) {
-						gsize objlen = rspamd_lua_table_size(L, i);
-
-						for (unsigned int j = 1; j <= objlen; j++) {
-							lua_rawgeti(L, i, j);
-
-							if (lua_type(L, -1) == LUA_TSTRING) {
-								gsize optlen;
-								const char *opt = lua_tolstring(L, -1, &optlen);
-
-								rspamd_task_add_result_option(task, s, opt, optlen);
-							}
-							else if (lua_type(L, -1) == LUA_TUSERDATA) {
-								struct rspamd_lua_text *t = lua_check_text(L, -1);
-
-								if (t) {
-									rspamd_task_add_result_option(task, s, t->start,
-																  t->len);
-								}
-							}
-
-							lua_pop(L, 1);
-						}
-					}
-				}
-			}
-		}
-
+		lua_metric_symbol_insert_results(task, cd, L, stack_level);
 		lua_pop(L, nresults);
 	}
 
-	g_assert(lua_gettop(L) == cd->stack_level); /* we properly cleaned up the stack */
+	g_assert(lua_gettop(L) == stack_level); /* we properly cleaned up the stack */
 
-	cd->stack_level = 0;
-	rspamd_symcache_item_async_dec_check(task, cd->item, "lua coro symbol");
+	rspamd_symcache_item_async_dec_check(task, ctx->item, "lua coro symbol");
 }
 
 static GArray *
@@ -1788,6 +1907,11 @@ rspamd_register_symbol_fromlua(lua_State *L,
 	}
 
 	if ((ret = rspamd_symcache_find_symbol(cfg->cache, name)) != -1) {
+		/* Nothing takes the callback over: every caller passes its reference on */
+		if (ref != -1) {
+			luaL_unref(L, LUA_REGISTRYINDEX, ref);
+		}
+
 		if (optional) {
 			msg_debug_config("duplicate symbol: %s, skip registering", name);
 
@@ -2028,6 +2152,9 @@ lua_parse_symbol_flags(const char *str)
 		if (strstr(str, "coro") != NULL) {
 			ret |= SYMBOL_TYPE_USE_CORO;
 		}
+		if (strstr(str, "hang_blocked") != NULL) {
+			ret |= SYMBOL_TYPE_HANG_BLOCKED;
+		}
 	}
 
 	return ret;
@@ -2172,6 +2299,10 @@ lua_push_symbol_flags(lua_State *L, unsigned int flags, enum lua_push_symbol_fla
 
 	if (flags & SYMBOL_TYPE_COMPOSITE) {
 		LUA_OPTION_PUSH(composite);
+	}
+
+	if (flags & SYMBOL_TYPE_HANG_BLOCKED) {
+		LUA_OPTION_PUSH(hang_blocked);
 	}
 }
 
@@ -2389,11 +2520,12 @@ lua_config_register_symbol_from_table(lua_State *L, struct rspamd_config *cfg,
 
 	if (lua_type(L, -1) != LUA_TFUNCTION) {
 		cb_ref = -1;
+		lua_pop(L, 1);
 	}
 	else {
+		/* luaL_ref pops the function itself */
 		cb_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	}
-	lua_pop(L, 1);
 
 	/* Optional fields */
 	lua_pushstring(L, "weight");
@@ -3901,14 +4033,15 @@ lua_config_replace_regexp(lua_State *L)
 											  RSPAMD_LUA_PARSE_ARGUMENTS_DEFAULT,
 											  "*old_re=U{regexp};*new_re=U{regexp};pcre_only=B",
 											  &old_re, &new_re, &pcre_only)) {
-			int ret = luaL_error(L, "cannot get parameters list: %s",
-								 err ? err->message : "invalid arguments");
-
 			if (err) {
+				/* lua_error() does not return: the message is copied first */
+				lua_pushfstring(L, "cannot get parameters list: %s", err->message);
 				g_error_free(err);
+
+				return lua_error(L);
 			}
 
-			return ret;
+			return luaL_error(L, "cannot get parameters list: invalid arguments");
 		}
 		else {
 
@@ -3976,6 +4109,187 @@ lua_config_add_on_load(lua_State *L)
 	return 0;
 }
 
+static int
+lua_config_dynconf_arm(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+	double when;
+	int cbref = LUA_NOREF;
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	when = luaL_checknumber(L, 2);
+
+	if (lua_type(L, 3) == LUA_TFUNCTION) {
+		lua_pushvalue(L, 3);
+		cbref = luaL_ref(L, LUA_REGISTRYINDEX);
+	}
+	else if (!lua_isnoneornil(L, 3)) {
+		return luaL_error(L, "invalid arguments: function expected");
+	}
+
+	/* The reference is owned by the dynconf state from now on */
+	rspamd_dynconf_set_next_check(cfg, when, cbref);
+
+	return 0;
+}
+
+static int
+lua_config_dynconf_notify(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+	const char *module = luaL_checkstring(L, 2);
+	ucl_object_t *values;
+	GError *err = NULL;
+	gboolean ret;
+	struct rspamd_dynconf_apply_info info = {RSPAMD_DYNCONF_APPLY_STRICT, NULL, NULL};
+	GPtrArray *strict_keys = NULL;
+
+	if (cfg == NULL || module == NULL || lua_type(L, 3) != LUA_TTABLE) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	values = ucl_object_lua_import(L, 3);
+
+	if (values == NULL) {
+		lua_pushboolean(L, false);
+		lua_pushstring(L, "cannot convert values to UCL");
+
+		return 2;
+	}
+
+	if (lua_type(L, 4) == LUA_TTABLE) {
+		lua_getfield(L, 4, "lenient");
+
+		if (lua_toboolean(L, -1)) {
+			info.flags |= RSPAMD_DYNCONF_APPLY_LENIENT;
+		}
+
+		lua_pop(L, 1);
+
+		lua_getfield(L, 4, "quiet");
+
+		if (lua_toboolean(L, -1)) {
+			info.flags |= RSPAMD_DYNCONF_APPLY_QUIET;
+		}
+
+		lua_pop(L, 1);
+
+		lua_getfield(L, 4, "strict");
+
+		if (lua_type(L, -1) == LUA_TTABLE) {
+			strict_keys = g_ptr_array_new_with_free_func(g_free);
+
+			for (unsigned int i = 1;; i++) {
+				lua_rawgeti(L, -1, i);
+
+				if (lua_type(L, -1) != LUA_TSTRING) {
+					lua_pop(L, 1);
+					break;
+				}
+
+				g_ptr_array_add(strict_keys, g_strdup(lua_tostring(L, -1)));
+				lua_pop(L, 1);
+			}
+
+			g_ptr_array_add(strict_keys, NULL);
+			info.strict_keys = (const char *const *) strict_keys->pdata;
+		}
+
+		lua_pop(L, 1);
+	}
+
+	ret = rspamd_dynconf_notify(cfg, module, values, &info, &err);
+	ucl_object_unref(values);
+
+	if (strict_keys) {
+		g_ptr_array_free(strict_keys, TRUE);
+	}
+
+	lua_pushboolean(L, ret);
+
+	if (!ret) {
+		lua_pushstring(L, err ? err->message : "unknown error");
+
+		if (err) {
+			g_error_free(err);
+		}
+
+		if (info.skipped) {
+			g_ptr_array_free(info.skipped, TRUE);
+		}
+
+		return 2;
+	}
+
+	lua_pushnil(L);
+
+	if (info.skipped && info.skipped->len > 0) {
+		lua_createtable(L, info.skipped->len, 0);
+
+		for (unsigned int i = 0; i < info.skipped->len; i++) {
+			lua_pushstring(L, (const char *) g_ptr_array_index(info.skipped, i));
+			lua_rawseti(L, -2, i + 1);
+		}
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	if (info.skipped) {
+		g_ptr_array_free(info.skipped, TRUE);
+	}
+
+	return 3;
+}
+
+static int
+lua_config_dynconf_bump_generation(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+
+	if (cfg == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	rspamd_dynconf_bump_generation(cfg);
+
+	return 0;
+}
+
+static int
+lua_config_dynconf_baseline(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+	const char *module = luaL_checkstring(L, 2);
+	const char *key = luaL_checkstring(L, 3);
+	double value = 0;
+	gboolean overridden = FALSE, known = FALSE;
+
+	if (cfg == NULL || module == NULL || key == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	if (rspamd_dynconf_metric_baseline(cfg, module, key, &value, &overridden, &known)) {
+		lua_pushnumber(L, value);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	lua_pushboolean(L, overridden);
+	lua_pushboolean(L, known);
+	lua_pushboolean(L, rspamd_dynconf_metric_masked(cfg, module, key));
+
+	return 4;
+}
+
 static inline int
 rspamd_post_init_sc_sort(const struct rspamd_config_cfg_lua_script *pra,
 						 const struct rspamd_config_cfg_lua_script *prb)
@@ -3992,7 +4306,7 @@ lua_config_add_post_init(lua_State *L)
 	struct rspamd_config_cfg_lua_script *sc;
 	unsigned int priority = 0;
 	lua_Debug d;
-	char tmp[256], *p;
+	char tmp[256] = "unknown", *p;
 
 	if (cfg == NULL || lua_type(L, 2) != LUA_TFUNCTION) {
 		return luaL_error(L, "invalid arguments");
@@ -4039,7 +4353,7 @@ lua_config_add_config_unload(lua_State *L)
 	struct rspamd_config *cfg = lua_check_config(L, 1);
 	struct rspamd_config_cfg_lua_script *sc;
 	lua_Debug d;
-	char tmp[256], *p;
+	char tmp[256] = "unknown", *p;
 
 	if (cfg == NULL || lua_type(L, 2) != LUA_TFUNCTION) {
 		return luaL_error(L, "invalid arguments");
@@ -4076,6 +4390,7 @@ lua_config_add_config_unload(lua_State *L)
 
 static void lua_periodic_callback_finish(struct thread_entry *thread, int ret);
 static void lua_periodic_callback_error(struct thread_entry *thread, int ret, const char *msg);
+static void lua_periodic_callback_terminate(struct thread_entry *thread);
 
 struct rspamd_lua_periodic {
 	struct ev_loop *event_loop;
@@ -4083,6 +4398,8 @@ struct rspamd_lua_periodic {
 	char *lua_src_pos;
 	lua_State *L;
 	double timeout;
+	/* The last interval the periodic has been planned with, 0 if none */
+	double interval;
 	ev_timer ev;
 	int cbref;
 	gboolean need_jitter;
@@ -4106,6 +4423,15 @@ lua_periodic_fin(gpointer p)
 	REF_RELEASE(periodic);
 }
 
+/* A terminating worker plans no more periodic runs */
+static gboolean
+lua_periodic_may_plan(struct rspamd_lua_periodic *periodic)
+{
+	struct rspamd_worker *worker = periodic->cfg->cur_worker;
+
+	return worker == NULL || worker->state == rspamd_worker_state_running;
+}
+
 static void
 lua_periodic_callback(struct ev_loop *loop, ev_timer *w, int revents)
 {
@@ -4115,13 +4441,22 @@ lua_periodic_callback(struct ev_loop *loop, ev_timer *w, int revents)
 	struct thread_entry *thread;
 	lua_State *L;
 
+	/*
+	 * The next run is planned by lua_periodic_callback_finish() only, once this
+	 * one is over: a run that is suspended must not be started again
+	 */
+	ev_timer_stop(loop, w);
+
 	REF_RETAIN(periodic);
 	thread = lua_thread_pool_get_for_config(periodic->cfg);
 	thread->cd = periodic;
 	thread->finish_callback = lua_periodic_callback_finish;
 	thread->error_callback = lua_periodic_callback_error;
+	thread->terminate_callback = lua_periodic_callback_terminate;
 
 	L = thread->lua_state;
+	/* A pooled thread can carry values left by its previous user */
+	lua_settop(L, 0);
 
 	lua_rawgeti(L, LUA_REGISTRYINDEX, periodic->cbref);
 	pcfg = lua_newuserdata(L, sizeof(*pcfg));
@@ -4133,7 +4468,22 @@ lua_periodic_callback(struct ev_loop *loop, ev_timer *w, int revents)
 	*pev_base = periodic->event_loop;
 	lua_pushnumber(L, ev_now(periodic->event_loop));
 
+	/* Name is the registration place; keep its tail (file:line) when truncated */
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+	const char *act_name = periodic->lua_src_pos;
+
+	if (act_name != NULL) {
+		size_t nlen = strlen(act_name);
+
+		if (nlen >= RSPAMD_WORKER_ACTIVITY_NAME_LEN) {
+			act_name += nlen - (RSPAMD_WORKER_ACTIVITY_NAME_LEN - 1);
+		}
+	}
+
+	rspamd_worker_activity_enter(&act_scope, RSPAMD_WORKER_PHASE_PERIODIC, -1, 0, NULL, act_name);
 	lua_thread_call(thread, 3);
+	rspamd_worker_activity_leave(&act_scope);
 }
 
 static void
@@ -4149,23 +4499,32 @@ lua_periodic_callback_finish(struct thread_entry *thread, int ret)
 	ev_now_update(periodic->event_loop);
 
 	if (ret == 0) {
-		if (lua_type(L, -1) == LUA_TBOOLEAN) {
-			plan_more = lua_toboolean(L, -1);
-			timeout = periodic->timeout;
-		}
-		else if (lua_type(L, -1) == LUA_TNUMBER) {
-			timeout = lua_tonumber(L, -1);
-			plan_more = timeout > 0 ? TRUE : FALSE;
+		/* Read the result only if the function has actually returned one */
+		if (lua_gettop(L) > 0) {
+			if (lua_type(L, -1) == LUA_TBOOLEAN) {
+				plan_more = lua_toboolean(L, -1);
+				timeout = periodic->timeout;
+			}
+			else if (lua_type(L, -1) == LUA_TNUMBER) {
+				timeout = lua_tonumber(L, -1);
+				plan_more = timeout > 0 ? TRUE : FALSE;
+			}
 		}
 
-		lua_pop(L, 1); /* Return value */
+		lua_settop(L, 0); /* Return values */
+
+		if (plan_more && timeout > 0) {
+			periodic->interval = timeout;
+		}
+	}
+	else if (periodic->interval > 0) {
+		/* A failed run is planned again with the interval used last */
+		plan_more = TRUE;
+		timeout = periodic->interval;
 	}
 
-	if (periodic->cfg->cur_worker) {
-		if (periodic->cfg->cur_worker->state != rspamd_worker_state_running) {
-			/* We are terminating, no more periodics */
-			plan_more = FALSE;
-		}
+	if (!lua_periodic_may_plan(periodic)) {
+		plan_more = FALSE;
 	}
 
 	if (plan_more) {
@@ -4190,10 +4549,41 @@ lua_periodic_callback_error(struct thread_entry *thread, int ret, const char *ms
 	struct rspamd_lua_periodic *periodic = thread->cd;
 	cfg = periodic->cfg;
 
-	msg_err_config("call to periodic script (registered at %s) failed: %s",
-				   periodic->lua_src_pos, msg);
+	if (!lua_periodic_may_plan(periodic)) {
+		msg_err_config("call to periodic script (registered at %s) failed: %s",
+					   periodic->lua_src_pos, msg);
+	}
+	else if (periodic->interval > 0) {
+		msg_err_config("call to periodic script (registered at %s) failed: %s; "
+					   "it is planned again with its last interval, %.2f seconds",
+					   periodic->lua_src_pos, msg, periodic->interval);
+	}
+	else {
+		msg_err_config("call to periodic script (registered at %s) failed: %s; "
+					   "it is stopped as it has no interval to be planned with",
+					   periodic->lua_src_pos, msg);
+	}
 
 	lua_periodic_callback_finish(thread, ret);
+}
+
+/*
+ * The run is terminated while it is suspended: the operation it waits for has
+ * been cancelled from the outside (e.g. it uses the session or a connection of
+ * a task that is cleaned up). It is planned again as a failed run is, otherwise
+ * the periodic would stop silently and keep its reference
+ */
+static void
+lua_periodic_callback_terminate(struct thread_entry *thread)
+{
+	struct rspamd_lua_periodic *periodic = thread->cd;
+	struct rspamd_config *cfg = periodic->cfg;
+
+	msg_info_config("periodic script (registered at %s) is terminated: the "
+					"operation it waits for is cancelled",
+					periodic->lua_src_pos);
+
+	lua_periodic_callback_finish(thread, LUA_YIELD);
 }
 
 
@@ -4207,10 +4597,16 @@ lua_config_add_periodic(lua_State *L)
 	struct rspamd_lua_periodic *periodic;
 	gboolean need_jitter = FALSE;
 	lua_Debug d;
-	char tmp[256], *p;
+	char tmp[256] = "unknown", *p;
 
 	if (cfg == NULL || timeout < 0 || lua_type(L, 4) != LUA_TFUNCTION) {
 		return luaL_error(L, "invalid arguments");
+	}
+
+	if (cfg->lua_thread_pool == NULL) {
+		/* A config made without Lua (e.g. by rspamd_util.config_from_ucl) */
+		return luaL_error(L, "add_periodic: the config has no thread pool to run "
+							 "the periodic on");
 	}
 
 	if (lua_type(L, 5) == LUA_TBOOLEAN) {
@@ -4238,6 +4634,7 @@ lua_config_add_periodic(lua_State *L)
 
 	periodic = rspamd_mempool_alloc0(cfg->cfg_pool, sizeof(*periodic));
 	periodic->timeout = timeout;
+	periodic->interval = timeout;
 	periodic->L = L;
 	periodic->cfg = cfg;
 	periodic->event_loop = ev_base;
@@ -4666,6 +5063,72 @@ lua_config_get_group_symbols(lua_State *L)
 	return 1;
 }
 
+/* Checks that the field is absent or an array of strings, returns the count */
+static int
+lua_config_check_profiled_list(lua_State *L, const char *field)
+{
+	int n = 0;
+
+	lua_getfield(L, 2, field);
+
+	if (lua_isnil(L, -1)) {
+		lua_pop(L, 1);
+		return 0;
+	}
+
+	if (!lua_istable(L, -1)) {
+		lua_pop(L, 1);
+		return luaL_error(L, "invalid argument: `%s` must be a table of strings", field);
+	}
+
+	for (lua_pushnil(L); lua_next(L, -2) != 0; lua_pop(L, 1)) {
+		if (lua_type(L, -1) != LUA_TSTRING) {
+			lua_pop(L, 2);
+			return luaL_error(L, "invalid argument: `%s` must contain strings only", field);
+		}
+		n++;
+	}
+
+	lua_pop(L, 1);
+
+	return n;
+}
+
+static int
+lua_config_register_profiled_symbols(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_config *cfg = lua_check_config(L, 1);
+
+	if (cfg == NULL || lua_type(L, 2) != LUA_TTABLE) {
+		return luaL_error(L, "invalid arguments: a table is expected");
+	}
+
+	/* Validate everything before touching the cache */
+	lua_config_check_profiled_list(L, "groups");
+	lua_config_check_profiled_list(L, "symbols");
+
+	lua_getfield(L, 2, "groups");
+	if (lua_istable(L, -1)) {
+		for (lua_pushnil(L); lua_next(L, -2) != 0; lua_pop(L, 1)) {
+			rspamd_symcache_add_profiled_group(cfg->cache, lua_tostring(L, -1));
+		}
+	}
+	lua_pop(L, 1);
+
+	lua_getfield(L, 2, "symbols");
+	if (lua_istable(L, -1)) {
+		for (lua_pushnil(L); lua_next(L, -2) != 0; lua_pop(L, 1)) {
+			rspamd_symcache_add_profiled_symbol(cfg->cache, lua_tostring(L, -1));
+		}
+	}
+	lua_pop(L, 1);
+
+	lua_pushboolean(L, true);
+
+	return 1;
+}
+
 static int
 lua_config_get_groups(lua_State *L)
 {
@@ -4844,18 +5307,21 @@ lua_config_register_monitored(lua_State *L)
 	if (cfg != NULL && url != NULL && type != NULL) {
 		if (g_ascii_strcasecmp(type, "dns") == 0) {
 			lua_Debug ar;
+			const char *src = "unknown";
 
 			if (lua_type(L, 4) == LUA_TTABLE) {
 				params = ucl_object_lua_import(L, 4);
 			}
 
 			/* Get lua line and source */
-			lua_getstack(L, 1, &ar);
-			lua_getinfo(L, "nSl", &ar);
+			if (lua_getstack(L, 1, &ar) == 1) {
+				(void) lua_getinfo(L, "nSl", &ar);
+				src = ar.short_src;
+			}
 
 			m = rspamd_monitored_create_(cfg->monitored_ctx, url,
 										 RSPAMD_MONITORED_DNS, RSPAMD_MONITORED_DEFAULT,
-										 params, ar.short_src);
+										 params, src);
 
 			if (m) {
 				pm = lua_newuserdata(L, sizeof(*pm));
@@ -5585,6 +6051,13 @@ void luaopen_config(lua_State *L)
 	lua_setglobal(L, "RSPAMD_RE_CACHE_FLAG_LOADED");
 }
 
+static void
+lua_call_finish_script_done(struct thread_entry *thread, int ret)
+{
+	/* Drop the script return values before the thread goes back to the pool */
+	lua_settop(thread->lua_state, 0);
+}
+
 void lua_call_finish_script(struct rspamd_config_cfg_lua_script *sc,
 							struct rspamd_task *task)
 {
@@ -5594,6 +6067,7 @@ void lua_call_finish_script(struct rspamd_config_cfg_lua_script *sc,
 
 	thread = lua_thread_pool_get_for_task(task);
 	thread->task = task;
+	thread->finish_callback = lua_call_finish_script_done;
 
 	lua_State *L = thread->lua_state;
 
@@ -5761,14 +6235,15 @@ lua_config_replace_regexp_scoped(lua_State *L)
 											  RSPAMD_LUA_PARSE_ARGUMENTS_DEFAULT,
 											  "*old_re=U{regexp};*new_re=U{regexp};pcre_only=B",
 											  &old_re, &new_re, &pcre_only)) {
-			int ret = luaL_error(L, "cannot get parameters list: %s",
-								 err ? err->message : "invalid arguments");
-
 			if (err) {
+				/* lua_error() does not return: the message is copied first */
+				lua_pushfstring(L, "cannot get parameters list: %s", err->message);
 				g_error_free(err);
+
+				return lua_error(L);
 			}
 
-			return ret;
+			return luaL_error(L, "cannot get parameters list: invalid arguments");
 		}
 		else {
 

@@ -19,6 +19,7 @@
  */
 
 #include "lua_common.h"
+#include "lua_thread_pool.h"
 #include "libserver/spf.h"
 #include "libserver/symcache/symcache_checkpoint.h"
 #include "libutil/ref.h"
@@ -55,6 +56,11 @@ static luaL_reg rspamd_spf_record_m[] = {
 
 struct rspamd_lua_spf_cbdata {
 	struct rspamd_task *task;
+	/*
+	 * The state that has called resolve(), used only when the config has no
+	 * thread pool: it is usually a pooled thread, which is reused, suspended
+	 * for somebody else or collected before the record is resolved
+	 */
 	lua_State *L;
 	struct rspamd_symcache_dynamic_item *item;
 	int cbref;
@@ -113,43 +119,64 @@ static void
 lua_spf_push_result(struct rspamd_lua_spf_cbdata *cbd, int code_flags,
 					struct spf_resolved *resolved, const char *err)
 {
+	struct rspamd_config *cfg;
+	struct lua_callback_state cbs;
+	gboolean pooled = FALSE;
+	lua_State *L;
+
 	g_assert(cbd != NULL);
 	REF_RETAIN(cbd);
 
-	lua_pushcfunction(cbd->L, &rspamd_lua_traceback);
-	int err_idx = lua_gettop(cbd->L);
+	cfg = cbd->task->cfg;
 
-	lua_rawgeti(cbd->L, LUA_REGISTRYINDEX, cbd->cbref);
+	/* A thread of its own: the one that has called resolve() can be gone */
+	if (cfg && cfg->lua_thread_pool) {
+		lua_thread_pool_prepare_callback(cfg->lua_thread_pool, &cbs);
+		L = cbs.L;
+		pooled = TRUE;
+	}
+	else {
+		L = cbd->L;
+	}
+
+	lua_pushcfunction(L, &rspamd_lua_traceback);
+	int err_idx = lua_gettop(L);
+
+	lua_rawgeti(L, LUA_REGISTRYINDEX, cbd->cbref);
 
 	if (resolved) {
 		struct spf_resolved **presolved;
 
-		presolved = lua_newuserdata(cbd->L, sizeof(*presolved));
-		rspamd_lua_setclass(cbd->L, SPF_RECORD_CLASS, -1);
+		presolved = lua_newuserdata(L, sizeof(*presolved));
+		rspamd_lua_setclass(L, SPF_RECORD_CLASS, -1);
 		*presolved = spf_record_ref(resolved);
 	}
 	else {
-		lua_pushnil(cbd->L);
+		lua_pushnil(L);
 	}
 
-	lua_pushinteger(cbd->L, code_flags);
+	lua_pushinteger(L, code_flags);
 
 	if (err) {
-		lua_pushstring(cbd->L, err);
+		lua_pushstring(L, err);
 	}
 	else {
-		lua_pushnil(cbd->L);
+		lua_pushnil(L);
 	}
 
-	if (lua_pcall(cbd->L, 3, 0, err_idx) != 0) {
+	if (lua_pcall(L, 3, 0, err_idx) != 0) {
 		struct rspamd_task *task = cbd->task;
 
 		rspamd_symcache_checkpoint_invalidate(task);
 		msg_err_task("cannot call callback function for spf: %s",
-					 lua_tostring(cbd->L, -1));
+					 lua_tostring(L, -1));
 	}
 
-	lua_settop(cbd->L, err_idx - 1);
+	lua_settop(L, err_idx - 1);
+
+	if (pooled) {
+		lua_thread_pool_restore_callback(&cbs);
+	}
 
 	REF_RELEASE(cbd);
 }
@@ -158,7 +185,11 @@ static void
 lua_spf_dtor(struct rspamd_lua_spf_cbdata *cbd)
 {
 	if (cbd) {
-		luaL_unref(cbd->L, LUA_REGISTRYINDEX, cbd->cbref);
+		struct rspamd_config *cfg = cbd->task->cfg;
+
+		/* The registry is shared by all threads: the main state is alive */
+		luaL_unref((cfg && cfg->lua_thread_pool) ? RSPAMD_LUA_CFG_STATE(cfg) : cbd->L,
+				   LUA_REGISTRYINDEX, cbd->cbref);
 		if (cbd->item) {
 			rspamd_symcache_item_async_dec_check(cbd->task, cbd->item,
 												 "lua_spf");
@@ -210,10 +241,11 @@ spf_lua_lib_callback(struct spf_resolved *record, struct rspamd_task *task,
 }
 
 /***
- * @function rspamd_spf.resolve(task, callback)
+ * @function rspamd_spf.resolve(task, callback[, ip])
  * Resolves SPF credentials for a task
  * @param {rspamd_task} task task
  * @param {function} callback callback that is called on spf resolution
+ * @param {rspamd_ip} ip address that the record is checked for, if it is not the one the message came from (used by the macros and by `ptr`)
 */
 int lua_spf_resolve(lua_State *L)
 {
@@ -237,12 +269,35 @@ int lua_spf_resolve(lua_State *L)
 		}
 		REF_INIT_RETAIN(cbd, lua_spf_dtor);
 
-		if (!rspamd_spf_resolve(task, spf_lua_lib_callback, cbd, spf_cred)) {
+		/*
+		 * The address that the record is checked for, if it is not the one
+		 * that the message came from: the macros of a record are about it
+		 */
+		const rspamd_inet_addr_t *check_addr = NULL;
+
+		if (lua_type(L, 3) == LUA_TUSERDATA) {
+			struct rspamd_lua_ip *ip = lua_check_ip(L, 3);
+
+			if (ip && ip->addr) {
+				check_addr = rspamd_inet_address_copy(ip->addr, task->task_pool);
+			}
+		}
+
+		if (!rspamd_spf_resolve(task, spf_lua_lib_callback, cbd, spf_cred, check_addr)) {
 			msg_info_task("cannot make spf request for %s",
 						  spf_cred ? spf_cred->domain : "empty domain");
 			if (spf_cred) {
-				lua_spf_push_result(cbd, RSPAMD_SPF_RESOLVED_TEMP_FAILED,
-									NULL, "DNS failed");
+				/*
+				 * No request has been made, so no DNS server has failed: it
+				 * is the domain that can not be asked for, such as one with
+				 * a label of more than 63 octets. RFC 7208 section 4.3 says
+				 * `none` for a malformed domain. It must never be a temporary
+				 * failure: the domain comes from MAIL FROM or HELO, and a
+				 * temporary SPF failure of a domain aligned with From stops
+				 * DMARC from applying its policy.
+				 */
+				lua_spf_push_result(cbd, RSPAMD_SPF_RESOLVED_NA,
+									NULL, "malformed domain");
 			}
 			else {
 				lua_spf_push_result(cbd, RSPAMD_SPF_RESOLVED_NA,
@@ -286,6 +341,16 @@ lua_spf_push_spf_addr(lua_State *L, struct spf_addr *addr)
 	lua_pushinteger(L, addr->flags);
 	lua_setfield(L, -2, "flags");
 
+	if (addr->jump != 0) {
+		/*
+		 * An element of an included record whose match is not a result of
+		 * the record: the check goes on from the element with this index
+		 * (from 1, as the elements are in a Lua table)
+		 */
+		lua_pushinteger(L, (lua_Integer) addr->jump + 1);
+		lua_setfield(L, -2, "jump");
+	}
+
 	if (addr->spf_string) {
 		lua_pushstring(L, addr->spf_string);
 		lua_setfield(L, -2, "str");
@@ -300,99 +365,40 @@ lua_spf_push_spf_addr(lua_State *L, struct spf_addr *addr)
 	}
 }
 
+/* Pushes the result of a check for the element that has matched */
 static int
-spf_check_element(lua_State *L, struct spf_resolved *rec, struct spf_addr *addr,
-				  struct rspamd_lua_ip *ip)
+spf_push_match(lua_State *L, struct spf_resolved *rec, struct spf_addr *addr)
 {
-	gboolean res = FALSE;
-	const uint8_t *s, *d;
-	unsigned int af, mask, bmask, addrlen;
-
-
-	if (addr->flags & RSPAMD_SPF_FLAG_TEMPFAIL) {
-		/* Ignore failed addresses */
-
-		return -1;
-	}
-
-	af = rspamd_inet_address_get_af(ip->addr);
-	/* Basic comparing algorithm */
-	if (((addr->flags & RSPAMD_SPF_FLAG_IPV6) && af == AF_INET6) ||
-		((addr->flags & RSPAMD_SPF_FLAG_IPV4) && af == AF_INET)) {
-		d = rspamd_inet_address_get_hash_key(ip->addr, &addrlen);
-
-		if (af == AF_INET6) {
-			s = (const uint8_t *) addr->addr6;
-			mask = addr->m.dual.mask_v6;
+	if (addr->flags & RSPAMD_SPF_FLAG_ANY) {
+		if (rec->flags & RSPAMD_SPF_RESOLVED_PERM_FAILED) {
+			lua_pushboolean(L, false);
+			lua_pushinteger(L, RSPAMD_SPF_RESOLVED_PERM_FAILED);
+			lua_pushfstring(L, "%cany", spf_mech_char(addr->mech));
 		}
-		else {
-			s = (const uint8_t *) addr->addr4;
-			mask = addr->m.dual.mask_v4;
+		else if (rec->flags & RSPAMD_SPF_RESOLVED_TEMP_FAILED) {
+			lua_pushboolean(L, false);
+			lua_pushinteger(L, RSPAMD_SPF_RESOLVED_TEMP_FAILED);
+			lua_pushfstring(L, "%cany", spf_mech_char(addr->mech));
 		}
-
-		/* Compare the first bytes */
-		bmask = mask / CHAR_BIT;
-		if (mask > addrlen * CHAR_BIT) {
-			/* XXX: add logging */
-		}
-		else if (memcmp(s, d, bmask) == 0) {
-			if (bmask * CHAR_BIT < mask) {
-				/* Compare the remaining bits */
-				s += bmask;
-				d += bmask;
-				mask = (0xff << (CHAR_BIT - (mask - bmask * 8))) & 0xff;
-
-				if ((*s & mask) == (*d & mask)) {
-					res = TRUE;
-				}
-			}
-			else {
-				res = TRUE;
-			}
-		}
-	}
-	else {
-		if (addr->flags & RSPAMD_SPF_FLAG_ANY) {
-			res = TRUE;
-		}
-		else {
-			res = FALSE;
-		}
-	}
-
-	if (res) {
-		if (addr->flags & RSPAMD_SPF_FLAG_ANY) {
-			if (rec->flags & RSPAMD_SPF_RESOLVED_PERM_FAILED) {
-				lua_pushboolean(L, false);
-				lua_pushinteger(L, RSPAMD_SPF_RESOLVED_PERM_FAILED);
-				lua_pushfstring(L, "%cany", spf_mech_char(addr->mech));
-			}
-			else if (rec->flags & RSPAMD_SPF_RESOLVED_TEMP_FAILED) {
-				lua_pushboolean(L, false);
-				lua_pushinteger(L, RSPAMD_SPF_RESOLVED_TEMP_FAILED);
-				lua_pushfstring(L, "%cany", spf_mech_char(addr->mech));
-			}
-			else if (rec->flags & RSPAMD_SPF_RESOLVED_PLUSALL) {
-				lua_pushboolean(L, false);
-				lua_pushinteger(L, RSPAMD_SPF_RESOLVED_PLUSALL);
-				lua_pushfstring(L, "%cany", spf_mech_char(addr->mech));
-			}
-			else {
-				lua_pushboolean(L, true);
-				lua_pushinteger(L, addr->mech);
-				lua_spf_push_spf_addr(L, addr);
-			}
+		else if ((rec->flags & RSPAMD_SPF_RESOLVED_PLUSALL) && addr->mech == SPF_PASS) {
+			/* The `all` that lets everyone in, not another one of the record */
+			lua_pushboolean(L, false);
+			lua_pushinteger(L, RSPAMD_SPF_RESOLVED_PLUSALL);
+			lua_pushfstring(L, "%cany", spf_mech_char(addr->mech));
 		}
 		else {
 			lua_pushboolean(L, true);
 			lua_pushinteger(L, addr->mech);
 			lua_spf_push_spf_addr(L, addr);
 		}
-
-		return 3;
+	}
+	else {
+		lua_pushboolean(L, true);
+		lua_pushinteger(L, addr->mech);
+		lua_spf_push_spf_addr(L, addr);
 	}
 
-	return -1;
+	return 3;
 }
 
 /***
@@ -437,15 +443,16 @@ lua_spf_record_check_ip(lua_State *L)
 	}
 
 	if (record && ip && ip->addr) {
-		for (unsigned int i = 0; i < record->elts->len; i++) {
-			struct spf_addr *addr = &g_array_index(record->elts, struct spf_addr, i);
-			if ((nres = spf_check_element(L, record, addr, ip)) > 0) {
-				if (need_free_ip) {
-					g_free(ip);
-				}
+		struct spf_addr *addr = spf_addr_match(record, ip->addr);
 
-				return nres;
+		if (addr != NULL) {
+			nres = spf_push_match(L, record, addr);
+
+			if (need_free_ip) {
+				g_free(ip);
 			}
+
+			return nres;
 		}
 	}
 	else {

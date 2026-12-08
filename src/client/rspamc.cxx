@@ -88,6 +88,7 @@ static gboolean mime_output = FALSE;
 static gboolean empty_input = FALSE;
 static gboolean compressed = TRUE;
 static gboolean profile = FALSE;
+static gboolean ignore_hang_blacklist = FALSE;
 static gboolean skip_images = FALSE;
 static gboolean skip_attachments = FALSE;
 static gboolean protocol_v3 = FALSE;
@@ -192,6 +193,8 @@ static GOptionEntry entries[] =
 		 "Enable zstd compression", nullptr},
 		{"profile", '\0', 0, G_OPTION_ARG_NONE, &profile,
 		 "Profile symbols execution time", nullptr},
+		{"ignore-hang-blacklist", '\0', 0, G_OPTION_ARG_NONE, &ignore_hang_blacklist,
+		 "Scan the message even if it is blacklisted for hanging workers (a completed scan removes the entry)", nullptr},
 		{"dictionary", 'D', 0, G_OPTION_ARG_FILENAME, &dictionary,
 		 "Use dictionary to compress data", nullptr},
 		{"skip-images", '\0', 0, G_OPTION_ARG_NONE, &skip_images,
@@ -1029,6 +1032,10 @@ add_options(GQueue *opts)
 		flagbuf += "profile,";
 	}
 
+	if (ignore_hang_blacklist) {
+		flagbuf += "ignore_hang_blacklist,";
+	}
+
 	flagbuf += "body_block,";
 
 	if (skip_images) {
@@ -1389,7 +1396,7 @@ rspamc_profile_output(FILE *out, const ucl_object_t *obj)
 					 });
 
 	for (const auto *cur_elt: ar) {
-		rspamc_print(out, "\t{}: {:3} usec\n",
+		rspamc_print(out, "\t{}: {:3} ms\n",
 					 ucl_object_key(cur_elt), ucl_object_todouble(cur_elt));
 	}
 }
@@ -2375,6 +2382,9 @@ rspamc_process_input(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 			}
 			if (profile) {
 				ucl_array_append(flags_arr, ucl_object_fromstring("profile"));
+			}
+			if (ignore_hang_blacklist) {
+				ucl_array_append(flags_arr, ucl_object_fromstring("ignore_hang_blacklist"));
 			}
 			if (ucl_array_size(flags_arr) > 0) {
 				ucl_object_insert_key(metadata, flags_arr, "flags", 0, false);

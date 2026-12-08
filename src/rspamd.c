@@ -16,6 +16,7 @@
 #include "config.h"
 #include "blas-config.h"
 #include "rspamd.h"
+#include "rspamd_build_id.h"
 #include "libserver/maps/map.h"
 #include "lua/lua_common.h"
 #include "libserver/worker_util.h"
@@ -297,7 +298,10 @@ config_logger(rspamd_mempool_t *pool, gpointer ud)
 {
 	struct rspamd_main *rspamd_main = ud;
 
-	rspamd_main->logger = rspamd_log_open_specific(rspamd_main->server_pool,
+	/* Each reload must be able to reclaim the logger and its shared error log. */
+	rspamd_main->logger_pool = rspamd_mempool_new_long_lived(
+		rspamd_mempool_suggest_size(), "logger");
+	rspamd_main->logger = rspamd_log_open_specific(rspamd_main->logger_pool,
 												   rspamd_main->cfg,
 												   "main",
 												   rspamd_main->workers_uid,
@@ -334,24 +338,39 @@ reread_config(struct rspamd_main *rspamd_main)
 	old_cfg = rspamd_main->cfg;
 	rspamd_main->cfg = tmp_cfg;
 	rspamd_logger_t *old_logger = rspamd_main->logger;
+	rspamd_mempool_t *old_logger_pool = rspamd_main->logger_pool;
 
 	if (!load_rspamd_config(rspamd_main, tmp_cfg, TRUE, load_opts, TRUE)) {
+		/* Parsing can fail after config_logger has opened a replacement. */
+		if (rspamd_main->logger != old_logger) {
+			rspamd_log_close(rspamd_main->logger);
+		}
+		rspamd_mempool_t *failed_logger_pool = rspamd_main->logger_pool;
 		rspamd_main->cfg = old_cfg;
 		rspamd_main->logger = old_logger;
+		rspamd_main->logger_pool = old_logger_pool;
+		rspamd_log_set_default_logger(old_logger);
+		rspamd_logger_configure_modules(old_cfg->debug_modules);
 		msg_err_main("cannot parse new config file, revert to old one");
 		CFG_REF_RELEASE(tmp_cfg);
+		if (failed_logger_pool != old_logger_pool) {
+			rspamd_mempool_delete(failed_logger_pool);
+		}
 
 		return FALSE;
 	}
 	else {
 		rspamd_log_close(old_logger);
 		msg_info_main("replacing config");
+		/* The operator's way to undo hang blacklisting: a reload forgets all of it */
+		rspamd_main_hang_reset(rspamd_main);
 #ifdef WITH_HYPERSCAN
 		/* Clear pending multipatterns and regexp maps before releasing old config to avoid use-after-free */
 		rspamd_multipattern_clear_pending();
 		rspamd_regexp_map_clear_pending();
 #endif
 		CFG_REF_RELEASE(old_cfg);
+		rspamd_mempool_delete(old_logger_pool);
 		rspamd_main->cfg->rspamd_user = rspamd_user;
 		rspamd_main->cfg->rspamd_group = rspamd_group;
 		/* Here, we can do post actions with the existing config */
@@ -1264,6 +1283,7 @@ rspamd_cld_handler(EV_P_ ev_child *w, struct rspamd_main *rspamd_main,
 
 	REF_RELEASE(wrk->cf);
 	rspamd_control_pending_destroy(wrk->control_events_pending);
+	rspamd_worker_activity_free(wrk->activity);
 	g_free(wrk);
 }
 
@@ -1341,7 +1361,20 @@ get_cpu_architecture(void)
 static void
 version(struct rspamd_main *rspamd_main)
 {
-#if defined(GIT_VERSION) && GIT_VERSION == 1
+	/*
+	 * Release builds print the plain version. Development builds are marked
+	 * with a -dev suffix, as their version is only the expected next release,
+	 * followed by the exact position relative to the last release tag.
+	 */
+#if RSPAMD_VERSION_DEV
+#if defined(RSPAMD_GIT_DESCRIBE)
+	rspamd_printf("Rspamd daemon version " RVERSION "-dev (" RSPAMD_GIT_DESCRIBE ")\n\n");
+#elif defined(GIT_VERSION) && GIT_VERSION == 1
+	rspamd_printf("Rspamd daemon version " RVERSION "-dev (git." RID ")\n\n");
+#else
+	rspamd_printf("Rspamd daemon version " RVERSION "-dev\n\n");
+#endif
+#elif defined(GIT_VERSION) && GIT_VERSION == 1
 	rspamd_printf("Rspamd daemon version " RVERSION "-git." RID "\n\n");
 #else
 	rspamd_printf("Rspamd daemon version " RVERSION "\n\n");
@@ -1487,6 +1520,18 @@ int main(int argc, char **argv, char **env)
 #endif
 
 	rspamd_main->cfg->libs_ctx = rspamd_init_libs();
+
+	/*
+	 * Hang blacklist state shared with the workers: allocated once (it needs the
+	 * random generator initialised by rspamd_init_libs), before any worker is
+	 * forked, and kept across config reloads
+	 */
+	rspamd_hang_blacklist_shared = rspamd_hang_blacklist_alloc();
+
+	if (rspamd_hang_blacklist_shared == NULL) {
+		g_printerr("cannot allocate shared memory for the hang blacklist: %s\n", strerror(errno));
+	}
+
 	memset(&signals, 0, sizeof(struct sigaction));
 
 	read_cmd_line(&argc, &argv, rspamd_main->cfg);
@@ -1765,6 +1810,7 @@ int main(int argc, char **argv, char **env)
 #endif
 	CFG_REF_RELEASE(rspamd_main->cfg);
 	rspamd_log_close(rspamd_main->logger);
+	rspamd_mempool_delete(rspamd_main->logger_pool);
 	g_hash_table_unref(rspamd_main->spairs);
 	g_hash_table_unref(rspamd_main->workers);
 	rspamd_mempool_delete(rspamd_main->server_pool);
