@@ -121,7 +121,8 @@ def finish(smtp, label, sender, expected=250, replayed=True, symbols=('R_SPF_ALL
 
 
 def submit(smtp, label, domain='pass.example.test', recipients=('bob@localhost',),
-           early=354, policy=None, eom=250, replayed=True, symbols=('R_SPF_ALLOW',)):
+           early=354, policy=None, eom=250, replayed=True, symbols=('R_SPF_ALLOW',),
+           retry=False):
     sender = f'{label}@{domain}'
     assert smtp.mail(sender)[0] == 250, label
     for recipient in recipients:
@@ -137,6 +138,12 @@ def submit(smtp, label, domain='pass.example.test', recipients=('bob@localhost',
         enhanced = b'5.7.1' if early == 554 else b'4.7.1'
         assert response == enhanced + b' ' + terminal['reason'].encode(), (label, response)
         assert 'INTEGRATION_BODY' not in rows[0]['symbols'], rows
+        if retry:
+            # Postfix keeps the transaction and its milter state after a
+            # refused DATA: the same refusal again, not a 354 or the
+            # milter_default_action of a milter that went away
+            assert smtp.docmd('DATA') == (code, response), label
+            assert len(events_for(sender)) == 1, label
         assert smtp.rset()[0] == 250, label
         RESULTS.append(label)
         print('PASS', label, f'DATA={code}', 'body-bytes-sent=0', flush=True)
@@ -182,7 +189,8 @@ def mode_cases(mode, port):
         # Postfix forwards <postmaster> as typed and Rspamd does not parse an
         # address without a domain: no checkpoint, the milter session survives
         submit(smtp, mode + '-postmaster', recipients=('postmaster',), replayed=False)
-        submit(smtp, mode + '-spf', domain='fail.example.test', early=554, policy='spf')
+        submit(smtp, mode + '-spf', domain='fail.example.test', early=554, policy='spf',
+               retry=True)
         submit(smtp, mode + '-after-reject')
         submit(smtp, mode + '-temporary', domain='error.example.test', early=451, policy='spf-temporary')
         submit(smtp, mode + '-after-tempfail')

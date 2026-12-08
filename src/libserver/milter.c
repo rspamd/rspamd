@@ -56,6 +56,9 @@ static gboolean rspamd_milter_handle_session(
 	struct rspamd_milter_private *priv);
 static inline void rspamd_milter_plan_io(struct rspamd_milter_session *session,
 										 struct rspamd_milter_private *priv, gshort what);
+static gboolean rspamd_milter_send_data_terminal(
+	struct rspamd_milter_session *session,
+	struct rspamd_milter_private *priv);
 
 static GQuark
 rspamd_milter_quark(void)
@@ -226,6 +229,10 @@ rspamd_milter_session_dtor(struct rspamd_milter_session *session)
 
 		if (session->hostname) {
 			rspamd_fstring_free(session->hostname);
+		}
+
+		if (priv->data_reason) {
+			rspamd_fstring_free(priv->data_reason);
 		}
 
 		if (priv->headers) {
@@ -442,15 +449,49 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 	cmdlen = priv->parser.datalen;
 	end = pos + cmdlen;
 
-	if ((priv->data_pending || priv->data_terminal) &&
+	if (priv->data_pending &&
 		priv->parser.cur_cmd != RSPAMD_MILTER_CMD_ABORT &&
 		priv->parser.cur_cmd != RSPAMD_MILTER_CMD_QUIT &&
 		priv->parser.cur_cmd != RSPAMD_MILTER_CMD_QUIT_NC &&
 		priv->parser.cur_cmd != RSPAMD_MILTER_CMD_MAIL &&
 		priv->parser.cur_cmd != RSPAMD_MILTER_CMD_MACRO) {
-		err = g_error_new(rspamd_milter_quark(), EINVAL, "command after pending or terminal DATA");
+		/* The MTA is blocked on the DATA reply */
+		err = g_error_new(rspamd_milter_quark(), EINVAL, "command before the reply to DATA");
 		rspamd_milter_on_protocol_error(session, priv, err);
 		return FALSE;
+	}
+
+	if (priv->data_terminal) {
+		/*
+		 * An MTA keeps the envelope after a refused DATA and forwards what
+		 * the client sends next. Closing the connection here would hand the
+		 * rest of the SMTP session to the MTA's default action.
+		 */
+		switch (priv->parser.cur_cmd) {
+		case RSPAMD_MILTER_CMD_DATA:
+		case RSPAMD_MILTER_CMD_BODYEOB:
+			/* More recipients cannot lift a refusal, and nothing is scanned */
+			msg_debug_milter("repeat the terminal DATA reply for command %c",
+							 priv->parser.cur_cmd);
+			rspamd_milter_send_data_terminal(session, priv);
+			return TRUE;
+		case RSPAMD_MILTER_CMD_RCPT:
+		case RSPAMD_MILTER_CMD_UNKNOWN:
+		case RSPAMD_MILTER_CMD_HEADER:
+		case RSPAMD_MILTER_CMD_EOH:
+		case RSPAMD_MILTER_CMD_BODY:
+			/* No reply is negotiated; the dead transaction is not rebuilt */
+			msg_debug_milter("skip command %c after a terminal DATA reply",
+							 priv->parser.cur_cmd);
+			return TRUE;
+		case RSPAMD_MILTER_CMD_OPTNEG:
+			err = g_error_new(rspamd_milter_quark(), EINVAL, "negotiation after a terminal DATA reply");
+			rspamd_milter_on_protocol_error(session, priv, err);
+			return FALSE;
+		default:
+			/* The rest either ends this state or is connection level */
+			break;
+		}
 	}
 
 	switch (priv->parser.cur_cmd) {
@@ -1094,11 +1135,21 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 			 * An envelope that did not parse is the client's doing and not
 			 * a protocol violation: the owner decides what to do with it
 			 */
-			if (priv->eob_pending || priv->data_seen ||
+			if (priv->eob_pending ||
 				(session->message && session->message->len)) {
 				err = g_error_new(rspamd_milter_quark(), EINVAL, "invalid DATA checkpoint state");
 				rspamd_milter_on_protocol_error(session, priv, err);
 				return FALSE;
+			}
+
+			if (priv->data_seen) {
+				/*
+				 * DATA was refused by somebody else after our CONTINUE and
+				 * the client retries, maybe with more recipients: check the
+				 * envelope again, replies to the previous event are stale
+				 */
+				msg_debug_milter("repeated data command, new checkpoint");
+				session->transaction++;
 			}
 
 			priv->data_seen = TRUE;
@@ -1551,6 +1602,29 @@ rspamd_milter_handle_socket(int fd, ev_tstamp timeout,
 	return ret;
 }
 
+/* Sends the stored refusal: the first reply to DATA and each repetition */
+static gboolean
+rspamd_milter_send_data_terminal(struct rspamd_milter_session *session,
+								 struct rspamd_milter_private *priv)
+{
+	enum rspamd_milter_reply action = priv->data_action;
+
+	if (priv->data_reason) {
+		const char *code = action == RSPAMD_MILTER_REJECT ? RSPAMD_MILTER_RCODE_REJECT : RSPAMD_MILTER_RCODE_TEMPFAIL;
+		const char *enhanced = action == RSPAMD_MILTER_REJECT ? RSPAMD_MILTER_XCODE_REJECT : RSPAMD_MILTER_XCODE_TEMPFAIL;
+		rspamd_fstring_t *rcode = rspamd_fstring_new_init(code, strlen(code));
+		rspamd_fstring_t *xcode = rspamd_fstring_new_init(enhanced, strlen(enhanced));
+		gboolean ret = rspamd_milter_set_reply(session, rcode, xcode, priv->data_reason);
+
+		rspamd_fstring_free(rcode);
+		rspamd_fstring_free(xcode);
+
+		return ret;
+	}
+
+	return rspamd_milter_send_action(session, action);
+}
+
 gboolean rspamd_milter_reply_data(struct rspamd_milter_session *session,
 								  uint64_t transaction, enum rspamd_milter_reply action, rspamd_fstring_t *reason)
 {
@@ -1566,19 +1640,15 @@ gboolean rspamd_milter_reply_data(struct rspamd_milter_session *session,
 	if (action != RSPAMD_MILTER_CONTINUE) {
 		rspamd_milter_session_reset(session, RSPAMD_MILTER_RESET_ABORT);
 		priv->data_terminal = TRUE;
+		priv->data_action = action;
 
-		if (reason) {
-			const char *code = action == RSPAMD_MILTER_REJECT ? RSPAMD_MILTER_RCODE_REJECT : RSPAMD_MILTER_RCODE_TEMPFAIL;
-			const char *enhanced = action == RSPAMD_MILTER_REJECT ? RSPAMD_MILTER_XCODE_REJECT : RSPAMD_MILTER_XCODE_TEMPFAIL;
-			rspamd_fstring_t *rcode = rspamd_fstring_new_init(code, strlen(code));
-			rspamd_fstring_t *xcode = rspamd_fstring_new_init(enhanced, strlen(enhanced));
-			gboolean ret = rspamd_milter_set_reply(session, rcode, xcode, reason);
-
-			rspamd_fstring_free(rcode);
-			rspamd_fstring_free(xcode);
-
-			return ret;
+		if (priv->data_reason) {
+			rspamd_fstring_free(priv->data_reason);
 		}
+
+		priv->data_reason = reason ? rspamd_fstring_new_init(reason->str, reason->len) : NULL;
+
+		return rspamd_milter_send_data_terminal(session, priv);
 	}
 
 	return rspamd_milter_send_action(session, action);

@@ -85,6 +85,9 @@ struct rspamd_milter_private {
 	gboolean data_seen;
 	gboolean data_pending;
 	gboolean data_terminal;
+	/* The refusal a terminal DATA got, repeated while data_terminal is set */
+	enum rspamd_milter_reply data_action;
+	rspamd_fstring_t *data_reason;
 };
 
 enum rspamd_milter_io_cmd {

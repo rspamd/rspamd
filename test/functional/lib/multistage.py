@@ -121,7 +121,8 @@ def multistage_transaction(host, port, scenario):
         if expected == b'c':
             client.eom('full' if scenario == 'timeout' else 'replayed')
         else:
-            # Postfix sends ABORT before EHLO after a rejected transaction.
+            # RSET (ABORT) and a new EHLO. An EHLO without RSET arrives as
+            # HELO followed by ABORT: see multistage_data_retry.
             client.send(b'A')
             client.send(b'H', b'new.example.com\0')
 
@@ -259,6 +260,74 @@ def multistage_unparsed_envelope(host, port, controller_port, envelope):
         assert final['multistage']['data_bypassed'] == after['multistage']['data_bypassed']
         assert final['multistage']['data_started'] == after['multistage']['data_started'] + 1
         assert final['scanned'] == after['scanned'] + 1
+    finally:
+        client.close()
+
+
+def multistage_data_retry(host, port, controller_port, scenario):
+    """An MTA keeps the SMTP transaction after DATA got its reply."""
+    def stats():
+        return _stats(host, controller_port)['multistage']
+
+    def checkpoints():
+        # Counted by the proxy before it replies to DATA
+        return {name: value for name, value in stats().items()
+                if name.startswith('data_') and isinstance(value, int)}
+
+    other = (b'R', b'<other@example.org>\0')
+    client = Milter(host, port)
+    try:
+        if scenario in ('reject', 'defer'):
+            client.envelope(scenario)
+            refused = client.data()
+            reply = client.data_reply
+            assert refused == {'reject': b'r', 'defer': b't'}[scenario]
+            assert reply == {'reject': b'554 5.7.1 test sender policy\0',
+                             'defer': b'451 4.7.1 test temporary policy\0'}[scenario], reply
+            counted = checkpoints()
+            # DATA again, with one more recipient, after an unknown verb: the
+            # same refusal, the connection stays and nothing is decided anew
+            for before in (None, other, (b'U', b'FOO bar\0')):
+                if before:
+                    client.send(*before)
+                assert client.data() == refused
+                assert client.data_reply == reply, client.data_reply
+            assert checkpoints() == counted
+            # EHLO inside the transaction: Postfix sends HELO, then ABORT
+            client.send(b'H', b'new.example.com\0')
+            client.send(b'A')
+        elif scenario == 'continue':
+            # DATA refused by somebody else after our CONTINUE and retried
+            # with one more recipient: a checkpoint of the new envelope
+            client.envelope()
+            assert client.data() == b'c'
+            first = stats()
+            client.send(*other)
+            assert client.data() == b'c'
+            second = stats()
+            assert second['data_started'] == first['data_started'] + 1
+            assert second['data_continued'] == first['data_continued'] + 1
+            client.eom('replayed')
+            final = stats()
+            assert final['record_imported'] == first['record_imported'] + 1
+            assert final['record_rejected'] == first['record_rejected']
+        else:
+            # A recipient added behind the checkpoint: its record is bound to
+            # another envelope and must not be replayed
+            assert scenario == 'recipient'
+            client.envelope()
+            assert client.data() == b'c'
+            first = stats()
+            client.send(*other)
+            client.eom('full')
+            final = stats()
+            assert final['record_imported'] == first['record_imported']
+            assert final['record_rejected'] == first['record_rejected'] + 1
+
+        # The same connection serves the next transaction as usual
+        client.envelope()
+        assert client.data() == b'c'
+        client.eom('replayed')
     finally:
         client.close()
 
