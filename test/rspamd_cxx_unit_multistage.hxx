@@ -337,6 +337,74 @@ TEST_SUITE("multistage")
 		CHECK((task->processed_stages & RSPAMD_TASK_STAGE_DONE) != 0);
 	}
 
+	TEST_CASE_FIXTURE(multistage_fixture, "an envelope without a parsed sender is checked without the sender checks")
+	{
+		/* What the proxy sends when the MTA sender did not parse */
+		ucl_object_delete_key(metadata.get(), "from");
+		policy("reject");
+		REQUIRE(rspamd_multistage_validate(cfg));
+		add("EARLY", envelope & ~RSPAMD_SYMCACHE_INPUT_SENDER, SYMBOL_TYPE_NORMAL, false, 0, 1);
+		auto &early = callbacks.back();
+		add("SENDER", envelope, SYMBOL_TYPE_NORMAL, false, 0, 1);
+		observer("OBSERVER", false);
+
+		SUBCASE("a policy on the rest of the envelope decides")
+		{
+			early.run = [](auto *t) {
+				rspamd_task_insert_result(t, "EARLY", 1.0, nullptr);
+			};
+			init();
+			start();
+			/* The observer declares a sender and still sees the decision */
+			CHECK(calls == std::vector<std::string>{"EARLY", "OBSERVER"});
+			REQUIRE(replies == 1);
+			CHECK(reply_field("decision") == "reject");
+			CHECK(reply_field("policy", true) == "explicit-envelope-policy");
+			CHECK(reply_field("policy_recipient", true) == "recipient@example.org");
+			CHECK(reply_field("observer_status", true) == "complete");
+			CHECK_FALSE(has_record());
+			auto payload = response();
+			auto *terminal = ucl_object_lookup(payload.get(), "terminal");
+			CHECK(ucl_object_lookup(terminal, "sender") == nullptr);
+			auto *inputs = ucl_object_lookup(terminal, "available_inputs");
+			REQUIRE(inputs != nullptr);
+			std::vector<std::string> available;
+			ucl_object_iter_t it = nullptr;
+
+			while (auto *input = ucl_object_iterate(inputs, &it, true)) {
+				available.emplace_back(ucl_object_tostring(input));
+			}
+
+			CHECK(available == std::vector<std::string>{"connection", "helo", "recipients"});
+		}
+
+		SUBCASE("the sender checks wait for EOM and the rest is replayed")
+		{
+			early.run = [](auto *t) {
+				rspamd_task_insert_result(t, "UNRELATED", 1.0, nullptr);
+			};
+			init();
+			start();
+			CHECK(calls == std::vector<std::string>{"EARLY"});
+			REQUIRE(replies == 1);
+			CHECK(reply_field("decision") == "continue");
+			auto payload = response();
+			auto *checks = ucl_object_lookup(ucl_object_lookup(payload.get(), "record"), "checks");
+			REQUIRE(checks != nullptr);
+			CHECK(ucl_object_lookup(checks, "EARLY") != nullptr);
+			CHECK(ucl_object_lookup(checks, "SENDER") == nullptr);
+			clear_data_task();
+			new_task();
+			task->meta = replay_copy(metadata.get());
+			replay_replace(task->meta, "early_record", ucl_object_fromlstring(reply->str, reply->len));
+			REQUIRE(rspamd_multistage_import(task));
+			calls.clear();
+			full_scan();
+			CHECK(calls == std::vector<std::string>{"SENDER", "OBSERVER"});
+			CHECK(rspamd_task_find_symbol_result(task, "UNRELATED", nullptr)->nshots == 1);
+		}
+	}
+
 	TEST_CASE_FIXTURE(multistage_fixture, "deadline cancels unfinished checks and continues without a record")
 	{
 		rspamd_test::fake_clock clk(1000.0, loop);

@@ -228,29 +228,39 @@ UNPARSED_ENVELOPES = {
 }
 
 
+def _moved(before, after):
+    return {name: value - before['multistage'][name]
+            for name, value in after['multistage'].items()
+            if isinstance(value, int) and value != before['multistage'][name]}
+
+
 def multistage_unparsed_envelope(host, port, controller_port, envelope):
     def stats():
         return _stats(host, controller_port)
 
     mail, rcpt = UNPARSED_ENVELOPES[envelope]
+    # Nobody to apply a policy to without a recipient. A sender is the
+    # client's choice: the rest of the envelope is checked without it.
+    bypassed = envelope == 'postmaster_only'
     client = Milter(host, port)
     try:
         before = stats()
         client.send(b'M', mail)
         client.send(b'R', rcpt)
-        # No checkpoint for such an envelope, and no protocol error either
+        # No protocol error for such an envelope
         assert client.data() == b'c'
         after_data = stats()
-        moved = {name: value - before['multistage'][name]
-                 for name, value in after_data['multistage'].items()
-                 if isinstance(value, int) and value != before['multistage'][name]}
-        assert moved == {'data_bypassed': 1}, moved
+        expected = ({'data_bypassed': 1} if bypassed else
+                    {'data_started': 1, 'data_continued': 1, 'data_duration_count': 1})
+        assert _moved(before, after_data) == expected, _moved(before, after_data)
         assert after_data['scanned'] == before['scanned']
-        # The message is scanned at EOM as without multistage
+        # The checks that take a sender run at EOM as without multistage
         client.eom('full')
         after = stats()
         assert after['scanned'] == before['scanned'] + 1
-        assert after['multistage']['record_imported'] == before['multistage']['record_imported']
+        assert (after['multistage']['record_imported'] ==
+                before['multistage']['record_imported'] + (0 if bypassed else 1))
+        assert after['multistage']['record_rejected'] == before['multistage']['record_rejected']
 
         # The connection serves the next transaction with a checkpoint again
         client.envelope()
@@ -260,6 +270,36 @@ def multistage_unparsed_envelope(host, port, controller_port, envelope):
         assert final['multistage']['data_bypassed'] == after['multistage']['data_bypassed']
         assert final['multistage']['data_started'] == after['multistage']['data_started'] + 1
         assert final['scanned'] == after['scanned'] + 1
+    finally:
+        client.close()
+
+
+def multistage_unparsed_sender_policy(host, port, controller_port, envelope):
+    """A sender the grammar rejects does not switch the DATA policies off."""
+    def stats():
+        return _stats(host, controller_port)
+
+    mail, rcpt = UNPARSED_ENVELOPES[envelope]
+    client = Milter(host, port, helo='blocked.example.com')
+    try:
+        before = stats()
+        client.send(b'M', mail)
+        client.send(b'R', rcpt)
+        decision = client.data()
+        assert decision == b'r', decision
+        assert client.data_reply == b'554 5.7.1 test helo policy\0', client.data_reply
+        after = stats()
+        assert _moved(before, after) == {'data_started': 1, 'data_rejected': 1,
+                                         'data_duration_count': 1}, _moved(before, after)
+        assert after['actions']['reject'] == before['actions']['reject'] + 1
+        assert after['scanned'] == before['scanned'] + 1
+
+        # RSET and a new EHLO: the connection serves the next transaction
+        client.send(b'A')
+        client.send(b'H', b'mail.example.com\0')
+        client.envelope()
+        assert client.data() == b'c'
+        client.eom('replayed')
     finally:
         client.close()
 

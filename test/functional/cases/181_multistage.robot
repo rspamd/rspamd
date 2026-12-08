@@ -55,7 +55,7 @@ Deadline Applies Policies Of Finished Checks
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_DUMMY_HTTP}  ${RSPAMD_PORT_CONTROLLER}
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_DUMMY_HTTP}  ${RSPAMD_PORT_CONTROLLER}
 
-Unparsed Envelope Bypasses DATA And Is Scanned At EOM
+Unparsed Envelope Is Scanned At EOM
   [Template]  Multistage Unparsed Envelope
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_CONTROLLER}  no_domain
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_CONTROLLER}  empty_atom
@@ -65,6 +65,15 @@ Unparsed Envelope Bypasses DATA And Is Scanned At EOM
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  empty_atom
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  empty_sender
   ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  postmaster_only
+
+Unparsed Sender Does Not Skip DATA Policies
+  [Template]  Multistage Unparsed Sender Policy
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_CONTROLLER}  no_domain
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_CONTROLLER}  empty_atom
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}  ${RSPAMD_PORT_CONTROLLER}  empty_sender
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  no_domain
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  empty_atom
+  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}  ${RSPAMD_PORT_CONTROLLER}  empty_sender
 
 Commands After The DATA Reply Keep The Connection
   [Template]  Multistage Data Retry

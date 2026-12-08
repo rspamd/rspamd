@@ -50,6 +50,18 @@ rspamd_config:register_symbol {
   end,
 }
 
+-- Needs no sender: decided at DATA whatever the client put into MAIL FROM
+rspamd_config:register_symbol {
+  name = 'DATA_HELO_BLOCK',
+  required_inputs = { 'helo' },
+  replay_version = 1,
+  callback = function(task)
+    if task:get_helo() == 'blocked.example.com' then
+      task:insert_result('DATA_HELO_BLOCK', 1.0)
+    end
+  end,
+}
+
 rspamd_config:register_symbol {
   name = 'EOM_CONSUMER',
   callback = function(task)

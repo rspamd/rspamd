@@ -671,6 +671,7 @@ struct data_scan {
 	bool timed_out = false;
 	/* Observers of a decision frozen at the deadline still have time to run */
 	bool grace = false;
+	unsigned int inputs = RSPAMD_SYMCACHE_INPUT_ENVELOPE;
 };
 
 auto recorded_symbol(const ucl_object_t *record, const char *symbol) -> bool
@@ -850,7 +851,7 @@ auto process_data_scan(struct rspamd_task *task, data_scan *scan) -> rspamd_symc
 		return rspamd_task_process_early_result(task, FALSE);
 	}
 
-	auto result = rspamd_symcache_process_checkpoint(task, task->cfg->cache, RSPAMD_SYMCACHE_INPUT_ENVELOPE);
+	auto result = rspamd_symcache_process_checkpoint(task, task->cfg->cache, scan->inputs);
 
 	if (result == RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE) {
 		std::string binding(scan->binding->str, scan->binding->len);
@@ -966,7 +967,7 @@ gboolean rspamd_multistage_start(struct rspamd_task *task, struct rspamd_http_me
 		return FALSE;
 	}
 
-	if (!task->from_envelope || !task->rcpt_envelope || (task->flags & RSPAMD_TASK_FLAG_BROKEN_HEADERS)) {
+	if (!task->rcpt_envelope || (task->flags & RSPAMD_TASK_FLAG_BROKEN_HEADERS)) {
 		g_set_error(&task->err, g_quark_from_static_string("multistage"), 400, "incomplete DATA envelope");
 		return FALSE;
 	}
@@ -983,6 +984,14 @@ gboolean rspamd_multistage_start(struct rspamd_task *task, struct rspamd_http_me
 	scan->request = std::move(request);
 	scan->done = done;
 	scan->ud = ud;
+
+	if (!task->from_envelope) {
+		/* The MTA sender did not parse and the EOM scan may still take one from
+		 * Return-Path: the checks that need a sender wait for it, the rest of
+		 * the envelope is checked and decided now. */
+		scan->inputs &= ~RSPAMD_SYMCACHE_INPUT_SENDER;
+	}
+
 	task->multistage = scan;
 
 	rspamd_mempool_add_destructor(

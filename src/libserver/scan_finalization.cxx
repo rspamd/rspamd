@@ -181,7 +181,9 @@ gboolean rspamd_task_begin_early_result_full(struct rspamd_task *task, const cha
 
 	auto *runtime = static_cast<rspamd::symcache::symcache_runtime *>(task->symcache_runtime);
 
-	if (!runtime->can_export_checkpoint() || runtime->checkpoint_inputs() != RSPAMD_SYMCACHE_INPUT_ENVELOPE) {
+	/* A DATA checkpoint may lack only the sender, when the MTA's did not parse */
+	if (!runtime->can_export_checkpoint() ||
+		(runtime->checkpoint_inputs() | RSPAMD_SYMCACHE_INPUT_SENDER) != RSPAMD_SYMCACHE_INPUT_ENVELOPE) {
 		return FALSE;
 	}
 
@@ -291,8 +293,10 @@ enum rspamd_symcache_checkpoint_result rspamd_task_process_early_result(struct r
 		}
 	}
 	else {
+		/* The envelope is final for a terminal decision: observers that take
+		 * a sender run without one, as they do at EOM. */
 		result = runtime->process_checkpoint(task, *reinterpret_cast<rspamd::symcache::symcache *>(task->cfg->cache),
-											 runtime->checkpoint_inputs(), true);
+											 RSPAMD_SYMCACHE_INPUT_ENVELOPE, true);
 	}
 
 	if (result == RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE) {
