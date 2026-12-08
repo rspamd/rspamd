@@ -340,9 +340,25 @@ err:
 	return FALSE;
 }
 
+/*
+ * Remembers the request position of a recipient that does not parse, so that
+ * its ESMTP arguments are dropped with it
+ */
+static void
+rspamd_protocol_add_bad_rcpt(GArray **bad_rcpts, gulong rcpt_pos)
+{
+	if (*bad_rcpts == NULL) {
+		*bad_rcpts = g_array_new(FALSE, FALSE, sizeof(gulong));
+	}
+
+	g_array_append_val(*bad_rcpts, rcpt_pos);
+}
+
 static void
 rspamd_protocol_process_recipients(struct rspamd_task *task,
-								   const rspamd_ftok_t *hdr)
+								   const rspamd_ftok_t *hdr,
+								   gulong *rcpt_pos,
+								   GArray **bad_rcpts)
 {
 	enum {
 		skip_spaces,
@@ -407,7 +423,9 @@ rspamd_protocol_process_recipients(struct rspamd_task *task,
 					msg_err_protocol("bad rcpt address: '%*s'",
 									 (int) (p - start_addr), start_addr);
 					task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+					rspamd_protocol_add_bad_rcpt(bad_rcpts, *rcpt_pos);
 				}
+				(*rcpt_pos)++;
 				start_addr = NULL;
 				p++;
 				state = skip_spaces;
@@ -437,7 +455,9 @@ rspamd_protocol_process_recipients(struct rspamd_task *task,
 				msg_err_protocol("bad rcpt address: '%*s'",
 								 (int) (end - start_addr), start_addr);
 				task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+				rspamd_protocol_add_bad_rcpt(bad_rcpts, *rcpt_pos);
 			}
+			(*rcpt_pos)++;
 			break;
 		case skip_spaces:
 			/* Do nothing */
@@ -447,6 +467,8 @@ rspamd_protocol_process_recipients(struct rspamd_task *task,
 			msg_err_protocol("bad state when parsing rcpt address: '%*s'",
 							 (int) (end - start_addr), start_addr);
 			task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+			rspamd_protocol_add_bad_rcpt(bad_rcpts, *rcpt_pos);
+			(*rcpt_pos)++;
 		}
 	}
 }
@@ -778,6 +800,47 @@ rspamd_protocol_add_rcpt_esmtp_arg(struct rspamd_task *task,
 }
 
 /*
+ * Recipient indexes of ESMTP arguments are request positions, but a recipient
+ * that does not parse is not added to rcpt_envelope: drop its arguments and
+ * move the next ones down, so that they stay aligned as in milter. Arguments
+ * and recipients can come in any order, so this runs once all are parsed.
+ * Positions in `bad_rcpts` are ascending; the array is freed here.
+ */
+static void
+rspamd_protocol_reindex_rcpt_esmtp_args(GPtrArray *args, GArray *bad_rcpts)
+{
+	unsigned int i, nbad = 0, dst = 0;
+
+	if (bad_rcpts == NULL) {
+		return;
+	}
+
+	if (args != NULL) {
+		for (i = 0; i < args->len; i++) {
+			gpointer rcpt_args = g_ptr_array_index(args, i);
+
+			if (nbad < bad_rcpts->len &&
+				g_array_index(bad_rcpts, gulong, nbad) == i) {
+				nbad++;
+				rspamd_protocol_esmtp_args_unref(rcpt_args);
+			}
+			else {
+				g_ptr_array_index(args, dst++) = rcpt_args;
+			}
+		}
+
+		/* Clear the moved slots, so that shrinking does not unref them */
+		for (i = dst; i < args->len; i++) {
+			g_ptr_array_index(args, i) = NULL;
+		}
+
+		g_ptr_array_set_size(args, dst);
+	}
+
+	g_array_free(bad_rcpts, TRUE);
+}
+
+/*
  * TRUE if `hn_tok` names one of the privileged message source controls
  * (File/Path/Shm/Shm-Offset/Shm-Length), which make rspamd read the message
  * from a local object named by the client.
@@ -850,6 +913,10 @@ rspamd_protocol_handle_headers(struct rspamd_task *task,
 	gboolean has_ip = FALSE, seen_settings_header = FALSE;
 	struct rspamd_http_header *header, *h;
 	char *ntok;
+	/* Arguments set before (e.g. by milter) are not indexed by this request */
+	GPtrArray *preset_rcpt_args = task->rcpt_esmtp_args;
+	GArray *bad_rcpts = NULL;
+	gulong rcpt_pos = 0;
 
 	kh_foreach_value (msg->headers, header, {
 		DL_FOREACH (header, h) {
@@ -931,7 +998,8 @@ rspamd_protocol_handle_headers(struct rspamd_task *task,
 		case 'R':
 			IF_HEADER(RCPT_HEADER)
 			{
-				rspamd_protocol_process_recipients(task, hv_tok);
+				rspamd_protocol_process_recipients(task, hv_tok,
+												   &rcpt_pos, &bad_rcpts);
 				msg_debug_protocol("read rcpt header, value: %T", hv_tok);
 			}
 			IF_HEADER(RAW_DATA_HEADER)
@@ -1180,12 +1248,19 @@ rspamd_protocol_handle_headers(struct rspamd_task *task,
 				 * way they reach rspamd_task_load_message
 				 */
 				if (!rspamd_protocol_check_privileged_header (task, hn_tok)) {
+		if (bad_rcpts) {
+			g_array_free(bad_rcpts, TRUE);
+		}
+
 		return FALSE;
 				}
 
 				rspamd_task_add_request_header (task, hn_tok, hv_tok);
 }
 }); /* End of kh_foreach_value */
+
+rspamd_protocol_reindex_rcpt_esmtp_args(
+	preset_rcpt_args == NULL ? task->rcpt_esmtp_args : NULL, bad_rcpts);
 
 if (seen_settings_header && task->settings_elt) {
 	msg_info_task("both settings id %s and settings header are present, "
@@ -2655,6 +2730,8 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 {
 	const ucl_object_t *elt, *cur;
 	gboolean has_ip = FALSE;
+	GPtrArray *preset_rcpt_args = task->rcpt_esmtp_args;
+	GArray *bad_rcpts = NULL;
 
 	if (!metadata || ucl_object_type(metadata) != UCL_OBJECT) {
 		g_set_error(&task->err, rspamd_protocol_quark(), 400,
@@ -2674,6 +2751,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	if (elt) {
 		if (ucl_object_type(elt) == UCL_ARRAY) {
 			ucl_object_iter_t it = NULL;
+			gulong rcpt_pos = 0;
 
 			while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
 				if (ucl_object_type(cur) == UCL_STRING) {
@@ -2690,8 +2768,14 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 					else {
 						msg_err_protocol("bad rcpt in metadata: '%s'", rcpt_str);
 						task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+						rspamd_protocol_add_bad_rcpt(&bad_rcpts, rcpt_pos);
 					}
 				}
+				else {
+					rspamd_protocol_add_bad_rcpt(&bad_rcpts, rcpt_pos);
+				}
+
+				rcpt_pos++;
 			}
 		}
 		else if (ucl_object_type(elt) == UCL_STRING) {
@@ -2705,6 +2789,11 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 					task->rcpt_envelope = g_ptr_array_sized_new(2);
 				}
 				g_ptr_array_add(task->rcpt_envelope, addr);
+			}
+			else {
+				msg_err_protocol("bad rcpt in metadata: '%s'", rcpt_str);
+				task->flags |= RSPAMD_TASK_FLAG_BROKEN_HEADERS;
+				rspamd_protocol_add_bad_rcpt(&bad_rcpts, 0);
 			}
 		}
 	}
@@ -2903,6 +2992,9 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 			rcpt_idx++;
 		}
 	}
+
+	rspamd_protocol_reindex_rcpt_esmtp_args(
+		preset_rcpt_args == NULL ? task->rcpt_esmtp_args : NULL, bad_rcpts);
 
 	/*
 	 * headers (object: header-name -> string value, or array of strings when a

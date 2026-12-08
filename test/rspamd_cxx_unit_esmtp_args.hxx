@@ -326,6 +326,69 @@ TEST_SUITE("esmtp_args")
 		CHECK(holder.task->rcpt_esmtp_args->len == 1024);
 	}
 
+	/*
+	 * A recipient that does not parse is not added to rcpt_envelope: its
+	 * arguments must go with it, so the next ones stay aligned as in milter
+	 */
+	TEST_CASE("rcpt ESMTP args stay aligned when a recipient does not parse")
+	{
+		using namespace rspamd_esmtp_args_test;
+		auto check = [](struct rspamd_task *task) {
+			REQUIRE(task->rcpt_envelope != nullptr);
+			REQUIRE(task->rcpt_envelope->len == 2);
+			auto *second = static_cast<struct rspamd_email_address *>(
+				g_ptr_array_index(task->rcpt_envelope, 1));
+			CHECK(std::string(second->addr, second->addr_len) == "r2@y.com");
+			CHECK((task->flags & RSPAMD_TASK_FLAG_BROKEN_HEADERS) != 0);
+			auto *rcpts = task->rcpt_esmtp_args;
+			REQUIRE(rcpts != nullptr);
+			REQUIRE(rcpts->len == 2);
+			CHECK(lookup(static_cast<GHashTable *>(g_ptr_array_index(rcpts, 0)), "XFOO") == "0");
+			CHECK(lookup(static_cast<GHashTable *>(g_ptr_array_index(rcpts, 1)), "XFOO") == "2");
+		};
+
+		SUBCASE("v2 recipients in one header")
+		{
+			task_holder holder;
+			holder.send({{"X-Rspamd-Rcpt-Esmtp-Args", "2:XFOO=2"},
+						 {"X-Rspamd-Rcpt-Esmtp-Args", "1:XFOO=1"},
+						 {"X-Rspamd-Rcpt-Esmtp-Args", "0:XFOO=0"},
+						 {"Rcpt", "<r0@y.com>,SIZE=1,<r2@y.com>"}});
+			check(holder.task);
+		}
+		SUBCASE("v2 one header per recipient")
+		{
+			task_holder holder;
+			holder.send({{"Rcpt", "<r0@y.com>"},
+						 {"Rcpt", "SIZE=1"},
+						 {"Rcpt", "<r2@y.com>"},
+						 {"X-Rspamd-Rcpt-Esmtp-Args", "0:XFOO=0"},
+						 {"X-Rspamd-Rcpt-Esmtp-Args", "1:XFOO=1"},
+						 {"X-Rspamd-Rcpt-Esmtp-Args", "2:XFOO=2"}});
+			check(holder.task);
+		}
+		SUBCASE("v3 rcpt array")
+		{
+			task_holder holder;
+			REQUIRE(holder.metadata(R"({"rcpt":["<r0@y.com>","SIZE=1","<r2@y.com>"],)"
+									R"("rcpt_esmtp_args":[{"XFOO":"0"},{"XFOO":"1"},{"XFOO":"2"}]})",
+									true));
+			check(holder.task);
+		}
+		SUBCASE("v3 single rcpt string")
+		{
+			task_holder holder;
+			REQUIRE(holder.metadata(R"({"rcpt":"SIZE=1","rcpt_esmtp_args":[{"XFOO":"0"},{"XFOO":"1"}]})",
+									true));
+			auto *task = holder.task;
+			CHECK(task->rcpt_envelope == nullptr);
+			CHECK((task->flags & RSPAMD_TASK_FLAG_BROKEN_HEADERS) != 0);
+			REQUIRE(task->rcpt_esmtp_args != nullptr);
+			REQUIRE(task->rcpt_esmtp_args->len == 1);
+			CHECK(lookup(static_cast<GHashTable *>(g_ptr_array_index(task->rcpt_esmtp_args, 0)), "XFOO") == "1");
+		}
+	}
+
 	/* Each repeated header used to overwrite, and leak, the previous address */
 	TEST_CASE("v2 repeated From and IP headers keep the last good value")
 	{
