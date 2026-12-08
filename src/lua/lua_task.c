@@ -7425,6 +7425,11 @@ lua_task_is_checkpoint(lua_State *L)
 {
 	LUA_TRACE_POINT;
 	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
 	lua_pushboolean(L, rspamd_symcache_is_checkpoint(task));
 	return 1;
 }
@@ -7469,6 +7474,11 @@ static int
 lua_task_set_terminal_observer_error(lua_State *L)
 {
 	struct rspamd_task *task = lua_check_task(L, 1);
+
+	if (task == NULL) {
+		return luaL_error(L, "invalid arguments");
+	}
+
 	rspamd_task_terminal_observer_error(task);
 
 	return 0;

@@ -2930,6 +2930,12 @@ proxy_backend_master_finish_handler(struct rspamd_http_connection *conn,
 		gsize len;
 		const char *wire = rspamd_http_message_get_body(msg, &len);
 
+		/* Return reserved tokens on success, as the EOM reply does */
+		if (bk_conn->reserved_tokens > 0 && bk_conn->up) {
+			rspamd_upstream_return_tokens(bk_conn->up, bk_conn->reserved_tokens, TRUE);
+			bk_conn->reserved_tokens = 0;
+		}
+
 		rspamd_upstream_ok(bk_conn->up);
 		proxy_backend_close_connection(bk_conn);
 		proxy_multistage_complete(session, msg->code == 200 ? wire : NULL, len);
@@ -3875,6 +3881,8 @@ proxy_multistage_cancel(struct rspamd_proxy_session *session)
 		proxy_backend_close_connection(session->master_conn);
 		rspamd_http_message_unref(session->client_message);
 		session->client_message = NULL;
+		/* Only the DATA request's retries: an EOM in flight keeps its own */
+		session->retries = 0;
 	}
 
 	session->early_pending = FALSE;
@@ -3888,7 +3896,6 @@ proxy_multistage_cancel(struct rspamd_proxy_session *session)
 	}
 
 	session->early_record = session->early_binding = NULL;
-	session->retries = 0;
 }
 
 static void
@@ -3974,6 +3981,8 @@ proxy_multistage_start(struct rspamd_proxy_session *session, struct rspamd_milte
 	ucl_object_t *metadata;
 
 	proxy_multistage_cancel(session);
+	/* Nothing else is in flight on this session at DATA */
+	session->retries = 0;
 	session->backend = session->ctx->default_upstream;
 
 	if (!session->backend || session->backend->extra_headers || session->backend->parser_from_ref != -1 ||

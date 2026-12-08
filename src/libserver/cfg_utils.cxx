@@ -963,9 +963,14 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 {
 	auto ret = tl::expected<void, std::string>{};
 
+	/*
+	 * Not an early return: a reload ignores the result of this function, so
+	 * the rest of the post-load work (symcache, re_cache, libraries, maps)
+	 * must still run; without a compiled policy DATA scans only continue
+	 */
 	if (!rspamd_multistage_validate(cfg)) {
 		msg_err_config("invalid multistage configuration: expected a 32-64 byte key, timeout in (0, 30] seconds, and reject/soft reject policies with name, symbol and reason");
-		return FALSE;
+		ret = tl::make_unexpected(std::string{"invalid multistage configuration"});
 	}
 
 	rspamd_adjust_clocks_resolution(cfg);
