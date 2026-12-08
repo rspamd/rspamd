@@ -9069,6 +9069,16 @@ lua_timer_fin(gpointer arg)
 
 	ev_timer_stop(cbdata->task->event_loop, &cbdata->ev);
 	luaL_unref(cbdata->task->cfg->lua_state, LUA_REGISTRYINDEX, cbdata->cbref);
+
+	if (cbdata->item) {
+		/*
+		 * Still held: only a session cleanup calls us before the timer callback
+		 * has given the counter back. The symbol must not stay in flight, as a
+		 * cancelled DNS or HTTP request does not leave it so either
+		 */
+		rspamd_symcache_item_async_dec_check(cbdata->task, cbdata->item, "timer");
+		cbdata->item = NULL;
+	}
 }
 
 static void

@@ -457,6 +457,46 @@ TEST_SUITE("multistage")
 		CHECK(replies == 1);
 	}
 
+	TEST_CASE_FIXTURE(multistage_fixture, "a check waiting for a task timer does not hold the deadline decision")
+	{
+		rspamd_test::fake_clock clk(1000.0, loop);
+		std::string expected;
+		auto wait_for_timer = [](struct rspamd_task *t) {
+			auto *L = RSPAMD_LUA_CFG_STATE(t->cfg);
+			REQUIRE(luaL_dostring(L, "return function(task) task:add_timer(60.0, function() end) end") == 0);
+			rspamd_lua_task_push(L, t);
+			REQUIRE(lua_pcall(L, 1, 0, 0) == 0);
+		};
+
+		SUBCASE("the policy of a finished check still fires")
+		{
+			deadline();
+			producer("EARLY", false, "EARLY");
+			producer("TIMER", false);
+			callbacks.back().run = wait_for_timer;
+			expected = "reject";
+		}
+
+		SUBCASE("its own policy is unsettled")
+		{
+			deadline("soft reject");
+			producer("EARLY", false);
+			callbacks.back().run = wait_for_timer;
+			expected = "soft reject";
+		}
+
+		REQUIRE(rspamd_multistage_validate(cfg));
+		init();
+		start();
+		CHECK(replies == 0);
+		expire(clk);
+		REQUIRE(replies == 1);
+		CHECK(reply_field("decision") == expected);
+		CHECK_FALSE(has_record());
+		expire(clk);
+		CHECK(replies == 1);
+	}
+
 	TEST_CASE_FIXTURE(multistage_fixture, "on_timeout decides for a policy the deadline left unsettled")
 	{
 		rspamd_test::fake_clock clk(1000.0, loop);
