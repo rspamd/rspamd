@@ -22,7 +22,10 @@
  * end-of-body callback or later from outside of the IO dispatch (as the proxy
  * does from a backend callback), must leave the connection usable for the
  * next transaction. A MAIL or CONNECT repeated without ABORT or QUIT_NC
- * replaces the previous state instead of leaking or mixing it.
+ * replaces the previous state instead of leaking or mixing it. With the DATA
+ * checkpoint enabled, an envelope the address parser did not accept still
+ * reaches the owner as a DATA event: closing the connection instead would
+ * hand the rest of the SMTP session to the MTA's default action.
  */
 
 #ifndef RSPAMD_CXX_UNIT_MILTER_LIFECYCLE_HXX
@@ -57,6 +60,9 @@ enum class eob_mode {
 struct milter_state {
 	eob_mode mode = eob_mode::defer;
 	int finishes = 0;
+	int data_events = 0;
+	bool data_had_from = false;
+	unsigned int data_rcpts = 0;
 	int closes = 0;
 	bool close_had_error = false;
 	int close_code = 0;
@@ -66,12 +72,22 @@ struct milter_state {
 static void
 on_finish(int fd, struct rspamd_milter_session *session, enum rspamd_milter_event event, void *ud)
 {
-	/* DATA, ABORT and RESET notifications carry no complete message */
+	auto *st = static_cast<milter_state *>(ud);
+
+	if (event == RSPAMD_MILTER_EVENT_DATA) {
+		/* The owner has to answer every checkpoint, as the proxy does */
+		st->data_events++;
+		st->data_had_from = session->from != nullptr;
+		st->data_rcpts = session->rcpts ? session->rcpts->len : 0;
+		rspamd_milter_reply_data(session, session->transaction, RSPAMD_MILTER_CONTINUE, nullptr);
+		return;
+	}
+
+	/* ABORT and RESET notifications carry no complete message */
 	if (event != RSPAMD_MILTER_EVENT_EOM) {
 		return;
 	}
 
-	auto *st = static_cast<milter_state *>(ud);
 	st->finishes++;
 	st->session = session;
 
@@ -135,13 +151,14 @@ struct milter_fixture {
 	int client_fd = -1;
 	milter_state state;
 
-	milter_fixture()
+	explicit milter_fixture(bool data_checkpoint = false)
 	{
 		static struct rspamd_milter_context ctx;
 
 		loop = ev_loop_new(EVFLAG_AUTO);
 		REQUIRE(loop != nullptr);
 		memset(&ctx, 0, sizeof(ctx));
+		ctx.data_checkpoint = data_checkpoint;
 		rspamd_milter_init_library(&ctx);
 
 		int fds[2];
@@ -456,6 +473,84 @@ TEST_SUITE("milter_lifecycle")
 		CHECK(t.state.finishes == 2);
 		CHECK(t.state.closes == 1);
 		CHECK(t.state.close_had_error);
+	}
+
+	/*
+	 * The MTA forwards MAIL and RCPT arguments as the client typed them, and
+	 * the SMTP grammar here is stricter than what MTAs accept.
+	 */
+	TEST_CASE("DATA checkpoint with an envelope that did not parse")
+	{
+		struct envelope_case {
+			std::string name;
+			std::string mail;
+			std::string rcpt;
+			bool has_from;
+			unsigned int nrcpts;
+		};
+		const envelope_case cases[] = {
+			{"parsed envelope", "<sender@example.com>\0"s, "<rcpt@example.com>\0"s, true, 1},
+			{"sender without a domain", "<x>\0"s, "<rcpt@example.com>\0"s, false, 1},
+			{"sender with an empty atom", "<a..b@example.com>\0"s, "<rcpt@example.com>\0"s, false, 1},
+			/* What Postfix sends for the null sender of non-SMTP mail */
+			{"empty sender string", "\0"s, "<rcpt@example.com>\0"s, false, 1},
+			{"no sender argument", ""s, "<rcpt@example.com>\0"s, false, 1},
+			{"postmaster as the only recipient", "<sender@example.com>\0"s, "<postmaster>\0"s, true, 0},
+			{"neither sender nor recipient", "<x>\0"s, "<postmaster>\0"s, false, 0},
+		};
+
+		for (const auto &c: cases) {
+			CAPTURE(c.name);
+			milter_fixture t(true);
+			t.start();
+			t.send(milter_cmd('M', c.mail) + milter_cmd('R', c.rcpt) + milter_cmd('T'));
+			t.pump();
+			CHECK(t.state.data_events == 1);
+			CHECK(t.state.data_had_from == c.has_from);
+			CHECK(t.state.data_rcpts == c.nrcpts);
+			CHECK(t.state.closes == 0);
+			CHECK(t.replies() == "c");
+			/* The message still completes on the same connection */
+			t.send(milter_cmd('L', "Subject\0test\0"s) +
+				   milter_cmd('N') +
+				   milter_cmd('B', "hello\r\n") +
+				   milter_cmd('E'));
+			t.pump();
+			REQUIRE(t.state.finishes == 1);
+			REQUIRE(t.state.session != nullptr);
+			CHECK(t.state.closes == 0);
+			rspamd_milter_send_tempfail(t.state.session);
+			t.pump();
+			CHECK(t.replies() == "t");
+			/* And so does the next transaction */
+			t.send(milter_cmd('M', "<next@example.com>\0"s) +
+				   milter_cmd('R', "<rcpt@example.com>\0"s) +
+				   milter_cmd('T'));
+			t.pump();
+			CHECK(t.state.data_events == 2);
+			CHECK(t.state.data_had_from);
+			CHECK(t.state.closes == 0);
+			CHECK(t.replies() == "c");
+			t.send(milter_cmd('Q'));
+			t.pump();
+			CHECK(t.state.closes == 1);
+			CHECK_FALSE(t.state.close_had_error);
+		}
+	}
+
+	TEST_CASE("DATA checkpoint after message content is a protocol error")
+	{
+		milter_fixture t(true);
+		t.start();
+		t.send(milter_cmd('M', "<x>\0"s) +
+			   milter_cmd('R', "<rcpt@example.com>\0"s) +
+			   milter_cmd('L', "Subject\0test\0"s) +
+			   milter_cmd('T'));
+		t.pump();
+		CHECK(t.state.data_events == 0);
+		CHECK(t.state.closes == 1);
+		CHECK(t.state.close_had_error);
+		CHECK(t.state.close_code == EINVAL);
 	}
 }
 

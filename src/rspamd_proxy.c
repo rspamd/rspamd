@@ -3985,9 +3985,13 @@ proxy_multistage_start(struct rspamd_proxy_session *session, struct rspamd_milte
 	session->retries = 0;
 	session->backend = session->ctx->default_upstream;
 
+	/*
+	 * An MTA forwards addresses our SMTP grammar does not accept (no domain,
+	 * empty sender of non-SMTP mail): no envelope to check, scan at EOM only
+	 */
 	if (!session->backend || session->backend->extra_headers || session->backend->parser_from_ref != -1 ||
 		session->backend->parser_to_ref != -1 || session->ctx->discard_on_reject ||
-		session->ctx->quarantine_on_reject) {
+		session->ctx->quarantine_on_reject || !rms->from || !rms->rcpts || rms->rcpts->len == 0) {
 		rspamd_multistage_count(session->worker, RSPAMD_MULTISTAGE_DATA_BYPASSED);
 		rspamd_milter_reply_data(rms, rms->transaction, RSPAMD_MILTER_CONTINUE, NULL);
 		return;

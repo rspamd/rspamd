@@ -1090,9 +1090,11 @@ rspamd_milter_process_command(struct rspamd_milter_session *session,
 			/*
 			 * The owner serves one request per connection at a time: while an
 			 * end of body waits for its reply, a checkpoint would start a
-			 * second scan on the session that still owns that message
+			 * second scan on the session that still owns that message.
+			 * An envelope that did not parse is the client's doing and not
+			 * a protocol violation: the owner decides what to do with it
 			 */
-			if (priv->eob_pending || priv->data_seen || !session->from || !session->rcpts ||
+			if (priv->eob_pending || priv->data_seen ||
 				(session->message && session->message->len)) {
 				err = g_error_new(rspamd_milter_quark(), EINVAL, "invalid DATA checkpoint state");
 				rspamd_milter_on_protocol_error(session, priv, err);

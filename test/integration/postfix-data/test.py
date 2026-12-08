@@ -179,6 +179,9 @@ def chunked(smtp, label, reject=False):
 def mode_cases(mode, port):
     with connect(port) as smtp:
         submit(smtp, mode + '-clean')
+        # Postfix forwards <postmaster> as typed and Rspamd does not parse an
+        # address without a domain: no checkpoint, the milter session survives
+        submit(smtp, mode + '-postmaster', recipients=('postmaster',), replayed=False)
         submit(smtp, mode + '-spf', domain='fail.example.test', early=554, policy='spf')
         submit(smtp, mode + '-after-reject')
         submit(smtp, mode + '-temporary', domain='error.example.test', early=451, policy='spf-temporary')

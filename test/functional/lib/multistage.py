@@ -205,16 +205,67 @@ def multistage_authentication(host, port):
         assert code == 403, code
 
 
+def _stats(host, controller_port):
+    conn = http.client.HTTPConnection(host, int(controller_port), timeout=5)
+    try:
+        conn.request('GET', '/stat')
+        response = conn.getresponse()
+        assert response.status == 200
+        return json.loads(response.read())
+    finally:
+        conn.close()
+
+
+# MAIL and RCPT arguments an MTA accepts and forwards verbatim, but the SMTP
+# address grammar of rspamd does not parse.
+UNPARSED_ENVELOPES = {
+    'no_domain': (b'<x>\0', b'<recipient@example.org>\0'),
+    'empty_atom': (b'<a..b@example.com>\0', b'<recipient@example.org>\0'),
+    # Postfix sends the null sender of non-SMTP mail as an empty string
+    'empty_sender': (b'\0', b'<recipient@example.org>\0'),
+    'postmaster_only': (b'<continue@example.com>\0', b'<postmaster>\0'),
+}
+
+
+def multistage_unparsed_envelope(host, port, controller_port, envelope):
+    def stats():
+        return _stats(host, controller_port)
+
+    mail, rcpt = UNPARSED_ENVELOPES[envelope]
+    client = Milter(host, port)
+    try:
+        before = stats()
+        client.send(b'M', mail)
+        client.send(b'R', rcpt)
+        # No checkpoint for such an envelope, and no protocol error either
+        assert client.data() == b'c'
+        after_data = stats()
+        moved = {name: value - before['multistage'][name]
+                 for name, value in after_data['multistage'].items()
+                 if isinstance(value, int) and value != before['multistage'][name]}
+        assert moved == {'data_bypassed': 1}, moved
+        assert after_data['scanned'] == before['scanned']
+        # The message is scanned at EOM as without multistage
+        client.eom('full')
+        after = stats()
+        assert after['scanned'] == before['scanned'] + 1
+        assert after['multistage']['record_imported'] == before['multistage']['record_imported']
+
+        # The connection serves the next transaction with a checkpoint again
+        client.envelope()
+        assert client.data() == b'c'
+        client.eom('replayed')
+        final = stats()
+        assert final['multistage']['data_bypassed'] == after['multistage']['data_bypassed']
+        assert final['multistage']['data_started'] == after['multistage']['data_started'] + 1
+        assert final['scanned'] == after['scanned'] + 1
+    finally:
+        client.close()
+
+
 def multistage_accounting(host, port, controller_port, sender):
     def stats():
-        conn = http.client.HTTPConnection(host, int(controller_port), timeout=5)
-        try:
-            conn.request('GET', '/stat')
-            response = conn.getresponse()
-            assert response.status == 200
-            return json.loads(response.read())
-        finally:
-            conn.close()
+        return _stats(host, controller_port)
 
     client = Milter(host, port)
     try:
