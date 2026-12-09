@@ -23,6 +23,9 @@ RBL Mixed Remote Parity
 RBL Export Contains Only Audited Envelope Parts
   Multistage RBL Record  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
 
+RBL Replay Facts Are Stored Only For A Record
+  Multistage RBL Replay Facts  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
+
 RBL Invalid Facts Fall Back Before Results Are Restored
   Multistage RBL Invalid Facts  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
 

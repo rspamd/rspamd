@@ -1193,7 +1193,9 @@ LUA_FUNCTION_DEF(task, is_checkpoint);
 /***
  * @method task:get_check_fact(producer, key)
  * Read a fact after its producer ran or was replayed. Declare a dependency on
- * that producer when consuming its facts. Returns nil before it has run.
+ * that producer when consuming its facts. Returns nil before it has run. A
+ * producer may store a fact that only its own replay needs in a DATA
+ * checkpoint alone (see task:is_checkpoint), so it is nil after an ordinary run.
  * @return {any|nil} a copy of the stored value
  */
 LUA_FUNCTION_DEF(task, get_check_fact);

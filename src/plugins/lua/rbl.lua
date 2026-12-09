@@ -1271,12 +1271,15 @@ local function gen_rbl_callback(rule, phase, replayable, split)
 
   -- What this part is going to ask, as plain data: the pipeline verdict and
   -- the requests that are left after whitelisting and deduplication. An
-  -- envelope part exports it, and is replayed only if the plan is still the same
-  local function make_plan(task)
+  -- envelope part exports it, and is replayed only if the plan is still the same.
+  -- `portable`: the plan is exported, or compared with an exported one, so it
+  -- also tells what data the answers are matched with
+  local function make_plan(task, portable)
     -- DNS requests to issue (might be hashed afterwards)
     local dns_req = {}
     local whitelist = task:cache_get(whitelist_key) or {}
-    local plan = { stopped = false, requests = {}, matchers = rbl_common.matcher_digests(rule) }
+    local plan = { stopped = false, requests = {},
+                   matchers = portable and rbl_common.matcher_digests(rule) or nil }
 
     -- Execute functions pipeline
     for i, f in ipairs(pipeline) do
@@ -1314,7 +1317,7 @@ local function gen_rbl_callback(rule, phase, replayable, split)
   end
 
   local function replay_callback(task, facts)
-    if facts.complete ~= true or not lua_util.table_cmp(facts.plan, make_plan(task)) then
+    if facts.complete ~= true or not lua_util.table_cmp(facts.plan, make_plan(task, true)) then
       return false
     end
 
@@ -1351,8 +1354,13 @@ local function gen_rbl_callback(rule, phase, replayable, split)
   end
 
   local function callback_f(task)
-    local plan = make_plan(task)
-    local dns = rbl_common.dns_session(task, cache_key, replayable)
+    -- The plan, the answers and the budget are stored as facts for a replay
+    -- of this part and for nothing else: replay_callback gets them from the
+    -- record. Only a DATA checkpoint exports a record, so any other scan
+    -- skips the facts and what is kept just to fill them
+    local export = replayable and task:is_checkpoint()
+    local plan = make_plan(task, export)
+    local dns = rbl_common.dns_session(task, cache_key, export)
 
     -- `sent` holds the requests this callback has submitted, by query name
     local budget, sent
@@ -1367,7 +1375,7 @@ local function gen_rbl_callback(rule, phase, replayable, split)
       sent = {}
     end
 
-    if replayable and not rbl_common.set_fact(task, 'plan', plan) then
+    if export and not rbl_common.set_fact(task, 'plan', plan) then
       -- A plan that is not portable (e.g. an oversized HELO) is not a
       -- reason to skip the checks: they run now and again at EOM
       dns.invalidate()
@@ -1381,7 +1389,7 @@ local function gen_rbl_callback(rule, phase, replayable, split)
         local to_resolve = resolve_table_elt.n
         local late_req
 
-        if rule.returncodes_maps and
+        if export and rule.returncodes_maps and
             not lua_util.table_cmp(plan.matchers, rbl_common.matcher_digests(rule)) then
           dns.invalidate()
         end
@@ -1614,7 +1622,7 @@ local function gen_rbl_callback(rule, phase, replayable, split)
     end
 
     -- A replayed envelope part hands its spendings over to the message part
-    dns.finish(budget and function()
+    dns.finish(export and budget and function()
       return rbl_common.set_fact(task, 'budget',
           { used = budget.used, origin_used = budget.origin_used })
     end or nil)
@@ -2163,8 +2171,13 @@ rspamd_config:register_symbol {
   callback = function(task)
     local whitelist = collect_whitelist(task, true)
     task:cache_set('rbl_envelope_whitelisted', whitelist)
-    -- Without the fact (an element that is not portable) nothing is replayed
-    rbl_common.set_fact(task, 'whitelist', whitelist)
+
+    -- The fact is what a replay is validated with, so it is stored where a
+    -- record is exported. Without it (an element that is not portable)
+    -- nothing is replayed
+    if task:is_checkpoint() then
+      rbl_common.set_fact(task, 'whitelist', whitelist)
+    end
   end,
   replay_callback = function(task, facts)
     local whitelist = collect_whitelist(task, true)

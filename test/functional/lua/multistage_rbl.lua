@@ -34,6 +34,17 @@ rspamd_config:register_symbol {
   end,
 }
 
+-- What a replay of the rbl checks is validated with and restored from, by
+-- producer. These facts are for the replay alone: they are stored where a
+-- record is made, in a DATA checkpoint, and come back with a replayed record
+local replay_facts = {
+  RBL_MIXED_ENVELOPE = { 'plan', 'answers', 'complete' },
+  RBL_WHITE_ENVELOPE = { 'plan', 'answers', 'complete' },
+  RBL_SELECTED_ENVELOPE = { 'plan', 'answers', 'complete' },
+  RBL_BUDGETED_ENVELOPE = { 'plan', 'answers', 'complete', 'budget' },
+  RBL_ENVELOPE_WHITE = { 'whitelist' },
+}
+
 rspamd_config:register_symbol {
   name = 'RBL_TEST_OBSERVER',
   type = 'postfilter',
@@ -46,8 +57,20 @@ rspamd_config:register_symbol {
       end
     end
 
-    for _, name in ipairs({ 'RBL_MIXED', 'RBL_WHITE', 'RBL_SELECTED' }) do
-      state.facts[name] = task:get_check_fact(name .. '_ENVELOPE', 'complete') or false
+    -- The facts each producer has in this task: 'plan,answers,complete' for
+    -- a part with all of them, '' for one with none
+    for producer, keys in pairs(replay_facts) do
+      local stored = {}
+
+      for _, key in ipairs(keys) do
+        local value = task:get_check_fact(producer, key)
+
+        if value ~= nil then
+          stored[#stored + 1] = value == false and key .. '=false' or key
+        end
+      end
+
+      state.facts[producer] = table.concat(stored, ',')
     end
 
     task:set_milter_reply {
@@ -61,6 +84,8 @@ local policy = rspamd_config:register_symbol {
   required_inputs = { 'connection', 'helo', 'sender' },
   replay_version = 1,
   callback = function(task)
+    -- Replay facts of the rbl part: there in a DATA checkpoint, where this
+    -- policy decides, and not in an ordinary scan
     local plan = task:get_check_fact('RBL_MIXED_ENVELOPE', 'plan')
     local answers = task:get_check_fact('RBL_MIXED_ENVELOPE', 'answers')
 

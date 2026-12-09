@@ -15,6 +15,17 @@ _server = None
 _thread = None
 _requests = Counter()
 
+# What a replay of the rbl checks is validated with and restored from, as
+# RBL_TEST_OBSERVER reports it: the facts each producer has, '' for none
+_PART = 'plan,answers,complete'
+REPLAY_FACTS = {
+    'RBL_MIXED_ENVELOPE': _PART,
+    'RBL_WHITE_ENVELOPE': _PART,
+    'RBL_SELECTED_ENVELOPE': _PART,
+    'RBL_BUDGETED_ENVELOPE': _PART + ',budget',
+    'RBL_ENVELOPE_WHITE': 'whitelist',
+}
+
 
 def start_rbl_dns(host, port):
     global _server, _thread
@@ -76,6 +87,40 @@ def _headers(change=None, required=False, received='8.8.8.8'):
 BODY = b'Visit http://shared.example.com/path for details.\r\n'
 
 
+def _normalise(state):
+    for symbol in state['symbols'].values():
+        symbol['options'] = sorted(symbol.get('options') or [])
+    return state
+
+
+def _assert_parity(full, replayed, restored, context=None):
+    """`full` is an ordinary scan and `replayed` one after a DATA scan: the
+    results are the same. `restored` names the producers that are replayed
+    from the record."""
+    assert replayed['symbols'] == full['symbols'], (context, replayed, full)
+    # The replay facts are for a replay alone. An ordinary scan exports no
+    # record and has no reader for them, so it stores none
+    assert full['facts'] == dict.fromkeys(REPLAY_FACTS, ''), (context, full)
+    # A replayed check has the facts of its record. A check whose record is
+    # rejected, or that has none, runs as in an ordinary scan
+    expected = {producer: keys if producer in restored else ''
+                for producer, keys in REPLAY_FACTS.items()}
+    assert replayed['facts'] == expected, (context, replayed)
+
+
+def _replayed_parts(options):
+    """The producers the scan with a DATA step replays at EOM."""
+    change = options.get('change')
+    if change in ('ip', 'white'):
+        # The client address is not the one of the DATA scan any more. Only
+        # RBL_BUDGETED neither looks at it nor depends on a whitelist
+        return {'RBL_BUDGETED_ENVELOPE'}
+    if change == 'disable':
+        # A disabled rule runs none of its parts
+        return set(REPLAY_FACTS) - {'RBL_MIXED_ENVELOPE'}
+    return set(REPLAY_FACTS)
+
+
 def _scan(host, port, checkpoint, ip='192.0.2.1', change=None, required=False,
           received='8.8.8.8', user=None, extra_headers=()):
     _requests.clear()
@@ -90,9 +135,7 @@ def _scan(host, port, checkpoint, ip='192.0.2.1', change=None, required=False,
             early = dict(_requests)
         command, added = client.finish_message(_headers(change, required, received) + list(extra_headers), BODY)
         assert command in (b'a', b'c'), (command, added)
-        state = json.loads(added['X-RBL-Test'])
-        for symbol in state['symbols'].values():
-            symbol['options'] = sorted(symbol.get('options') or [])
+        state = _normalise(json.loads(added['X-RBL-Test']))
         return state, early, dict(_requests)
     finally:
         client.close()
@@ -105,7 +148,7 @@ def multistage_rbl_parity(host, port):
                     {'user': 'authenticated'}):
         full, _, full_queries = _scan(host, port, False, **options)
         replayed, early, queries = _scan(host, port, True, **options)
-        assert replayed == full, (options, replayed, full)
+        _assert_parity(full, replayed, _replayed_parts(options), options)
         assert 'RBL_NEGATIVE' not in replayed['symbols'], replayed
         assert not any('.scripted.' in name or '.required.' in name for name in early), early
         assert 'shared.example.com.selected.rbl.test' not in early, early
@@ -172,21 +215,39 @@ def _resume(host, port, metadata, response):
 
 
 def multistage_rbl_settings(host, port):
-    for settings_id in ('rbl_only_virtual', 'rbl_disable_public'):
+    # The settings select the checks of the EOM scan. With rbl_only_virtual
+    # RBL_ENVELOPE_WHITE is not among them, and a check is replayed only after
+    # the checks it depends on: the envelope part of RBL_MIXED runs as in an
+    # ordinary scan. With rbl_disable_public it is the only one that does not run
+    for settings_id, restored in (('rbl_only_virtual', set()),
+                                  ('rbl_disable_public', set(REPLAY_FACTS) - {'RBL_MIXED_ENVELOPE'})):
         metadata = dict(ip='192.0.2.1', helo='shared.example.com', settings_id=settings_id,
                         **{'from': '<sender@example.com>', 'rcpt': ['<rcpt@example.org>']})
         _, response = _checkpoint(host, port, metadata)
-        full = _resume(host, port, metadata, None)
-        replayed = _resume(host, port, metadata, response)
-        for state in (full, replayed):
-            for symbol in state['symbols'].values():
-                symbol['options'] = sorted(symbol.get('options') or [])
-        assert full == replayed, (settings_id, full, replayed)
+        full = _normalise(_resume(host, port, metadata, None))
+        replayed = _normalise(_resume(host, port, metadata, response))
+        _assert_parity(full, replayed, restored, settings_id)
         if settings_id == 'rbl_only_virtual':
             assert set(replayed['symbols']) == {'RBL_MIXED_HIT'}, replayed
             assert len(replayed['symbols']['RBL_MIXED_HIT']['options']) == 4, replayed
         else:
             assert 'RBL_MIXED_HIT' not in replayed['symbols'], replayed
+
+
+def multistage_rbl_replay_facts(host, port):
+    """The replay facts of the rbl checks are stored by a DATA scan, which
+    exports them, and come back with its record: not in an ordinary scan."""
+    metadata, response = _checkpoint(host, port)
+    checks = response['record']['checks']
+    for producer, keys in REPLAY_FACTS.items():
+        stored = ','.join(key for key in keys.split(',') if key in checks[producer]['facts'])
+        assert stored == keys, (producer, checks[producer])
+    assert checks['RBL_BUDGETED_ENVELOPE']['facts']['budget'] == {'used': 1, 'origin_used': 0}, checks
+    full = _normalise(_resume(host, port, metadata, None))
+    replayed = _normalise(_resume(host, port, metadata, response))
+    _assert_parity(full, replayed, set(REPLAY_FACTS))
+    assert replayed['symbols']['RBL_BUDGETED']['options'] == [
+        'shared.example.com:helo', 'shared.example.com:url'], replayed
 
 
 def multistage_rbl_invalid_facts(host, port):
@@ -240,7 +301,7 @@ def multistage_rbl_selector_white(host, port):
 def multistage_rbl_resolved(host, port):
     full, _, full_queries = _scan(host, port, False)
     replayed, early, queries = _scan(host, port, True)
-    assert replayed == full, (replayed, full)
+    _assert_parity(full, replayed, set(REPLAY_FACTS))
     name = '1.2.0.192.resolved.rbl.test'
     assert early[name] == 1 and queries[name] == 1 and full_queries[name] == 1, (early, queries, full_queries)
     assert replayed['symbols']['RBL_RESOLVED']['options'] == [

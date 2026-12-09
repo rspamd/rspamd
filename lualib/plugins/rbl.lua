@@ -463,7 +463,13 @@ end
 -- callback called with the answer, nothing more. It is therefore the message
 -- part that joins: it starts when the envelope part has sent its queries, and
 -- nothing but the public symbol, which waits for both parts, depends on it.
-local function dns_session(task, cache_key, replayable)
+--
+-- `export`: the session stores what a replay of its part needs in the facts
+-- of the part, the answers as plain data and whether all of them are there.
+-- Only a record has a reader for that, so the caller asks for it where a
+-- record is made: a replayable part in a DATA checkpoint. Any other session
+-- keeps none of it.
+local function dns_session(task, cache_key, export)
   local resolver = task:get_resolver()
   local waiting_key = cache_key .. ':waiting'
   local answers = task:cache_get(cache_key) or {}
@@ -477,8 +483,9 @@ local function dns_session(task, cache_key, replayable)
   task:cache_set(cache_key, answers)
   task:cache_set(waiting_key, waiting)
 
+  -- Only with `export`
   local function save_completion()
-    if replayable and emitted and pending == 0 then
+    if emitted and pending == 0 then
       for name, exported in pairs(exported_answers) do
         exported.inserted = export_marks(answers[name].inserted)
       end
@@ -497,6 +504,11 @@ local function dns_session(task, cache_key, replayable)
   end
 
   local function resolve(qtype, params)
+    if not export then
+      -- Nothing waits for the answers to be complete
+      return resolver:resolve(qtype, params) and true or false
+    end
+
     local callback = params.callback
     pending = pending + 1
 
@@ -552,15 +564,18 @@ local function dns_session(task, cache_key, replayable)
       name = name,
       forced = forced,
       callback = function(_, _, results, err)
-        local strings = {}
-
-        for _, ip in ipairs(results or {}) do
-          strings[#strings + 1] = tostring(ip)
-        end
-
         local answer = { results = results or {}, error = err or false }
 
-        exported_answers[name] = { results = strings, error = err or false }
+        if export then
+          local strings = {}
+
+          for _, ip in ipairs(results or {}) do
+            strings[#strings + 1] = tostring(ip)
+          end
+
+          exported_answers[name] = { results = strings, error = err or false }
+        end
+
         answers[name] = answer
         own[name] = true
 
@@ -596,15 +611,19 @@ local function dns_session(task, cache_key, replayable)
     known = function(name)
       return answers[name] ~= nil or waiting[name] ~= nil
     end,
+    -- What this session has got must not be replayed
     invalidate = function()
       complete = false
     end,
-    -- `export` (optional) is called once everything has been answered, to
-    -- store the facts of the caller; false if they could not be stored
-    finish = function(export)
-      emitted = true
-      on_complete = export
-      save_completion()
+    -- All requests of the caller have been submitted. `store` (optional) is
+    -- called once everything has been answered, to store the facts of the
+    -- caller in an exporting session; false if they could not be stored
+    finish = function(store)
+      if export then
+        emitted = true
+        on_complete = store
+        save_completion()
+      end
     end,
   }
 end

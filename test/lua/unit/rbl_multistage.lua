@@ -80,6 +80,39 @@ context('RBL multistage helpers', function()
     assert_equal(3, results)
   end)
 
+  test('a session that exports nothing keeps no replay state', function()
+    local task, facts, requests = dns_task(true)
+    local dns = rbl.dns_session(task, 'rule', false)
+    local lookup = function() end
+    local answered = 0
+
+    -- Nothing waits for the answers to be complete: a plain request goes to
+    -- the resolver as it is
+    assert_true(dns.resolve('a', { name = 'origin.example', callback = lookup }))
+    assert_equal(lookup, requests[1].params.callback)
+    dns.query('test.example', true, function(ips, err, _, foreign)
+      assert_nil(err)
+      assert_equal('127.0.0.2', tostring(ips[1]))
+      assert_false(foreign)
+      answered = answered + 1
+    end)
+    dns.finish(function() error('nothing is stored') end)
+    requests[2].params.callback(nil, 'test.example', { ip.from_string('127.0.0.2') }, nil)
+    assert_equal(1, answered)
+    assert_nil(next(facts))
+
+    -- The answer is shared with the other part of the rule all the same
+    local late = rbl.dns_session(task, 'rule', false)
+    late.query('test.example', true, function(_, _, _, foreign)
+      assert_true(foreign)
+      answered = answered + 1
+    end)
+    late.finish()
+    assert_equal(2, #requests)
+    assert_equal(2, answered)
+    assert_nil(next(facts))
+  end)
+
   test('DNS submission failure cannot be exported as a completed miss', function()
     local task, facts, requests = dns_task(false)
     local dns = rbl.dns_session(task, 'rule', true)
