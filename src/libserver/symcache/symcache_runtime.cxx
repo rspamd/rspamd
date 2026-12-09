@@ -1223,6 +1223,11 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 			msg_debug_cache_task("item %s, %d is now pending with %d async events", item->symbol.data(),
 								 item->id, dyn_item->async_events);
 
+			if (item->has_start_rdeps) {
+				/* Dependents that have waited merely for this item to start */
+				process_item_rdeps(task, item, true);
+			}
+
 			return false;
 		}
 		else {
@@ -1390,8 +1395,15 @@ auto symcache_runtime::check_item_deps(struct rspamd_task *task, symcache &cache
 														item_status_to_str(dep_dyn_item->status));
 						}
 						else if (!process_symbol(task, cache, dep.item, dep_dyn_item)) {
-							/* Now started, but has events pending */
-							ret = false;
+							/*
+							 * Now started, but has events pending: that is enough
+							 * for a start dependency, unless it could not start
+							 */
+							if (!dep.start || (dep_dyn_item->status != cache_item_status::started &&
+											   dep_dyn_item->status != cache_item_status::pending)) {
+								ret = false;
+							}
+
 							msg_debug_cache_task_lambda("started check of %d(%s) symbol "
 														"as dep for "
 														"%d(%s)",
@@ -1418,7 +1430,11 @@ auto symcache_runtime::check_item_deps(struct rspamd_task *task, symcache &cache
 												item->id, item->symbol.c_str(),
 												dep_dyn_item->async_events);
 					g_assert(dep_dyn_item->async_events > 0);
-					ret = false;
+
+					if (!dep.start) {
+						/* A start dependency does not wait for the events */
+						ret = false;
+					}
 				}
 			}
 			else {
@@ -1660,7 +1676,7 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 	process_item_rdeps(task, item);
 }
 
-auto symcache_runtime::process_item_rdeps(struct rspamd_task *task, cache_item *item) -> void
+auto symcache_runtime::process_item_rdeps(struct rspamd_task *task, cache_item *item, bool start_only) -> void
 {
 	auto *cache_ptr = reinterpret_cast<symcache *>(task->cfg->cache);
 
@@ -1674,7 +1690,7 @@ auto symcache_runtime::process_item_rdeps(struct rspamd_task *task, cache_item *
 		 * instead of waiting for every in-flight event to drain. The score
 		 * limit does not apply: a checkpoint never stops on a partial score. */
 		for (const auto &[id, rdep]: item->rdeps.values()) {
-			if (!rdep.item || slow_status == slow_status::enabled) {
+			if (!rdep.item || slow_status == slow_status::enabled || (start_only && !rdep.start)) {
 				continue;
 			}
 
@@ -1693,7 +1709,7 @@ auto symcache_runtime::process_item_rdeps(struct rspamd_task *task, cache_item *
 	}
 
 	for (const auto &[id, rdep]: item->rdeps.values()) {
-		if (rdep.item) {
+		if (rdep.item && (!start_only || rdep.start)) {
 			if (rdep.item->get_stage() != cur_stage) {
 				/* The stage loop deals with it when its stage comes */
 				continue;

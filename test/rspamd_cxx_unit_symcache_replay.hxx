@@ -384,6 +384,54 @@ checkpoint_config:register_dependency('RESTORED_CONSUMER', 'RESTORED')
 		run_lua("assert(producer_calls == 2 and restore_calls == 1 and consumed)");
 	}
 
+	TEST_CASE_FIXTURE(checkpoint_fixture, "a start dependency is replayed or started before its dependent")
+	{
+		/* MESSAGE is registered first: only the dependency orders the two */
+		run_lua(R"lua(
+order, accept_replay, in_flight = {}, true, false
+checkpoint_config:register_symbol {
+  name = 'MESSAGE', callback = function(task)
+    order[#order + 1] = 'message:' .. tostring(task:get_mempool():get_variable('envelope'))
+  end,
+}
+checkpoint_config:register_symbol {
+  name = 'ENVELOPE', required_inputs = {'sender'}, replay_version = 1,
+  callback = function(task)
+    order[#order + 1] = 'envelope'
+    task:get_mempool():set_variable('envelope', 'called')
+    task:set_check_fact('state', 'done')
+    if in_flight then
+      -- Not finished when the callback returns
+      task:add_timer(3600, function() end)
+    end
+  end,
+  replay_callback = function(task, facts)
+    order[#order + 1] = 'replay'
+    task:get_mempool():set_variable('envelope', 'replayed')
+    return accept_replay
+  end,
+}
+checkpoint_config:register_dependency('MESSAGE', 'ENVELOPE', {start = true})
+)lua");
+		init();
+		REQUIRE(checkpoint() == RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE);
+		replay_record record{rspamd_symcache_export_checkpoint(task, "txn"), &ucl_object_unref};
+		REQUIRE(record != nullptr);
+		run_lua("assert(table.concat(order, ',') == 'envelope', table.concat(order, ',')); order = {}");
+
+		new_task();
+		REQUIRE(rspamd_symcache_import_checkpoint(task, record.get(), "txn"));
+		full_scan();
+		run_lua("assert(table.concat(order, ',') == 'replay,message:replayed', table.concat(order, ',')); order = {}");
+
+		/* A rejected replay runs the dependency: its dependent follows the call, not the events */
+		run_lua("accept_replay, in_flight = false, true");
+		new_task();
+		REQUIRE(rspamd_symcache_import_checkpoint(task, record.get(), "txn"));
+		CHECK_FALSE(filters());
+		run_lua("assert(table.concat(order, ',') == 'replay,envelope,message:called', table.concat(order, ','))");
+	}
+
 	TEST_CASE_FIXTURE(checkpoint_fixture, "rejected replay runs the producer and dependent without stale evidence")
 	{
 		run_lua(R"lua(

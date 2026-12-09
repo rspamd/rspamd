@@ -455,16 +455,27 @@ end
 
 -- Keep DNS accounting and the per-rule answer cache shared by both phases.
 -- An incomplete submission cannot become a reusable negative result.
+--
+-- The parts of a rule can be in flight at the same time, so the queries in
+-- flight are shared as the answers are: a name is asked once per rule and
+-- task. Only the part that has sent a query holds its symbol until the
+-- answer and stores it in its facts; a part that joins the query has its
+-- callback called with the answer, nothing more. It is therefore the message
+-- part that joins: it starts when the envelope part has sent its queries, and
+-- nothing but the public symbol, which waits for both parts, depends on it.
 local function dns_session(task, cache_key, replayable)
   local resolver = task:get_resolver()
+  local waiting_key = cache_key .. ':waiting'
   local answers = task:cache_get(cache_key) or {}
-  -- `own`: names this session has asked itself; any other cached answer
-  -- comes from the other part of the rule, executed or replayed
-  local exported_answers, waiting, own = {}, {}, {}
+  local waiting = task:cache_get(waiting_key) or {}
+  -- `own`: names this session has asked itself; any other answer comes from
+  -- the other part of the rule, executed or replayed
+  local exported_answers, own = {}, {}
   local pending, emitted, complete = 0, false, true
   local on_complete
 
   task:cache_set(cache_key, answers)
+  task:cache_set(waiting_key, waiting)
 
   local function save_completion()
     if replayable and emitted and pending == 0 then
@@ -517,13 +528,24 @@ local function dns_session(task, cache_key, replayable)
       return true
     end
 
-    if waiting[name] then
-      table.insert(waiting[name], callback)
+    local inflight = waiting[name]
+
+    if inflight then
+      if inflight.own == own then
+        table.insert(inflight, callback)
+      else
+        -- Asked by the other part of the rule
+        if not inflight.joined then
+          inflight.joined = {}
+        end
+
+        table.insert(inflight.joined, callback)
+      end
 
       return true
     end
 
-    waiting[name] = { callback }
+    waiting[name] = { own = own, callback }
 
     if not resolve('a', {
       task = task,
@@ -542,11 +564,21 @@ local function dns_session(task, cache_key, replayable)
         answers[name] = answer
         own[name] = true
 
-        for _, cb in ipairs(waiting[name]) do
+        local waiters = waiting[name]
+        waiting[name] = nil
+
+        for _, cb in ipairs(waiters) do
           cb(results, err, answer, false)
         end
 
-        waiting[name] = nil
+        if waiters.joined then
+          -- The part that has sent the query has scored the answer: the
+          -- other one merges into it, as it does with an answer that was
+          -- there before it has started
+          for _, cb in ipairs(waiters.joined) do
+            cb(results, err, answer, true)
+          end
+        end
       end,
     }) then
       waiting[name] = nil

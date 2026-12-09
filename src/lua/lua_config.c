@@ -292,6 +292,13 @@ LUA_FUNCTION_DEF(config, register_callback_symbol_priority);
  * disabled), unless `hard` is set: then the dependent symbol is not executed when its
  * dependency has been disabled or skipped.
  *
+ * The last argument can also be a table of flags, `{hard = true, start = true}`.
+ * A `start` dependency orders the callbacks only: the dependent symbol is started
+ * as soon as its dependency has started (its callback has been called, or its
+ * result has been replayed) or is known not to run, without waiting for the
+ * asynchronous requests of the dependency. Both symbols then wait for their replies
+ * concurrently, so the dependent must not need the final result of the dependency.
+ *
  * A dependency may point to the same stage or to an earlier one (e.g. a normal symbol
  * depending on a prefilter, a postfilter depending on a normal symbol). A prefilter
  * may also depend on a normal symbol: that symbol is then hoisted to the prefilter
@@ -300,7 +307,8 @@ LUA_FUNCTION_DEF(config, register_callback_symbol_priority);
  * configuration time; `rspamadm configdump -e` shows the resulting execution plan.
  * @param {number|string} id id or name of source (numeric id is returned by all register_*_symbol)
  * @param {string} depname dependency name
- * @param {boolean} hard if true, the source is skipped when the dependency is disabled or skipped
+ * @param {boolean|table} hard if true, the source is skipped when the dependency is disabled or skipped;
+ * or a table with the optional boolean flags `hard` and `start`
  * @example
 local function cb(task)
 ...
@@ -3168,16 +3176,32 @@ lua_config_register_dependency(lua_State *L)
 	else {
 		child = luaL_checkstring(L, 2);
 		parent = luaL_checkstring(L, 3);
-		/* Optional 4th arg: true = hard dep (cascade-disable when dep disabled) */
-		gboolean hard = FALSE;
+		/*
+		 * Optional 4th arg: true = hard dep (cascade-disable when dep disabled),
+		 * or a table of flags: `hard`, `start`
+		 */
+		gboolean hard = FALSE, start = FALSE;
 
 		if (lua_isboolean(L, 4)) {
 			hard = lua_toboolean(L, 4);
 		}
+		else if (lua_istable(L, 4)) {
+			lua_getfield(L, 4, "hard");
+			hard = lua_toboolean(L, -1);
+			lua_getfield(L, 4, "start");
+			start = lua_toboolean(L, -1);
+			lua_pop(L, 2);
+		}
 
 		if (child != NULL && parent != NULL) {
-			rspamd_symcache_add_delayed_dependency(cfg->cache, child,
-												   parent, hard);
+			if (start) {
+				rspamd_symcache_add_delayed_start_dependency(cfg->cache, child,
+															 parent, hard);
+			}
+			else {
+				rspamd_symcache_add_delayed_dependency(cfg->cache, child,
+													   parent, hard);
+			}
 		}
 	}
 

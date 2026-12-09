@@ -374,6 +374,20 @@ void rspamd_symcache_add_delayed_dependency(struct rspamd_symcache *cache,
 											gboolean hard);
 
 /**
+ * Add delayed start dependency: `from` waits until `to` has started (it has
+ * been called or replayed) or will not run, but not for the asynchronous
+ * events of `to`. The callbacks keep their order while the asynchronous work
+ * of both runs concurrently
+ * @param cache
+ * @param from
+ * @param to
+ * @param hard if TRUE, disabling the dependency cascade-disables the dependent
+ */
+void rspamd_symcache_add_delayed_start_dependency(struct rspamd_symcache *cache,
+												  const char *from, const char *to,
+												  gboolean hard);
+
+/**
  * Get abstract callback data for a symbol (or its parent symbol)
  * @param cache cache object
  * @param symbol symbol name

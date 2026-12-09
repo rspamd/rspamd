@@ -351,6 +351,14 @@ void rspamd_symcache_add_delayed_dependency(struct rspamd_symcache *cache,
 	real_cache->add_delayed_dependency(from, to, hard);
 }
 
+void rspamd_symcache_add_delayed_start_dependency(struct rspamd_symcache *cache,
+												  const char *from, const char *to,
+												  gboolean hard)
+{
+	auto *real_cache = C_API_SYMCACHE(cache);
+	real_cache->add_delayed_dependency(from, to, hard, true);
+}
+
 const char *
 rspamd_symcache_get_parent(struct rspamd_symcache *cache,
 						   const char *symbol)
@@ -640,6 +648,9 @@ void rspamd_symcache_get_symbol_details(struct rspamd_symcache *cache,
 						ucl_object_insert_key(dep_ucl,
 											  ucl_object_frombool(dep.hard),
 											  "hard", strlen("hard"), false);
+						ucl_object_insert_key(dep_ucl,
+											  ucl_object_frombool(dep.start),
+											  "start", strlen("start"), false);
 						ucl_array_append(deps_ucl, dep_ucl);
 					}
 				}

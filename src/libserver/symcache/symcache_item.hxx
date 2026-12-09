@@ -230,10 +230,12 @@ struct cache_dependency {
 	std::string sym;       /* Symbolic dep name */
 	int virtual_source_id; /* Virtual source */
 	bool hard;             /* Hard dep: cascade-disable dependent when dep is disabled by settings */
+	bool start;            /* Start dep: satisfied as soon as the dependency has started, see add_dependency */
 public:
 	/* Default piecewise constructor */
-	explicit cache_dependency(cache_item *_item, std::string _sym, int _vid, bool _hard = false)
-		: item(_item), sym(std::move(_sym)), virtual_source_id(_vid), hard(_hard)
+	explicit cache_dependency(cache_item *_item, std::string _sym, int _vid, bool _hard = false,
+							  bool _start = false)
+		: item(_item), sym(std::move(_sym)), virtual_source_id(_vid), hard(_hard), start(_start)
 	{
 	}
 };
@@ -331,6 +333,8 @@ struct cache_item : std::enable_shared_from_this<cache_item> {
 	ankerl::unordered_dense::map<int, cache_dependency> deps;
 	/* Reverse dependencies */
 	ankerl::unordered_dense::map<int, cache_dependency> rdeps;
+	/* Some of the reverse dependencies only wait for this item to start */
+	bool has_start_rdeps = false;
 
 public:
 	/**

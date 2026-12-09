@@ -99,6 +99,27 @@ struct checkpoint_fixture {
 		rspamd_symcache_add_delayed_dependency(cfg->cache, from, to, hard);
 	}
 
+	void starts_after(const char *from, const char *to)
+	{
+		rspamd_symcache_add_delayed_start_dependency(cfg->cache, from, to, FALSE);
+	}
+
+	/* Completes the asynchronous event of one callback */
+	void finish_async(const char *name)
+	{
+		for (auto &cb: callbacks) {
+			if (cb.item && cb.name == name) {
+				rspamd_session_remove_event(task->s, event_done, &cb);
+				cb.item = nullptr;
+			}
+		}
+	}
+
+	auto filters()
+	{
+		return rspamd_symcache_process_symbols(task, cfg->cache, RSPAMD_TASK_STAGE_FILTERS);
+	}
+
 	void init()
 	{
 		REQUIRE(rspamd_symcache_init(cfg->cache));
@@ -390,6 +411,103 @@ cfg:register_symbol({name = 'LUA_CONDITION', required_inputs = {'sender'},
 		CHECK(task->processed_stages == 0);
 		full_scan();
 		CHECK(calls.size() == 2);
+	}
+
+	TEST_CASE_FIXTURE(checkpoint_fixture, "a start dependency orders the callbacks without waiting for events")
+	{
+		auto message_first = false;
+
+		/* Whatever the order of the cache is, the dependency is called first */
+		SUBCASE("the dependent is registered first")
+		{
+			message_first = true;
+		}
+		SUBCASE("the dependency is registered first")
+		{
+		}
+
+		if (message_first) {
+			add("MESSAGE", RSPAMD_SYMCACHE_INPUT_EOM, SYMBOL_TYPE_NORMAL, true);
+		}
+
+		add("ENVELOPE", envelope, SYMBOL_TYPE_NORMAL, true);
+
+		if (!message_first) {
+			add("MESSAGE", RSPAMD_SYMCACHE_INPUT_EOM, SYMBOL_TYPE_NORMAL, true);
+		}
+
+		add("CONSUMER");
+		starts_after("MESSAGE", "ENVELOPE");
+		depends("CONSUMER", "ENVELOPE");
+		init();
+		CHECK_FALSE(filters());
+		/* ENVELOPE is in flight: MESSAGE runs with it, an ordinary dependent waits */
+		CHECK(calls == std::vector<std::string>{"ENVELOPE", "MESSAGE"});
+		finish_async("MESSAGE");
+		CHECK(calls.size() == 2);
+		finish_async("ENVELOPE");
+		CHECK(calls == std::vector<std::string>{"ENVELOPE", "MESSAGE", "CONSUMER"});
+		CHECK(filters());
+
+		std::unique_ptr<ucl_object_t, decltype(&ucl_object_unref)> details{ucl_object_typed_new(UCL_OBJECT),
+																		   &ucl_object_unref};
+		rspamd_symcache_get_symbol_details(cfg->cache, "MESSAGE", details.get());
+		const auto *dep = ucl_array_head(ucl_object_lookup(details.get(), "dependencies"));
+		REQUIRE(dep != nullptr);
+		CHECK(std::string{ucl_object_tostring(ucl_object_lookup(dep, "symbol"))} == "ENVELOPE");
+		CHECK(ucl_object_toboolean(ucl_object_lookup(dep, "start")));
+		details.reset(ucl_object_typed_new(UCL_OBJECT));
+		rspamd_symcache_get_symbol_details(cfg->cache, "CONSUMER", details.get());
+		dep = ucl_array_head(ucl_object_lookup(details.get(), "dependencies"));
+		REQUIRE(dep != nullptr);
+		CHECK_FALSE(ucl_object_toboolean(ucl_object_lookup(dep, "start")));
+	}
+
+	TEST_CASE_FIXTURE(checkpoint_fixture, "a start dependent waits until its dependency can start")
+	{
+		add("MESSAGE");
+		add("GATE", envelope, SYMBOL_TYPE_NORMAL, true);
+		add("ENVELOPE", envelope, SYMBOL_TYPE_NORMAL, true);
+		add("CONSUMER");
+		depends("ENVELOPE", "GATE");
+		depends("CONSUMER", "ENVELOPE");
+		starts_after("MESSAGE", "ENVELOPE");
+		init();
+		CHECK_FALSE(filters());
+		CHECK(calls == std::vector<std::string>{"GATE"});
+		finish_async("GATE");
+		/* Released by the start of ENVELOPE, which is still in flight */
+		CHECK(calls == std::vector<std::string>{"GATE", "ENVELOPE", "MESSAGE"});
+		CHECK_FALSE(filters());
+		finish_async();
+		CHECK(calls == std::vector<std::string>{"GATE", "ENVELOPE", "MESSAGE", "CONSUMER"});
+		CHECK(filters());
+	}
+
+	TEST_CASE_FIXTURE(checkpoint_fixture, "a start dependent does not wait for a dependency that will not run")
+	{
+		add("MESSAGE");
+		add("ENVELOPE", RSPAMD_SYMCACHE_INPUT_BODY, SYMBOL_TYPE_NORMAL, true);
+		starts_after("MESSAGE", "ENVELOPE");
+		init();
+		REQUIRE(checkpoint() == RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE);
+		REQUIRE(rspamd_symcache_disable_symbol(task, cfg->cache, "ENVELOPE"));
+		full_scan();
+		CHECK(calls == std::vector<std::string>{"MESSAGE"});
+	}
+
+	TEST_CASE_FIXTURE(checkpoint_fixture, "an ordinary dependency on the same symbol overrides a start one")
+	{
+		add("MESSAGE");
+		add("ENVELOPE", envelope, SYMBOL_TYPE_NORMAL, true);
+		starts_after("MESSAGE", "ENVELOPE");
+		depends("MESSAGE", "ENVELOPE");
+		init();
+		CHECK_FALSE(filters());
+		CHECK(calls == std::vector<std::string>{"ENVELOPE"});
+		finish_async();
+		CHECK(calls == std::vector<std::string>{"ENVELOPE", "MESSAGE"});
+		CHECK(filters());
 	}
 
 	TEST_CASE_FIXTURE(checkpoint_fixture, "new input unblocks deferred checks and shrinking input is rejected")

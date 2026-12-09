@@ -400,8 +400,9 @@ public:
 	 * Process unblocked reverse dependencies of the specific item
 	 * @param task
 	 * @param item
+	 * @param start_only merely the dependents that wait for the item to start
 	 */
-	auto process_item_rdeps(struct rspamd_task *task, cache_item *item) -> void;
+	auto process_item_rdeps(struct rspamd_task *task, cache_item *item, bool start_only = false) -> void;
 
 	/* XXX: a helper to allow hiding internal implementation of the slow timer structure */
 	auto unset_slow() -> void

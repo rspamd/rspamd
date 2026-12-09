@@ -173,7 +173,8 @@ auto cache_item::process_deps(const symcache &cache) -> void
 			 */
 			if (!dit->rdeps.contains(real_source->id)) {
 				dit->rdeps.emplace(real_source->id,
-								   cache_dependency{real_source, real_source->symbol, -1, dep.hard});
+								   cache_dependency{real_source, real_source->symbol, -1, dep.hard, dep.start});
+				dit->has_start_rdeps |= dep.start;
 				msg_debug_cache("added reverse dependency from %d on %d", real_source->id,
 								dit->id);
 			}

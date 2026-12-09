@@ -545,7 +545,8 @@ end
 -- callbacks for one rule, so they share its DNS answers and its DNS budget
 local function gen_rbl_callback(rule, phase, replayable, split)
   local envelope = phase == 'envelope'
-  -- The message part is the last one to run (it depends on the envelope part)
+  -- The message part is the last one to submit its requests: it is called
+  -- after the envelope part and, with a DNS budget, after its answers
   local last = not (envelope and split)
   local cache_key = 'rbl_answers:' .. rule.symbol
   local budget_key = 'rbl_budget:' .. rule.symbol
@@ -1837,11 +1838,24 @@ local function add_rbl(key, rbl, global_opts)
 
     if has_envelope then
       -- The envelope part goes first: the message part reuses its answers
-      -- for a query shared by the two source sets and goes on with its DNS
-      -- budget. Each part reports only its own labels; for a query the
-      -- envelope part has scored they are added to the inserted symbol
-      -- (see merge_checks).
-      rspamd_config:register_dependency(message_sym, envelope_sym)
+      -- for a query shared by the two source sets. Each part reports only
+      -- its own labels; for a query the envelope part has scored they are
+      -- added to the inserted symbol (see merge_checks).
+      if rbl.max_dns_requests or rbl.resolve_ip then
+        -- The message part needs what the envelope part ends with: the rest
+        -- of the DNS budget, or the queries for the addresses it resolves.
+        -- Those are sent after its callback has returned and could find a
+        -- query of the message part in flight, which the envelope part
+        -- must not join (see dns_session). So the message part waits for
+        -- the answers of the envelope part.
+        rspamd_config:register_dependency(message_sym, envelope_sym)
+      else
+        -- All queries of the envelope part are sent, or its answers are
+        -- replayed, when its callback returns. The message part starts
+        -- right after that and joins the queries that are in flight, so
+        -- both parts wait for DNS in the same round.
+        rspamd_config:register_dependency(message_sym, envelope_sym, { start = true })
+      end
     end
 
     if rbl.is_whitelist and rbl.selector then

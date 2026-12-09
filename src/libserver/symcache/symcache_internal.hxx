@@ -203,9 +203,11 @@ struct delayed_cache_dependency {
 	std::string from;
 	std::string to;
 	bool hard;
+	bool start;
 
-	delayed_cache_dependency(std::string_view _from, std::string_view _to, bool _hard = false)
-		: from(_from), to(_to), hard(_hard)
+	delayed_cache_dependency(std::string_view _from, std::string_view _to, bool _hard = false,
+							 bool _start = false)
+		: from(_from), to(_to), hard(_hard), start(_start)
 	{
 	}
 };
@@ -483,22 +485,29 @@ public:
 	 * @param id_from
 	 * @param to
 	 * @param virtual_id_from
+	 * @param hard cascade-disable the dependent when the dependency is disabled
+	 * @param start the dependent waits until the dependency has started (it
+	 * has been called or replayed) or will not run at all, but not for its
+	 * asynchronous events: both then run concurrently, in a fixed order of
+	 * their callbacks
 	 * @return
 	 */
-	auto add_dependency(int id_from, std::string_view to, int id_to, int virtual_id_from, bool hard = false) -> void;
+	auto add_dependency(int id_from, std::string_view to, int id_to, int virtual_id_from, bool hard = false,
+						bool start = false) -> void;
 
 	/**
 	 * Add a delayed dependency between symbols that will be resolved on the init stage
 	 * @param from
 	 * @param to
 	 */
-	auto add_delayed_dependency(std::string_view from, std::string_view to, bool hard = false) -> void
+	auto add_delayed_dependency(std::string_view from, std::string_view to, bool hard = false,
+								bool start = false) -> void
 	{
 		if (!delayed_deps) {
 			delayed_deps = std::make_unique<std::vector<delayed_cache_dependency>>();
 		}
 
-		delayed_deps->emplace_back(from, to, hard);
+		delayed_deps->emplace_back(from, to, hard, start);
 	}
 
 	/**
