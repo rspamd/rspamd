@@ -1116,6 +1116,7 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 	gboolean eqsign_seen = FALSE;
 	enum {
 		parse_type,
+		parse_after_type,
 		parse_subtype,
 		parse_after_subtype,
 		parse_param_name,
@@ -1150,12 +1151,33 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 				next_state = parse_subtype;
 				p++;
 			}
+			else if (*p == '(') {
+				/* type(comment)/subtype */
+				val.type.begin = c;
+				val.type.len = p - c;
+				obraces = 1;
+				ebraces = 0;
+				p++;
+				state = parse_comment;
+				next_state = parse_after_type;
+			}
 			else {
 				p++;
 			}
 			break;
+		case parse_after_type:
+			if (*p == '/') {
+				p++;
+				state = parse_space;
+				next_state = parse_subtype;
+			}
+			else {
+				/* We have type without subtype */
+				state = parse_after_subtype;
+			}
+			break;
 		case parse_subtype:
-			if (g_ascii_isspace(*p) || *p == ';') {
+			if (g_ascii_isspace(*p) || *p == ';' || *p == '(') {
 				val.subtype.begin = c;
 				val.subtype.len = p - c;
 				state = parse_after_subtype;
@@ -1165,18 +1187,19 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 			}
 			break;
 		case parse_after_subtype:
+			/*
+			 * Between parameters: skip separators and comments, then start a
+			 * new parameter from scratch. Every parameter must start here,
+			 * otherwise a stale `eqsign_seen' or a leading `;' leaks into it
+			 */
 			if (*p == ';' || g_ascii_isspace(*p)) {
 				p++;
 			}
 			else if (*p == '(') {
-				c = p;
 				state = parse_comment;
-				next_state = parse_param_name;
+				next_state = parse_after_subtype;
 				obraces = 1;
 				ebraces = 0;
-				pname_start = NULL;
-				pname_end = NULL;
-				eqsign_seen = FALSE;
 				p++;
 			}
 			else {
@@ -1200,6 +1223,20 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 				pname_end = p;
 				state = parse_param_after_name;
 			}
+			else if (*p == '(') {
+				/* name(comment)=value */
+				pname_start = c;
+				pname_end = p;
+				obraces = 1;
+				ebraces = 0;
+				p++;
+				state = parse_comment;
+				next_state = parse_param_after_name;
+			}
+			else if (*p == ';') {
+				/* Parameter without value, the next one starts after `;' */
+				state = parse_after_subtype;
+			}
 			else {
 				p++;
 			}
@@ -1220,6 +1257,18 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 					eqsign_seen = TRUE;
 					p++;
 				}
+			}
+			else if (*p == '(') {
+				/* name (comment) = (comment) value */
+				obraces = 1;
+				ebraces = 0;
+				p++;
+				state = parse_comment;
+				next_state = parse_param_after_name;
+			}
+			else if (*p == ';' && !eqsign_seen) {
+				/* Parameter without value, the next one starts after `;' */
+				state = parse_after_subtype;
 			}
 			else {
 				if (eqsign_seen) {
@@ -1248,10 +1297,7 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 												  pname_end, c, p);
 				}
 
-				state = parse_space;
-				next_state = parse_param_name;
-				pname_start = NULL;
-				pname_end = NULL;
+				state = parse_after_subtype;
 			}
 			else if (*p == '(') {
 				if (pname_start && pname_end && pname_end > pname_start) {
@@ -1263,9 +1309,7 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 				ebraces = 0;
 				p++;
 				state = parse_comment;
-				next_state = parse_param_name;
-				pname_start = NULL;
-				pname_end = NULL;
+				next_state = parse_after_subtype;
 			}
 			else if (*p == ';') {
 				if (pname_start && pname_end && pname_end > pname_start) {
@@ -1274,10 +1318,7 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 				}
 
 				p++;
-				state = parse_space;
-				next_state = parse_param_name;
-				pname_start = NULL;
-				pname_end = NULL;
+				state = parse_after_subtype;
 			}
 			else {
 				p++;
@@ -1300,34 +1341,27 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 
 				if (*p == ';') {
 					p++;
-					state = parse_space;
-					next_state = parse_param_name;
-					pname_start = NULL;
-					pname_end = NULL;
+					state = parse_after_subtype;
 					continue;
 				}
 			}
 
 			/* We should not normally be here in fact */
 			if (g_ascii_isspace(*p)) {
-				state = parse_space;
-				next_state = parse_param_name;
-				pname_start = NULL;
-				pname_end = NULL;
+				state = parse_after_subtype;
 			}
 			else if (*p == '(') {
 				obraces = 1;
 				ebraces = 0;
 				p++;
 				state = parse_comment;
-				next_state = parse_param_name;
-				pname_start = NULL;
-				pname_end = NULL;
+				next_state = parse_after_subtype;
 			}
 			else {
 				state = parse_param_name;
 				pname_start = NULL;
 				pname_end = NULL;
+				eqsign_seen = FALSE;
 				c = p;
 			}
 			break;
@@ -1351,7 +1385,16 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 			}
 			break;
 		case parse_comment:
-			if (*p == '(') {
+			if (*p == '\\') {
+				/* Quoted pair: an escaped parenthesis does not count */
+				if (p + 1 < end) {
+					p += 2;
+				}
+				else {
+					p++;
+				}
+			}
+			else if (*p == '(') {
 				obraces++;
 				p++;
 			}
@@ -1360,7 +1403,12 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 				p++;
 
 				if (ebraces == obraces && p < end) {
-					if (g_ascii_isspace(*p)) {
+					if (next_state == parse_after_subtype ||
+						next_state == parse_param_after_name) {
+						/* These states skip spaces and comments on their own */
+						state = next_state;
+					}
+					else if (g_ascii_isspace(*p)) {
 						state = parse_space;
 					}
 					else {
