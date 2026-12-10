@@ -22,10 +22,12 @@ Scan With Rules
 # symbols cache has it
 Message Part Should Start After Envelope Part
   [Arguments]  ${rule}  ${start}
-  ${deps} =  Evaluate
-  ...  [d for d in $SYMBOL_DETAILS['symbols']['${rule}_MESSAGE']['dependencies'] if d['symbol'] == '${rule}_ENVELOPE']
-  Length Should Be  ${deps}  1
-  Should Be Equal  ${deps}[0][start]  ${start}
+  ${part} =  Evaluate
+  ...  [s for b in $EXEC_PLAN['exec_plan'] for s in b['symbols'] if s['symbol'] == '${rule}_MESSAGE']
+  Length Should Be  ${part}  1
+  List Should Contain Value  ${part}[0][dependencies]  ${rule}_ENVELOPE
+  ${started} =  Evaluate  '${rule}_ENVELOPE' in $part[0].get('start_dependencies', [])
+  Should Be Equal  ${started}  ${start}
 
 Parts Setup
   Rspamd Setup
@@ -34,16 +36,16 @@ Parts Setup
   ...  --var\=DBDIR\=${RSPAMD_TMPDIR}
   ...  --var\=LOCAL_CONFDIR\=/non-existent
   ...  --var\=CONFDIR\=${RSPAMD_TESTDIR}/../../conf/
-  ...  configdump  -c  ${CONFIG}  -d  -j
+  ...  configdump  -c  ${CONFIG}  -e  -j
   ...  env:RSPAMD_LOCAL_CONFDIR=/non-existent
   ...  env:RSPAMD_TMPDIR=${RSPAMD_TMPDIR}
   ...  env:RSPAMD_CONFDIR=${RSPAMD_TESTDIR}/../../conf/
-  ...  stdout=${RSPAMD_TMPDIR}/symbol-details.json  stderr=DEVNULL
+  ...  stdout=${RSPAMD_TMPDIR}/exec-plan.json  stderr=DEVNULL
   Should Be Equal As Integers  ${result.rc}  0
-  ${out} =  Get File  ${RSPAMD_TMPDIR}/symbol-details.json  encoding_errors=ignore
+  ${out} =  Get File  ${RSPAMD_TMPDIR}/exec-plan.json  encoding_errors=ignore
   # The dump follows what the configuration has logged
-  ${details} =  Evaluate  json.loads($out[$out.index(chr(10) + '{' + chr(10)):])
-  Set Suite Variable  ${SYMBOL_DETAILS}  ${details}
+  ${plan} =  Evaluate  json.loads($out[$out.index(chr(10) + '{' + chr(10)):])
+  Set Suite Variable  ${EXEC_PLAN}  ${plan}
 
 *** Test Cases ***
 # The envelope part of a rule is called (or replayed) before the message part:
@@ -94,3 +96,21 @@ SHARED WHITELIST QUERY WHITELISTS BOTH PARTS
   Expect Symbol With Exact Options  RP_WHITE_HIT  shared-parts.com:helo  shared-parts.com:url
   Do Not Expect Symbol  RP_BLACK
   Expect Symbol With Exact Options  RBL_PARTS_DNS  1
+
+# The parts of a rule and the envelope whitelist callback are internal: they
+# are not symbols of the metric, so they are not listed with a score to edit
+PARTS ARE NOT METRIC SYMBOLS
+  Scan File  ${MESSAGE}  IP=1.2.3.4  Helo=helo-parts.com
+  ...  Settings={symbols_enabled = [RBL_PARTS_METRIC]}
+  Expect Symbol With Exact Options  RBL_PARTS_METRIC  none
+
+# Group settings reach the parts through the symbol of their rule, the parts
+# themselves are in no group
+GROUP SETTINGS APPLY TO THE PARTS
+  Scan File  ${MESSAGE}  IP=1.2.3.4  Helo=helo-parts.com
+  ...  Settings={groups_enabled = [rbl]}
+  Expect Symbol With Exact Options  RP_CONCURRENT  helo-parts.com:helo  before-answers:selector
+  Scan File  ${MESSAGE}  IP=1.2.3.4  Helo=helo-parts.com
+  ...  Settings={symbols_enabled = [RP_CONCURRENT, RBL_PARTS_DNS], groups_disabled = [rbl]}
+  Do Not Expect Symbol  RP_CONCURRENT
+  Expect Symbol With Exact Options  RBL_PARTS_DNS  0

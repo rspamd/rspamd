@@ -1820,7 +1820,8 @@ local function add_rbl(key, rbl, global_opts)
       type = 'callback',
       execution_parent = id,
       callback = cb,
-      group = 'rbl',
+      -- Not `group`: that would make the part a symbol of the metric
+      groups = { 'rbl' },
       flags = table.concat(flags_tbl, ','),
       required_inputs = early and { 'connection', 'helo' } or { 'eom' },
       replay_version = early and 1 or nil,
@@ -2164,7 +2165,7 @@ rspamd_config:register_symbol {
   name = 'RBL_ENVELOPE_WHITE',
   type = 'callback',
   flags = 'nice,empty,no_squeeze',
-  group = 'rbl',
+  groups = { 'rbl' },
   required_inputs = { 'connection', 'helo' },
   replay_version = 1,
   augmentations = { string.format("timeout=%f", rspamd_config:get_dns_timeout() or 0.0) },

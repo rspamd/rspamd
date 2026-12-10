@@ -727,15 +727,31 @@ ucl_object_t *rspamd_symcache_dump_exec_plan(struct rspamd_symcache *cache)
 
 			if (!sym->deps.empty()) {
 				auto *deps_ucl = ucl_object_typed_new(UCL_ARRAY);
+				/* Those of the dependencies that are waited for merely to start */
+				ucl_object_t *start_deps_ucl = nullptr;
 
 				for (const auto &[_id, dep]: sym->deps) {
 					if (dep.item != nullptr) {
 						ucl_array_append(deps_ucl, ucl_object_fromstring(dep.item->get_name().c_str()));
+
+						if (dep.start) {
+							if (start_deps_ucl == nullptr) {
+								start_deps_ucl = ucl_object_typed_new(UCL_ARRAY);
+							}
+
+							ucl_array_append(start_deps_ucl,
+											 ucl_object_fromstring(dep.item->get_name().c_str()));
+						}
 					}
 				}
 
 				ucl_object_insert_key(sym_ucl, deps_ucl,
 									  "dependencies", strlen("dependencies"), false);
+
+				if (start_deps_ucl != nullptr) {
+					ucl_object_insert_key(sym_ucl, start_deps_ucl,
+										  "start_dependencies", strlen("start_dependencies"), false);
+				}
 			}
 
 			ucl_array_append(symbols_ucl, sym_ucl);
