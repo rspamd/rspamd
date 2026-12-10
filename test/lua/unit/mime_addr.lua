@@ -30,6 +30,60 @@ context("MIME address list parser", function()
     { 'Тест <a@example.com>',
       { { addr = 'a@example.com', name = 'Тест', valid = true } } },
 
+    -- Comments: can be nested (RFC 5322 3.2.2) and must never change which
+    -- mailbox is extracted; a quote inside a comment is plain comment text
+    { '(a) "<x@evil.example>" <alice@example.com>',
+      { { addr = 'alice@example.com', name = '<x@evil.example>', valid = true } } },
+    { '((a) ) "<x@evil.example>" <alice@example.com>',
+      { { addr = 'alice@example.com', name = '<x@evil.example>', valid = true } } },
+    { '((a)) "<x@evil.example>" <alice@example.com>',
+      { { addr = 'alice@example.com', name = '<x@evil.example>', valid = true } } },
+    { '((a)) <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a(b(c))d) <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a)(b) <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a)"Name" <alice@example.com>',
+      { { addr = 'alice@example.com', name = 'Name', valid = true } } },
+    { '(a "<x@evil.example>") <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a \\) "<x@evil.example>") <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { 'alice@example.com ((nested) comment)',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '"Paren ((a)) Name" <alice@example.com>',
+      { { addr = 'alice@example.com', name = 'Paren ((a)) Name', valid = true } } },
+    { 'Smile :) <alice@example.com>',
+      { { addr = 'alice@example.com', name = 'Smile :)', valid = true } } },
+    { 'alice(c)@(c)example.com',
+      { { addr = 'alice@example.com', valid = true } } },
+
+    -- A quoted local part can hold `>' and a whole fake address: the domain
+    -- is the one after the quoted string
+    { '<"a>b"@example.com>',
+      { { user = 'a>b', domain = 'example.com', valid = true } } },
+    { '<"<x@evil.example>"@example.com>',
+      { { user = '<x@evil.example>', domain = 'example.com', valid = true } } },
+    { 'Name <"<x@evil.example>" @ example.com>',
+      { { user = '<x@evil.example>', domain = 'example.com', name = 'Name', valid = true } } },
+    { '"<x@evil.example>" <"a\\">b"@example.com>',
+      { { user = 'a">b', domain = 'example.com', name = '<x@evil.example>', valid = true } } },
+    -- An unclosed quote in an angle address is not a quoted local part
+    { '<"x@a.example>, <alice@example.com>',
+      { { domain = 'a.example' },
+        { addr = 'alice@example.com', valid = true } } },
+
+    -- CFWS around `@' (RFC 5322 3.4.1)
+    { 'alice @ example.com',
+      { { addr = 'alice@example.com', user = 'alice', domain = 'example.com', valid = true } } },
+    { '<alice@ example.com>',
+      { { addr = 'alice@example.com', domain = 'example.com', valid = true } } },
+    { 'Name <alice (c) @ (c) example.com>',
+      { { addr = 'alice@example.com', name = 'Name', valid = true } } },
+    { 'John @john <j@example.com>',
+      { { addr = 'j@example.com', name = 'John @john', valid = true } } },
+
     -- Comma-separated lists
     { 'a@example.com,b@example.org',
       { { addr = 'a@example.com', valid = true },

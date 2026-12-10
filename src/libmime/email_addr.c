@@ -198,6 +198,67 @@ rspamd_email_address_parse_heuristic(const char *data, size_t len,
 	return ret;
 }
 
+/*
+ * RFC 5322 allows CFWS around `@' in an addr-spec: `alice @ example.com'.
+ * Comments are already stripped, so drop the spaces next to the last unquoted
+ * `@', the one that separates the domain. Other ones (e.g. in an obsolete
+ * route) are left alone, such an address stays as invalid as it was.
+ * Returns the input itself if there is nothing to do, a pool copy otherwise.
+ */
+static const char *
+rspamd_email_address_squeeze_at(rspamd_mempool_t *pool, const char *start,
+								gsize *plen)
+{
+	const char *p, *end = start + *plen, *at = NULL, *before, *after;
+	gboolean in_quote = FALSE;
+	char *res;
+
+	for (p = start; p < end; p++) {
+		if (*p == '\\') {
+			p++;
+		}
+		else if (*p == '"') {
+			in_quote = !in_quote;
+		}
+		else if (*p == '@' && !in_quote) {
+			at = p;
+		}
+	}
+
+	if (at == NULL) {
+		return start;
+	}
+
+	before = at;
+	after = at + 1;
+
+	while (before > start && g_ascii_isspace(before[-1])) {
+		before--;
+	}
+
+	while (after < end && g_ascii_isspace(*after)) {
+		after++;
+	}
+
+	if (before == at && after == at + 1) {
+		return start;
+	}
+
+	if (before == start || after == end) {
+		/* No local part or no domain, nothing to join */
+		return start;
+	}
+
+	res = rspamd_mempool_alloc(pool, *plen + 1);
+	memcpy(res, start, before - start);
+	res[before - start] = '@';
+	memcpy(res + (before - start) + 1, after, end - after);
+	*plen = (before - start) + 1 + (end - after);
+	res[*plen] = '\0';
+
+	return res;
+}
+
 static inline int
 rspamd_email_address_check_and_add(const char *start, gsize len,
 								   GPtrArray *res,
@@ -216,6 +277,8 @@ rspamd_email_address_check_and_add(const char *start, gsize len,
 
 		return -1;
 	}
+
+	start = rspamd_email_address_squeeze_at(pool, start, &len);
 
 	/* The whole email is likely address */
 	memset(&addr, 0, sizeof(addr));
@@ -253,7 +316,7 @@ rspamd_email_address_from_mime(rspamd_mempool_t *pool, const char *hdr,
 	const char *quote_start = NULL;
 	gsize name_before_quote = 0;
 	GString *ns, *cpy;
-	int obraces, ebraces;
+	unsigned int comment_depth;
 	enum {
 		parse_name = 0,
 		parse_quoted,
@@ -278,38 +341,46 @@ rspamd_email_address_from_mime(rspamd_mempool_t *pool, const char *hdr,
 
 	rspamd_mempool_add_destructor(pool, rspamd_gstring_free_hard, cpy);
 
-	/* First, we need to remove all comments as they are terrible */
-	obraces = 0;
-	ebraces = 0;
+	/*
+	 * First, we need to remove all comments as they are terrible.
+	 * Comments can be nested (RFC 5322 3.2.2), so track the nesting depth and
+	 * examine every character exactly once: nothing inside a comment is
+	 * special except `(', `)' and a quoted pair, in particular a `"' there
+	 * does not start a quoted string.
+	 */
+	comment_depth = 0;
 
 	while (p < end) {
 		if (state == parse_name) {
-			if (*p == '\\') {
-				if (obraces == 0) {
+			if (comment_depth > 0) {
+				if (*p == '\\') {
+					/* Quoted pair inside a comment, skip the escaped char */
+					p++;
+				}
+				else if (*p == '(') {
+					comment_depth++;
+				}
+				else if (*p == ')') {
+					comment_depth--;
+				}
+			}
+			else if (*p == '\\') {
+				g_string_append_c(cpy, *p);
+				p++;
+
+				if (p < end) {
 					g_string_append_c(cpy, *p);
 				}
-
-				p++;
+			}
+			else if (*p == '(') {
+				comment_depth = 1;
 			}
 			else {
 				if (*p == '"') {
 					state = parse_quoted;
 				}
-				else if (*p == '(') {
-					obraces++; /* To avoid ) itself being copied */
-				}
-				else if (*p == ')') {
-					ebraces++;
-					p++;
-				}
 
-				if (obraces == ebraces) {
-					obraces = 0;
-					ebraces = 0;
-				}
-			}
-
-			if (p < end && obraces == 0) {
+				/* An unbalanced `)' is not a comment, keep it as is */
 				g_string_append_c(cpy, *p);
 			}
 		}
@@ -463,7 +534,37 @@ rspamd_email_address_from_mime(rspamd_mempool_t *pool, const char *hdr,
 			p++;
 			break;
 		case parse_addr:
-			if (*p == '>') {
+			if (*p == '"') {
+				/*
+				 * A quoted local part can hold any specials including `>',
+				 * e.g. <"a>b"@example.com>, so the address does not end
+				 * there. Be conservative: skip only a closed quoted string
+				 * that is followed by `@', which makes it a local part.
+				 */
+				const char *q = p + 1;
+
+				while (q < end && *q != '"') {
+					if (*q == '\\' && q + 1 < end) {
+						q++;
+					}
+
+					q++;
+				}
+
+				if (q < end) {
+					const char *at = q + 1;
+
+					while (at < end && g_ascii_isspace(*at)) {
+						at++;
+					}
+
+					if (at < end && *at == '@') {
+						seen_at = TRUE;
+						p = at;
+					}
+				}
+			}
+			else if (*p == '>') {
 				int check = rspamd_email_address_check_and_add(c, p - c + 1,
 															   res, pool, ns, max_elements);
 				if (check == 0 && res->len == 0) {
