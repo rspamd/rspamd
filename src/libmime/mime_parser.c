@@ -457,6 +457,49 @@ rspamd_mime_parse_cte(const char *in, gsize len)
 	return ret;
 }
 
+/*
+ * Copies a Content-Transfer-Encoding value to `buf' without its RFC 5322
+ * comments (they can be nested), returns the length of the copy. This is not
+ * done in place and not after a truncation, as a long leading comment must
+ * not hide the mechanism: `(long comment) base64'. A comment separates
+ * tokens, so it is replaced by a space: `ba(c)se64' is not base64.
+ */
+static gsize
+rspamd_mime_cte_strip_comments(const char *in, char *buf, gsize buflen)
+{
+	unsigned int depth = 0;
+	gsize olen = 0;
+
+	for (const char *p = in; *p != '\0'; p++) {
+		if (depth > 0) {
+			if (*p == '\\' && p[1] != '\0') {
+				/* Quoted pair inside a comment */
+				p++;
+			}
+			else if (*p == '(') {
+				depth++;
+			}
+			else if (*p == ')') {
+				depth--;
+			}
+		}
+		else if (olen + 1 >= buflen) {
+			break;
+		}
+		else if (*p == '(') {
+			depth = 1;
+			buf[olen++] = ' ';
+		}
+		else {
+			buf[olen++] = *p;
+		}
+	}
+
+	buf[olen] = '\0';
+
+	return olen;
+}
+
 static enum rspamd_cte
 rspamd_mime_part_get_cte_heuristic(struct rspamd_task *task,
 								   struct rspamd_mime_part *part)
@@ -752,7 +795,7 @@ rspamd_mime_part_get_cte(struct rspamd_task *task, struct rspamd_mime_part *part
 			gsize hlen;
 			char lc_buf[128];
 
-			hlen = rspamd_snprintf(lc_buf, sizeof(lc_buf), "%s", cur->value);
+			hlen = rspamd_mime_cte_strip_comments(cur->value, lc_buf, sizeof(lc_buf));
 			rspamd_str_lc(lc_buf, hlen);
 			cte = rspamd_mime_parse_cte(lc_buf, hlen);
 
