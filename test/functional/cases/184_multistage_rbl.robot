@@ -43,6 +43,9 @@ RBL Whitelist Disabled At EOM Is Not Replayed
   Multistage RBL Whitelist Switch  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}
   Multistage RBL Whitelist Switch  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}
 
+RBL Profile Has The Run Of A Replayed Check
+  Multistage RBL Profile  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
+
 *** Keywords ***
 RBL Setup
   Start RBL DNS  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_DUMMY_UDP}

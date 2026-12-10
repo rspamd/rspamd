@@ -804,6 +804,12 @@ enum rspamd_symcache_profile_flags {
 	RSPAMD_SYMCACHE_PROFILE_UNFINISHED = 1u << 1u,
 	/** The item was finished by the forced cleanup of the session (e.g. a task timeout) */
 	RSPAMD_SYMCACHE_PROFILE_ABORTED = 1u << 2u,
+	/**
+	 * The item, or a part of it, was not called in this scan: it was replayed
+	 * from the record of the DATA scan of the message. The time includes its run
+	 * in that scan if the scan has timed it
+	 */
+	RSPAMD_SYMCACHE_PROFILE_REPLAYED = 1u << 3u,
 };
 
 struct rspamd_symcache_profile_entry {
@@ -836,9 +842,15 @@ typedef void (*rspamd_symcache_profile_cb)(struct rspamd_task *task,
  *   their own names: its entry has the time when the check or at least one of
  *   its parts was at work (parts that run together are not counted twice, a
  *   pause between them is not counted), the sum of the synchronous parts of
- *   their calls and the flags of all of them. A part that is replayed from a
- *   checkpoint is not called and adds nothing; a part that has not started
+ *   their calls and the flags of all of them. A part that has not started
  *   yet is not there, and the entry is skipped while one is in flight;
+ * - an item, or a part of a check, that is replayed from a DATA record is not
+ *   called. A DATA scan that times it puts its run into the record, and the
+ *   entry of the scan that replays it has that run: the time and the
+ *   synchronous time are added, and RSPAMD_SYMCACHE_PROFILE_REPLAYED is set.
+ *   A record of a scan that did not time it, or that had no room left for
+ *   the run, brings no time: a replayed item has no entry then, and a check
+ *   with a replayed part has the flag alone;
  * - conditions and dependencies are not included.
  *
  * An item that has started but not finished is reported with

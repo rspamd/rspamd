@@ -143,15 +143,34 @@ auto symcache_runtime::profile_foreach(struct rspamd_task *task, bool all,
 		}
 
 		const auto has_parts = !item->execution_children.empty();
-		std::uint64_t time_us = 0, sync_us = 0;
+		/* `replayed_us`: runs of another task, which have no place among those of this one */
+		std::uint64_t time_us = 0, sync_us = 0, replayed_us = 0;
 		unsigned int flags = 0;
 		auto nstarted = 0u;
 		auto in_flight = false;
 
 		/* Adds the run of the item, or of one of its parts, to the entry */
 		auto account = [&](const cache_item *member, const cache_item_timing &tm) {
+			if (tm.flags & cache_item_timing::replayed) {
+				flags |= RSPAMD_SYMCACHE_PROFILE_REPLAYED;
+
+				if (tm.flags & cache_item_timing::finished) {
+					/* The record has the run of the scan that made it */
+					replayed_us += tm.elapsed_us;
+					sync_us += tm.sync_us;
+
+					if (tm.flags & cache_item_timing::async) {
+						flags |= RSPAMD_SYMCACHE_PROFILE_ASYNC;
+					}
+
+					nstarted++;
+				}
+
+				return;
+			}
+
 			if (!(tm.flags & cache_item_timing::started)) {
-				/* Not called: not allowed, not reached yet, or replayed from a checkpoint */
+				/* Not called: not allowed or not reached yet */
 				return;
 			}
 
@@ -213,7 +232,7 @@ auto symcache_runtime::profile_foreach(struct rspamd_task *task, bool all,
 			continue;
 		}
 
-		if (has_parts) {
+		if (!runs.empty()) {
 			/*
 			 * The time when the check was at work: its parts can run together,
 			 * and one of them can wait for a symbol that the others do not need,
@@ -234,6 +253,11 @@ auto symcache_runtime::profile_foreach(struct rspamd_task *task, bool all,
 			}
 
 			time_us += end_us - start_us;
+		}
+
+		if (has_parts || replayed_us != 0) {
+			/* A replayed run was in another task: it overlaps nothing here */
+			time_us += replayed_us;
 			/* Saturates as the time of a single item does */
 			time_us = std::min<std::uint64_t>(time_us, std::numeric_limits<std::uint32_t>::max());
 			sync_us = std::min(sync_us, time_us);
@@ -1223,13 +1247,14 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 				/*
 				 * A replay may run the Lua replay callback of the item, so the
 				 * worker activity names the item as for a real call; nothing
-				 * is timed, as the callback of the item itself does not run
+				 * is timed, as the callback of the item itself does not run.
+				 * The profile has the run that the record brings
 				 */
 				bool replayed = [&]() {
 					worker_activity_guard act_guard(RSPAMD_WORKER_PHASE_SYMBOL, item->id,
 													item->stage == exec_stage::connfilters ? 0 : task->msg_fingerprint,
 													task->task_pool->tag.uid, item->symbol.c_str());
-					return store->replay(task, *item);
+					return store->replay(task, *item, get_item_timing(item, dyn_item));
 				}();
 				cur_item = saved;
 
@@ -1629,8 +1654,9 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 	msg_debug_cache_task("process finalize for item %s(%d)", item->symbol.c_str(), item->id);
 
 	/* Precise timing: raw wall time, recorded once and independent of the coarse timing */
-	if (auto *timing = get_item_timing(item, dyn_item);
-		timing && (timing->flags & cache_item_timing::started) &&
+	auto *timing = get_item_timing(item, dyn_item);
+
+	if (timing && (timing->flags & cache_item_timing::started) &&
 		!(timing->flags & cache_item_timing::finished)) {
 		auto now_us = timing_now_us();
 
@@ -1661,6 +1687,11 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 			}
 			else {
 				store->finish(*item);
+
+				if (timing && (timing->flags & cache_item_timing::finished)) {
+					/* The scan that replays the check did not see it run */
+					store->set_timing(*item, *timing);
+				}
 			}
 		}
 	}

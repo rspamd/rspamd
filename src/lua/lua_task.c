@@ -886,9 +886,12 @@ LUA_FUNCTION_DEF(task, get_groups);
  * not included. A check that runs as several callbacks (an RBL rule) is one
  * entry under its own name: the time when at least one of the callbacks was
  * at work, the sum of the synchronous parts of their calls and the flags of
- * all of them. A callback that is replayed from an earlier stage of the
- * transaction is not called and adds nothing, so the DNS time of an envelope
- * check that was done at DATA is not in the profile of the scan at EOM.
+ * all of them. A check that is replayed from the DATA scan of the message is
+ * not called at EOM. If the DATA scan has timed it, the profile of the EOM scan
+ * has that run, with the replayed flag: the time of a replayed item is that of
+ * its run at DATA, and the time of a replayed callback of a check is added to
+ * what the check has done at EOM. So the DNS time of an envelope check is
+ * there, and the time of an entry can be longer than the EOM scan.
  * The table is not cached: it grows as the task proceeds. An
  * idempotent symbol sees all items of earlier stages but not itself or items of
  * its own stage that are still running. An item of an earlier stage that has
@@ -906,7 +909,8 @@ LUA_FUNCTION_DEF(task, get_groups);
  * @return {table|nil} nil if the task has no precise timings (or `min_time`
  * is not reached), otherwise `{names = {...}, times = {...}, sync_times = {...},
  * flags = {...}}`: four parallel arrays (possibly empty); `flags` is a bit mask:
- * 1 asynchronous, 2 unfinished, 4 aborted by the forced session cleanup
+ * 1 asynchronous, 2 unfinished, 4 aborted by the forced session cleanup,
+ * 8 replayed (the item or a callback of the check was not called in this scan)
  */
 LUA_FUNCTION_DEF(task, get_symbols_profile);
 

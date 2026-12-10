@@ -98,6 +98,12 @@ struct cache_item_timing {
 	static constexpr const std::uint32_t finished = 1u << 1u;
 	static constexpr const std::uint32_t async = 1u << 2u;
 	static constexpr const std::uint32_t aborted = 1u << 3u;
+	/*
+	 * Not called in this task: replayed from a checkpoint record. With
+	 * `finished`, the times are those of the run that the record has; there is
+	 * no start, as that run was in another task
+	 */
+	static constexpr const std::uint32_t replayed = 1u << 4u;
 
 	std::uint32_t start_us;   /* Start of the call, relative to the runtime creation */
 	std::uint32_t elapsed_us; /* Start of the call to the finalisation of the item */

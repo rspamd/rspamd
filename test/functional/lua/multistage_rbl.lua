@@ -37,6 +37,10 @@ rspamd_config:register_symbol {
   end,
 }
 
+-- The rules are timed in every scan, so every record has the runs of the
+-- checks it replays
+rspamd_config:register_profiled_symbols({ groups = { 'rbl' } })
+
 -- What a replay of the rbl checks is validated with and restored from, by
 -- producer. These facts are for the replay alone: they are stored where a
 -- record is made, in a DATA checkpoint, and come back with a replayed record
@@ -74,6 +78,14 @@ rspamd_config:register_symbol {
       end
 
       state.facts[producer] = table.concat(stored, ',')
+    end
+
+    -- The profile of the rules: milliseconds, synchronous milliseconds, flags
+    local profile = task:get_symbols_profile() or { names = {} }
+    state.profile = {}
+
+    for i, name in ipairs(profile.names) do
+      state.profile[name] = { profile.times[i], profile.sync_times[i], profile.flags[i] }
     end
 
     task:set_milter_reply {

@@ -12,6 +12,7 @@
 #include "libserver/multistage.h"
 #include "libmime/scan_result.h"
 #include <functional>
+#include <limits>
 
 namespace rspamd::symcache {
 namespace {
@@ -149,6 +150,22 @@ auto prerequisites(const cache_item &item, const symcache &cache, const std::fun
 	return true;
 }
 
+/* The run of a timed check: total and synchronous microseconds, asynchronous or not */
+auto valid_timing(const ucl_object_t *run) -> bool
+{
+	constexpr std::int64_t max_us = std::numeric_limits<std::uint32_t>::max();
+
+	if (ucl_object_type(run) != UCL_ARRAY || run->len != 3) {
+		return false;
+	}
+
+	auto *elapsed = ucl_array_find_index(run, 0);
+	auto *async = ucl_array_find_index(run, 2);
+
+	return integer(elapsed, 0, max_us) && integer(ucl_array_find_index(run, 1), 0, ucl_object_toint(elapsed)) &&
+		   async && ucl_object_type(async) == UCL_BOOLEAN;
+}
+
 auto validate_operations(const ucl_object_t *ops, std::size_t &total) -> bool
 {
 	if (!ops || ucl_object_type(ops) != UCL_ARRAY || (total += ops->len) > checkpoint_store::max_operations) {
@@ -236,6 +253,14 @@ auto checkpoint_store::finish(const cache_item &item) -> void
 {
 	if (auto it = checks.find(item.symbol); it != checks.end()) {
 		it->second.complete = true;
+	}
+}
+
+auto checkpoint_store::set_timing(const cache_item &item, const cache_item_timing &timing) -> void
+{
+	if (auto it = checks.find(item.symbol); !imported && it != checks.end()) {
+		it->second.timing = check::run_timing{timing.elapsed_us, timing.sync_us,
+											  (timing.flags & cache_item_timing::async) != 0};
 	}
 }
 
@@ -524,7 +549,33 @@ auto checkpoint_store::export_record(struct rspamd_task *task, const char *bindi
 
 	std::size_t size = 0;
 	unsigned int nodes = 0;
-	return measure(record.get(), size, nodes) ? record.release() : nullptr;
+
+	if (!measure(record.get(), size, nodes)) {
+		return nullptr;
+	}
+
+	/* The profile is not worth a check: the runs take the room that is left */
+	for (const auto &[name, c]: checks) {
+		auto *entry = c.timing ? mutable_field(out, name.c_str()) : nullptr;
+
+		if (!entry) {
+			continue;
+		}
+
+		auto *run = ucl_object_typed_new(UCL_ARRAY);
+		ucl_array_append(run, ucl_object_fromint(c.timing->elapsed_us));
+		ucl_array_append(run, ucl_object_fromint(c.timing->sync_us));
+		ucl_array_append(run, ucl_object_frombool(c.timing->async));
+		ucl_object_insert_key(entry, run, "timing", 0, true);
+
+		/* Counted as the import counts it, at its depth in the record */
+		if (!measure(run, size, nodes, 3)) {
+			ucl_object_delete_key(entry, "timing");
+			break;
+		}
+	}
+
+	return record.release();
 }
 
 auto checkpoint_store::import_record(struct rspamd_task *task, const ucl_object_t *record, const char *binding) -> bool
@@ -561,10 +612,12 @@ auto checkpoint_store::import_record(struct rspamd_task *task, const ucl_object_
 
 		auto *item = cache.get_item_by_name(name, false);
 		auto *stored_facts = ucl_object_lookup(entry, "facts");
+		/* Only a check that was timed has it */
+		auto *timing = ucl_object_type(entry) == UCL_OBJECT ? ucl_object_lookup(entry, "timing") : nullptr;
 
 		if (!item || item->is_virtual() || !item->replay_version ||
 			(item->effective_inputs & RSPAMD_SYMCACHE_INPUT_EOM) || ucl_object_type(entry) != UCL_OBJECT ||
-			entry->len != 4 ||
+			entry->len != (timing ? 5u : 4u) || (timing && !valid_timing(timing)) ||
 			!integer(ucl_object_lookup(entry, "version"), item->replay_version, item->replay_version) ||
 			!integer(ucl_object_lookup(entry, "inputs"), item->effective_inputs, item->effective_inputs) ||
 			!stored_facts || ucl_object_type(stored_facts) != UCL_OBJECT ||
@@ -592,7 +645,7 @@ auto checkpoint_store::import_record(struct rspamd_task *task, const ucl_object_
 	return true;
 }
 
-auto checkpoint_store::replay(struct rspamd_task *task, const cache_item &item) -> bool
+auto checkpoint_store::replay(struct rspamd_task *task, const cache_item &item, cache_item_timing *timing) -> bool
 {
 	if (!imported) {
 		return false;
@@ -641,6 +694,22 @@ auto checkpoint_store::replay(struct rspamd_task *task, const cache_item &item) 
 				ucl_object_type(option) == UCL_NULL ? nullptr : ucl_object_tostring(option),
 				static_cast<rspamd_symbol_insert_flags>(ucl_object_toint(ucl_object_lookup(op, "flags"))),
 				ucl_object_toint(ucl_object_lookup(op, "target")) == 0 ? nullptr : task->result);
+		}
+	}
+
+	if (timing) {
+		timing->flags = cache_item_timing::replayed;
+
+		/* Validated on import */
+		if (auto *run = ucl_object_lookup(c.data.get(), "timing")) {
+			timing->start_us = 0;
+			timing->elapsed_us = ucl_object_toint(ucl_array_find_index(run, 0));
+			timing->sync_us = ucl_object_toint(ucl_array_find_index(run, 1));
+			timing->flags |= cache_item_timing::finished;
+
+			if (ucl_object_toboolean(ucl_array_find_index(run, 2))) {
+				timing->flags |= cache_item_timing::async;
+			}
 		}
 	}
 

@@ -11,10 +11,12 @@
 #include "symcache_internal.hxx"
 #include "symcache_checkpoint.h"
 #include "libutil/cxx/ucl_util.hxx"
+#include <optional>
 
 struct rspamd_symbol_result;
 namespace rspamd::symcache {
 struct cache_item;
+struct cache_item_timing;
 class symcache;
 
 using checkpoint_ucl_ptr = rspamd::ucl::owning_object;
@@ -22,7 +24,16 @@ using checkpoint_ucl_ptr = rspamd::ucl::owning_object;
 /* Lazily allocated per task. Ordinary scans do not allocate a journal. */
 class checkpoint_store {
 	struct check {
+		/* The run of a timed check, in microseconds */
+		struct run_timing {
+			std::uint32_t elapsed_us;
+			std::uint32_t sync_us;
+			bool async;
+		};
+
 		checkpoint_ucl_ptr data;
+		/* Not a part of `data`: it takes none of the room of the journal */
+		std::optional<run_timing> timing;
 		bool complete = false;
 		bool valid = true;
 		ankerl::unordered_dense::map<const rspamd_symbol_result *, unsigned int> insertions;
@@ -57,6 +68,10 @@ public:
 
 	auto start(const cache_item &item) -> void;
 	auto finish(const cache_item &item) -> void;
+	/* The run of a check that was timed: the scan that replays the check has
+	 * it in its profile. It is exported where the record has room for it and
+	 * reserves none, so it never costs a check or the record. */
+	auto set_timing(const cache_item &item, const cache_item_timing &timing) -> void;
 	/* A non-portable write poisons the currently executing check only; a write
 	 * that cannot be attributed to a check discards the whole journal. */
 	auto invalidate(struct rspamd_task *task) -> void;
@@ -76,7 +91,9 @@ public:
 	auto get_fact(const char *producer, const char *key) const -> const ucl_object_t *;
 	auto export_record(struct rspamd_task *task, const char *binding) const -> ucl_object_t *;
 	auto import_record(struct rspamd_task *task, const ucl_object_t *record, const char *binding) -> bool;
-	auto replay(struct rspamd_task *task, const cache_item &item) -> bool;
+	/* `timing`: the slot of a timed item. It is marked as replayed and gets
+	 * the run that the record has for the check, if it has one */
+	auto replay(struct rspamd_task *task, const cache_item &item, cache_item_timing *timing = nullptr) -> bool;
 };
 }// namespace rspamd::symcache
 #endif

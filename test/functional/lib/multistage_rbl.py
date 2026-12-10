@@ -297,6 +297,30 @@ def multistage_rbl_whitelist_switch(host, port):
         assert queries[_mixed_query(ip)] == 1, (ip, queries)
 
 
+def multistage_rbl_profile(host, port):
+    """A DATA scan that times a check puts its run into the record, and the
+    profile of the EOM scan that replays the check has it. RBL_ENVONLY asks
+    for the HELO alone, so at EOM it does nothing but replay; the envelope
+    part of RBL_MIXED is replayed and its message part asks."""
+    asynchronous, replayed_flag = 1, 8
+    metadata, response = _checkpoint(host, port)
+    checks = response['record']['checks']
+    full = _resume(host, port, metadata, None)
+    replayed = _resume(host, port, metadata, response)
+    for rule in ('RBL_ENVONLY', 'RBL_MIXED'):
+        # An ordinary scan asks itself
+        assert full['profile'][rule][2] == asynchronous, (rule, full['profile'])
+        time, sync_time, flags = replayed['profile'][rule]
+        assert flags == asynchronous | replayed_flag, (rule, replayed['profile'])
+        # Microseconds of the run and of its synchronous part, asynchronous
+        run = checks[rule + '_ENVELOPE']['timing']
+        assert len(run) == 3 and run[0] >= run[1] >= 0 and run[0] > 0 and run[2] is True, (rule, run)
+        # Milliseconds: the run at DATA and what the rule has done at EOM
+        assert time * 1000 >= run[0] - 0.5 and sync_time * 1000 >= run[1] - 0.5, (rule, run, replayed['profile'])
+    assert replayed['facts']['RBL_MIXED_ENVELOPE'] == _PART, replayed
+    assert replayed['symbols']['RBL_ENVONLY']['options'] == ['shared.example.com:helo'], replayed
+
+
 def multistage_rbl_replay_facts(host, port):
     """The replay facts of the rbl checks are stored by a DATA scan, which
     exports them, and come back with its record: not in an ordinary scan."""
