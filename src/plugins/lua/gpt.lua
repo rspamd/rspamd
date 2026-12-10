@@ -17,15 +17,21 @@ limitations under the License.
 local N = "gpt"
 local REDIS_PREFIX = "rsllm"
 local E = {}
+local chatgpt_plan, chatgpt_recipient_set, chatgpt_policy
 
 if confighelp then
   rspamd_config:add_example(nil, 'gpt',
     "Performs postfiltering using GPT model",
     [[
   gpt {
-  # Supported types: openai, ollama
+  # Supported types: openai, ollama, chatgpt_plan
   type = "openai";
-  # Your key to access the API
+  # For chatgpt_plan, select an eligible model and configure the exported OAuth
+  # access token file and the exact envelope recipients authorized for filtering:
+  # model = "gpt-6-luna";
+  # chatgpt_token_file = "/run/rspamd/chatgpt-token.json";
+  # chatgpt_recipients = ["user@example.org"];
+  # Your key to access the API (applies to type openai)
   api_key = "xxx";
   # Model name
   model = "gpt-5-mini"; # or parallel model requests [ "gpt-5-mini", "gpt-4o-mini" ];
@@ -731,7 +737,7 @@ local function insert_results(task, result, sel_part)
 
   if result.probability > 0.5 then
     task:insert_result('GPT_SPAM', (result.probability - 0.5) * 2, tostring(result.probability))
-    if settings.autolearn then
+    if settings.autolearn and not chatgpt_plan then
       task:set_flag("learn_spam")
     end
 
@@ -740,7 +746,7 @@ local function insert_results(task, result, sel_part)
     end
   elseif result.probability < 0.5 then
     task:insert_result('GPT_HAM', (0.5 - result.probability) * 2, tostring(result.probability))
-    if settings.autolearn then
+    if settings.autolearn and not chatgpt_plan then
       task:set_flag("learn_ham")
     end
     if result.categories then
@@ -1194,7 +1200,78 @@ local function ollama_check(task, content, sel_part, context_snippet)
   end
 end
 
+local function chatgpt_plan_check(task)
+  if not chatgpt_plan.eligible(task, chatgpt_recipient_set) or not settings.condition(task) then return end
+  local minimum = math.max(settings.min_words or 10, 10)
+  local content = llm_common.build_llm_input(task, {
+    max_tokens = 256,
+    reply_trim_mode = settings.reply_trim_mode,
+    min_words = minimum,
+  })
+  if not content then return end
+  local payload = chatgpt_plan.request_body(settings.model, content, chatgpt_policy, minimum)
+  if not payload then return end
+  local token = chatgpt_plan.read_token(settings.chatgpt_token_file, os.time())
+  if not token then return end
+
+  -- Separate OAuth sessions and include the actual request, since the subject
+  -- and sender can change even when messages have the same body.
+  local hash = require 'rspamd_cryptobox_hash'
+  local digest = hash.create_specific('sha256', token)
+  digest:update('\0')
+  digest:update(payload)
+  local cache_key = 'plan_v1_' .. digest:hex()
+  local function apply_probability(probability)
+    if type(probability) ~= 'number' or not (probability >= 0 and probability <= 1) then return end
+    if probability > settings.consensus_spam_threshold or probability < settings.consensus_ham_threshold then
+      insert_results(task, { probability = probability, model = settings.model })
+    elseif settings.extra_symbols.GPT_UNCERTAIN then
+      task:insert_result('GPT_UNCERTAIN', 1.0)
+    end
+  end
+
+  local function request()
+    if chatgpt_plan.read_token(settings.chatgpt_token_file, os.time()) ~= token then return end
+    local dispatched = rspamd_http.request({
+      task = task,
+      url = chatgpt_plan.url,
+      method = 'POST',
+      mime_type = 'application/json',
+      body = payload,
+      headers = { Authorization = 'Bearer ' .. token, Accept = 'text/event-stream' },
+      max_size = chatgpt_plan.max_response_size,
+      timeout = settings.timeout,
+      connect_timeout = settings.connect_timeout,
+      ssl_timeout = settings.ssl_timeout,
+      write_timeout = settings.write_timeout,
+      read_timeout = settings.read_timeout,
+      callback = function(err, code, body, headers)
+        if err or code ~= 200 then
+          rspamd_logger.warnx(task, 'ChatGPT plan request failed (HTTP %s)', tonumber(code) or 0)
+          return
+        end
+        local probability = chatgpt_plan.parse_response(body, headers)
+        if not probability then
+          rspamd_logger.warnx(task, 'ChatGPT plan returned no completed classification')
+          return
+        end
+        apply_probability(probability)
+        if cache_context and chatgpt_plan.read_token(settings.chatgpt_token_file, os.time()) == token then
+          lua_cache.cache_set(task, cache_key, { probability = probability }, cache_context)
+        end
+      end,
+    })
+    if not dispatched then rspamd_logger.warnx(task, 'cannot schedule ChatGPT plan request') end
+  end
+
+  if not cache_context then return request() end
+  lua_cache.cache_get(task, cache_key, cache_context, settings.timeout, request, function(_, err, data)
+    if not err and type(data) == 'table' then apply_probability(data.probability) end
+  end)
+end
+
 local function gpt_check(task)
+  if chatgpt_plan then return chatgpt_plan_check(task) end
   local ret, ret_msg = settings.condition(task)
 
   -- Get displayed text part with configurable min_words
@@ -1314,6 +1391,7 @@ local function gpt_check(task)
 end
 
 local types_map = {
+  chatgpt_plan = { check = chatgpt_plan_check, condition = default_condition },
   openai = {
     check = openai_check,
     condition = default_condition,
@@ -1376,16 +1454,47 @@ if opts then
   end
   settings.specific_check = llm_type.check
 
+  if settings.type == 'chatgpt_plan' then
+    -- Do not use any legacy API credential, URL or model parameters in
+    -- this mode. Keep context, result headers, and autolearning disabled.
+    if type(opts.model) ~= 'string' or not opts.model:match('^[%w._-]+$') or
+        type(opts.chatgpt_token_file) ~= 'string' or not opts.chatgpt_token_file:match('^/') or
+        type(opts.chatgpt_recipients) ~= 'table' or #opts.chatgpt_recipients == 0 then
+      rspamd_logger.warnx(rspamd_config, 'ChatGPT plan requires a model, token file and exact envelope recipients')
+      lua_util.disable_module(N, 'config')
+      return
+    end
+    chatgpt_recipient_set = {}
+    for _, recipient in ipairs(opts.chatgpt_recipients) do
+      if type(recipient) ~= 'string' or not recipient:match('^[^%s@*]+@[^%s@*]+$') then
+        rspamd_logger.warnx(rspamd_config, 'invalid ChatGPT plan envelope recipient')
+        lua_util.disable_module(N, 'config')
+        return
+      end
+      chatgpt_recipient_set[recipient] = true
+    end
+    chatgpt_plan = require 'llm_chatgpt_plan'
+    chatgpt_policy = type(opts.prompt) == 'string' and opts.prompt or nil
+    settings.chatgpt_token_file = opts.chatgpt_token_file
+    settings.context = nil
+    settings.search_context = nil
+    settings.context_augment = nil
+    settings.reason_header = nil
+    settings.autolearn = false
+  end
+
   if settings.condition then
     settings.condition = load(settings.condition)()
   else
     settings.condition = llm_type.condition
   end
 
-  if settings.reply_conversion then
-    settings.reply_conversion = load(settings.reply_conversion)()
-  else
-    settings.reply_conversion = llm_type.conversion(settings.json)
+  if not chatgpt_plan then
+    if settings.reply_conversion then
+      settings.reply_conversion = load(settings.reply_conversion)()
+    else
+      settings.reply_conversion = llm_type.conversion(settings.json)
+    end
   end
 
   if settings.context_augment then
@@ -1404,13 +1513,14 @@ if opts then
     return
   end
 
-  settings.upstreams = lua_util.http_upstreams_by_url(rspamd_config:get_mempool(), settings.url, rspamd_config)
-  if not settings.upstreams then
-    rspamd_logger.errx(rspamd_config, 'cannot create HTTP upstreams for configured GPT URL, disabling module')
-    lua_util.disable_module(N, "config")
-    return
+  if not chatgpt_plan then
+    settings.upstreams = lua_util.http_upstreams_by_url(rspamd_config:get_mempool(), settings.url, rspamd_config)
+    if not settings.upstreams then
+      rspamd_logger.errx(rspamd_config, 'cannot create HTTP upstreams for configured GPT URL, disabling module')
+      lua_util.disable_module(N, "config")
+      return
+    end
   end
-
   local id = rspamd_config:register_symbol({
     name = 'GPT_CHECK',
     type = 'postfilter',
@@ -1449,7 +1559,7 @@ if opts then
     end
   end
 
-  if not settings.prompt then
+  if not chatgpt_plan and not settings.prompt then
     if settings.extra_symbols then
       settings.prompt = "Analyze this email as a spam detector. Evaluate spam probability (0-1).\n\n" ..
           "LEGITIMATE patterns to recognize:\n" ..
