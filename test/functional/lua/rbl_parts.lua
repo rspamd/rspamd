@@ -12,6 +12,42 @@ lua_selectors.register_extractor(rspamd_config, 'rbl_part_started', {
   args_schema = { T.string() },
 })
 
+-- Disables the symbol that the request names, as a plugin does for a task
+rspamd_config:register_symbol {
+  name = 'RBL_PARTS_DISABLE',
+  type = 'prefilter',
+  priority = 5,
+  callback = function(task)
+    local name = task:get_request_header('X-Rbl-Parts-Disable')
+
+    if name then
+      task:disable_symbol(tostring(name))
+    end
+  end,
+}
+
+-- The same from the last level of the prefilters, below the default priority
+-- of a prefilter, and it can enable a symbol as well. explicit_disable: it
+-- also runs where the settings select symbols
+rspamd_config:register_symbol {
+  name = 'RBL_PARTS_LATE',
+  type = 'prefilter',
+  priority = -1,
+  flags = 'explicit_disable',
+  callback = function(task)
+    local enable = task:get_request_header('X-Rbl-Parts-Late-Enable')
+    local disable = task:get_request_header('X-Rbl-Parts-Late-Disable')
+
+    if enable then
+      task:enable_symbol(tostring(enable))
+    end
+
+    if disable then
+      task:disable_symbol(tostring(disable))
+    end
+  end,
+}
+
 -- Reports the number of DNS requests of the task
 rspamd_config:register_symbol {
   name = 'RBL_PARTS_DNS',

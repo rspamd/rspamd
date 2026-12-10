@@ -46,10 +46,15 @@ local disabled_rbl_suffixes -- Map of disabled rbl suffixes
 local white_symbols = {}
 local black_symbols = {}
 local envelope_whites = {}
+-- A whitelist rule with a selector is among them: RBL_ENVELOPE_WHITE then
+-- waits for the message and is in no DATA record
+local envelope_white_needs_message = false
 local envelope_blacks = {}
 local message_blacks = {}
 local monitored_addresses = {}
 local known_selectors = {} -- map from selector string to selector id
+-- The whitelist for the envelope checks, defined with the whitelist callbacks
+local collect_envelope_whitelist
 local url_flag_bits = rspamd_url.flags
 
 local function get_monitored(rbl)
@@ -551,6 +556,8 @@ local function gen_rbl_callback(rule, phase, replayable, split)
   local cache_key = 'rbl_answers:' .. rule.symbol
   local budget_key = 'rbl_budget:' .. rule.symbol
   local whitelist_key = envelope and 'rbl_envelope_whitelisted' or 'rbl_whitelisted'
+  -- An envelope part that waits for RBL_ENVELOPE_WHITE
+  local whitelisted_envelope = envelope and not (rule.is_whitelist or rule.ignore_whitelist)
 
   local function is_whitelisted(task, req, req_str, whitelist, what)
     if rule.ignore_whitelist then
@@ -1277,7 +1284,16 @@ local function gen_rbl_callback(rule, phase, replayable, split)
   local function make_plan(task, portable)
     -- DNS requests to issue (might be hashed afterwards)
     local dns_req = {}
-    local whitelist = task:cache_get(whitelist_key) or {}
+    local whitelist = task:cache_get(whitelist_key)
+
+    if not whitelist then
+      -- RBL_ENVELOPE_WHITE has not run. It is switched off together with
+      -- RBL_CALLBACK_WHITE, and the whitelist is empty then. A settings id
+      -- can also deny it by its own name: this part has still waited for
+      -- the whitelist rules, so it collects what the callback would have
+      whitelist = whitelisted_envelope and collect_envelope_whitelist(task) or {}
+    end
+
     local plan = { stopped = false, requests = {},
                    matchers = portable and rbl_common.matcher_digests(rule) or nil }
 
@@ -1870,6 +1886,7 @@ local function add_rbl(key, rbl, global_opts)
     if rbl.is_whitelist and rbl.selector then
       -- Selector labels are arbitrary and can whitelist envelope sources.
       envelope_whites[#envelope_whites + 1] = message_sym
+      envelope_white_needs_message = true
     elseif not (rbl.is_whitelist or rbl.ignore_whitelist) then
       message_blacks[#message_blacks + 1] = message_sym
     end
@@ -2161,16 +2178,35 @@ local function rbl_callback_white(task)
   lua_util.debugm(N, task, "finished rbl whitelists processing")
 end
 
+-- RBL_CALLBACK_WHITE is the one switch of the whitelisting, as it was when it
+-- collected the whitelist for all checks of a rule: a task that has it disabled,
+-- or not selected (`symbols_enabled` and the like), has no envelope whitelist
+-- either. In a DATA checkpoint it merely waits for the message, so the hits
+-- are collected there; the replay at EOM takes the settings of the EOM scan
+collect_envelope_whitelist = function(task)
+  if task:is_symbol_disabled('RBL_CALLBACK_WHITE') then
+    return {}
+  end
+
+  return collect_whitelist(task, true)
+end
+
 rspamd_config:register_symbol {
   name = 'RBL_ENVELOPE_WHITE',
   type = 'callback',
-  flags = 'nice,empty,no_squeeze',
+  -- explicit_disable: settings that select symbols do not have to name this
+  -- internal callback. It keeps the envelope parts of the blacklist rules
+  -- after those of the whitelist rules, and whether it runs is decided by
+  -- RBL_SWITCH_WHITE. A settings id that denies it by name is the exception:
+  -- it does not run then, and the envelope parts collect the whitelist
+  -- themselves (see make_plan)
+  flags = 'nice,empty,no_squeeze,explicit_disable',
   groups = { 'rbl' },
   required_inputs = { 'connection', 'helo' },
   replay_version = 1,
   augmentations = { string.format("timeout=%f", rspamd_config:get_dns_timeout() or 0.0) },
   callback = function(task)
-    local whitelist = collect_whitelist(task, true)
+    local whitelist = collect_envelope_whitelist(task)
     task:cache_set('rbl_envelope_whitelisted', whitelist)
 
     -- The fact is what a replay is validated with, so it is stored where a
@@ -2181,7 +2217,9 @@ rspamd_config:register_symbol {
     end
   end,
   replay_callback = function(task, facts)
-    local whitelist = collect_whitelist(task, true)
+    -- A record made with whitelist hits is not for a scan that has the
+    -- whitelisting switched off: the checks that used them run again
+    local whitelist = collect_envelope_whitelist(task)
 
     if not lua_util.table_cmp(whitelist, facts.whitelist) then
       return false
@@ -2192,6 +2230,57 @@ rspamd_config:register_symbol {
     return true
   end,
 }
+
+-- RBL_ENVELOPE_WHITE is given the state of RBL_CALLBACK_WHITE, the switch
+-- that settings know.
+-- Whitelisting off: it is disabled. Left to run, it would hold the envelope
+-- checks of the other rules until the whitelist rules have answered, for a
+-- whitelist that is empty anyway.
+-- Whitelisting on: it is enabled, also where the settings of the task or a
+-- prefilter have disabled it by its own name.
+-- `keep`: it is not disabled
+local function switch_envelope_white(task, keep)
+  if not task:is_symbol_disabled('RBL_CALLBACK_WHITE') then
+    task:enable_symbol('RBL_ENVELOPE_WHITE')
+  elseif not keep then
+    task:disable_symbol('RBL_ENVELOPE_WHITE')
+  end
+end
+
+-- RBL_ENVELOPE_WHITE depends on the switch, so the symbols cache calls the
+-- switch before RBL_ENVELOPE_WHITE, or a check that waits for it, can start.
+-- It is a filter: the prefilters of all levels have run by then, as they
+-- have when the symbols cache looks at RBL_CALLBACK_WHITE for the message
+-- checks of a rule. Without whitelist rules for the envelope there is
+-- nothing to wait for and nothing to collect.
+-- It has the inputs of RBL_ENVELOPE_WHITE and is replayable, as all that a
+-- replayable check depends on must be
+if #envelope_whites > 0 then
+  rspamd_config:register_symbol {
+    name = 'RBL_SWITCH_WHITE',
+    type = 'callback',
+    flags = 'empty,nostat,explicit_disable',
+    required_inputs = { 'connection', 'helo' },
+    replay_version = 1,
+    callback = function(task)
+      -- A DATA scan collects the whitelist for the scan at EOM, whose
+      -- settings decide whether it is used
+      switch_envelope_white(task, task:is_checkpoint())
+    end,
+    replay_callback = function(task)
+      -- A scan that continues a DATA record: the envelope checks are
+      -- replayed only after RBL_ENVELOPE_WHITE has been replayed, and the
+      -- whitelist rules it waits for are replayed without DNS. With a
+      -- selector whitelist rule none of that is in a record, and keeping
+      -- RBL_ENVELOPE_WHITE would only make the checks wait for that rule
+      switch_envelope_white(task, not envelope_white_needs_message)
+
+      return true
+    end,
+  }
+
+  rspamd_config:register_dependency('RBL_ENVELOPE_WHITE', 'RBL_SWITCH_WHITE')
+end
 
 for _, name in ipairs(envelope_whites) do
   rspamd_config:register_dependency('RBL_ENVELOPE_WHITE', name)

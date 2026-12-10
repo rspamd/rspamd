@@ -525,6 +525,44 @@ auto symcache_runtime::is_symbol_enabled(struct rspamd_task *task, const symcach
 	return true;
 }
 
+auto symcache_runtime::is_symbol_disabled(struct rspamd_task *task, const symcache &cache, std::string_view name) const -> bool
+{
+	const auto *item = cache.get_item_by_name(name, true);
+
+	if (item == nullptr) {
+		/* Not registered, or removed by the static configuration */
+		return true;
+	}
+
+	/* Switched off at runtime, or denied by the settings id of the task */
+	if (!item->is_allowed(task, true)) {
+		return true;
+	}
+
+	const auto switched_off = [&](const cache_item *checked) -> bool {
+		const auto *dyn_item = get_dynamic_item(checked->id);
+
+		return dyn_item != nullptr && (dyn_item->status == cache_item_status::disabled ||
+									   dyn_item->status == cache_item_status::suppressed);
+	};
+
+	if (switched_off(item)) {
+		return true;
+	}
+
+	if (item->execution_parent != nullptr) {
+		/* A part that has not run yet does not run without the check that owns it */
+		const auto *dyn_item = get_dynamic_item(item->id);
+
+		return dyn_item != nullptr &&
+			   (dyn_item->status == cache_item_status::not_started ||
+				dyn_item->status == cache_item_status::deferred) &&
+			   switched_off(item->execution_parent);
+	}
+
+	return false;
+}
+
 auto symcache_runtime::get_dynamic_item(int id) const -> cache_dynamic_item *
 {
 

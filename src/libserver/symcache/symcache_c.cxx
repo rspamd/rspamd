@@ -1008,6 +1008,24 @@ rspamd_symcache_is_symbol_enabled(struct rspamd_task *task,
 	return cache_runtime->is_symbol_enabled(task, *real_cache, symbol);
 }
 
+gboolean
+rspamd_symcache_is_symbol_disabled(struct rspamd_task *task,
+								   struct rspamd_symcache *cache,
+								   const char *symbol)
+{
+	auto *cache_runtime = C_API_SYMCACHE_RUNTIME(task->symcache_runtime);
+	auto *real_cache = C_API_SYMCACHE(cache);
+
+	if (!cache_runtime) {
+		/* Nothing is selected for a task that is not scanned */
+		const auto *item = real_cache->get_item_by_name(symbol, true);
+
+		return item == nullptr || !item->is_allowed(task, true);
+	}
+
+	return cache_runtime->is_symbol_disabled(task, *real_cache, symbol);
+}
+
 struct rspamd_symcache_dynamic_item *
 rspamd_symcache_get_cur_item(struct rspamd_task *task)
 {

@@ -30,6 +30,9 @@ rspamd_config:register_symbol {
       task:set_from_ip(rspamd_ip.from_string('192.0.2.3'))
     elseif change == 'disable' then
       task:disable_symbol('RBL_MIXED')
+    elseif change == 'nowhite' then
+      -- The switch of all whitelisting, as `symbols_disabled` has it
+      task:disable_symbol('RBL_CALLBACK_WHITE')
     end
   end,
 }
@@ -109,3 +112,17 @@ rspamd_config:register_settings_id('rbl_only_virtual', {
 }, nil)
 
 rspamd_config:register_settings_id('rbl_disable_public', nil, { RBL_MIXED = true })
+
+-- RBL_CALLBACK_WHITE is the switch of the whitelisting in settings, selected
+-- with the rules or disabled. The callback of the envelope whitelist is named
+-- in neither
+rspamd_config:register_settings_id('rbl_select_whitelist', {
+  RBL_MIXED = true,
+  RBL_MIXED_HIT = true,
+  RBL_WHITE = true,
+  RBL_WHITE_HIT = true,
+  RBL_CALLBACK_WHITE = true,
+  RBL_TEST_OBSERVER = true,
+}, nil)
+
+rspamd_config:register_settings_id('rbl_disable_whitelist', nil, { RBL_CALLBACK_WHITE = true })

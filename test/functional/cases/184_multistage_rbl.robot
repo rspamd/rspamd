@@ -36,6 +36,13 @@ RBL Explicit Early Policy
 RBL Named Settings Preserve Public And Virtual Selection
   Multistage RBL Settings  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
 
+RBL Whitelist Follows Callback White In Named Settings
+  Multistage RBL Whitelist Settings  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
+
+RBL Whitelist Disabled At EOM Is Not Replayed
+  Multistage RBL Whitelist Switch  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}
+  Multistage RBL Whitelist Switch  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER_SSL}
+
 *** Keywords ***
 RBL Setup
   Start RBL DNS  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_DUMMY_UDP}

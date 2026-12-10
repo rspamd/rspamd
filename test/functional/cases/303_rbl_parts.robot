@@ -18,6 +18,26 @@ Scan With Rules
   Scan File  ${MESSAGE}  IP=1.2.3.4  Helo=${helo}
   ...  Settings={symbols_enabled = [${enabled}]}
 
+# HELO and the URL of the message are listed by RP_WHITE and by RP_BLACK, one
+# is an envelope check and the other a message check
+Scan Whitelisted Names
+  [Arguments]  &{settings}
+  Scan File  ${MESSAGE}  IP=1.2.3.4  Helo=shared-parts.com  &{settings}
+
+Whitelist Should Apply
+  Expect Symbol With Exact Options  RP_WHITE_HIT  shared-parts.com:helo  shared-parts.com:url
+  Do Not Expect Symbol  RP_BLACK
+
+Whitelist Should Not Apply
+  Expect Symbol With Exact Options  RP_WHITE_HIT  shared-parts.com:helo  shared-parts.com:url
+  Expect Symbol With Exact Options  RP_BLACK  shared-parts.com:helo  shared-parts.com:url
+
+# The HELO check of RP_ORDER and its selector were asked while the whitelist
+# had no answer yet
+Blacklists Should Not Wait
+  Expect Symbol With Exact Options  RP_WHITE_HIT  shared-parts.com:helo  shared-parts.com:url
+  Expect Symbol With Exact Options  RP_ORDER  shared-parts.com:helo  before-answers:selector
+
 # The dependency of the message part of a rule on its envelope part, as the
 # symbols cache has it
 Message Part Should Start After Envelope Part
@@ -114,3 +134,126 @@ GROUP SETTINGS APPLY TO THE PARTS
   ...  Settings={symbols_enabled = [RP_CONCURRENT, RBL_PARTS_DNS], groups_disabled = [rbl]}
   Do Not Expect Symbol  RP_CONCURRENT
   Expect Symbol With Exact Options  RBL_PARTS_DNS  0
+
+# RBL_CALLBACK_WHITE is the switch of the whitelisting, for the envelope checks
+# of a rule as well as for its message checks: it is the callback that used to
+# collect the whitelist for all of them, and the name that settings have. The
+# callback of the envelope whitelist is internal. Settings that select or
+# disable symbols do not have to name it, and naming it changes nothing: every
+# case below has the result of a rule with one callback.
+WHITELIST IS SELECTED WITH THE GROUP AND CALLBACK WHITE
+  Scan Whitelisted Names  Settings={groups_enabled = [rbl], symbols_enabled = [RBL_CALLBACK_WHITE]}
+  Whitelist Should Apply
+  Scan Whitelisted Names  Settings-Id=rbl_group_white
+  Whitelist Should Apply
+
+# RBL_CALLBACK_WHITE is a callback without a score, so it is in no group
+WHITELIST IS NOT SELECTED WITH THE GROUP ALONE
+  Scan Whitelisted Names  Settings={groups_enabled = [rbl]}
+  Whitelist Should Not Apply
+  Scan Whitelisted Names  Settings-Id=rbl_group_only
+  Whitelist Should Not Apply
+
+WHITELIST IS SELECTED WITH THE RULES AND CALLBACK WHITE
+  Scan With Rules  shared-parts.com  RP_WHITE  RP_BLACK  RBL_CALLBACK_WHITE
+  Whitelist Should Apply
+  Expect Symbol With Exact Options  RBL_PARTS_DNS  1
+  Scan Whitelisted Names  Settings-Id=rbl_rules_white
+  Whitelist Should Apply
+  Expect Symbol With Exact Options  RBL_PARTS_DNS  1
+
+WHITELIST IS DISABLED WITH CALLBACK WHITE
+  Scan Whitelisted Names  Settings={symbols_disabled = [RBL_CALLBACK_WHITE]}
+  Whitelist Should Not Apply
+  Scan Whitelisted Names  Settings-Id=rbl_white_disabled
+  Whitelist Should Not Apply
+
+WHITELIST APPLIES WITH AN IMPLICIT ALLOW POLICY
+  Scan Whitelisted Names  Settings-Id=rbl_implicit_group
+  Whitelist Should Apply
+
+SELECTING THE ENVELOPE WHITELIST CALLBACK CHANGES NOTHING
+  Scan Whitelisted Names
+  ...  Settings={groups_enabled = [rbl], symbols_enabled = [RBL_CALLBACK_WHITE, RBL_ENVELOPE_WHITE]}
+  Whitelist Should Apply
+  Scan With Rules  shared-parts.com  RP_WHITE  RP_BLACK  RBL_ENVELOPE_WHITE
+  Whitelist Should Not Apply
+  Expect Symbol With Exact Options  RBL_PARTS_DNS  2
+
+# Nor does disabling it by its name: the whitelist is still collected, and the
+# envelope checks still wait for it
+DISABLING THE ENVELOPE WHITELIST CALLBACK CHANGES NOTHING
+  Scan Whitelisted Names  Settings={symbols_disabled = [RBL_ENVELOPE_WHITE]}
+  Whitelist Should Apply
+  Expect Symbol With Exact Options  RP_ORDER  after-answers:selector
+  Scan Whitelisted Names  Settings-Id=rbl_envelope_disabled
+  Whitelist Should Apply
+  Expect Symbol With Exact Options  RP_ORDER  after-answers:selector
+  Scan Whitelisted Names  X-Rbl-Parts-Disable=RBL_ENVELOPE_WHITE
+  Whitelist Should Apply
+  Expect Symbol With Exact Options  RP_ORDER  after-answers:selector
+  # From a prefilter that runs after those of the module as well
+  Scan Whitelisted Names  X-Rbl-Parts-Late-Disable=RBL_ENVELOPE_WHITE
+  Whitelist Should Apply
+  Expect Symbol With Exact Options  RP_ORDER  after-answers:selector
+
+# The switch is read when the checks start, so a prefilter of any level can
+# still turn it: this one runs after those of the default priority, which is
+# the lowest one the modules use
+A LATE PREFILTER SWITCHES THE WHITELIST ON
+  Scan Whitelisted Names  Settings={groups_enabled = [rbl]}
+  ...  X-Rbl-Parts-Late-Enable=RBL_CALLBACK_WHITE
+  Whitelist Should Apply
+  Expect Symbol With Exact Options  RP_ORDER  after-answers:selector
+
+A LATE PREFILTER SWITCHES THE WHITELIST OFF
+  Scan Whitelisted Names  X-Rbl-Parts-Late-Disable=RBL_CALLBACK_WHITE
+  Whitelist Should Not Apply
+  Blacklists Should Not Wait
+
+# A rule that the whitelists apply to starts when they have answered: its
+# whitelisted HELO is not asked
+BLACKLISTS WAIT FOR THE WHITELIST
+  Scan Whitelisted Names
+  Expect Symbol With Exact Options  RP_ORDER  after-answers:selector
+  Scan Whitelisted Names  Settings={groups_enabled = [rbl], symbols_enabled = [RBL_CALLBACK_WHITE]}
+  Expect Symbol With Exact Options  RP_ORDER  after-answers:selector
+
+# Without RBL_CALLBACK_WHITE there is no whitelist to wait for: all rules ask
+# in the same DNS round, as they did when the whitelist was one callback
+BLACKLISTS DO NOT WAIT FOR A WHITELIST THAT IS NOT USED
+  Scan Whitelisted Names  Settings={groups_enabled = [rbl]}
+  Blacklists Should Not Wait
+  Scan Whitelisted Names  Settings-Id=rbl_group_only
+  Blacklists Should Not Wait
+  Scan Whitelisted Names  Settings={symbols_enabled = [RP_WHITE, RP_ORDER]}
+  Blacklists Should Not Wait
+  Scan Whitelisted Names  Settings={symbols_disabled = [RBL_CALLBACK_WHITE]}
+  Blacklists Should Not Wait
+  Scan Whitelisted Names  Settings-Id=rbl_white_disabled
+  Blacklists Should Not Wait
+  Scan Whitelisted Names  X-Rbl-Parts-Disable=RBL_CALLBACK_WHITE
+  Blacklists Should Not Wait
+
+# RP_AFTER starts when the whitelist rules have answered, so their hits are
+# among the results of the task whether the whitelisting is on or not. With
+# RBL_CALLBACK_WHITE off a check must not collect them
+CHECK AFTER THE ANSWERS DOES NOT USE A WHITELIST THAT IS OFF
+  Scan Whitelisted Names
+  Whitelist Should Apply
+  Do Not Expect Symbol  RP_AFTER
+  Scan Whitelisted Names  Settings={symbols_disabled = [RBL_CALLBACK_WHITE]}
+  Whitelist Should Not Apply
+  Expect Symbol With Exact Options  RP_AFTER  shared-parts.com:helo
+  Scan Whitelisted Names  Settings={groups_enabled = [rbl]}
+  Whitelist Should Not Apply
+  Expect Symbol With Exact Options  RP_AFTER  shared-parts.com:helo
+
+# A DATA record that is not taken leaves an ordinary scan: nothing of it is
+# replayed, so there is no whitelist to wait for either
+BLACKLISTS DO NOT WAIT WITH A REJECTED DATA RECORD
+  ${metadata} =  Create Dictionary  ip=1.2.3.4  helo=shared-parts.com
+  ...  settings_id=rbl_white_disabled  early_record=not-a-record
+  Scan File V3  ${MESSAGE}  ${metadata}
+  Whitelist Should Not Apply
+  Blacklists Should Not Wait

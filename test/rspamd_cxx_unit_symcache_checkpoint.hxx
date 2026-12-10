@@ -617,6 +617,94 @@ cfg:register_symbol({name = 'LUA_CONDITION', required_inputs = {'sender'},
 		full_scan();
 		CHECK(calls == std::vector<std::string>{"WEAK"});
 	}
+
+	TEST_CASE_FIXTURE(checkpoint_fixture, "a symbol is disabled for a task only where settings or switches exclude it")
+	{
+		add("LATE");
+		add("EARLY", envelope);
+		add("PUBLIC");
+		add("PART", RSPAMD_SYMCACHE_INPUT_BODY);
+		REQUIRE(rspamd_symcache_set_execution_parent(cfg->cache, 3, 2));
+		REQUIRE(rspamd_symcache_add_symbol(cfg->cache, "RESULT", 0, nullptr, nullptr,
+										   SYMBOL_TYPE_VIRTUAL, 0) >= 0);
+		run_lua("checkpoint_config:register_settings_id('no_late', nil, { LATE = true })");
+		init();
+
+		/* The Lua method tells the same */
+		auto disabled = [&](const char *name) {
+			auto res = rspamd_symcache_is_symbol_disabled(task, cfg->cache, name) != FALSE;
+			auto *L = RSPAMD_LUA_CFG_STATE(cfg);
+			REQUIRE(luaL_dostring(L, "return function(task, name) return task:is_symbol_disabled(name) end") == 0);
+			rspamd_lua_task_push(L, task);
+			lua_pushstring(L, name);
+			REQUIRE(lua_pcall(L, 2, 1, 0) == 0);
+			CHECK(lua_isboolean(L, -1));
+			CHECK((lua_toboolean(L, -1) != 0) == res);
+			lua_pop(L, 1);
+			return res;
+		};
+
+		/* A task that is not scanned yet has no selection */
+		CHECK(disabled("MISSING"));
+		CHECK_FALSE(disabled("LATE"));
+		CHECK_FALSE(disabled("RESULT"));
+
+		/* Neither waiting for the inputs of a checkpoint nor having run is being disabled */
+		REQUIRE(checkpoint() == RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE);
+		CHECK(calls == std::vector<std::string>{"EARLY"});
+		CHECK(disabled("MISSING"));
+		CHECK_FALSE(disabled("LATE"));
+		CHECK_FALSE(disabled("RESULT"));
+		CHECK_FALSE(disabled("EARLY"));
+		CHECK_FALSE(disabled("PART"));
+
+		/* Not selected by the settings of the task, then selected; a virtual symbol follows its parent */
+		rspamd_symcache_disable_all_symbols(task, cfg->cache, SYMBOL_TYPE_EXPLICIT_DISABLE);
+		CHECK(disabled("LATE"));
+		CHECK(disabled("RESULT"));
+		CHECK(disabled("PUBLIC"));
+		CHECK(disabled("PART"));
+		CHECK_FALSE(disabled("EARLY"));
+		REQUIRE(rspamd_symcache_enable_symbol(task, cfg->cache, "RESULT"));
+		CHECK_FALSE(disabled("LATE"));
+		CHECK_FALSE(disabled("RESULT"));
+		REQUIRE(rspamd_symcache_enable_symbol(task, cfg->cache, "PUBLIC"));
+		CHECK_FALSE(disabled("PUBLIC"));
+		CHECK_FALSE(disabled("PART"));
+
+		/* Disabled for the task; a part does not run without the check that owns it */
+		REQUIRE(rspamd_symcache_disable_symbol(task, cfg->cache, "LATE"));
+		CHECK(disabled("LATE"));
+		CHECK(disabled("RESULT"));
+		REQUIRE(rspamd_symcache_disable_symbol(task, cfg->cache, "PUBLIC"));
+		REQUIRE(rspamd_symcache_enable_symbol(task, cfg->cache, "PART"));
+		CHECK(disabled("PUBLIC"));
+		CHECK(disabled("PART"));
+		full_scan();
+		CHECK(calls == std::vector<std::string>{"EARLY"});
+
+		/* Switched off at runtime, for every task */
+		new_task();
+		REQUIRE(rspamd_symcache_set_symbol_enabled_runtime(cfg->cache, "LATE", FALSE));
+		CHECK(disabled("LATE"));
+		CHECK_FALSE(disabled("EARLY"));
+		REQUIRE(checkpoint() == RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE);
+		CHECK(disabled("LATE"));
+		REQUIRE(rspamd_symcache_set_symbol_enabled_runtime(cfg->cache, "LATE", TRUE));
+		CHECK_FALSE(disabled("LATE"));
+
+		/* Denied by the settings id of the task */
+		new_task();
+		task->settings_elt = rspamd_config_find_settings_name_ref(cfg, "no_late", strlen("no_late"));
+		REQUIRE(task->settings_elt != nullptr);
+		CHECK(disabled("LATE"));
+		CHECK_FALSE(disabled("EARLY"));
+		full_scan();
+		CHECK(disabled("LATE"));
+		CHECK_FALSE(disabled("EARLY"));
+		CHECK(std::count(calls.begin(), calls.end(), "LATE") == 0);
+		CHECK(std::count(calls.begin(), calls.end(), "PUBLIC") == 1);
+	}
 }
 
 #endif

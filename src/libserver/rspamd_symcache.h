@@ -495,6 +495,21 @@ gboolean rspamd_symcache_is_symbol_enabled(struct rspamd_task *task,
 										   const char *symbol);
 
 /**
+ * Checks if a symbol is switched off for a task: it is not registered (or is
+ * removed by the static configuration), is switched off at runtime, is denied
+ * by the settings id or is disabled or not selected by the settings of the
+ * task. A symbol that has been executed already, or that waits for its
+ * dependencies or its inputs, is not switched off; conditions are not evaluated
+ * @param task
+ * @param cache
+ * @param symbol
+ * @return TRUE if the symbol is not going to be executed for this task
+ */
+gboolean rspamd_symcache_is_symbol_disabled(struct rspamd_task *task,
+											struct rspamd_symcache *cache,
+											const char *symbol);
+
+/**
  * Enable this symbol for task
  * @param task
  * @param cache

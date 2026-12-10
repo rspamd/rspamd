@@ -975,6 +975,20 @@ LUA_FUNCTION_DEF(task, enable_symbol);
  */
 LUA_FUNCTION_DEF(task, disable_symbol);
 /***
+ * @method task:is_symbol_disabled(name)
+ * Tells whether a symbol is switched off for this particular task: it is not
+ * registered (or is removed by the static configuration), is switched off at
+ * runtime, is denied by the settings id of the task, or is disabled or not
+ * selected by its settings (`symbols_disabled`, `symbols_enabled` and the
+ * like, `task:disable_symbol`). A symbol that has been executed already, or
+ * that waits for its dependencies or its inputs, is not switched off.
+ * Conditions of the symbol are not evaluated, and a virtual symbol is resolved
+ * to its parent.
+ * @param {string} name symbol's name
+ * @return {boolean} `true` if the symbol is not going to be executed for the task
+ */
+LUA_FUNCTION_DEF(task, is_symbol_disabled);
+/***
  * @method task:disable_all_symbols([skip_mask])
  * Disable execution of every symbol for this particular task except those whose
  * type/flags intersect `skip_mask`. This is the "process only these" primitive:
@@ -1631,6 +1645,7 @@ static const struct luaL_reg tasklib_m[] = {
 	LUA_INTERFACE_DEF(task, has_symbol_regexp),
 	LUA_INTERFACE_DEF(task, enable_symbol),
 	LUA_INTERFACE_DEF(task, disable_symbol),
+	LUA_INTERFACE_DEF(task, is_symbol_disabled),
 	LUA_INTERFACE_DEF(task, disable_all_symbols),
 	LUA_INTERFACE_DEF(task, get_date),
 	LUA_INTERFACE_DEF(task, get_message_id),
@@ -5895,6 +5910,25 @@ lua_task_disable_symbol(lua_State *L)
 	if (task && symbol) {
 		found = rspamd_symcache_disable_symbol(task, task->cfg->cache, symbol);
 		lua_pushboolean(L, found);
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
+lua_task_is_symbol_disabled(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_task *task = lua_check_task(L, 1);
+	const char *symbol;
+
+	symbol = luaL_checkstring(L, 2);
+
+	if (task && symbol) {
+		lua_pushboolean(L, rspamd_symcache_is_symbol_disabled(task, task->cfg->cache, symbol));
 	}
 	else {
 		return luaL_error(L, "invalid arguments");

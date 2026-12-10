@@ -215,10 +215,11 @@ def _resume(host, port, metadata, response):
 
 
 def multistage_rbl_settings(host, port):
-    # The settings select the checks of the EOM scan. With rbl_only_virtual
-    # RBL_ENVELOPE_WHITE is not among them, and a check is replayed only after
-    # the checks it depends on: the envelope part of RBL_MIXED runs as in an
-    # ordinary scan. With rbl_disable_public it is the only one that does not run
+    # The settings select the checks of the EOM scan. With rbl_only_virtual the
+    # whitelist rules are not among them, so RBL_ENVELOPE_WHITE has nothing to
+    # be replayed after, and a check is replayed only after the checks it
+    # depends on: the envelope part of RBL_MIXED runs as in an ordinary scan.
+    # With rbl_disable_public it is the only one that does not run
     for settings_id, restored in (('rbl_only_virtual', set()),
                                   ('rbl_disable_public', set(REPLAY_FACTS) - {'RBL_MIXED_ENVELOPE'})):
         metadata = dict(ip='192.0.2.1', helo='shared.example.com', settings_id=settings_id,
@@ -232,6 +233,68 @@ def multistage_rbl_settings(host, port):
             assert len(replayed['symbols']['RBL_MIXED_HIT']['options']) == 4, replayed
         else:
             assert 'RBL_MIXED_HIT' not in replayed['symbols'], replayed
+
+
+# The client address RBL_WHITE lists, and the RBL_MIXED query for an address
+_WHITE_IP = '192.0.2.3'
+
+
+def _mixed_query(ip):
+    return ipaddress.ip_address(ip).reverse_pointer.removesuffix('in-addr.arpa') + 'mixed.rbl.test'
+
+
+def multistage_rbl_whitelist_settings(host, port):
+    """RBL_CALLBACK_WHITE is the switch of the whitelisting for the envelope
+    checks of a rule as well, and the only name settings have for it. A DATA
+    scan does not have the settings of the EOM scan: it whitelists, and its
+    record is made with the hits. An EOM scan with RBL_CALLBACK_WHITE disabled
+    has no whitelist, so it does not replay what the record has whitelisted."""
+    cases = (
+        # Selected with the rules, the envelope whitelist callback is not
+        # named: the whitelist and the check it has whitelisted are replayed
+        ('rbl_select_whitelist', _WHITE_IP, False,
+         {'RBL_WHITE_ENVELOPE', 'RBL_ENVELOPE_WHITE', 'RBL_MIXED_ENVELOPE'}),
+        # Disabled: the whitelist of the record is rejected and the check that
+        # used it runs again
+        ('rbl_disable_whitelist', _WHITE_IP, True,
+         set(REPLAY_FACTS) - {'RBL_ENVELOPE_WHITE', 'RBL_MIXED_ENVELOPE'}),
+        # Disabled, and the record has whitelisted nothing: all is replayed
+        ('rbl_disable_whitelist', '192.0.2.1', True, set(REPLAY_FACTS)),
+    )
+    for settings_id, ip, listed, restored in cases:
+        context = (settings_id, ip)
+        metadata = dict(ip=ip, helo='shared.example.com', settings_id=settings_id,
+                        **{'from': '<sender@example.com>', 'rcpt': ['<rcpt@example.org>']})
+        _, response = _checkpoint(host, port, metadata)
+        checks = response['record']['checks']
+        # The DATA scan whitelists, whatever the settings of the EOM scan are
+        assert (ip in checks['RBL_ENVELOPE_WHITE']['facts']['whitelist']) == (ip == _WHITE_IP), (context, checks)
+        assert (_mixed_query(ip) in checks['RBL_MIXED_ENVELOPE']['facts']['answers']) == (ip != _WHITE_IP), (
+            context, checks)
+        full = _normalise(_resume(host, port, metadata, None))
+        _requests.clear()
+        replayed = _normalise(_resume(host, port, metadata, response))
+        _assert_parity(full, replayed, restored, context)
+        assert ((ip + ':from') in replayed['symbols']['RBL_MIXED_HIT']['options']) == listed, (context, replayed)
+        if ip == _WHITE_IP:
+            assert replayed['symbols']['RBL_WHITE_HIT']['options'] == [ip + ':from'], (context, replayed)
+        # Only a check that is not replayed asks
+        asked = 0 if 'RBL_MIXED_ENVELOPE' in restored else 1
+        assert _requests[_mixed_query(ip)] == asked, (context, _requests)
+
+
+def multistage_rbl_whitelist_switch(host, port):
+    """The same in a milter session: the EOM scan disables RBL_CALLBACK_WHITE
+    for the task, as `symbols_disabled` does."""
+    for ip, restored in ((_WHITE_IP, set(REPLAY_FACTS) - {'RBL_ENVELOPE_WHITE', 'RBL_MIXED_ENVELOPE'}),
+                         ('192.0.2.1', set(REPLAY_FACTS))):
+        full, _, _ = _scan(host, port, False, ip=ip, change='nowhite')
+        replayed, early, queries = _scan(host, port, True, ip=ip, change='nowhite')
+        _assert_parity(full, replayed, restored, ip)
+        assert (ip + ':from') in replayed['symbols']['RBL_MIXED_HIT']['options'], (ip, replayed)
+        # Whitelisted at DATA and asked at EOM, or asked at DATA and replayed
+        assert (_mixed_query(ip) in early) == (ip != _WHITE_IP), (ip, early)
+        assert queries[_mixed_query(ip)] == 1, (ip, queries)
 
 
 def multistage_rbl_replay_facts(host, port):

@@ -312,6 +312,21 @@ public:
 	auto is_symbol_enabled(struct rspamd_task *task, const symcache &cache, std::string_view name) -> bool;
 
 	/**
+	 * Checks if a symbol is switched off for the task: it is not registered (or
+	 * is removed by the static configuration), is switched off at runtime, is
+	 * denied by the settings id or is disabled or not selected by the settings
+	 * of the task. Unlike `is_symbol_enabled`, this does not tell whether the
+	 * symbol can be started now: one that has been executed, or that waits for
+	 * its dependencies or its inputs, is not switched off. Conditions are not
+	 * evaluated
+	 * @param task
+	 * @param cache
+	 * @param name
+	 * @return
+	 */
+	auto is_symbol_disabled(struct rspamd_task *task, const symcache &cache, std::string_view name) const -> bool;
+
+	/**
 	 * Get the current processed item
 	 * @return
 	 */
