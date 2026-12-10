@@ -539,7 +539,8 @@ LUA_FUNCTION_DEF(config, get_groups);
  * @method rspamd_config:register_profiled_symbols({groups = {...}, symbols = {...}})
  * Selects symbols and groups whose precise execution times are recorded on every
  * scan (see `task:get_symbols_profile`). Both `groups` and `symbols` are optional
- * arrays of strings. A virtual symbol selects its parent (executable) item; unknown
+ * arrays of strings. A virtual symbol selects its parent (executable) item, and
+ * a check that runs as several callbacks is selected with all of them; unknown
  * names select nothing and are reported in the log. Can be called at any time.
  * @param {table} tbl `{groups = {'g1'}, symbols = {'SYM'}}`
  * @return {boolean} true

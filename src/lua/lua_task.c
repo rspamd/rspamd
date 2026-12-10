@@ -883,7 +883,13 @@ LUA_FUNCTION_DEF(task, get_groups);
  * event (network waits and time the event loop was busy with other rules are
  * included), and `sync_times` holds the synchronous part of its own call. Virtual
  * symbols are accounted to their parent item, conditions and dependencies are
- * not included. The table is not cached: it grows as the task proceeds. An
+ * not included. A check that runs as several callbacks (an RBL rule) is one
+ * entry under its own name: the time when at least one of the callbacks was
+ * at work, the sum of the synchronous parts of their calls and the flags of
+ * all of them. A callback that is replayed from an earlier stage of the
+ * transaction is not called and adds nothing, so the DNS time of an envelope
+ * check that was done at DATA is not in the profile of the scan at EOM.
+ * The table is not cached: it grows as the task proceeds. An
  * idempotent symbol sees all items of earlier stages but not itself or items of
  * its own stage that are still running. An item of an earlier stage that has
  * started but has not finished (hangs) is reported with the unfinished flag and

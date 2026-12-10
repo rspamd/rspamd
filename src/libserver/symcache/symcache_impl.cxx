@@ -1583,9 +1583,23 @@ auto symcache::resolve_profiled_symbol(std::string_view name) -> bool
 		return false;
 	}
 
+	/* A check with parts is one entry of the profile: a part selects all of it */
+	if (item->execution_parent != nullptr) {
+		item = item->execution_parent;
+	}
+
 	if (!(item->internal_flags & cache_item::bit_profiled)) {
 		item->internal_flags |= cache_item::bit_profiled;
 		profiled_items++;
+	}
+
+	/*
+	 * The work of such a check is done by its parts, so they are timed with it.
+	 * This is repeated for a check that is already selected, as a part can be
+	 * registered after it
+	 */
+	for (auto *part: item->execution_children) {
+		part->internal_flags |= cache_item::bit_profiled;
 	}
 
 	return true;

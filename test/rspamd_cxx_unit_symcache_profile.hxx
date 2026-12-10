@@ -143,6 +143,27 @@ struct symcache_profile_fixture {
 		return rspamd_symcache_add_symbol(cache, name, 0, profile_callback, &cbd, type, -1);
 	}
 
+	/* A part of the check `parent`: an item of its own that the check waits for */
+	int add_part(const char *name, int parent, double sync_time, bool async = false)
+	{
+		auto id = add(name, sync_time, async);
+
+		REQUIRE(rspamd_symcache_set_execution_parent(cache, id, parent));
+
+		return id;
+	}
+
+	/* Releases the event of an asynchronous callback */
+	void finish(const char *name)
+	{
+		auto &cbd = cbdata[name];
+
+		REQUIRE(cbd.item != nullptr);
+		auto *item = cbd.item;
+		cbd.item = nullptr;
+		rspamd_symcache_item_async_dec_check(task, item, "unit-test");
+	}
+
 	/* The first group is the main one, the others are secondary memberships */
 	void add_to_group(const char *name, const char *group)
 	{
@@ -547,6 +568,260 @@ TEST_SUITE("symcache_profile")
 		std::vector<std::pair<std::string, profile_entry>> out;
 		CHECK(rspamd_symcache_profile_foreach(fx.task, TRUE, profile_collect_cb, &out) == 0);
 		CHECK(out.empty());
+	}
+
+	TEST_CASE("the parts of a check are reported as the check")
+	{
+		symcache_profile_fixture fx;
+
+		auto check = fx.add("CHECK", 0.001);
+		fx.add_part("CHECK_EARLY", check, 0.01, true);
+		fx.add_part("CHECK_LATE", check, 0.02, true);
+		rspamd_symcache_add_profiled_symbol(fx.cache, "CHECK");
+		fx.init();
+		fx.make_task();
+
+		/* Both parts have sent their requests: 30 ms of synchronous work */
+		CHECK_FALSE(fx.run_filters());
+		CHECK(fx.report(false).empty());
+
+		fx.clock.advance(0.1);
+		fx.finish("CHECK_EARLY");
+		/* The other part is in flight, so the check is */
+		CHECK(fx.report(false).empty());
+
+		fx.clock.advance(0.05);
+		/* The check itself runs when its last part is done */
+		fx.finish("CHECK_LATE");
+
+		auto rep = fx.report(false);
+		REQUIRE(rep.size() == 1);
+		CHECK(rep[0].first == "CHECK");
+		/* The parts have waited together: 30 + 100 + 50 + 1, not the sum of their times */
+		CHECK(rep[0].second.time_ms == doctest::Approx(181.0));
+		CHECK(rep[0].second.sync_time_ms == doctest::Approx(31.0));
+		CHECK(rep[0].second.flags == RSPAMD_SYMCACHE_PROFILE_ASYNC);
+		/* `all` does not list the parts either */
+		CHECK(fx.report(true).size() == 1);
+	}
+
+	TEST_CASE("a pause between the parts of a check is not its time")
+	{
+		symcache_profile_fixture fx;
+
+		auto check = fx.add("CHECK", 0.001);
+		fx.add_part("CHECK_EARLY", check, 0.01);
+		fx.add_part("CHECK_LATE", check, 0.02);
+		fx.add("SLOW_OTHER", 0.005, true);
+		rspamd_symcache_add_delayed_dependency(fx.cache, "CHECK_LATE", "SLOW_OTHER", FALSE);
+		rspamd_symcache_add_profiled_symbol(fx.cache, "CHECK");
+		fx.init();
+		fx.make_task();
+
+		CHECK_FALSE(fx.run_filters());
+		/* The first part is done, the second one has not started: nothing is in flight */
+		auto rep = fx.report(false);
+		REQUIRE(rep.size() == 1);
+		CHECK(rep[0].first == "CHECK");
+		CHECK(rep[0].second.time_ms == doctest::Approx(10.0));
+
+		fx.clock.advance(0.5);
+		fx.finish("SLOW_OTHER");
+
+		rep = fx.report(false);
+		REQUIRE(rep.size() == 1);
+		CHECK(rep[0].first == "CHECK");
+		/* 10 + 20 + 1: the wait for the other symbol is not the work of the check */
+		CHECK(rep[0].second.time_ms == doctest::Approx(31.0));
+		CHECK(rep[0].second.sync_time_ms == doctest::Approx(31.0));
+		CHECK(rep[0].second.flags == 0);
+	}
+
+	TEST_CASE("a check with parts is selected as a whole")
+	{
+		const auto run = [](const char *symbol, const char *group) {
+			symcache_profile_fixture fx;
+
+			auto check = fx.add("CHECK", 0.001);
+			fx.add_part("CHECK_PART", check, 0.05);
+			rspamd_symcache_add_symbol(fx.cache, "CHECK_RESULT", 0, nullptr, nullptr, SYMBOL_TYPE_VIRTUAL, check);
+			fx.add_to_group("CHECK_RESULT", "check_group");
+			fx.add("OTHER", 0.02);
+
+			if (symbol) {
+				rspamd_symcache_add_profiled_symbol(fx.cache, symbol);
+			}
+			if (group) {
+				rspamd_symcache_add_profiled_group(fx.cache, group);
+			}
+
+			fx.init();
+			fx.make_task();
+			CHECK(fx.run_filters());
+
+			return fx.report(false);
+		};
+
+		SUBCASE("by its name")
+		{
+			auto rep = run("CHECK", nullptr);
+			REQUIRE(rep.size() == 1);
+			CHECK(rep[0].first == "CHECK");
+			CHECK(rep[0].second.time_ms == doctest::Approx(51.0));
+		}
+		SUBCASE("by a virtual symbol")
+		{
+			auto rep = run("CHECK_RESULT", nullptr);
+			REQUIRE(rep.size() == 1);
+			CHECK(rep[0].first == "CHECK");
+			CHECK(rep[0].second.time_ms == doctest::Approx(51.0));
+		}
+		SUBCASE("by the group of a virtual symbol")
+		{
+			auto rep = run(nullptr, "check_group");
+			REQUIRE(rep.size() == 1);
+			CHECK(rep[0].first == "CHECK");
+			CHECK(rep[0].second.time_ms == doctest::Approx(51.0));
+		}
+		SUBCASE("by the name of a part")
+		{
+			auto rep = run("CHECK_PART", nullptr);
+			REQUIRE(rep.size() == 1);
+			CHECK(rep[0].first == "CHECK");
+			CHECK(rep[0].second.time_ms == doctest::Approx(51.0));
+		}
+		SUBCASE("not by another symbol")
+		{
+			auto rep = run("OTHER", nullptr);
+			REQUIRE(rep.size() == 1);
+			CHECK(rep[0].first == "OTHER");
+		}
+	}
+
+	TEST_CASE("a part registered after its check was selected is timed")
+	{
+		symcache_profile_fixture fx;
+
+		fx.add("EARLY", 0.01);
+		fx.init();
+
+		auto check = fx.add("CHECK", 0.001);
+		/* Resolved at once: the check has no parts yet */
+		rspamd_symcache_add_profiled_symbol(fx.cache, "CHECK");
+		fx.add_part("CHECK_PART", check, 0.05);
+		rspamd_symcache_promote_resort(fx.cache);
+		fx.make_task();
+
+		CHECK(fx.run_filters());
+
+		auto rep = fx.report(false);
+		REQUIRE(rep.size() == 1);
+		CHECK(rep[0].first == "CHECK");
+		CHECK(rep[0].second.time_ms == doctest::Approx(51.0));
+	}
+
+	TEST_CASE("the profile flag reports a check with parts once")
+	{
+		symcache_profile_fixture fx;
+
+		auto check = fx.add("CHECK", 0.001);
+		fx.add_part("CHECK_PART", check, 0.05);
+		fx.add("OTHER", 0.02);
+		fx.init();
+		fx.make_task(RSPAMD_TASK_FLAG_PROFILE);
+
+		CHECK(fx.run_filters());
+
+		std::map<std::string, profile_entry> by_name;
+		for (const auto &[name, e]: fx.report(true)) {
+			by_name[name] = e;
+		}
+		REQUIRE(by_name.size() == 2);
+		CHECK(by_name["CHECK"].time_ms == doctest::Approx(51.0));
+		CHECK(by_name["OTHER"].time_ms == doctest::Approx(20.0));
+		CHECK(fx.report(false).empty());
+	}
+
+	TEST_CASE("a hanging part makes its check unfinished")
+	{
+		symcache_profile_fixture fx;
+
+		auto check = fx.add("CHECK", 0.001);
+		fx.add_part("CHECK_HANGS", check, 0.01, true);
+		fx.add_part("CHECK_DONE", check, 0.02);
+		rspamd_symcache_add_profiled_symbol(fx.cache, "CHECK");
+		fx.init();
+		fx.make_task();
+
+		fx.run_filters();
+		/* Same stage: the part is merely in flight */
+		CHECK(fx.report(false).empty());
+
+		fx.clock.advance(2.0);
+		rspamd_symcache_process_symbols(fx.task, fx.cache, RSPAMD_TASK_STAGE_POST_FILTERS);
+
+		auto rep = fx.report(false);
+		REQUIRE(rep.size() == 1);
+		CHECK(rep[0].first == "CHECK");
+		CHECK(rep[0].second.flags == (RSPAMD_SYMCACHE_PROFILE_ASYNC | RSPAMD_SYMCACHE_PROFILE_UNFINISHED));
+		/* The time so far; the check itself has not run */
+		CHECK(rep[0].second.time_ms == doctest::Approx(2030.0));
+		CHECK(rep[0].second.sync_time_ms == doctest::Approx(30.0));
+	}
+
+	TEST_CASE("a part replayed from a checkpoint has no time of its own")
+	{
+		symcache_profile_fixture fx;
+		const auto envelope = RSPAMD_SYMCACHE_INPUT_CONNECTION | RSPAMD_SYMCACHE_INPUT_HELO;
+
+		auto check = fx.add("CHECK", 0.001);
+		auto early = fx.add_part("CHECK_EARLY", check, 0.3, true);
+		fx.add_part("CHECK_LATE", check, 0.02);
+		REQUIRE(rspamd_symcache_set_symbol_inputs(fx.cache, early, envelope));
+		REQUIRE(rspamd_symcache_set_symbol_replay(fx.cache, early, 1));
+		rspamd_symcache_add_profiled_symbol(fx.cache, "CHECK");
+		fx.init();
+		fx.make_task();
+
+		/* The early part runs alone, before the message is there */
+		REQUIRE(rspamd_symcache_process_checkpoint(fx.task, fx.cache, envelope) ==
+				RSPAMD_SYMCACHE_CHECKPOINT_PENDING);
+		/* A checkpoint is one step: the part is in flight and not hanging */
+		CHECK(fx.report(false).empty());
+		fx.clock.advance(0.2);
+		/* A checkpoint is complete when the session has no events */
+		fx.cbdata["CHECK_EARLY"].dec_on_fin = true;
+		rspamd_session_remove_event(fx.task->s, profile_event_fin, &fx.cbdata["CHECK_EARLY"]);
+		REQUIRE(rspamd_symcache_process_checkpoint(fx.task, fx.cache, envelope) ==
+				RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE);
+
+		/* The check has not run and the late part is deferred: the row is the early part */
+		auto rep = fx.report(false);
+		REQUIRE(rep.size() == 1);
+		CHECK(rep[0].first == "CHECK");
+		CHECK(rep[0].second.time_ms == doctest::Approx(500.0));
+		CHECK(rep[0].second.sync_time_ms == doctest::Approx(300.0));
+		CHECK(rep[0].second.flags == RSPAMD_SYMCACHE_PROFILE_ASYNC);
+
+		auto *record = rspamd_symcache_export_checkpoint(fx.task, "unit-test");
+		REQUIRE(record != nullptr);
+
+		rspamd_task_free(fx.task);
+		fx.task = nullptr;
+		fx.make_task();
+		REQUIRE(rspamd_symcache_import_checkpoint(fx.task, record, "unit-test"));
+		ucl_object_unref(record);
+		fx.cbdata["CHECK_EARLY"].sync_time = 1000.0;
+
+		CHECK(fx.run_filters());
+
+		/* The early part is replayed and not called: only what has run is there */
+		rep = fx.report(false);
+		REQUIRE(rep.size() == 1);
+		CHECK(rep[0].first == "CHECK");
+		CHECK(rep[0].second.time_ms == doctest::Approx(21.0));
+		CHECK(rep[0].second.sync_time_ms == doctest::Approx(21.0));
+		CHECK(rep[0].second.flags == 0);
 	}
 
 	TEST_CASE("long times saturate instead of wrapping")

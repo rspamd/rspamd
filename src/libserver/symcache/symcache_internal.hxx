@@ -378,7 +378,7 @@ private:
 	/* Symbols and groups selected for precise timing (see `add_profiled_symbol`) */
 	ankerl::unordered_dense::set<std::string> profiled_symbols;
 	ankerl::unordered_dense::set<std::string> profiled_groups;
-	/* Number of items with `bit_profiled` set */
+	/* Number of selected items; the parts of a selected check are not counted */
 	unsigned int profiled_items = 0;
 	/* Set when `init` has resolved the requested names */
 	bool profiled_resolved = false;
@@ -699,7 +699,8 @@ public:
 
 	/**
 	 * Selects a symbol for precise per-scan timing: the executable item that runs
-	 * it (the parent for a virtual symbol) gets `bit_profiled`
+	 * it (the parent for a virtual symbol, the check for one of its parts) gets
+	 * `bit_profiled`, and so do the parts of a check
 	 * @param name
 	 */
 	auto add_profiled_symbol(std::string_view name) -> void;

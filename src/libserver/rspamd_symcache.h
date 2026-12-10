@@ -780,7 +780,9 @@ void rspamd_symcache_enable_profile(struct rspamd_task *task);
 /**
  * Selects symbols whose precise execution times are recorded on every scan.
  * The name of a virtual symbol selects its parent (the executable item); names
- * of composites, classifiers and unknown symbols select nothing. May be called
+ * of composites, classifiers and unknown symbols select nothing. A check that
+ * has parts (see `rspamd_symcache_set_execution_parent`) is selected with all
+ * its parts, also by the name of one of them. May be called
  * before or after the cache is initialised: names are resolved when the cache
  * is initialised, and again whenever new symbols are registered.
  * @param cache
@@ -830,6 +832,13 @@ typedef void (*rspamd_symcache_profile_cb)(struct rspamd_task *task,
  *   of its last async event, including network waits and the time other rules kept
  *   the event loop busy; `sync_time_ms` is the synchronous part of its own call;
  * - virtual symbols are accounted to their parent item;
+ * - the parts of a check are accounted to the check and never reported under
+ *   their own names: its entry has the time when the check or at least one of
+ *   its parts was at work (parts that run together are not counted twice, a
+ *   pause between them is not counted), the sum of the synchronous parts of
+ *   their calls and the flags of all of them. A part that is replayed from a
+ *   checkpoint is not called and adds nothing; a part that has not started
+ *   yet is not there, and the entry is skipped while one is in flight;
  * - conditions and dependencies are not included.
  *
  * An item that has started but not finished is reported with

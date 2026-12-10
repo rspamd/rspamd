@@ -24,6 +24,7 @@
 #include "utlist.h"
 #include "libserver/worker_util.h"
 #include "libserver/worker_activity.h"
+#include <algorithm>
 #include <limits>
 #include <cmath>
 #include <functional>
@@ -128,11 +129,12 @@ auto symcache_runtime::profile_foreach(struct rspamd_task *task, bool all,
 	unsigned int nreported = 0;
 	std::uint32_t now_us = 0;
 	auto have_now = false;
+	/* The runs of a check that has parts: start and end, microseconds */
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
 
 	for (const auto [i, item]: rspamd::enumerate(order->d)) {
-		const auto &tm = timings[i];
-
-		if (!(tm.flags & cache_item_timing::started)) {
+		if (item->execution_parent != nullptr) {
+			/* A part is accounted to the check that owns it */
 			continue;
 		}
 
@@ -140,45 +142,108 @@ auto symcache_runtime::profile_foreach(struct rspamd_task *task, bool all,
 			continue;
 		}
 
+		const auto has_parts = !item->execution_children.empty();
+		std::uint64_t time_us = 0, sync_us = 0;
+		unsigned int flags = 0;
+		auto nstarted = 0u;
+		auto in_flight = false;
+
+		/* Adds the run of the item, or of one of its parts, to the entry */
+		auto account = [&](const cache_item *member, const cache_item_timing &tm) {
+			if (!(tm.flags & cache_item_timing::started)) {
+				/* Not called: not allowed, not reached yet, or replayed from a checkpoint */
+				return;
+			}
+
+			std::uint64_t run_us;
+
+			if (tm.flags & cache_item_timing::finished) {
+				run_us = tm.elapsed_us;
+				sync_us += tm.sync_us;
+
+				if (tm.flags & cache_item_timing::aborted) {
+					flags |= RSPAMD_SYMCACHE_PROFILE_ABORTED;
+				}
+			}
+			else {
+				/*
+				 * Items of the current stage are in flight legitimately; a checkpoint
+				 * runs the input-ready items of every stage at once (cur_stage stays
+				 * `none`), so all of its items belong to the current step
+				 */
+				if (checkpoint_mode || member->get_stage() >= cur_stage) {
+					in_flight = true;
+					return;
+				}
+
+				if (!have_now) {
+					now_us = timing_now_us();
+					have_now = true;
+				}
+
+				run_us = now_us > tm.start_us ? now_us - tm.start_us : 0u;
+				sync_us += (tm.flags & cache_item_timing::async) ? tm.sync_us : run_us;
+				flags |= RSPAMD_SYMCACHE_PROFILE_UNFINISHED;
+			}
+
+			if (tm.flags & cache_item_timing::async) {
+				flags |= RSPAMD_SYMCACHE_PROFILE_ASYNC;
+			}
+
+			nstarted++;
+
+			if (has_parts) {
+				runs.emplace_back(tm.start_us, tm.start_us + run_us);
+			}
+			else {
+				time_us = run_us;
+			}
+		};
+
+		runs.clear();
+		account(item.get(), timings[i]);
+
+		for (const auto *part: item->execution_children) {
+			if (const auto *dyn_part = get_dynamic_item(part->id); dyn_part != nullptr) {
+				account(part, timings[dyn_part - dynamic_items]);
+			}
+		}
+
+		if (nstarted == 0 || in_flight) {
+			continue;
+		}
+
+		if (has_parts) {
+			/*
+			 * The time when the check was at work: its parts can run together,
+			 * and one of them can wait for a symbol that the others do not need,
+			 * so neither the sum nor the first start to the last end is that
+			 */
+			std::sort(runs.begin(), runs.end());
+			auto [start_us, end_us] = runs.front();
+
+			for (const auto &[next_start_us, next_end_us]: runs) {
+				if (next_start_us > end_us) {
+					time_us += end_us - start_us;
+					start_us = next_start_us;
+					end_us = next_end_us;
+				}
+				else {
+					end_us = std::max(end_us, next_end_us);
+				}
+			}
+
+			time_us += end_us - start_us;
+			/* Saturates as the time of a single item does */
+			time_us = std::min<std::uint64_t>(time_us, std::numeric_limits<std::uint32_t>::max());
+			sync_us = std::min(sync_us, time_us);
+		}
+
 		struct rspamd_symcache_profile_entry entry;
 		entry.symbol = item->symbol.c_str();
-		entry.flags = 0;
-
-		if (tm.flags & cache_item_timing::finished) {
-			entry.time_ms = tm.elapsed_us / 1e3;
-			entry.sync_time_ms = tm.sync_us / 1e3;
-
-			if (tm.flags & cache_item_timing::async) {
-				entry.flags |= RSPAMD_SYMCACHE_PROFILE_ASYNC;
-			}
-			if (tm.flags & cache_item_timing::aborted) {
-				entry.flags |= RSPAMD_SYMCACHE_PROFILE_ABORTED;
-			}
-		}
-		else {
-			/*
-			 * Items of the current stage are in flight legitimately; a checkpoint
-			 * runs the input-ready items of every stage at once (cur_stage stays
-			 * `none`), so all of its items belong to the current step
-			 */
-			if (checkpoint_mode || item->get_stage() >= cur_stage) {
-				continue;
-			}
-
-			if (!have_now) {
-				now_us = timing_now_us();
-				have_now = true;
-			}
-
-			auto so_far = now_us > tm.start_us ? now_us - tm.start_us : 0u;
-			entry.time_ms = so_far / 1e3;
-			entry.sync_time_ms = (tm.flags & cache_item_timing::async) ? tm.sync_us / 1e3 : entry.time_ms;
-			entry.flags |= RSPAMD_SYMCACHE_PROFILE_UNFINISHED;
-
-			if (tm.flags & cache_item_timing::async) {
-				entry.flags |= RSPAMD_SYMCACHE_PROFILE_ASYNC;
-			}
-		}
+		entry.time_ms = time_us / 1e3;
+		entry.sync_time_ms = sync_us / 1e3;
+		entry.flags = flags;
 
 		cb(task, &entry, ud);
 		nreported++;
