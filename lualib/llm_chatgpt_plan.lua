@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Sign in with ChatGPT transport for bounded email classification.
 local ucl = require 'ucl'
+local rspamd_util = require 'rspamd_util'
 local M = {
   url = 'https://api.openai.com/v1/responses',
   max_response_size = 128 * 1024,
@@ -25,7 +26,9 @@ local function parse_object(raw)
   if type(parsed) == 'table' then return parsed end
 end
 
-function M.read_token(path, now)
+function M.load_token(path)
+  local _, metadata = rspamd_util.stat(path)
+  if not metadata or metadata.type ~= 'regular' or metadata.size > 16384 then return nil end
   local file = io.open(path, 'rb')
   if not file then return nil end
   local data = file:read(16385)
@@ -33,11 +36,15 @@ function M.read_token(path, now)
   if not data or #data > 16384 then return nil end
   local ok, profile = pcall(parse_object, data)
   if not ok or not profile or type(profile.expires_at) ~= 'number' or
-      not (profile.expires_at > now + 5) or type(profile.access_token) ~= 'string' or
+      type(profile.access_token) ~= 'string' or
       not profile.access_token:match('^[%w._~+/%-]+=*$') then
     return nil
   end
-  return profile.access_token
+  return profile
+end
+
+function M.active_token(profile, now)
+  if profile and profile.expires_at > now + 5 then return profile.access_token end
 end
 
 function M.eligible(task, recipients)

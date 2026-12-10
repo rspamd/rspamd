@@ -17,7 +17,7 @@ limitations under the License.
 local N = "gpt"
 local REDIS_PREFIX = "rsllm"
 local E = {}
-local chatgpt_plan, chatgpt_recipient_set, chatgpt_policy
+local chatgpt_plan, chatgpt_recipient_set, chatgpt_policy, chatgpt_credentials
 
 if confighelp then
   rspamd_config:add_example(nil, 'gpt',
@@ -29,7 +29,7 @@ if confighelp then
   # For chatgpt_plan, select an eligible model and configure the exported OAuth
   # access token file and the exact envelope recipients authorized for filtering:
   # model = "gpt-6-luna";
-  # chatgpt_token_file = "/run/rspamd/chatgpt-token.json";
+  # chatgpt_token_file = "/run/rspamd-chatgpt/access.json";
   # chatgpt_recipients = ["user@example.org"];
   # Your key to access the API (applies to type openai)
   api_key = "xxx";
@@ -1202,6 +1202,8 @@ end
 
 local function chatgpt_plan_check(task)
   if not chatgpt_plan.eligible(task, chatgpt_recipient_set) or not settings.condition(task) then return end
+  local token = chatgpt_plan.active_token(chatgpt_credentials, os.time())
+  if not token then return end
   local minimum = math.max(settings.min_words or 10, 10)
   local content = llm_common.build_llm_input(task, {
     max_tokens = 256,
@@ -1211,8 +1213,6 @@ local function chatgpt_plan_check(task)
   if not content then return end
   local payload = chatgpt_plan.request_body(settings.model, content, chatgpt_policy, minimum)
   if not payload then return end
-  local token = chatgpt_plan.read_token(settings.chatgpt_token_file, os.time())
-  if not token then return end
 
   -- Separate OAuth sessions and include the actual request, since the subject
   -- and sender can change even when messages have the same body.
@@ -1222,6 +1222,7 @@ local function chatgpt_plan_check(task)
   digest:update(payload)
   local cache_key = 'plan_v1_' .. digest:hex()
   local function apply_probability(probability)
+    if not chatgpt_plan.active_token(chatgpt_credentials, os.time()) then return end
     if type(probability) ~= 'number' or not (probability >= 0 and probability <= 1) then return end
     if probability > settings.consensus_spam_threshold or probability < settings.consensus_ham_threshold then
       insert_results(task, { probability = probability, model = settings.model })
@@ -1231,7 +1232,7 @@ local function chatgpt_plan_check(task)
   end
 
   local function request()
-    if chatgpt_plan.read_token(settings.chatgpt_token_file, os.time()) ~= token then return end
+    if not chatgpt_plan.active_token(chatgpt_credentials, os.time()) then return end
     local dispatched = rspamd_http.request({
       task = task,
       url = chatgpt_plan.url,
@@ -1256,7 +1257,7 @@ local function chatgpt_plan_check(task)
           return
         end
         apply_probability(probability)
-        if cache_context and chatgpt_plan.read_token(settings.chatgpt_token_file, os.time()) == token then
+        if cache_context and chatgpt_plan.active_token(chatgpt_credentials, os.time()) then
           lua_cache.cache_set(task, cache_key, { probability = probability }, cache_context)
         end
       end,
@@ -1475,7 +1476,8 @@ if opts then
     end
     chatgpt_plan = require 'llm_chatgpt_plan'
     chatgpt_policy = type(opts.prompt) == 'string' and opts.prompt or nil
-    settings.chatgpt_token_file = opts.chatgpt_token_file
+    -- Read credentials before workers start so scans never need disk I/O.
+    chatgpt_credentials = chatgpt_plan.load_token(opts.chatgpt_token_file)
     settings.context = nil
     settings.search_context = nil
     settings.context_augment = nil

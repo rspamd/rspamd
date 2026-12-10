@@ -14,8 +14,9 @@ import siwc_auth
 
 class SessionTest(unittest.TestCase):
     def setUp(self):
-        self.temp = self.enterContext(tempfile.TemporaryDirectory())
-        root = Path(self.temp)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
         self.profile = root / "private" / "session.json"
         self.profile.parent.mkdir(mode=0o700)
         self.output = root / "worker" / "access.json"

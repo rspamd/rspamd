@@ -3,6 +3,26 @@ context('ChatGPT plan spam classification', function()
   local plan = require 'llm_chatgpt_plan'
   local ucl = require 'ucl'
 
+  test('loads token snapshots for worker startup and checks expiration in memory', function()
+    local path = os.tmpname()
+    local function write_token(token, expires_at)
+      local file = assert(io.open(path, 'w'))
+      file:write(ucl.to_format({ access_token = token, expires_at = expires_at }, 'json-compact', true))
+      file:close()
+    end
+
+    write_token('fixture-original', 100)
+    local original = plan.load_token(path)
+    write_token('fixture-rotated', 200)
+    local rotated = plan.load_token(path)
+    os.remove(path)
+
+    assert_equal(plan.active_token(original, 94), 'fixture-original')
+    assert(plan.active_token(original, 95) == nil)
+    assert_equal(plan.active_token(rotated, 95), 'fixture-rotated')
+    assert(plan.load_token(path) == nil)
+  end)
+
   local function event(value)
     return 'data: ' .. ucl.to_format(value, 'json-compact', true) .. '\n\n'
   end
