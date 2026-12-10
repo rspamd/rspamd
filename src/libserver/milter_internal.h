@@ -81,6 +81,13 @@ struct rspamd_milter_private {
 	gboolean no_action;
 	gboolean hdr_leadspc; /* SMFIP_HDR_LEADSPC has been negotiated */
 	gboolean eob_pending; /* end of body is being processed, no reply yet */
+	gboolean data_checkpoint;
+	gboolean data_seen;
+	gboolean data_pending;
+	gboolean data_terminal;
+	/* The refusal a terminal DATA got, repeated while data_terminal is set */
+	enum rspamd_milter_reply data_action;
+	rspamd_fstring_t *data_reason;
 };
 
 enum rspamd_milter_io_cmd {

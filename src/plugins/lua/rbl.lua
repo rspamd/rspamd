@@ -31,6 +31,7 @@ local selectors = require "lua_selectors"
 local bit = require 'bit'
 local lua_maps = require "lua_maps"
 local rspamd_url = require "rspamd_url"
+local lua_multistage = require 'lua_multistage'
 
 -- This plugin implements various types of RBL checks
 -- Documentation can be found here:
@@ -44,8 +45,16 @@ local local_exclusions
 local disabled_rbl_suffixes -- Map of disabled rbl suffixes
 local white_symbols = {}
 local black_symbols = {}
+local envelope_whites = {}
+-- A whitelist rule with a selector is among them: RBL_ENVELOPE_WHITE then
+-- waits for the message and is in no DATA record
+local envelope_white_needs_message = false
+local envelope_blacks = {}
+local message_blacks = {}
 local monitored_addresses = {}
 local known_selectors = {} -- map from selector string to selector id
+-- The whitelist for the envelope checks, defined with the whitelist callbacks
+local collect_envelope_whitelist
 local url_flag_bits = rspamd_url.flags
 
 local function get_monitored(rbl)
@@ -381,8 +390,9 @@ local function rbl_dns_process(task, rbl, to_resolve, results, err, resolve_tabl
 
   -- Symbols that were inserted when the answer was processed first: a late
   -- merge must not score them again, so the outcome does not depend on
-  -- whether the answer or the merge came first. Only requests with a budget
-  -- keep the record (they are the only ones merged into later)
+  -- whether the answer or the merge came first. Only requests with a budget,
+  -- or of a rule split in two parts, keep the record (they are the only ones
+  -- merged into later)
   local record = late_req or (resolve_table_elt.answer and resolve_table_elt)
   local prior
   if late_req and late_req.inserted then
@@ -480,7 +490,7 @@ local function rbl_dns_process(task, rbl, to_resolve, results, err, resolve_tabl
     return
   end
 
-  if not results then
+  if not results or #results == 0 then
     lua_util.debugm(N, task,
         'DNS RESPONSE: label=%1 results=%2 error=%3 rbl=%4',
         to_resolve, false, err, rbl.symbol)
@@ -536,7 +546,19 @@ local function rbl_dns_process(task, rbl, to_resolve, results, err, resolve_tabl
 
 end
 
-local function gen_rbl_callback(rule)
+-- `split`: the rule has both an envelope and a message part. They are two
+-- callbacks for one rule, so they share its DNS answers and its DNS budget
+local function gen_rbl_callback(rule, phase, replayable, split)
+  local envelope = phase == 'envelope'
+  -- The message part is the last one to submit its requests: it is called
+  -- after the envelope part and, with a DNS budget, after its answers
+  local last = not (envelope and split)
+  local cache_key = 'rbl_answers:' .. rule.symbol
+  local budget_key = 'rbl_budget:' .. rule.symbol
+  local whitelist_key = envelope and 'rbl_envelope_whitelisted' or 'rbl_whitelisted'
+  -- An envelope part that waits for RBL_ENVELOPE_WHITE
+  local whitelisted_envelope = envelope and not (rule.is_whitelist or rule.ignore_whitelist)
+
   local function is_whitelisted(task, req, req_str, whitelist, what)
     if rule.ignore_whitelist then
       lua_util.debugm(N, task,
@@ -558,19 +580,15 @@ local function gen_rbl_callback(rule)
     -- Maybe whitelisted by some other rbl rule
     if whitelist then
       local wl = whitelist[req_str]
-      if wl then
-        for _, wl_entry in ipairs(wl) do
-          lua_util.debugm(N, task,
-              'whitelisted request to %s by %s (%s) rbl rule (%s checked type, %s whitelist type)',
-              req_str, wl_entry.type, wl_entry.symbol, what, wl_entry.type)
-          if wl_entry.type == what then
-            -- This was decided to be a bad idea as in case of whitelisting a request to blacklist
-            -- is not even sent
-            --task:adjust_result(wl_entry.symbol, 0.0 / 0.0, rule.symbol)
+      -- Element -> check label -> whitelisting symbol (see collect_whitelist):
+      -- one element can be whitelisted for several checks, by several rules
+      if wl and wl[what] then
+        lua_util.debugm(N, task,
+            'whitelisted request to %s by %s (%s)', req_str, wl[what], what)
+        -- Adjusting the whitelist symbol here was decided to be a bad idea
+        -- as in case of whitelisting a request to blacklist is not even sent
 
-            return true
-          end
-        end
+        return true
       end
     end
 
@@ -1136,46 +1154,47 @@ local function gen_rbl_callback(rule)
     description[#description + 1] = 'local'
   end
 
-  if rule.helo then
+  if envelope and rule.helo then
     pipeline[#pipeline + 1] = check_helo
     description[#description + 1] = 'helo'
   end
 
-  if rule.dkim then
+  if not envelope and rule.dkim then
     pipeline[#pipeline + 1] = check_dkim
     description[#description + 1] = 'dkim'
   end
 
-  if rule.emails then
+  if not envelope and rule.emails then
     pipeline[#pipeline + 1] = check_emails
     description[#description + 1] = 'emails'
   end
-  if rule.replyto then
+
+  if not envelope and rule.replyto then
     pipeline[#pipeline + 1] = check_replyto
     description[#description + 1] = 'replyto'
   end
 
-  if rule.urls or rule.content_urls or rule.images or rule.numeric_urls then
+  if not envelope and (rule.urls or rule.content_urls or rule.images or rule.numeric_urls) then
     pipeline[#pipeline + 1] = check_urls
     description[#description + 1] = 'urls'
   end
 
-  if rule.from then
+  if envelope and rule.from then
     pipeline[#pipeline + 1] = check_from
     description[#description + 1] = 'ip'
   end
 
-  if rule.received then
+  if not envelope and rule.received then
     pipeline[#pipeline + 1] = check_received
     description[#description + 1] = 'received'
   end
 
-  if rule.rdns then
+  if envelope and rule.rdns then
     pipeline[#pipeline + 1] = check_rdns
     description[#description + 1] = 'rdns'
   end
 
-  if rule.selector then
+  if not envelope and rule.selector then
     pipeline[#pipeline + 1] = check_selector
     description[#description + 1] = 'selector'
   end
@@ -1185,9 +1204,48 @@ local function gen_rbl_callback(rule)
   end
   local match = matchers[rule.returncodes_matcher]
 
-  -- Dropped requests are reported once, when the last phase has been submitted
+  -- The budget is per task and per rule, so the two parts of a split rule
+  -- share one: the envelope part runs first, the message part goes on with
+  -- what is left. `used` counts resolver requests that were really submitted.
+  -- With resolve_ip, origin (A/AAAA) lookups may take at most half of the cap
+  -- (rounded down), the rest is shared by the direct and the final queries
+  local function new_budget(used, origin_used)
+    return {
+      limit = rule.max_dns_requests,
+      origin_limit = math.floor(rule.max_dns_requests / 2),
+      used = used,
+      origin_used = origin_used,
+      dropped = 0,
+      -- Requests already counted in `dropped`, see submit
+      dropped_keys = {},
+      reported = false,
+    }
+  end
+
+  -- The counters of a replayed envelope part; nil unless they are sane
+  local function restore_budget(saved)
+    if type(saved) ~= 'table' then
+      return nil
+    end
+
+    local budget = new_budget(saved.used, saved.origin_used)
+    local used, origin_used = budget.used, budget.origin_used
+
+    if type(used) ~= 'number' or type(origin_used) ~= 'number' or
+        used % 1 ~= 0 or origin_used % 1 ~= 0 or
+        origin_used < 0 or origin_used > used or
+        used > budget.limit or origin_used > budget.origin_limit then
+      return nil
+    end
+
+    return budget
+  end
+
+  -- Dropped requests are reported once, when the last phase of the last part
+  -- of the rule has been submitted: the envelope part of a split rule leaves
+  -- its count to the message part
   local function report_limit(task, budget)
-    if budget and budget.dropped > 0 and not budget.reported then
+    if last and budget and budget.dropped > 0 and not budget.reported then
       budget.reported = true
       task:insert_result(rule.symbol .. '_LIMIT', 1.0,
           string.format('dropped:%d', budget.dropped))
@@ -1218,52 +1276,26 @@ local function gen_rbl_callback(rule)
     end
   end
 
-  local callback_f = function(task)
+  -- What this part is going to ask, as plain data: the pipeline verdict and
+  -- the requests that are left after whitelisting and deduplication. An
+  -- envelope part exports it, and is replayed only if the plan is still the same.
+  -- `portable`: the plan is exported, or compared with an exported one, so it
+  -- also tells what data the answers are matched with
+  local function make_plan(task, portable)
     -- DNS requests to issue (might be hashed afterwards)
     local dns_req = {}
-    local whitelist = task:cache_get('rbl_whitelisted') or {}
+    local whitelist = task:cache_get(whitelist_key)
 
-    -- Per-task, per-rule budget: this callback runs once per task and rule.
-    -- `used` counts resolver requests that were really submitted. With
-    -- resolve_ip, origin (A/AAAA) lookups may take at most half of the cap
-    -- (rounded down), the rest is shared by the direct and the final queries
-    local budget
-    if budgeted then
-      budget = {
-        limit = rule.max_dns_requests,
-        origin_limit = math.floor(rule.max_dns_requests / 2),
-        used = 0,
-        sent = {},
-        origin_used = 0,
-        dropped = 0,
-        reported = false,
-      }
+    if not whitelist then
+      -- RBL_ENVELOPE_WHITE has not run. It is switched off together with
+      -- RBL_CALLBACK_WHITE, and the whitelist is empty then. A settings id
+      -- can also deny it by its own name: this part has still waited for
+      -- the whitelist rules, so it collects what the callback would have
+      whitelist = whitelisted_envelope and collect_envelope_whitelist(task) or {}
     end
 
-    local function gen_rbl_dns_callback(resolve_table_elt)
-      return function(_, to_resolve, results, err)
-        if budgeted then
-          -- Kept for a phase-2 request that merges in after the answer arrived
-          resolve_table_elt.answer = { to_resolve = to_resolve, results = results, err = err }
-        end
-        rbl_dns_process(task, rule, to_resolve, results, err, resolve_table_elt, match)
-      end
-    end
-
-    -- A phase-2 request with the name of one already submitted in phase 1:
-    -- its labels and origins go to the submitted request, no extra query.
-    -- If the answer has already been processed, the new part is reported
-    -- from the stored answer (it never adds anything to the budget)
-    local function merge_into_sent(sent, req)
-      local delta, has_delta = merge_request(sent, req, true)
-
-      local ans = sent.answer
-      if ans and has_delta then
-        lua_util.debugm(N, task, 'rbl %s; late merge into answered %s',
-            rule.symbol, req.n)
-        rbl_dns_process(task, rule, ans.to_resolve, ans.results, ans.err, delta, match, sent)
-      end
-    end
+    local plan = { stopped = false, requests = {},
+                   matchers = portable and rbl_common.matcher_digests(rule) or nil }
 
     -- Execute functions pipeline
     for i, f in ipairs(pipeline) do
@@ -1271,54 +1303,192 @@ local function gen_rbl_callback(rule)
         lua_util.debugm(N, task,
             "skip rbl check: %s; pipeline condition %s (%s) returned false",
             rule.symbol, i, description[i])
-        return
+        plan.stopped = description[i]
+
+        return plan
       end
     end
 
-    -- Now check all DNS requests pending and emit them
     -- Deduplicate by DNS query name and resolution phase
-    local deduped_req = {}
+    local deduped_req = plan.requests
     for _, req in pairs(dns_req) do
       local dedupe_key = (req.resolve_ip and 'resolve:' or 'rbl:') .. req.n
       local existing = deduped_req[dedupe_key]
       if existing then
         merge_request(existing, req)
+        -- The value that stays (it is only logged) must not depend on the
+        -- iteration order: plans are compared on replay
+        local merged_orig = req.orig
+        if merged_orig < existing.orig then
+          merged_orig, existing.orig = existing.orig, merged_orig
+        end
         lua_util.debugm(N, task, 'merging DNS request for %s: %s (same query %s)',
-            rule.symbol, req.orig, req.n)
+            rule.symbol, merged_orig, req.n)
       else
         deduped_req[dedupe_key] = req
       end
     end
 
-    local r = task:get_resolver()
+    return plan
+  end
+
+  local function replay_callback(task, facts)
+    if facts.complete ~= true or not lua_util.table_cmp(facts.plan, make_plan(task, true)) then
+      return false
+    end
+
+    local answers = rbl_common.decode_answers(facts.answers)
+
+    if not answers then
+      return false
+    end
+
+    for _, req in pairs(facts.plan.requests) do
+      if not req.resolve_ip and validate_dns(req.n) and not answers[req.n] then
+        return false
+      end
+    end
+
+    local budget
+
+    if budgeted then
+      -- The message part goes on with what the envelope part has spent
+      budget = restore_budget(facts.budget)
+
+      if not budget then
+        return false
+      end
+    end
+
+    task:cache_set(cache_key, answers)
+
+    if budget then
+      task:cache_set(budget_key, budget)
+    end
+
+    return true
+  end
+
+  local function callback_f(task)
+    -- The plan, the answers and the budget are stored as facts for a replay
+    -- of this part and for nothing else: replay_callback gets them from the
+    -- record. Only a DATA checkpoint exports a record, so any other scan
+    -- skips the facts and what is kept just to fill them
+    local export = replayable and task:is_checkpoint()
+    local plan = make_plan(task, export)
+    local dns = rbl_common.dns_session(task, cache_key, export)
+
+    -- `sent` holds the requests this callback has submitted, by query name
+    local budget, sent
+    if budgeted then
+      budget = task:cache_get(budget_key)
+
+      if not budget then
+        budget = new_budget(0, 0)
+        task:cache_set(budget_key, budget)
+      end
+
+      sent = {}
+    end
+
+    if export and not rbl_common.set_fact(task, 'plan', plan) then
+      -- A plan that is not portable (e.g. an oversized HELO) is not a
+      -- reason to skip the checks: they run now and again at EOM
+      dns.invalidate()
+    end
+
+    -- `kind` is 'direct' or 'final' (a query for an address of resolve_ip).
+    -- The session calls back with the shared record of the answer and tells
+    -- whether the other part of the rule has asked this name before
+    local function gen_rbl_dns_callback(resolve_table_elt, kind)
+      return function(results, err, answer, foreign)
+        local to_resolve = resolve_table_elt.n
+        local late_req
+
+        if export and rule.returncodes_maps and
+            not lua_util.table_cmp(plan.matchers, rbl_common.matcher_digests(rule)) then
+          dns.invalidate()
+        end
+
+        if budgeted or split then
+          -- Kept for a request that merges in after the answer arrived: a
+          -- phase-2 one of this callback, or one of the other part of the rule
+          resolve_table_elt.answer = { to_resolve = to_resolve, results = results, err = err }
+          -- With a budget, one name is one request for the whole rule. Without
+          -- it, only the requests an unsplit rule merges share the record:
+          -- the direct ones, and the final ones of resolve_ip
+          resolve_table_elt.inserted = rbl_common.answer_marks(answer, budgeted and 'all' or kind)
+
+          if foreign then
+            -- The other part has scored this answer: a late merge into it
+            late_req = resolve_table_elt
+          end
+        end
+
+        rbl_dns_process(task, rule, to_resolve, results, err, resolve_table_elt, match, late_req)
+      end
+    end
+
+    -- A phase-2 request with the name of one already submitted in phase 1:
+    -- its labels and origins go to the submitted request, no extra query.
+    -- If the answer has already been processed, the new part is reported
+    -- from the stored answer (it never adds anything to the budget)
+    local function merge_into_sent(sent_req, req)
+      local delta, has_delta = merge_request(sent_req, req, true)
+
+      local ans = sent_req.answer
+      if ans and has_delta then
+        lua_util.debugm(N, task, 'rbl %s; late merge into answered %s',
+            rule.symbol, req.n)
+        rbl_dns_process(task, rule, ans.to_resolve, ans.results, ans.err, delta, match, sent_req)
+      end
+    end
+
+    -- Now check all DNS requests pending and emit them
     -- Used for 2 passes ip resolution
     local resolved_req = {}
     local nresolved = 0
 
     -- Submit one resolver request; without a budget this is a plain call.
-    -- A refused request (budget or resolver) is not charged. `is_origin`
-    -- marks the A/AAAA lookups of resolve_ip
-    local function submit(rtype, params, is_origin)
-      if budget then
+    -- A refused request (budget or resolver) is not charged, and neither is
+    -- an RBL query that needs no resolver request: the answer is known (the
+    -- other part of the rule has asked) or the same query is in flight.
+    -- `kind` is 'origin' (the A/AAAA lookups of resolve_ip), 'direct' or
+    -- 'final'
+    local function submit(rtype, params, kind)
+      local is_origin = kind == 'origin'
+      local free = not is_origin and dns.known(params.name)
+
+      if budget and not free then
         -- An origin lookup must leave a slot for at least one final query
         if budget.used >= budget.limit or
             (is_origin and (budget.origin_used >= budget.origin_limit or
                 budget.used + 1 >= budget.limit)) then
-          budget.dropped = budget.dropped + 1
+          -- A part never drops one request twice (they are deduplicated),
+          -- but both parts of a split rule can: that is one request of the
+          -- rule, as for an unsplit rule that deduplicates them
+          local drop_key = string.format('%s:%s:%s', kind, rtype, params.name)
+          if not budget.dropped_keys[drop_key] then
+            budget.dropped_keys[drop_key] = true
+            budget.dropped = budget.dropped + 1
+          end
           lua_util.debugm(N, task, "rbl %s; max_dns_requests reached, drop %s",
               rule.symbol, params.name)
+          -- A truncated part is not replayed: it runs again at EOM
+          dns.invalidate()
           return false
         end
       end
 
       local ok
-      if rtype == 'aaaa' then
-        ok = r:resolve('aaaa', params)
+      if is_origin then
+        ok = dns.resolve(rtype, params)
       else
-        ok = r:resolve_a(params)
+        -- Through the answers of the rule, shared by its parts
+        ok = dns.query(params.name, params.forced, params.callback)
       end
 
-      if ok and budget then
+      if ok and budget and not free then
         budget.used = budget.used + 1
         if is_origin then
           budget.origin_used = budget.origin_used + 1
@@ -1387,25 +1557,24 @@ local function gen_rbl_callback(rule)
 
           for _, req in iter_requests(final_req) do
             local val_res, val_error = validate_dns(req.n)
-            if budget and budget.sent[req.n] then
+            if sent and sent[req.n] then
               -- Already queried in the first phase: neither resend nor charge,
               -- but keep what this request derived
               lua_util.debugm(N, task, "rbl %s; skip %s, already sent",
                   rule.symbol, req.n)
-              merge_into_sent(budget.sent[req.n], req)
+              merge_into_sent(sent[req.n], req)
             elseif val_res then
               -- The checked value (a resolved address), not the table key
               lua_util.debugm(N, task, "rbl %s; resolve %s -> %s",
                   rule.symbol, req.orig, req.n)
               if submit('a', {
-                task = task,
                 name = req.n,
-                callback = gen_rbl_dns_callback(req),
+                callback = gen_rbl_dns_callback(req, 'final'),
                 forced = req.forced
-              }) and budget then
+              }, 'final') and sent then
                 -- Names are unique here after the grouping above; recorded
-                -- to keep one table of everything this rule has sent
-                budget.sent[req.n] = req
+                -- to keep one table of everything this callback has sent
+                sent[req.n] = req
               end
             else
               rspamd_logger.warnx(task, 'cannot send invalid DNS request %s for %s: %s',
@@ -1418,8 +1587,9 @@ local function gen_rbl_callback(rule)
       end
     end
 
-    for _, req in iter_requests(deduped_req) do
+    for _, req in iter_requests(plan.requests) do
       local val_res, val_error = validate_dns(req.n)
+
       if val_res then
         -- Keyed by query name: log the value itself (hashed lists hide it),
         -- other values sharing the query are logged when merged above
@@ -1434,25 +1604,25 @@ local function gen_rbl_callback(rule)
             name = req.n,
             callback = gen_rbl_ip_dns_callback(req),
             forced = req.forced
-          }, true) then
+          }, 'origin') then
             nresolved = nresolved + 1
           end
+
           if (rule.ipv6 == nil or rule.ipv6) and submit('aaaa', {
             task = task,
             name = req.n,
             callback = gen_rbl_ip_dns_callback(req),
             forced = req.forced
-          }, true) then
+          }, 'origin') then
             nresolved = nresolved + 1
           end
         else
           if submit('a', {
-            task = task,
             name = req.n,
-            callback = gen_rbl_dns_callback(req),
+            callback = gen_rbl_dns_callback(req, 'direct'),
             forced = req.forced
-          }) and budget then
-            budget.sent[req.n] = req
+          }, 'direct') and sent then
+            sent[req.n] = req
           end
         end
 
@@ -1466,9 +1636,15 @@ local function gen_rbl_callback(rule)
     if nresolved == 0 then
       report_limit(task, budget)
     end
+
+    -- A replayed envelope part hands its spendings over to the message part
+    dns.finish(export and budget and function()
+      return rbl_common.set_fact(task, 'budget',
+          { used = budget.used, origin_used = budget.origin_used })
+    end or nil)
   end
 
-  return callback_f, string.format('checks: %s', table.concat(description, ','))
+  return callback_f, replay_callback, table.concat(description, ',')
 end
 
 local map_match_types = {
@@ -1597,176 +1773,239 @@ local function add_rbl(key, rbl, global_opts)
         rbl.symbol)
   end
 
-  local callback, description = gen_rbl_callback(rbl)
+  local has_envelope, has_message, replayable = rbl_common.rule_phases(rbl)
+  local callback = function() end
+  local description = {}
 
-  if callback then
-    local id
+  local id
 
-    if rbl.symbols_prefixes then
-      id = rspamd_config:register_symbol {
-        type = 'callback',
-        callback = callback,
-        groups = { 'rbl' },
-        name = rbl.symbol .. '_CHECK',
-        flags = table.concat(flags_tbl, ',')
-      }
+  if rbl.symbols_prefixes then
+    id = rspamd_config:register_symbol {
+      type = 'callback',
+      callback = callback,
+      groups = { 'rbl' },
+      name = rbl.symbol .. '_CHECK',
+      flags = table.concat(flags_tbl, ',')
+    }
 
-      for _, prefix in pairs(rbl.symbols_prefixes) do
-        -- For unknown results...
-        rspamd_config:register_symbol {
-          type = 'virtual',
-          parent = id,
-          group = 'rbl',
-          score = 0,
-          name = prefix .. '_' .. rbl.symbol,
-        }
-      end
-      if not (rbl.is_whitelist or rbl.ignore_whitelist) then
-        table.insert(black_symbols, rbl.symbol .. '_CHECK')
-      else
-        lua_util.debugm(N, rspamd_config, 'rule %s ignores whitelists: rbl.is_whitelist = %s, ' ..
-            'rbl.ignore_whitelist = %s',
-            rbl.symbol, rbl.is_whitelist, rbl.ignore_whitelist)
-      end
-    else
-      id = rspamd_config:register_symbol {
-        type = 'callback',
-        callback = callback,
-        name = rbl.symbol,
-        groups = { 'rbl' },
+    for _, prefix in pairs(rbl.symbols_prefixes) do
+      -- For unknown results...
+      rspamd_config:register_symbol {
+        type = 'virtual',
+        parent = id,
         group = 'rbl',
         score = 0,
-        flags = table.concat(flags_tbl, ',')
+        name = prefix .. '_' .. rbl.symbol,
       }
-      if not (rbl.is_whitelist or rbl.ignore_whitelist) then
-        table.insert(black_symbols, rbl.symbol)
+    end
+    if not (rbl.is_whitelist or rbl.ignore_whitelist) then
+      table.insert(black_symbols, rbl.symbol .. '_CHECK')
+    else
+      lua_util.debugm(N, rspamd_config, 'rule %s ignores whitelists: rbl.is_whitelist = %s, ' ..
+          'rbl.ignore_whitelist = %s',
+          rbl.symbol, rbl.is_whitelist, rbl.ignore_whitelist)
+    end
+  else
+    id = rspamd_config:register_symbol {
+      type = 'callback',
+      callback = callback,
+      name = rbl.symbol,
+      groups = { 'rbl' },
+      group = 'rbl',
+      score = 0,
+      flags = table.concat(flags_tbl, ',')
+    }
+    if not (rbl.is_whitelist or rbl.ignore_whitelist) then
+      table.insert(black_symbols, rbl.symbol)
+    else
+      lua_util.debugm(N, rspamd_config, 'rule %s ignores whitelists: rbl.is_whitelist = %s, ' ..
+          'rbl.ignore_whitelist = %s',
+          rbl.symbol, rbl.is_whitelist, rbl.ignore_whitelist)
+    end
+  end
+
+  local check_sym = rbl.symbols_prefixes and rbl.symbol .. '_CHECK' or rbl.symbol
+  local envelope_sym = check_sym .. '_ENVELOPE'
+  local message_sym = check_sym .. '_MESSAGE'
+
+  local function register_part(name, phase, early)
+    local cb, replay, desc = gen_rbl_callback(rbl, phase, early, has_envelope and has_message)
+
+    rspamd_config:register_symbol {
+      name = name,
+      type = 'callback',
+      execution_parent = id,
+      callback = cb,
+      -- Not `group`: that would make the part a symbol of the metric
+      groups = { 'rbl' },
+      flags = table.concat(flags_tbl, ','),
+      required_inputs = early and { 'connection', 'helo' } or { 'eom' },
+      replay_version = early and 1 or nil,
+      replay_callback = early and replay or nil,
+    }
+
+    description[#description + 1] = phase .. ': ' .. desc
+  end
+
+  if has_envelope then
+    register_part(envelope_sym, 'envelope', replayable)
+    lua_multistage.register_connection_consumer(rspamd_config, envelope_sym)
+
+    if rbl.is_whitelist then
+      envelope_whites[#envelope_whites + 1] = envelope_sym
+    elseif not rbl.ignore_whitelist then
+      envelope_blacks[#envelope_blacks + 1] = envelope_sym
+    end
+  end
+
+  if has_message then
+    register_part(message_sym, 'message', false)
+
+    if has_envelope then
+      -- The envelope part goes first: the message part reuses its answers
+      -- for a query shared by the two source sets. Each part reports only
+      -- its own labels; for a query the envelope part has scored they are
+      -- added to the inserted symbol (see merge_checks).
+      if rbl.max_dns_requests or rbl.resolve_ip then
+        -- The message part needs what the envelope part ends with: the rest
+        -- of the DNS budget, or the queries for the addresses it resolves.
+        -- Those are sent after its callback has returned and could find a
+        -- query of the message part in flight, which the envelope part
+        -- must not join (see dns_session). So the message part waits for
+        -- the answers of the envelope part.
+        rspamd_config:register_dependency(message_sym, envelope_sym)
       else
-        lua_util.debugm(N, rspamd_config, 'rule %s ignores whitelists: rbl.is_whitelist = %s, ' ..
-            'rbl.ignore_whitelist = %s',
-            rbl.symbol, rbl.is_whitelist, rbl.ignore_whitelist)
+        -- All queries of the envelope part are sent, or its answers are
+        -- replayed, when its callback returns. The message part starts
+        -- right after that and joins the queries that are in flight, so
+        -- both parts wait for DNS in the same round.
+        rspamd_config:register_dependency(message_sym, envelope_sym, { start = true })
       end
     end
 
-    rspamd_logger.infox(rspamd_config, 'added rbl rule %s: %s',
-        rbl.symbol, description)
-    lua_util.debugm(N, rspamd_config, 'rule dump for %s: %s',
-        rbl.symbol, rbl)
-
-    local check_sym = rbl.symbols_prefixes and rbl.symbol .. '_CHECK' or rbl.symbol
-
-    for _, selector_str in ipairs(rbl.selector_strings or {}) do
-      -- Symbols used by the selector must be checked before the rule
-      selectors.register_dependencies(rspamd_config, check_sym, selector_str)
+    if rbl.is_whitelist and rbl.selector then
+      -- Selector labels are arbitrary and can whitelist envelope sources.
+      envelope_whites[#envelope_whites + 1] = message_sym
+      envelope_white_needs_message = true
+    elseif not (rbl.is_whitelist or rbl.ignore_whitelist) then
+      message_blacks[#message_blacks + 1] = message_sym
     end
+  end
 
-    if rbl.dkim then
-      -- Weak: RBL has other query sources; DKIM-domain queries just won't happen
-      rspamd_config:register_dependency(check_sym, 'DKIM_CHECK')
+  rspamd_logger.infox(rspamd_config, 'added rbl rule %s: %s',
+      rbl.symbol, table.concat(description, '; '))
+  lua_util.debugm(N, rspamd_config, 'rule dump for %s: %s', rbl.symbol, rbl)
+
+  for _, selector_str in ipairs(rbl.selector_strings or {}) do
+    -- Symbols used by the selector must be checked before the rule
+    selectors.register_dependencies(rspamd_config, message_sym, selector_str)
+  end
+
+  if rbl.dkim then
+    -- Weak: RBL has other query sources; DKIM-domain queries just won't happen
+    rspamd_config:register_dependency(message_sym, 'DKIM_CHECK')
+  end
+
+  if rbl.require_symbols then
+    for _, dep in ipairs(rbl.require_symbols) do
+      rspamd_config:register_dependency(check_sym, dep)
     end
+  end
 
-    if rbl.require_symbols then
-      for _, dep in ipairs(rbl.require_symbols) do
-        rspamd_config:register_dependency(check_sym, dep)
-      end
-    end
+  -- Failure symbol
+  rspamd_config:register_symbol {
+    type = 'virtual',
+    flags = 'nostat',
+    name = rbl.symbol .. '_FAIL',
+    parent = id,
+    score = 0.0,
+  }
 
-    -- Failure symbol
+  if rbl.max_dns_requests then
+    -- Informational: max_dns_requests dropped some of the work. Named after
+    -- the rule symbol even with symbols_prefixes, like the failure symbol
     rspamd_config:register_symbol {
       type = 'virtual',
       flags = 'nostat',
-      name = rbl.symbol .. '_FAIL',
+      name = rbl.symbol .. '_LIMIT',
       parent = id,
       score = 0.0,
     }
+  end
 
-    if rbl.max_dns_requests then
-      -- Informational: max_dns_requests dropped some of the work. Named after
-      -- the rule symbol even with symbols_prefixes, like the failure symbol
-      rspamd_config:register_symbol {
-        type = 'virtual',
-        flags = 'nostat',
-        name = rbl.symbol .. '_LIMIT',
-        parent = id,
-        score = 0.0,
-      }
+  -- A return code named as the rule maps to a symbol registered above:
+  -- the rule symbol, or one per prefix with symbols_prefixes
+  local rule_symbols = { [rbl.symbol] = true }
+  if rbl.symbols_prefixes then
+    for _, prefix in pairs(rbl.symbols_prefixes) do
+      rule_symbols[prefix .. '_' .. rbl.symbol] = true
     end
+  end
 
-    -- A return code named as the rule maps to a symbol registered above:
-    -- the rule symbol, or one per prefix with symbols_prefixes
-    local rule_symbols = { [rbl.symbol] = true }
-    if rbl.symbols_prefixes then
-      for _, prefix in pairs(rbl.symbols_prefixes) do
-        rule_symbols[prefix .. '_' .. rbl.symbol] = true
+  local function process_return_code(suffix)
+    local function process_specific_suffix(s)
+      if not rule_symbols[s] then
+        rspamd_config:register_symbol {
+          type = 'virtual',
+          parent = id,
+          name = s,
+          group = 'rbl',
+          score = 0,
+        }
       end
-    end
-
-    local function process_return_code(suffix)
-      local function process_specific_suffix(s)
-        if not rule_symbols[s] then
-          rspamd_config:register_symbol {
-            type = 'virtual',
-            parent = id,
-            name = s,
-            group = 'rbl',
-            score = 0,
-          }
-        end
-        if rbl.is_whitelist then
-          if rbl.whitelist_exception then
-            local found_exception = false
-            for _, e in ipairs(rbl.whitelist_exception) do
-              if e == s then
-                found_exception = true
-                break
-              end
+      if rbl.is_whitelist then
+        if rbl.whitelist_exception then
+          local found_exception = false
+          for _, e in ipairs(rbl.whitelist_exception) do
+            if e == s then
+              found_exception = true
+              break
             end
-            if not found_exception then
-              table.insert(white_symbols, s)
-            end
-          else
+          end
+          if not found_exception then
             table.insert(white_symbols, s)
           end
         else
-          if not rbl.ignore_whitelist then
-            table.insert(black_symbols, s)
-          end
-        end
-      end
-
-      if rbl.symbols_prefixes then
-        for _, prefix in pairs(rbl.symbols_prefixes) do
-          process_specific_suffix(prefix .. '_' .. suffix)
+          table.insert(white_symbols, s)
         end
       else
-        process_specific_suffix(suffix)
-      end
-
-    end
-
-    if rbl.returncodes then
-      for s, _ in pairs(rbl.returncodes) do
-        process_return_code(s)
+        if not rbl.ignore_whitelist then
+          table.insert(black_symbols, s)
+        end
       end
     end
 
-    if rbl.returnbits then
-      for s, _ in pairs(rbl.returnbits) do
-        process_return_code(s)
+    if rbl.symbols_prefixes then
+      for _, prefix in pairs(rbl.symbols_prefixes) do
+        process_specific_suffix(prefix .. '_' .. suffix)
       end
+    else
+      process_specific_suffix(suffix)
     end
 
-    -- Process monitored
-    if not rbl.disable_monitoring then
-      if not monitored_addresses[rbl.rbl] then
-        monitored_addresses[rbl.rbl] = true
-        rbl.monitored = rspamd_config:register_monitored(rbl.rbl, 'dns',
-            get_monitored(rbl))
-      end
-    end
-    return true
   end
 
-  return false
+  if rbl.returncodes then
+    for s, _ in pairs(rbl.returncodes) do
+      process_return_code(s)
+    end
+  end
+
+  if rbl.returnbits then
+    for s, _ in pairs(rbl.returnbits) do
+      process_return_code(s)
+    end
+  end
+
+  -- Process monitored
+  if not rbl.disable_monitoring then
+    if not monitored_addresses[rbl.rbl] then
+      monitored_addresses[rbl.rbl] = true
+      rbl.monitored = rspamd_config:register_monitored(rbl.rbl, 'dns',
+          get_monitored(rbl))
+    end
+  end
+  return true
 end
 
 -- Configuration
@@ -1896,35 +2135,163 @@ end
 -- We now create two symbols:
 -- * RBL_CALLBACK_WHITE that depends on all symbols white
 -- * RBL_CALLBACK that depends on all symbols black to participate in depends chains
-local function rbl_callback_white(task)
+local function collect_whitelist(task, envelope)
   local whitelisted_elements = {}
+
   for _, w in ipairs(white_symbols) do
     local ws = task:get_symbol(w)
+
     if ws and ws[1] then
       ws = ws[1]
-      if not ws.options then
-        ws.options = {}
-      end
-      for _, opt in ipairs(ws.options) do
+
+      for _, opt in ipairs(ws.options or {}) do
         local elt, what = rbl_split_option(opt)
         lua_util.debugm(N, task, 'found whitelist from %s: %s(%s)', w,
             elt, what)
-        if elt and what then
-          if not whitelisted_elements[elt] then
-            whitelisted_elements[elt] = {}
+
+        -- Keyed by the check label, so several whitelist hits for one element
+        -- do not overwrite each other. The symbol is only logged; one that
+        -- does not depend on the order of the symbols is kept, as the table
+        -- is compared on replay
+        if elt and what and (not envelope or what == 'from' or what == 'helo' or what == 'rdns') then
+          local by_label = whitelisted_elements[elt]
+
+          if not by_label then
+            by_label = {}
+            whitelisted_elements[elt] = by_label
           end
-          table.insert(whitelisted_elements[elt], {
-            type = what,
-            symbol = w,
-          })
+
+          if not by_label[what] or w < by_label[what] then
+            by_label[what] = w
+          end
         end
       end
     end
   end
 
-  task:cache_set('rbl_whitelisted', whitelisted_elements)
+  return whitelisted_elements
+end
+
+local function rbl_callback_white(task)
+  task:cache_set('rbl_whitelisted', collect_whitelist(task))
 
   lua_util.debugm(N, task, "finished rbl whitelists processing")
+end
+
+-- RBL_CALLBACK_WHITE is the one switch of the whitelisting, as it was when it
+-- collected the whitelist for all checks of a rule: a task that has it disabled,
+-- or not selected (`symbols_enabled` and the like), has no envelope whitelist
+-- either. In a DATA checkpoint it merely waits for the message, so the hits
+-- are collected there; the replay at EOM takes the settings of the EOM scan
+collect_envelope_whitelist = function(task)
+  if task:is_symbol_disabled('RBL_CALLBACK_WHITE') then
+    return {}
+  end
+
+  return collect_whitelist(task, true)
+end
+
+rspamd_config:register_symbol {
+  name = 'RBL_ENVELOPE_WHITE',
+  type = 'callback',
+  -- explicit_disable: settings that select symbols do not have to name this
+  -- internal callback. It keeps the envelope parts of the blacklist rules
+  -- after those of the whitelist rules, and whether it runs is decided by
+  -- RBL_SWITCH_WHITE. A settings id that denies it by name is the exception:
+  -- it does not run then, and the envelope parts collect the whitelist
+  -- themselves (see make_plan)
+  flags = 'nice,empty,no_squeeze,explicit_disable',
+  groups = { 'rbl' },
+  required_inputs = { 'connection', 'helo' },
+  replay_version = 1,
+  augmentations = { string.format("timeout=%f", rspamd_config:get_dns_timeout() or 0.0) },
+  callback = function(task)
+    local whitelist = collect_envelope_whitelist(task)
+    task:cache_set('rbl_envelope_whitelisted', whitelist)
+
+    -- The fact is what a replay is validated with, so it is stored where a
+    -- record is exported. Without it (an element that is not portable)
+    -- nothing is replayed
+    if task:is_checkpoint() then
+      rbl_common.set_fact(task, 'whitelist', whitelist)
+    end
+  end,
+  replay_callback = function(task, facts)
+    -- A record made with whitelist hits is not for a scan that has the
+    -- whitelisting switched off: the checks that used them run again
+    local whitelist = collect_envelope_whitelist(task)
+
+    if not lua_util.table_cmp(whitelist, facts.whitelist) then
+      return false
+    end
+
+    task:cache_set('rbl_envelope_whitelisted', whitelist)
+
+    return true
+  end,
+}
+
+-- RBL_ENVELOPE_WHITE is given the state of RBL_CALLBACK_WHITE, the switch
+-- that settings know.
+-- Whitelisting off: it is disabled. Left to run, it would hold the envelope
+-- checks of the other rules until the whitelist rules have answered, for a
+-- whitelist that is empty anyway.
+-- Whitelisting on: it is enabled, also where the settings of the task or a
+-- prefilter have disabled it by its own name.
+-- `keep`: it is not disabled
+local function switch_envelope_white(task, keep)
+  if not task:is_symbol_disabled('RBL_CALLBACK_WHITE') then
+    task:enable_symbol('RBL_ENVELOPE_WHITE')
+  elseif not keep then
+    task:disable_symbol('RBL_ENVELOPE_WHITE')
+  end
+end
+
+-- RBL_ENVELOPE_WHITE depends on the switch, so the symbols cache calls the
+-- switch before RBL_ENVELOPE_WHITE, or a check that waits for it, can start.
+-- It is a filter: the prefilters of all levels have run by then, as they
+-- have when the symbols cache looks at RBL_CALLBACK_WHITE for the message
+-- checks of a rule. Without whitelist rules for the envelope there is
+-- nothing to wait for and nothing to collect.
+-- It has the inputs of RBL_ENVELOPE_WHITE and is replayable, as all that a
+-- replayable check depends on must be
+if #envelope_whites > 0 then
+  rspamd_config:register_symbol {
+    name = 'RBL_SWITCH_WHITE',
+    type = 'callback',
+    flags = 'empty,nostat,explicit_disable',
+    required_inputs = { 'connection', 'helo' },
+    replay_version = 1,
+    callback = function(task)
+      -- A DATA scan collects the whitelist for the scan at EOM, whose
+      -- settings decide whether it is used
+      switch_envelope_white(task, task:is_checkpoint())
+    end,
+    replay_callback = function(task)
+      -- A scan that continues a DATA record: the envelope checks are
+      -- replayed only after RBL_ENVELOPE_WHITE has been replayed, and the
+      -- whitelist rules it waits for are replayed without DNS. With a
+      -- selector whitelist rule none of that is in a record, and keeping
+      -- RBL_ENVELOPE_WHITE would only make the checks wait for that rule
+      switch_envelope_white(task, not envelope_white_needs_message)
+
+      return true
+    end,
+  }
+
+  rspamd_config:register_dependency('RBL_ENVELOPE_WHITE', 'RBL_SWITCH_WHITE')
+end
+
+for _, name in ipairs(envelope_whites) do
+  rspamd_config:register_dependency('RBL_ENVELOPE_WHITE', name)
+end
+
+for _, name in ipairs(envelope_blacks) do
+  rspamd_config:register_dependency(name, 'RBL_ENVELOPE_WHITE')
+end
+
+for _, name in ipairs(message_blacks) do
+  rspamd_config:register_dependency(name, 'RBL_CALLBACK_WHITE')
 end
 
 local function rbl_callback_fin(task)
@@ -1955,6 +2322,5 @@ for _, w in ipairs(white_symbols) do
 end
 
 for _, b in ipairs(black_symbols) do
-  rspamd_config:register_dependency(b, 'RBL_CALLBACK_WHITE')
   rspamd_config:register_dependency('RBL_CALLBACK', b)
 end

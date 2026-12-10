@@ -355,7 +355,340 @@ local plugin_schema = T.table({
 PluginSchema.register("plugins.rbl.rule", rule_schema)
 PluginSchema.register("plugins.rbl", plugin_schema)
 
+-- A rule keeps one public symbol but can have independently scheduled sources.
+-- Scripts and require_symbols have unrestricted task access, so both parts of
+-- those rules remain at EOM. Selectors themselves belong to the message part.
+local function rule_phases(rule)
+  local envelope, message = false, false
+
+  for name, check in pairs(check_types) do
+    if rule[name] then
+      if check.connfilter then
+        envelope = true
+      else
+        message = true
+      end
+    end
+  end
+
+  return envelope, message, not (rule.process_script or rule.require_symbols)
+end
+
+-- Store a check fact; false if the value is not portable. Facts are bounded
+-- (key length, size, depth) and `task:set_check_fact` raises on a value that
+-- does not fit, e.g. one keyed by an oversized HELO: the check itself must
+-- still run then, it is merely not replayed.
+local function set_fact(task, key, value)
+  local ok, stored = pcall(task.set_check_fact, task, key, value)
+
+  return ok and stored ~= false
+end
+
+-- The record of an answer is shared by the parts of a rule. `inserted` names
+-- the symbols that have been scored for it, per kind of request, so that a
+-- request of the other part for the same query adds its options to them
+-- instead of scoring the same answer again.
+local mark_kinds = { all = true, direct = true, final = true }
+
+local function answer_marks(answer, kind)
+  local marks = answer.inserted
+
+  if not marks then
+    marks = {}
+    answer.inserted = marks
+  end
+
+  if not marks[kind] then
+    marks[kind] = {}
+  end
+
+  return marks[kind]
+end
+
+-- nil unless something has been inserted: an empty table is not kept as a
+-- table by every fact encoding
+local function export_marks(marks)
+  local exported
+
+  for kind, symbols in pairs(marks or {}) do
+    if next(symbols) then
+      exported = exported or {}
+      exported[kind] = symbols
+    end
+  end
+
+  return exported
+end
+
+-- false for a malformed fact
+local function decode_marks(marks)
+  if marks == nil then
+    return nil
+  end
+
+  if type(marks) ~= 'table' then
+    return false
+  end
+
+  local decoded = {}
+
+  for kind, symbols in pairs(marks) do
+    if not mark_kinds[kind] or type(symbols) ~= 'table' then
+      return false
+    end
+
+    local set = {}
+
+    for symbol, inserted in pairs(symbols) do
+      if type(symbol) ~= 'string' or inserted ~= true then
+        return false
+      end
+
+      set[symbol] = true
+    end
+
+    decoded[kind] = set
+  end
+
+  return decoded
+end
+
+-- Keep DNS accounting and the per-rule answer cache shared by both phases.
+-- An incomplete submission cannot become a reusable negative result.
+--
+-- The parts of a rule can be in flight at the same time, so the queries in
+-- flight are shared as the answers are: a name is asked once per rule and
+-- task. Only the part that has sent a query holds its symbol until the
+-- answer and stores it in its facts; a part that joins the query has its
+-- callback called with the answer, nothing more. It is therefore the message
+-- part that joins: it starts when the envelope part has sent its queries, and
+-- nothing but the public symbol, which waits for both parts, depends on it.
+--
+-- `export`: the session stores what a replay of its part needs in the facts
+-- of the part, the answers as plain data and whether all of them are there.
+-- Only a record has a reader for that, so the caller asks for it where a
+-- record is made: a replayable part in a DATA checkpoint. Any other session
+-- keeps none of it.
+local function dns_session(task, cache_key, export)
+  local resolver = task:get_resolver()
+  local waiting_key = cache_key .. ':waiting'
+  local answers = task:cache_get(cache_key) or {}
+  local waiting = task:cache_get(waiting_key) or {}
+  -- `own`: names this session has asked itself; any other answer comes from
+  -- the other part of the rule, executed or replayed
+  local exported_answers, own = {}, {}
+  local pending, emitted, complete = 0, false, true
+  local on_complete
+
+  task:cache_set(cache_key, answers)
+  task:cache_set(waiting_key, waiting)
+
+  -- Only with `export`
+  local function save_completion()
+    if emitted and pending == 0 then
+      for name, exported in pairs(exported_answers) do
+        exported.inserted = export_marks(answers[name].inserted)
+      end
+
+      -- Every fact has to be stored for the check to be replayed
+      if on_complete and not on_complete() then
+        complete = false
+      end
+
+      if not set_fact(task, 'answers', exported_answers) then
+        complete = false
+      end
+
+      set_fact(task, 'complete', complete)
+    end
+  end
+
+  local function resolve(qtype, params)
+    if not export then
+      -- Nothing waits for the answers to be complete
+      return resolver:resolve(qtype, params) and true or false
+    end
+
+    local callback = params.callback
+    pending = pending + 1
+
+    params.callback = function(...)
+      callback(...)
+      pending = pending - 1
+      save_completion()
+    end
+
+    if not resolver:resolve(qtype, params) then
+      pending = pending - 1
+      complete = false
+
+      return false
+    end
+
+    return true
+  end
+
+  -- callback(results, err, answer, foreign): `answer` is the shared record of
+  -- the name, `foreign` tells that the other part of the rule has asked it.
+  -- Returns false if the resolver has refused the request (no callback then).
+  local function query(name, forced, callback)
+    local cached = answers[name]
+
+    if cached then
+      callback(cached.results, cached.error or nil, cached, not own[name])
+
+      return true
+    end
+
+    local inflight = waiting[name]
+
+    if inflight then
+      if inflight.own == own then
+        table.insert(inflight, callback)
+      else
+        -- Asked by the other part of the rule
+        if not inflight.joined then
+          inflight.joined = {}
+        end
+
+        table.insert(inflight.joined, callback)
+      end
+
+      return true
+    end
+
+    waiting[name] = { own = own, callback }
+
+    if not resolve('a', {
+      task = task,
+      name = name,
+      forced = forced,
+      callback = function(_, _, results, err)
+        local answer = { results = results or {}, error = err or false }
+
+        if export then
+          local strings = {}
+
+          for _, ip in ipairs(results or {}) do
+            strings[#strings + 1] = tostring(ip)
+          end
+
+          exported_answers[name] = { results = strings, error = err or false }
+        end
+
+        answers[name] = answer
+        own[name] = true
+
+        local waiters = waiting[name]
+        waiting[name] = nil
+
+        for _, cb in ipairs(waiters) do
+          cb(results, err, answer, false)
+        end
+
+        if waiters.joined then
+          -- The part that has sent the query has scored the answer: the
+          -- other one merges into it, as it does with an answer that was
+          -- there before it has started
+          for _, cb in ipairs(waiters.joined) do
+            cb(results, err, answer, true)
+          end
+        end
+      end,
+    }) then
+      waiting[name] = nil
+
+      return false
+    end
+
+    return true
+  end
+
+  return {
+    resolve = resolve,
+    query = query,
+    -- No resolver request is needed for this name: answered or in flight
+    known = function(name)
+      return answers[name] ~= nil or waiting[name] ~= nil
+    end,
+    -- What this session has got must not be replayed
+    invalidate = function()
+      complete = false
+    end,
+    -- All requests of the caller have been submitted. `store` (optional) is
+    -- called once everything has been answered, to store the facts of the
+    -- caller in an exporting session; false if they could not be stored
+    finish = function(store)
+      if export then
+        emitted = true
+        on_complete = store
+        save_completion()
+      end
+    end,
+  }
+end
+
+local function matcher_digests(rule)
+  local digests = {}
+
+  for symbol, map in pairs(rule.returncodes_maps or {}) do
+    digests[symbol] = map:get_data_digest() or false
+  end
+
+  return digests
+end
+
+local function decode_answers(answers)
+  if type(answers) ~= 'table' then
+    return nil
+  end
+
+  local rspamd_ip = require 'rspamd_ip'
+  local decoded = {}
+
+  for name, answer in pairs(answers) do
+    if type(name) ~= 'string' or type(answer) ~= 'table' or
+        type(answer.results) ~= 'table' or
+        not (answer.error == false or type(answer.error) == 'string') then
+      return nil
+    end
+
+    local ips = {}
+
+    for i, value in pairs(answer.results) do
+      if type(i) ~= 'number' or i < 1 or i % 1 ~= 0 or i > #answer.results or
+          type(value) ~= 'string' then
+        return nil
+      end
+
+      local ip = rspamd_ip.from_string(value)
+
+      if not (ip and ip:is_valid()) then
+        return nil
+      end
+
+      ips[i] = ip
+    end
+
+    local marks = decode_marks(answer.inserted)
+
+    if marks == false then
+      return nil
+    end
+
+    decoded[name] = { results = ips, error = answer.error, inserted = marks }
+  end
+
+  return decoded
+end
+
 return {
+  rule_phases = rule_phases,
+  dns_session = dns_session,
+  set_fact = set_fact,
+  answer_marks = answer_marks,
+  matcher_digests = matcher_digests,
+  decode_answers = decode_answers,
   check_types = check_types,
   rule_schema = rule_schema,
   default_options = default_options,

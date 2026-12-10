@@ -45,6 +45,121 @@ struct rspamd_symcache_dynamic_item;
 struct rspamd_symcache_item;
 struct rspamd_config_settings_elt;
 
+/* Input availability is independent of the symbol's pipeline stage. */
+enum rspamd_symcache_input {
+	RSPAMD_SYMCACHE_INPUT_CONNECTION = (1u << 0u),
+	RSPAMD_SYMCACHE_INPUT_HELO = (1u << 1u),
+	RSPAMD_SYMCACHE_INPUT_SENDER = (1u << 2u),
+	RSPAMD_SYMCACHE_INPUT_RECIPIENTS = (1u << 3u), /* Complete envelope recipient set */
+	RSPAMD_SYMCACHE_INPUT_HEADERS = (1u << 4u),
+	RSPAMD_SYMCACHE_INPUT_BODY = (1u << 5u),
+	RSPAMD_SYMCACHE_INPUT_MIME = (1u << 6u),
+	RSPAMD_SYMCACHE_INPUT_CONTENT = (1u << 7u),
+	RSPAMD_SYMCACHE_INPUT_EOM = (1u << 8u), /* Legacy callbacks require EOM */
+	RSPAMD_SYMCACHE_INPUT_ENVELOPE = RSPAMD_SYMCACHE_INPUT_CONNECTION |
+		RSPAMD_SYMCACHE_INPUT_HELO |
+		RSPAMD_SYMCACHE_INPUT_SENDER |
+		RSPAMD_SYMCACHE_INPUT_RECIPIENTS,
+	RSPAMD_SYMCACHE_INPUT_ALL = (1u << 9u) - 1u,
+};
+
+/* Returns zero for an unknown input name. */
+unsigned int rspamd_symcache_input_from_string(const char *name);
+ucl_object_t *rspamd_symcache_inputs_to_ucl(unsigned int inputs);
+
+/* Declare callback requirements before its execution plan is built.
+ * Virtual symbols inherit their producer's requirements. Unknown callbacks
+ * remain EOM-only; declaring inputs does not authorize early rejection. */
+gboolean rspamd_symcache_set_symbol_inputs(struct rspamd_symcache *cache,
+										   int id, unsigned int inputs);
+
+enum rspamd_symcache_checkpoint_result {
+	RSPAMD_SYMCACHE_CHECKPOINT_ERROR = -1,
+	RSPAMD_SYMCACHE_CHECKPOINT_PENDING = 0,
+	RSPAMD_SYMCACHE_CHECKPOINT_COMPLETE = 1,
+};
+
+/* Evaluate input-ready filters before the normal task pipeline starts.
+ * The caller supplies an async session, drives pending events, and owns the
+ * deadline. COMPLETE drains this checkpoint without finalizing the task.
+ * Inputs may only grow; EOM is reserved for normal process_symbols calls. */
+enum rspamd_symcache_checkpoint_result rspamd_symcache_process_checkpoint(
+	struct rspamd_task *task, struct rspamd_symcache *cache, unsigned int inputs);
+
+/* Opt in to portable replay before the execution plan is built. A nonzero
+ * version promises that the callback reads only declared immutable inputs and
+ * explicit facts from replayable prerequisites, and writes only raw result
+ * insertions/options and check facts (or state covered by a replay callback).
+ * Mutable admission inputs must be exported and synchronously revalidated by
+ * a replay callback (for example, an audited whitelist gate's visible options
+ * from declared prerequisites). Scores and arbitrary task/Lua state are not
+ * replayable inputs. Bump the version whenever that contract changes. */
+gboolean rspamd_symcache_set_symbol_replay(struct rspamd_symcache *cache,
+										   int id, unsigned int version);
+
+/* Attach an independently scheduled check to a public callback. The parent
+ * waits for all parts; parts inherit its settings, conditions and external
+ * dependencies. Ownership is one level deep and must be declared before init. */
+gboolean rspamd_symcache_set_execution_parent(struct rspamd_symcache *cache,
+											  int id, int parent_id);
+
+/* Optional Lua replay_callback(task, facts), called at the producer's EOM
+ * slot before results/facts are published. Validate all facts and mutable
+ * admission inputs first; return false on incompatibility to run normally.
+ * After validation, restore only explicitly exported state and return true.
+ * The callback must be synchronous: no async work, result insertion or other
+ * side effects. Errors/non-boolean returns also fall back; mutations cannot
+ * be rolled back, so validation must precede restoration. Owns cbref on success. */
+gboolean rspamd_symcache_set_symbol_replay_callback(struct rspamd_symcache *cache,
+													int id, lua_State *L, int cbref);
+
+/* Explicitly audit an idempotent callback for terminal execution without a
+ * message. It must declare its inputs/dependencies and use cancellable async
+ * events. It runs at EOM normally, and only after an early terminal decision. */
+gboolean rspamd_symcache_set_terminal_observer(struct rspamd_symcache *cache, int id);
+
+/* Internal, trusted transfer API; not an authentication boundary. The caller
+ * must bind `binding` to the envelope, transaction, policy and configuration,
+ * authenticate remote records and enforce their lifetime before importing.
+ * Export returns an owned object only after a drained checkpoint. Import is
+ * atomic, before any pipeline/checkpoint execution, and changes no results.
+ * Incompatible/malformed records return FALSE so the caller can scan normally.
+ * No public protocol or Lua interface accepts these records. */
+ucl_object_t *rspamd_symcache_export_checkpoint(struct rspamd_task *task,
+												const char *binding);
+gboolean rspamd_symcache_import_checkpoint(struct rspamd_task *task,
+										   const ucl_object_t *record, const char *binding);
+
+enum rspamd_symcache_checkpoint_symbol {
+	/* Nothing that can still produce the symbol at this checkpoint is left */
+	RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_SETTLED = 0,
+	/* Inserted by a completed check that an exported record would carry */
+	RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_FIRED,
+	/* A producer, or one of its prerequisites, was cancelled or never ran */
+	RSPAMD_SYMCACHE_CHECKPOINT_SYMBOL_UNSETTLED,
+};
+
+/* What a checkpoint knows about a symbol without exporting a record, e.g.
+ * after the owner cancelled unfinished work at its deadline. Producers are
+ * the symbol's item, the parent of a virtual symbol and the parts of a split
+ * check; an unknown symbol is settled. */
+enum rspamd_symcache_checkpoint_symbol rspamd_symcache_checkpoint_symbol_state(
+	struct rspamd_task *task, const char *symbol);
+
+/* Give up the input-ready checks that never started, so that a checkpoint
+ * interrupted by its owner counts as drained. Fails while work is in flight. */
+gboolean rspamd_symcache_abandon_checkpoint(struct rspamd_task *task);
+
+/* Facts are copied, bounded JSON-compatible values scoped to the currently
+ * executing producer. Consumers get a borrowed value after the producer ran
+ * or was replayed. These APIs do not serialize arbitrary Lua/mempool state.
+ * Only a DATA checkpoint validates and journals a fact; an ordinary scan
+ * keeps a reference for its dependents without measuring or copying it. */
+gboolean rspamd_symcache_set_check_fact(struct rspamd_task *task,
+										const char *key, const ucl_object_t *value);
+const ucl_object_t *rspamd_symcache_get_check_fact(struct rspamd_task *task,
+												   const char *producer, const char *key);
+
 typedef void (*symbol_func_t)(struct rspamd_task *task,
 							  struct rspamd_symcache_dynamic_item *item,
 							  gpointer user_data);
@@ -259,6 +374,20 @@ void rspamd_symcache_add_delayed_dependency(struct rspamd_symcache *cache,
 											gboolean hard);
 
 /**
+ * Add delayed start dependency: `from` waits until `to` has started (it has
+ * been called or replayed) or will not run, but not for the asynchronous
+ * events of `to`. The callbacks keep their order while the asynchronous work
+ * of both runs concurrently
+ * @param cache
+ * @param from
+ * @param to
+ * @param hard if TRUE, disabling the dependency cascade-disables the dependent
+ */
+void rspamd_symcache_add_delayed_start_dependency(struct rspamd_symcache *cache,
+												  const char *from, const char *to,
+												  gboolean hard);
+
+/**
  * Get abstract callback data for a symbol (or its parent symbol)
  * @param cache cache object
  * @param symbol symbol name
@@ -302,6 +431,8 @@ struct rspamd_symcache_exec_info {
 	const char *stage;
 	int level;
 	const char *hoisted_by;
+	unsigned int required_inputs;
+	unsigned int effective_inputs; /* Includes prerequisites and safety restrictions */
 };
 
 /**
@@ -362,6 +493,21 @@ uint64_t rspamd_symcache_get_cksum(struct rspamd_symcache *cache);
 gboolean rspamd_symcache_is_symbol_enabled(struct rspamd_task *task,
 										   struct rspamd_symcache *cache,
 										   const char *symbol);
+
+/**
+ * Checks if a symbol is switched off for a task: it is not registered (or is
+ * removed by the static configuration), is switched off at runtime, is denied
+ * by the settings id or is disabled or not selected by the settings of the
+ * task. A symbol that has been executed already, or that waits for its
+ * dependencies or its inputs, is not switched off; conditions are not evaluated
+ * @param task
+ * @param cache
+ * @param symbol
+ * @return TRUE if the symbol is not going to be executed for this task
+ */
+gboolean rspamd_symcache_is_symbol_disabled(struct rspamd_task *task,
+											struct rspamd_symcache *cache,
+											const char *symbol);
 
 /**
  * Enable this symbol for task
@@ -634,7 +780,9 @@ void rspamd_symcache_enable_profile(struct rspamd_task *task);
 /**
  * Selects symbols whose precise execution times are recorded on every scan.
  * The name of a virtual symbol selects its parent (the executable item); names
- * of composites, classifiers and unknown symbols select nothing. May be called
+ * of composites, classifiers and unknown symbols select nothing. A check that
+ * has parts (see `rspamd_symcache_set_execution_parent`) is selected with all
+ * its parts, also by the name of one of them. May be called
  * before or after the cache is initialised: names are resolved when the cache
  * is initialised, and again whenever new symbols are registered.
  * @param cache
@@ -656,6 +804,12 @@ enum rspamd_symcache_profile_flags {
 	RSPAMD_SYMCACHE_PROFILE_UNFINISHED = 1u << 1u,
 	/** The item was finished by the forced cleanup of the session (e.g. a task timeout) */
 	RSPAMD_SYMCACHE_PROFILE_ABORTED = 1u << 2u,
+	/**
+	 * The item, or a part of it, was not called in this scan: it was replayed
+	 * from the record of the DATA scan of the message. The time includes its run
+	 * in that scan if the scan has timed it
+	 */
+	RSPAMD_SYMCACHE_PROFILE_REPLAYED = 1u << 3u,
 };
 
 struct rspamd_symcache_profile_entry {
@@ -684,13 +838,26 @@ typedef void (*rspamd_symcache_profile_cb)(struct rspamd_task *task,
  *   of its last async event, including network waits and the time other rules kept
  *   the event loop busy; `sync_time_ms` is the synchronous part of its own call;
  * - virtual symbols are accounted to their parent item;
+ * - the parts of a check are accounted to the check and never reported under
+ *   their own names: its entry has the time when the check or at least one of
+ *   its parts was at work (parts that run together are not counted twice, a
+ *   pause between them is not counted), the sum of the synchronous parts of
+ *   their calls and the flags of all of them. A part that has not started
+ *   yet is not there, and the entry is skipped while one is in flight;
+ * - an item, or a part of a check, that is replayed from a DATA record is not
+ *   called. A DATA scan that times it puts its run into the record, and the
+ *   entry of the scan that replays it has that run: the time and the
+ *   synchronous time are added, and RSPAMD_SYMCACHE_PROFILE_REPLAYED is set.
+ *   A record of a scan that did not time it, or that had no room left for
+ *   the run, brings no time: a replayed item has no entry then, and a check
+ *   with a replayed part has the flag alone;
  * - conditions and dependencies are not included.
  *
  * An item that has started but not finished is reported with
  * RSPAMD_SYMCACHE_PROFILE_UNFINISHED and the time so far, but only if it belongs
  * to a stage earlier than the current one of the task (it hangs, e.g. after a task
  * timeout); unfinished items of the current stage (including the caller itself)
- * are skipped.
+ * are skipped. A DATA checkpoint counts as one current stage for all its items.
  * @param task
  * @param all report every timed item and not only the selected ones
  * @param cb callback, the entry is valid during the call only

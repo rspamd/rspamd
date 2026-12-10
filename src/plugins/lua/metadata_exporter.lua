@@ -30,6 +30,7 @@ local lua_redis = require "lua_redis"
 local lua_mime = require "lua_mime"
 local lua_selectors = require "lua_selectors"
 local ucl = require "ucl"
+local lua_scan_result = require "lua_scan_result"
 local T = require "lua_shape.core"
 local schema = require "plugins/metadata_exporter"
 local E = {}
@@ -930,6 +931,12 @@ local function finalize_multipart_headers(other_headers, has_mime_version, subty
 end
 
 local function get_general_metadata(task, flatten, no_content)
+  local terminal = lua_scan_result.get_terminal_metadata(task)
+
+  if terminal then
+    return terminal
+  end
+
   local r = {}
   local ip = task:get_from_ip()
   if ip and ip:is_valid() then
@@ -1066,6 +1073,11 @@ local function get_general_metadata(task, flatten, no_content)
 end
 
 local function maybe_defer(task, rule)
+  if task:get_terminal_event() then
+    task:set_terminal_observer_error()
+    return
+  end
+
   if rule.defer then
     rspamd_logger.warnx(task, 'deferring message')
     task:set_pre_result('soft reject', 'deferred', N)
@@ -1409,7 +1421,7 @@ local pushers = {
       end
     end
 
-    rspamd_http.request({
+    local ret = rspamd_http.request({
       task = task,
       url = rule.url,
       user = rule.user,
@@ -1428,6 +1440,11 @@ local pushers = {
       write_timeout = rule.write_timeout,
       read_timeout = rule.read_timeout,
     })
+
+    if not ret then
+      rspamd_logger.errx(task, 'cannot schedule HTTP export')
+      maybe_defer(task, rule)
+    end
   end,
   send_mail = function(task, formatted, rule, extra)
     local lua_smtp = require "lua_smtp"
@@ -1474,7 +1491,7 @@ local pushers = {
       end
       return true
     end
-    rspamd_tcp.request({
+    local ret = rspamd_tcp.request({
       task = task,
       host = rule.host,
       port = rule.port,
@@ -1483,6 +1500,11 @@ local pushers = {
       timeout = rule.timeout,
       read = false,
     })
+
+    if not ret then
+      rspamd_logger.errx(task, 'cannot schedule TCP export')
+      maybe_defer(task, rule)
+    end
   end,
   redis_list = function(task, formatted, rule)
     local function do_rpush(list_key)
@@ -1608,6 +1630,74 @@ local pushers = {
     end
   end,
 }
+
+local terminal_formats = {
+  json = 'json-compact',
+  json_with_message = 'json-compact',
+  msgpack = 'msgpack',
+  structured = 'msgpack',
+  multipart = 'multipart',
+}
+local terminal_formatters = lua_util.shallowcopy(formatters)
+local terminal_selectors = lua_util.shallowcopy(selectors)
+local terminal_pushers = {
+  http = pushers.http,
+  json_raw_tcp = pushers.json_raw_tcp,
+  redis_pubsub = pushers.redis_pubsub,
+  redis_list = pushers.redis_list,
+  redis_stream = pushers.redis_stream,
+}
+local terminal_inputs = {
+  connection = true,
+  helo = true,
+  sender = true,
+  recipients = true,
+}
+
+-- Whether resolve_rule can expand a routing value before the message arrives.
+-- Custom variables have no input contract, and a selector qualifies only when
+-- it needs nothing but the envelope. Braced expressions are found exactly as
+-- expand_placeholders finds them; bare names are over-matched, which can only
+-- keep a rule at EOM.
+local function is_terminal_routing_value(val)
+  if type(val) == 'table' then
+    for _, elt in pairs(val) do
+      if not is_terminal_routing_value(elt) then
+        return false
+      end
+    end
+    return true
+  elseif type(val) ~= 'string' then
+    return true
+  end
+
+  for name in string.gmatch(val, '%$([%w_]+)') do
+    if variables[name] then
+      return false
+    end
+  end
+
+  for expr in string.gmatch(val, '%${(.-)}') do
+    -- A broken selector has already been reported by get_selector
+    if variables[expr] or not get_selector(rspamd_config, expr) then
+      return false
+    end
+
+    local inputs = lua_selectors.get_required_inputs(rspamd_config, expr)
+
+    if not inputs then
+      return false
+    end
+
+    for _, input in ipairs(inputs) do
+      if not terminal_inputs[input] then
+        return false
+      end
+    end
+  end
+
+  return true
+end
 
 -- custom_push may add pushers below; rules of those get an open schema
 local builtin_pushers = {}
@@ -2095,8 +2185,30 @@ local function gen_exporter(rule, rule_name)
     if selected then
       lua_util.debugm(N, task, 'rule %s: message selected for processing', rule_name)
       local formatter = rule.formatter or 'default'
+      local terminal = lua_scan_result.get_terminal_metadata(task)
+      -- A terminal observer has only envelope-safe routing fields to expand
       local resolved_rule = resolve_rule(task, rule)
-      local formatted, extra = formatters[formatter](task, resolved_rule)
+      local formatted, extra
+
+      if terminal then
+        local format = terminal_formats[formatter]
+
+        if format == 'multipart' then
+          local boundary = rspamd_util.random_hex(16)
+          formatted = lua_util.table_to_multipart_body({
+            metadata = {
+              data = ucl.to_format(terminal, 'json-compact'),
+              ['content-type'] = 'application/json',
+            },
+          }, boundary)
+          extra = { multipart_boundary = boundary }
+        else
+          formatted = ucl.to_format(terminal, format)
+        end
+      else
+        formatted, extra = formatters[formatter](task, resolved_rule)
+      end
+
       if formatted then
         pushers[rule.backend](task, formatted, resolved_rule, extra)
       else
@@ -2109,11 +2221,38 @@ local function gen_exporter(rule, rule_name)
 end
 
 for k, r in pairs(settings.rules) do
+  local formatter = r.formatter or 'default'
+  local selector = r.selector or 'default'
+  local early = terminal_formats[formatter] ~= nil and
+      formatters[formatter] == terminal_formatters[formatter] and
+      terminal_selectors[selector] ~= nil and selectors[selector] == terminal_selectors[selector] and
+      terminal_pushers[r.backend] ~= nil and pushers[r.backend] == terminal_pushers[r.backend]
+
+  if early then
+    -- resolve_rule expands these fields, or their plugin-wide fallbacks, for every rule
+    for name in pairs(expandable_rule_fields) do
+      local val = r[name]
+
+      if val == nil then
+        val = settings[name]
+      end
+
+      if not is_terminal_routing_value(val) then
+        rspamd_logger.infox(rspamd_config,
+          'rule %s: DATA export disabled: %s is expanded from more than the envelope', k, name)
+        early = false
+        break
+      end
+    end
+  end
+
   local registration_timeout = tonumber(r.timeout) or tonumber(settings.timeout) or 0.0
   rspamd_config:register_symbol({
     name = 'EXPORT_METADATA_' .. k,
     type = 'idempotent',
     callback = gen_exporter(r, k),
+    required_inputs = early and { 'connection', 'helo', 'sender', 'recipients' } or nil,
+    terminal_observer = early,
     flags = 'empty,explicit_disable,ignore_passthrough',
     augmentations = { string.format("timeout=%f", registration_timeout) }
   })

@@ -38,6 +38,7 @@ enum class cache_item_status : std::uint8_t {
 	disabled = 4,   /* Disabled by settings; triggers cascade-disable for hard deps */
 	suppressed = 5, /* Not enabled (symbols_enabled, disable_all_symbols, pre-result): no cascade, can be re-enabled */
 	skipped = 6,    /* Skipped by the scheduler (passthrough, score limit, stage passed): cascades to hard deps */
+	deferred = 7,   /* Waiting for input; not completed and does not cascade */
 };
 
 /* Check if an item status means "done": it will not run (anymore) */
@@ -66,6 +67,8 @@ static inline auto item_status_to_str(cache_item_status status) -> const char *
 		return "suppressed";
 	case cache_item_status::skipped:
 		return "skipped";
+	case cache_item_status::deferred:
+		return "deferred";
 	}
 
 	return "unknown";
@@ -95,6 +98,12 @@ struct cache_item_timing {
 	static constexpr const std::uint32_t finished = 1u << 1u;
 	static constexpr const std::uint32_t async = 1u << 2u;
 	static constexpr const std::uint32_t aborted = 1u << 3u;
+	/*
+	 * Not called in this task: replayed from a checkpoint record. With
+	 * `finished`, the times are those of the run that the record has; there is
+	 * no start, as that run was in another task
+	 */
+	static constexpr const std::uint32_t replayed = 1u << 4u;
 
 	std::uint32_t start_us;   /* Start of the call, relative to the runtime creation */
 	std::uint32_t elapsed_us; /* Start of the call to the finalisation of the item */
@@ -135,8 +144,15 @@ class symcache_runtime {
 	order_generation_ptr order;
 	/* Symbol IDs force-enabled by merged settings (overrides settings_elt forbidden_ids) */
 	id_list *force_enabled_ids;
+	/* Evaluate a public check's condition once, before its first owned part. */
+	ankerl::unordered_dense::map<int, bool> *execution_conditions;
 	/* The stage being processed (exec_stage::none before the first stage) */
 	exec_stage cur_stage;
+	bool checkpoint_mode;
+	bool terminal_mode;
+	bool portable_checkpoint;
+	bool checkpoint_running;
+	unsigned int available_inputs;
 	/*
 	 * Number of items that are not done yet for each bucket of the order;
 	 * allocated right after `dynamic_items` in the same memory block
@@ -149,6 +165,8 @@ class symcache_runtime {
 
 	auto process_symbol(struct rspamd_task *task, symcache &cache, cache_item *item,
 						cache_dynamic_item *dyn_item) -> bool;
+	auto input_ready(const cache_item *item) const -> bool;
+	auto check_item_conditions(struct rspamd_task *task, const cache_item *item) -> bool;
 	/* Microseconds since the runtime creation (saturating); reads the precise clock */
 	auto timing_now_us() const -> std::uint32_t;
 	/* Returns the timing of an item if it is timed precisely, nullptr otherwise */
@@ -219,6 +237,21 @@ public:
 
 public:
 	/* Dropper for a shared ownership */
+	auto is_checkpoint() const -> bool
+	{
+		return checkpoint_mode;
+	}
+
+	auto can_export_checkpoint() const -> bool;
+	auto can_import_checkpoint() const -> bool;
+	auto checkpoint_symbol_state(struct rspamd_task *task, const symcache &cache, std::string_view symbol) const
+		-> rspamd_symcache_checkpoint_symbol;
+	auto abandon_checkpoint(struct rspamd_task *task) -> bool;
+	auto checkpoint_inputs() const -> unsigned int
+	{
+		return available_inputs;
+	}
+
 	auto savepoint_dtor(struct rspamd_task *task) -> void;
 	/**
 	 * Creates a cache runtime using task mempool
@@ -283,6 +316,21 @@ public:
 	 * @return
 	 */
 	auto is_symbol_enabled(struct rspamd_task *task, const symcache &cache, std::string_view name) -> bool;
+
+	/**
+	 * Checks if a symbol is switched off for the task: it is not registered (or
+	 * is removed by the static configuration), is switched off at runtime, is
+	 * denied by the settings id or is disabled or not selected by the settings
+	 * of the task. Unlike `is_symbol_enabled`, this does not tell whether the
+	 * symbol can be started now: one that has been executed, or that waits for
+	 * its dependencies or its inputs, is not switched off. Conditions are not
+	 * evaluated
+	 * @param task
+	 * @param cache
+	 * @param name
+	 * @return
+	 */
+	auto is_symbol_disabled(struct rspamd_task *task, const symcache &cache, std::string_view name) const -> bool;
 
 	/**
 	 * Get the current processed item
@@ -359,6 +407,8 @@ public:
 	 * @return
 	 */
 	auto process_symbols(struct rspamd_task *task, symcache &cache, unsigned int stage) -> bool;
+	auto process_checkpoint(struct rspamd_task *task, symcache &cache, unsigned int inputs, bool terminal = false)
+		-> rspamd_symcache_checkpoint_result;
 
 	/**
 	 * Finalize execution of some item in the cache
@@ -371,8 +421,9 @@ public:
 	 * Process unblocked reverse dependencies of the specific item
 	 * @param task
 	 * @param item
+	 * @param start_only merely the dependents that wait for the item to start
 	 */
-	auto process_item_rdeps(struct rspamd_task *task, cache_item *item) -> void;
+	auto process_item_rdeps(struct rspamd_task *task, cache_item *item, bool start_only = false) -> void;
 
 	/* XXX: a helper to allow hiding internal implementation of the slow timer structure */
 	auto unset_slow() -> void

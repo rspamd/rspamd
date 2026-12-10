@@ -21,6 +21,7 @@
 #include "libserver/cfg_dynamic.h"
 #include "libmime/lang_detection.h"
 #include "libserver/re_cache.h"
+#include "libserver/symcache/symcache_checkpoint.h"
 #include "lua/lua_map.h"
 #include "lua/lua_thread_pool.h"
 #include "libserver/worker_activity.h"
@@ -244,6 +245,8 @@ LUA_FUNCTION_DEF(config, get_classifier);
  *     only for pure exporters that do not need MIME parts or headers and must not update
  *     any state from the content (ratelimit, reputation, learning...)
  * - `parent`: id of parent symbol (useful for virtual symbols)
+ * - `execution_parent`: public callback id owning this independently scheduled
+ *   part; inherits admission and external dependencies, and waits for all parts
  * - `score`: default score of the symbol
  * - `description`: description of the symbol
  * - `group`: group of the symbol (ungrouped if missing)
@@ -289,6 +292,13 @@ LUA_FUNCTION_DEF(config, register_callback_symbol_priority);
  * disabled), unless `hard` is set: then the dependent symbol is not executed when its
  * dependency has been disabled or skipped.
  *
+ * The last argument can also be a table of flags, `{hard = true, start = true}`.
+ * A `start` dependency orders the callbacks only: the dependent symbol is started
+ * as soon as its dependency has started (its callback has been called, or its
+ * result has been replayed) or is known not to run, without waiting for the
+ * asynchronous requests of the dependency. Both symbols then wait for their replies
+ * concurrently, so the dependent must not need the final result of the dependency.
+ *
  * A dependency may point to the same stage or to an earlier one (e.g. a normal symbol
  * depending on a prefilter, a postfilter depending on a normal symbol). A prefilter
  * may also depend on a normal symbol: that symbol is then hoisted to the prefilter
@@ -297,7 +307,8 @@ LUA_FUNCTION_DEF(config, register_callback_symbol_priority);
  * configuration time; `rspamadm configdump -e` shows the resulting execution plan.
  * @param {number|string} id id or name of source (numeric id is returned by all register_*_symbol)
  * @param {string} depname dependency name
- * @param {boolean} hard if true, the source is skipped when the dependency is disabled or skipped
+ * @param {boolean|table} hard if true, the source is skipped when the dependency is disabled or skipped;
+ * or a table with the optional boolean flags `hard` and `start`
  * @example
 local function cb(task)
 ...
@@ -528,7 +539,8 @@ LUA_FUNCTION_DEF(config, get_groups);
  * @method rspamd_config:register_profiled_symbols({groups = {...}, symbols = {...}})
  * Selects symbols and groups whose precise execution times are recorded on every
  * scan (see `task:get_symbols_profile`). Both `groups` and `symbols` are optional
- * arrays of strings. A virtual symbol selects its parent (executable) item; unknown
+ * arrays of strings. A virtual symbol selects its parent (executable) item, and
+ * a check that runs as several callbacks is selected with all of them; unknown
  * names select nothing and are reported in the log. Can be called at any time.
  * @param {table} tbl `{groups = {'g1'}, symbols = {'SYM'}}`
  * @return {boolean} true
@@ -1706,6 +1718,7 @@ lua_metric_symbol_callback(struct rspamd_task *task,
 	*ptask = task;
 
 	if ((ret = lua_pcall(L, 1, LUA_MULTRET, err_idx)) != 0) {
+		rspamd_symcache_checkpoint_invalidate(task);
 		msg_err_task("call to (%s) failed (%d): %s", cd->symbol, ret,
 					 lua_tostring(L, -1));
 		lua_settop(L, err_idx); /* Not -1 here, as err_func is popped below */
@@ -1799,6 +1812,7 @@ lua_metric_symbol_callback_error(struct thread_entry *thread_entry,
 	struct lua_coro_call_ctx *ctx = thread_entry->cd;
 	struct rspamd_task *task = thread_entry->task;
 	msg_err_task("call to coroutine (%s) failed (%d): %s", ctx->cd->symbol, ret, msg);
+	rspamd_symcache_checkpoint_invalidate(task);
 
 	rspamd_symcache_item_async_dec_check(task, ctx->item, "lua coro symbol");
 }
@@ -1818,6 +1832,21 @@ lua_metric_symbol_callback_terminate(struct thread_entry *thread_entry)
 	msg_info_task("coroutine of symbol %s is terminated: the operation it waits "
 				  "for is cancelled",
 				  ctx->cd->symbol);
+
+	/*
+	 * A terminated producer has a truncated journal, exactly as a failed one,
+	 * and the session is not always blocked here (another owner can close the
+	 * connection it waits for), so the item would be finished as a complete
+	 * check. Whoever terminates us is not this symbol: the checkpoint is told
+	 * which check is poisoned, and the item of the caller is put back.
+	 */
+	struct rspamd_symcache_dynamic_item *prev_item = rspamd_symcache_set_cur_item(task, ctx->item);
+
+	rspamd_symcache_checkpoint_invalidate(task);
+
+	if (prev_item != NULL) {
+		rspamd_symcache_set_cur_item(task, prev_item);
+	}
 
 	rspamd_symcache_item_async_dec_check(task, ctx->item, "lua coro symbol");
 }
@@ -2387,6 +2416,10 @@ lua_config_register_symbol_from_table(lua_State *L, struct rspamd_config *cfg,
 	int id, nshots, cb_ref, parent = -1;
 	unsigned int flags = 0;
 	gboolean optional = FALSE;
+	unsigned int required_inputs = RSPAMD_SYMCACHE_INPUT_EOM;
+	gboolean has_required_inputs = FALSE;
+	unsigned int replay_version = 0;
+	bool terminal_observer = false;
 
 	/*
 	 * Table can have the following attributes:
@@ -2395,6 +2428,8 @@ lua_config_register_symbol_from_table(lua_State *L, struct rspamd_config *cfg,
 	 * "priority" - optional priority
 	 * "type" - optional type (normal, virtual, callback)
 	 * "flags" - optional flags
+	 * "replay_version" - version of explicitly exported producer results/state
+	 * "replay_callback" - synchronous function(task, facts), see rspamd_symcache.h
 	 * -- Metric options
 	 * "score" - optional default score (overridden by metric)
 	 * "group" - optional default group
@@ -2402,6 +2437,74 @@ lua_config_register_symbol_from_table(lua_State *L, struct rspamd_config *cfg,
 	 * "description" - optional description
 	 */
 	lua_pushvalue(L, tbl_idx); /* Push table on top of the stack */
+
+	lua_getfield(L, -1, "terminal_observer");
+
+	if (!lua_isnil(L, -1)) {
+		if (!lua_isboolean(L, -1)) {
+			return luaL_error(L, "terminal_observer must be a boolean");
+		}
+
+		terminal_observer = lua_toboolean(L, -1);
+	}
+
+	lua_pop(L, 1);
+
+	lua_getfield(L, -1, "replay_version");
+
+	if (!lua_isnil(L, -1)) {
+		if (lua_type(L, -1) != LUA_TNUMBER || lua_tonumber(L, -1) < 1 ||
+			!isfinite(lua_tonumber(L, -1)) ||
+			lua_tonumber(L, -1) > G_MAXUINT ||
+			lua_tonumber(L, -1) != lua_tointeger(L, -1)) {
+			return luaL_error(L, "replay_version must be a positive integer");
+		}
+
+		replay_version = lua_tointeger(L, -1);
+	}
+
+	lua_pop(L, 1);
+
+	lua_getfield(L, -1, "replay_callback");
+
+	if (!lua_isnil(L, -1) && (!lua_isfunction(L, -1) || replay_version == 0)) {
+		return luaL_error(L, "replay_callback must be a function with a replay_version");
+	}
+
+	lua_pop(L, 1);
+	lua_getfield(L, -1, "required_inputs");
+
+	if (!lua_isnil(L, -1)) {
+		if (!lua_istable(L, -1)) {
+			return luaL_error(L, "required_inputs must be an array of input names");
+		}
+
+		has_required_inputs = TRUE;
+		required_inputs = 0;
+		unsigned int ninputs = rspamd_lua_table_size(L, -1);
+
+		for (lua_pushnil(L); lua_next(L, -2); lua_pop(L, 1)) {
+			if (lua_type(L, -2) != LUA_TNUMBER || lua_type(L, -1) != LUA_TSTRING ||
+				lua_tonumber(L, -2) < 1 || lua_tonumber(L, -2) > ninputs ||
+				lua_tonumber(L, -2) != lua_tointeger(L, -2)) {
+				return luaL_error(L, "required_inputs must be an array of input names");
+			}
+
+			size_t input_len;
+			const char *input_name = lua_tolstring(L, -1, &input_len);
+			unsigned int input = input_len == strlen(input_name)
+									 ? rspamd_symcache_input_from_string(input_name)
+									 : 0;
+
+			if (input == 0) {
+				return luaL_error(L, "unknown required input: %s", lua_tostring(L, -1));
+			}
+
+			required_inputs |= input;
+		}
+	}
+
+	lua_pop(L, 1);
 
 	if (name == NULL) {
 		/* Try to resolve name */
@@ -2554,6 +2657,42 @@ lua_config_register_symbol_from_table(lua_State *L, struct rspamd_config *cfg,
 	}
 
 	if (id != -1) {
+		lua_getfield(L, -1, "execution_parent");
+
+		if (!lua_isnil(L, -1) &&
+			(lua_type(L, -1) != LUA_TNUMBER || lua_tonumber(L, -1) != lua_tointeger(L, -1) ||
+			 !rspamd_symcache_set_execution_parent(cfg->cache, id, lua_tointeger(L, -1)))) {
+			return luaL_error(L, "cannot set execution parent for symbol %s", name);
+		}
+
+		lua_pop(L, 1);
+
+		if (has_required_inputs && !rspamd_symcache_set_symbol_inputs(cfg->cache, id, required_inputs)) {
+			return luaL_error(L, "cannot declare inputs for symbol %s", name);
+		}
+
+		if (replay_version && !rspamd_symcache_set_symbol_replay(cfg->cache, id, replay_version)) {
+			return luaL_error(L, "cannot declare replay for symbol %s", name);
+		}
+
+		lua_getfield(L, -1, "replay_callback");
+
+		if (lua_isfunction(L, -1)) {
+			int replay_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+
+			if (!rspamd_symcache_set_symbol_replay_callback(cfg->cache, id, L, replay_ref)) {
+				luaL_unref(L, LUA_REGISTRYINDEX, replay_ref);
+				return luaL_error(L, "cannot register replay callback for symbol %s", name);
+			}
+		}
+		else {
+			lua_pop(L, 1);
+		}
+
+		if (terminal_observer && !rspamd_symcache_set_terminal_observer(cfg->cache, id)) {
+			return luaL_error(L, "terminal observer %s must be idempotent", name);
+		}
+
 		if (cb_ref != -1) {
 			/* Check for condition */
 			lua_pushstring(L, "condition");
@@ -3038,16 +3177,32 @@ lua_config_register_dependency(lua_State *L)
 	else {
 		child = luaL_checkstring(L, 2);
 		parent = luaL_checkstring(L, 3);
-		/* Optional 4th arg: true = hard dep (cascade-disable when dep disabled) */
-		gboolean hard = FALSE;
+		/*
+		 * Optional 4th arg: true = hard dep (cascade-disable when dep disabled),
+		 * or a table of flags: `hard`, `start`
+		 */
+		gboolean hard = FALSE, start = FALSE;
 
 		if (lua_isboolean(L, 4)) {
 			hard = lua_toboolean(L, 4);
 		}
+		else if (lua_istable(L, 4)) {
+			lua_getfield(L, 4, "hard");
+			hard = lua_toboolean(L, -1);
+			lua_getfield(L, 4, "start");
+			start = lua_toboolean(L, -1);
+			lua_pop(L, 2);
+		}
 
 		if (child != NULL && parent != NULL) {
-			rspamd_symcache_add_delayed_dependency(cfg->cache, child,
-												   parent, hard);
+			if (start) {
+				rspamd_symcache_add_delayed_start_dependency(cfg->cache, child,
+															 parent, hard);
+			}
+			else {
+				rspamd_symcache_add_delayed_dependency(cfg->cache, child,
+													   parent, hard);
+			}
 		}
 	}
 

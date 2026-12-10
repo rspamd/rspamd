@@ -20,6 +20,7 @@
 #include "worker_util.h"
 
 #include "cfg_file.h"
+#include "multistage.h"
 #include "rspamd.h"
 #include "cfg_file_private.h"
 #include "libmime/mime_parser.h"
@@ -413,6 +414,16 @@ void rspamd_config_free(struct rspamd_config *cfg)
 
 	/* Dynamic configuration state (holds a Lua ref) */
 	rspamd_dynconf_free(cfg);
+
+	/*
+	 * The compiled DATA policy selector: a config that borrows the Lua state
+	 * of its caller (lua_util.load_rspamd_config/config_from_ucl) must not
+	 * leave the reference behind in a state that outlives it
+	 */
+	if (cfg->multistage_policy_ref > 0 && RSPAMD_LUA_CFG_STATE(cfg)) {
+		luaL_unref(RSPAMD_LUA_CFG_STATE(cfg), LUA_REGISTRYINDEX, cfg->multistage_policy_ref);
+		cfg->multistage_policy_ref = 0;
+	}
 
 	DL_FOREACH_SAFE(cfg->config_unload_scripts, sc, sctmp)
 	{
@@ -951,6 +962,16 @@ rspamd_config_post_load(struct rspamd_config *cfg,
 						enum rspamd_post_load_options opts)
 {
 	auto ret = tl::expected<void, std::string>{};
+
+	/*
+	 * Not an early return: a reload ignores the result of this function, so
+	 * the rest of the post-load work (symcache, re_cache, libraries, maps)
+	 * must still run; without a compiled policy DATA scans only continue
+	 */
+	if (!rspamd_multistage_validate(cfg)) {
+		msg_err_config("invalid multistage configuration: expected a 32-64 byte key, timeout in (0, 30] seconds, on_timeout continue or soft reject, and reject/soft reject policies with name, symbol and reason");
+		ret = tl::make_unexpected(std::string{"invalid multistage configuration"});
+	}
 
 	rspamd_adjust_clocks_resolution(cfg);
 	rspamd_logger_configure_modules(cfg->debug_modules);
