@@ -50,6 +50,8 @@
 INIT_LOG_MODULE(milter)
 
 static const struct rspamd_milter_context *milter_ctx = NULL;
+/* All sessions of this process, for rspamd_milter_close_sessions */
+static GHashTable *milter_sessions = NULL;
 
 static gboolean rspamd_milter_handle_session(
 	struct rspamd_milter_session *session,
@@ -205,6 +207,10 @@ rspamd_milter_session_dtor(struct rspamd_milter_session *session)
 	if (session) {
 		priv = session->priv;
 		msg_debug_milter("destroying milter session");
+
+		if (milter_sessions) {
+			g_hash_table_remove(milter_sessions, session);
+		}
 
 		rspamd_ev_watcher_stop(priv->event_loop, &priv->ev);
 		rspamd_milter_session_reset(session, RSPAMD_MILTER_RESET_ALL);
@@ -1483,6 +1489,12 @@ rspamd_milter_handle_socket(int fd, ev_tstamp timeout,
 	session->priv = priv;
 	REF_INIT_RETAIN(session, rspamd_milter_session_dtor);
 
+	if (milter_sessions == NULL) {
+		milter_sessions = g_hash_table_new(g_direct_hash, g_direct_equal);
+	}
+
+	g_hash_table_add(milter_sessions, session);
+
 	if (milter_ctx->sessions_cache) {
 		rspamd_worker_session_cache_add(milter_ctx->sessions_cache,
 										priv->pool->tag.uid, &session->ref.refcount, session);
@@ -1492,6 +1504,38 @@ rspamd_milter_handle_socket(int fd, ev_tstamp timeout,
 	gboolean ret = rspamd_milter_handle_session(session, priv);
 	REF_RELEASE(session);
 	return ret;
+}
+
+unsigned int
+rspamd_milter_close_sessions(void)
+{
+	GList *sessions, *cur;
+	unsigned int nclosed = 0;
+
+	if (milter_sessions == NULL) {
+		return 0;
+	}
+
+	/* A copy, as closing a session can destroy it */
+	sessions = g_hash_table_get_keys(milter_sessions);
+
+	for (cur = sessions; cur != NULL; cur = cur->next) {
+		struct rspamd_milter_session *session = cur->data;
+		struct rspamd_milter_private *priv = session->priv;
+
+		/* Not waiting for the result of a scan, nothing left to write */
+		if (priv->state == RSPAMD_MILTER_READ_MORE && priv->out_chain == NULL &&
+			!priv->eob_pending) {
+			REF_RETAIN(session);
+			rspamd_milter_close_session(session, priv, NULL);
+			REF_RELEASE(session);
+			nclosed++;
+		}
+	}
+
+	g_list_free(sessions);
+
+	return nclosed;
 }
 
 gboolean

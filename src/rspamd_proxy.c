@@ -4049,6 +4049,33 @@ adjust_upstreams_limits(struct rspamd_proxy_ctx *ctx)
 	}
 }
 
+/*
+ * A milter connection (the MTA keeps one per SMTP session) would hold a
+ * terminating worker until its shutdown timeout (2 * task_timeout), and new
+ * MTA connections wait in the listen queue until it exits. So close the
+ * connections right away, those waiting for a scan once it has been answered.
+ */
+static void
+proxy_milter_close(EV_P_ ev_timer *w, int revents)
+{
+	unsigned int nclosed = rspamd_milter_close_sessions();
+
+	if (nclosed > 0) {
+		msg_info("closed %ud milter connections on termination", nclosed);
+	}
+}
+
+static gboolean
+proxy_milter_term_handler(struct rspamd_worker_signal_handler *sigh, void *ud)
+{
+	static ev_timer close_ev;
+
+	ev_timer_init(&close_ev, proxy_milter_close, 0.0, 0.5);
+	ev_timer_start(sigh->event_loop, &close_ev);
+
+	return FALSE;
+}
+
 __attribute__((noreturn)) void
 start_rspamd_proxy(struct rspamd_worker *worker)
 {
@@ -4063,6 +4090,12 @@ start_rspamd_proxy(struct rspamd_worker *worker)
 											proxy_accept_socket);
 	rspamd_worker_warn_file_shm_inputs(worker, "rspamd_proxy",
 									   ctx->allow_file_and_shm_inputs);
+
+	if (ctx->milter) {
+		/* After rspamd_worker_term_handler, registered by rspamd_prepare_worker */
+		rspamd_worker_set_signal_handler(SIGTERM, worker, ctx->event_loop,
+										 proxy_milter_term_handler, NULL);
+	}
 
 	if (ctx->max_connections_per_source > 0 && ctx->conns_per_source == NULL) {
 		ctx->conns_per_source = g_hash_table_new_full(g_str_hash, g_str_equal,

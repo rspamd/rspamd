@@ -103,6 +103,14 @@ gboolean rspamd_milter_handle_socket(int fd, ev_tstamp timeout,
 									 rspamd_milter_error error_cb, void *ud);
 
 /**
+ * Closes the sessions that don't wait for the result of a scan, for a
+ * terminating worker: an MTA keeps its milter connection for the whole SMTP
+ * session and applies its default action to the rest of it
+ * @return number of closed sessions
+ */
+unsigned int rspamd_milter_close_sessions(void);
+
+/**
  * Updates userdata for a session, returns previous userdata
  * @param session
  * @param ud
