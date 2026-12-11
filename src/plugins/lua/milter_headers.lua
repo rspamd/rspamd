@@ -372,13 +372,12 @@ local function milter_headers(task)
       common['metric_score'] = task:get_metric_score()
     end
     local score = common['metric_score'][1]
-    if score < 1 then
-      return nil, {}, {}
-    end
     if local_mod.remove then
       remove[local_mod.header] = local_mod.remove
     end
-    add[local_mod.header] = string.rep(local_mod.char, math.floor(score))
+    if score >= 1 then
+      add[local_mod.header] = string.rep(local_mod.char, math.floor(score))
+    end
   end
 
   routines['x-rspamd-action'] = function()
@@ -492,16 +491,16 @@ local function milter_headers(task)
     local os_string, link_type, uptime_min, distance = task:get_mempool():get_variable('os_fingerprint',
       'string, string, double, double');
 
+    if local_mod.remove then
+      remove[local_mod.header] = local_mod.remove
+    end
+
     if not os_string then
       return
     end
 
     local value = string.format('%s, (up: %i min), (distance %i, link: %s)',
       os_string, uptime_min, distance, link_type)
-
-    if local_mod.remove then
-      remove[local_mod.header] = local_mod.remove
-    end
 
     add_header('x-os-fingerprint', value)
   end
