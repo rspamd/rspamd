@@ -797,6 +797,40 @@
 	</div>
 </div>
 
+<!-- History: add sender value to a map -->
+<div id="addToMapDialog" class="modal fade" data-bs-backdrop="static" tabindex="-1" role="dialog"
+	 aria-labelledby="addToMapTitle">
+	<div class="modal-dialog modal-lg modal-dialog-centered">
+		<div class="modal-content shadow">
+			<div class="modal-header text-secondary py-2">
+				<i class="fas fa-circle-plus my-auto"></i>
+				<h6 class="modal-title fw-bolder mx-3" id="addToMapTitle">Add to map</h6>
+				<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+			</div>
+			<div class="modal-body">
+				<form id="addToMapForm" novalidate>
+					<div class="mb-3">
+						<label for="addToMapValue" class="form-label" id="addToMapValueLabel">Value</label>
+						<input type="text" class="form-control font-monospace" id="addToMapValue" autocomplete="off"
+							   spellcheck="false" required>
+						<div class="invalid-feedback" id="addToMapValueFeedback"></div>
+					</div>
+					<div class="mb-3">
+						<label for="addToMapSelect" class="form-label">Destination map</label>
+						<select class="form-select" id="addToMapSelect" required></select>
+						<div class="form-text" id="addToMapServer"></div>
+					</div>
+					<div class="alert d-none mb-0" id="addToMapNotice" role="alert"></div>
+				</form>
+			</div>
+			<div class="modal-footer">
+				<button type="submit" form="addToMapForm" class="btn btn-primary" id="addToMapConfirm">Add to map</button>
+				<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+			</div>
+		</div>
+	</div>
+</div>
+
 <!-- login modal -->
 <div id="connectDialog" class="modal fade" data-bs-backdrop="static" data-bs-keyboard="false" role="dialog">
 	<div class="modal-dialog modal-sm modal-dialog-centered">

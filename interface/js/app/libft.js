@@ -154,6 +154,47 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                 "</div>";
         }
 
+        // ── Add to map (history) ─────────────────────────────────────────────
+
+        // Raw (unescaped) sender values a history row offers for adding to a
+        // map. Built before preprocess_item: it HTML-escapes string props but
+        // leaves objects alone, so these stay raw for the add-to-map dialog.
+        function extractMapValues(item) {
+            function cleanAddr(addr) {
+                if (typeof addr !== "string") return "";
+                const a = addr.trim().replace(/^<|>$/g, "");
+                return (a === "unknown" || a.indexOf("@") < 1) ? "" : a;
+            }
+            const sender = cleanAddr(item.sender_smtp) || cleanAddr(item.sender_mime);
+            const ip = (typeof item.ip === "string" && item.ip !== "unknown") ? item.ip.trim() : "";
+            return {
+                ip: ip,
+                sender: sender,
+                domain: sender ? sender.slice(sender.lastIndexOf("@") + 1).toLowerCase() : "",
+            };
+        }
+
+        function mapActionsFormatter(cell) {
+            if (common.read_only) return '<span class="text-secondary">Not available with read-only access</span>';
+            const values = cell.getValue() || {};
+            const kinds = [["ip", "IP"], ["sender", "Sender"], ["domain", "Domain"]]
+                .filter(([kind]) => values[kind]);
+            if (!kinds.length) return "";
+
+            function group(list, label, cls, icon) {
+                const buttons = kinds.map(([kind, text]) => {
+                    const value = common.escapeHTML(values[kind]);
+                    return `<button type="button" class="btn btn-xs ${cls} history-add-map" ` +
+                        `data-list="${list}" data-kind="${kind}" data-value="${value}" ` +
+                        `title="Add ${text.toLowerCase()} ${value} to a ${list}">${text}</button>`;
+                }).join("");
+                return "<span class=\"d-inline-flex align-items-center gap-1 me-3\">" +
+                    `<i class="fas ${icon}"></i>${label}: ${buttons}</span>`;
+            }
+            return group("whitelist", "Whitelist", "btn-outline-success", "fa-thumbs-up") +
+                group("blacklist", "Blacklist", "btn-outline-danger", "fa-thumbs-down");
+        }
+
         // ── Public functions ─────────────────────────────────────────────────
 
         ui.formatBytesIEC = function (bytes) {
@@ -420,6 +461,14 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                 responsive: 3,
                 minWidth: 100,
                 maxWidth: 130,
+            }, {
+                title: "Add to map",
+                field: "map_values",
+                formatter: mapActionsFormatter,
+                headerSort: false,
+                // Always rendered in the detail row, like symbols.
+                responsive: 100,
+                minWidth: FORCE_COLLAPSE_MIN_WIDTH,
             }];
 
             return cols.filter((col) => {
@@ -428,7 +477,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                     case "history":
                         return (col.field !== "file");
                     case "scan":
-                        return ["ip", "sender_mime", "rcpt_mime_short", "rcpt_mime", "subject", "size", "user"]
+                        return ["ip", "sender_mime", "rcpt_mime_short", "rcpt_mime", "subject", "size", "user", "map_values"]
                             .every((name) => col.field !== name);
                     default:
                         return null;
@@ -860,6 +909,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                         return null;
                     }
 
+                    if (table === "history") item.map_values = extractMapValues(item);
                     ui.preprocess_item(item);
 
                     // Build fuzzy hash index for this item
