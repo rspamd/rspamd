@@ -23,6 +23,7 @@
 #include <vector>
 #include <memory>
 #include <string>
+#include <cstdint>
 
 #include "function2/function2.hpp"
 #include "css_tokeniser.hxx"
@@ -36,6 +37,28 @@ struct html_block;
 }
 
 namespace rspamd::css {
+
+/*
+ * The renderings a style sheet is read for. A rule outside of `@media`, or in
+ * a query that every client matches, belongs to all of them. A rule of another
+ * query belongs to the screens whose reference device matches that query, and
+ * never to the base one, which is a client that applies no conditional rules
+ */
+enum class css_media_view : std::uint8_t {
+	base = 0,
+	phone,   /* 375x667 in portrait */
+	desktop, /* 1024x800 in landscape */
+};
+
+constexpr auto css_media_bit(css_media_view view) -> std::uint8_t
+{
+	return 1u << static_cast<unsigned>(view);
+}
+
+/* The views that depend on a media query, and all the views */
+constexpr std::uint8_t css_media_screens = css_media_bit(css_media_view::phone) |
+										   css_media_bit(css_media_view::desktop);
+constexpr std::uint8_t css_media_all = css_media_bit(css_media_view::base) | css_media_screens;
 
 /*
  * Represents a consumed token by a parser
@@ -198,6 +221,8 @@ public:
 	parser_tag_type tag;
 	/* For a simple block: the token that opened it, `{`, `(` or `[` */
 	css_parser_token::token_type opener = css_parser_token::token_type::eof_token;
+	/* For a qualified rule: the views it belongs to, see css_media_view */
+	std::uint8_t media = css_media_all;
 
 private:
 	std::variant<std::monostate,

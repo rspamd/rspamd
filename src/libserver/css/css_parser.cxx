@@ -23,6 +23,7 @@
 #include "contrib/fmt/include/fmt/base.h"
 
 #include <vector>
+#include <cstring>
 #include <unicode/utf8.h>
 
 #define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
@@ -248,6 +249,15 @@ private:
 	auto skip_tokens(std::size_t start, skip_mode mode) -> void;
 	/* Whether the rules of this at-rule apply to every mail client */
 	static auto is_applied_media(const css_consumed_block &at_rule) -> bool;
+	/*
+	 * The views that the rules of this at-rule belong to: all of them for a
+	 * query that every client matches, the screens whose reference device
+	 * matches a conditional query, none for anything else
+	 */
+	static auto media_views(const css_consumed_block &at_rule) -> std::uint8_t;
+
+	/* The views of the media blocks that are open now */
+	std::uint8_t cur_media = css_media_all;
 };
 
 auto css_parser::next_token() -> css_parser_token
@@ -466,6 +476,7 @@ auto css_parser::qualified_rule_consumer(std::unique_ptr<css_consumed_block> &to
 		if (top->tag == css_consumed_block::parser_tag_type::css_top_block) {
 			msg_debug_css("attached node qualified rule %s; length=%d",
 						  block->token_type_str(), (int) block->size());
+			block->media = cur_media;
 			top->attach_block(std::move(block));
 		}
 	}
@@ -512,6 +523,247 @@ auto css_parser::is_applied_media(const css_consumed_block &at_rule) -> bool
 
 	return (words.size() == 1 && (words[0] == "all" || words[0] == "screen")) ||
 		   (words.size() == 2 && words[0] == "only" && words[1] == "screen");
+}
+
+/* The device that a screen view stands for */
+struct css_media_device {
+	css_media_view view;
+	float width;
+	float height;
+	float pixel_ratio;
+};
+
+static constexpr css_media_device media_devices[] = {
+	{css_media_view::phone, 375, 667, 2},
+	{css_media_view::desktop, 1024, 800, 1},
+};
+
+/*
+ * The screens that match a media feature in parentheses, `(max-width: 600px)`.
+ * Only the plain `feature: value` form of the features that tell screens apart
+ * is read; whatever else is there matches no screen
+ */
+static auto
+media_feature_views(const css_consumed_block &cond) -> std::uint8_t
+{
+	using tt = css_parser_token::token_type;
+
+	if (cond.tag != css_consumed_block::parser_tag_type::css_simple_block ||
+		cond.opener != tt::obrace_token) {
+		return 0;
+	}
+
+	const auto &parts = cond.get_blocks_or_empty();
+
+	if (parts.size() != 3 || !parts[0]->is_token() || !parts[1]->is_token() ||
+		!parts[2]->is_token()) {
+		return 0;
+	}
+
+	const auto &name_tok = parts[0]->get_token_or_empty();
+	const auto &value_tok = parts[2]->get_token_or_empty();
+
+	if (name_tok.type != tt::ident_token || parts[1]->get_token_or_empty().type != tt::colon_token) {
+		return 0;
+	}
+
+	auto name_sv = name_tok.get_string_or_default("");
+	char name_buf[40];
+
+	if (name_sv.empty() || name_sv.size() > sizeof(name_buf)) {
+		return 0;
+	}
+
+	for (std::size_t i = 0; i < name_sv.size(); i++) {
+		name_buf[i] = g_ascii_tolower(name_sv[i]);
+	}
+
+	std::string_view name{name_buf, name_sv.size()};
+	std::uint8_t res = 0;
+
+	if (name == "orientation") {
+		if (value_tok.type != tt::ident_token) {
+			return 0;
+		}
+
+		auto value_sv = value_tok.get_string_or_default("");
+		auto is_orientation = [&](const char *what) -> bool {
+			return value_sv.size() == strlen(what) &&
+				   g_ascii_strncasecmp(value_sv.data(), what, value_sv.size()) == 0;
+		};
+		const auto portrait = is_orientation("portrait");
+
+		if (!portrait && !is_orientation("landscape")) {
+			return 0;
+		}
+
+		for (const auto &dev: media_devices) {
+			if ((dev.height >= dev.width) == portrait) {
+				res |= css_media_bit(dev.view);
+			}
+		}
+
+		return res;
+	}
+
+	enum class cmp {
+		eq,
+		min,
+		max
+	} op = cmp::eq;
+	float css_media_device::*what = nullptr;
+	auto is_length = true;
+
+	/* The pixel ratio has its range prefix after the vendor one */
+	if (name == "-webkit-device-pixel-ratio" || name == "-webkit-min-device-pixel-ratio" ||
+		name == "-webkit-max-device-pixel-ratio") {
+		op = name[8] == 'd' ? cmp::eq : (name[9] == 'i' ? cmp::min : cmp::max);
+		what = &css_media_device::pixel_ratio;
+		is_length = false;
+	}
+	else {
+		if (name.starts_with("min-")) {
+			op = cmp::min;
+			name.remove_prefix(4);
+		}
+		else if (name.starts_with("max-")) {
+			op = cmp::max;
+			name.remove_prefix(4);
+		}
+
+		/* The page of a mail client is as wide as its screen here */
+		if (name == "width" || name == "device-width") {
+			what = &css_media_device::width;
+		}
+		else if (name == "height" || name == "device-height") {
+			what = &css_media_device::height;
+		}
+		else {
+			return 0;
+		}
+	}
+
+	if (value_tok.type != tt::number_token || !std::holds_alternative<float>(value_tok.value) ||
+		(value_tok.flags & (css_parser_token::flag_bad_dimension | css_parser_token::number_percent))) {
+		return 0;
+	}
+
+	/* The tokeniser has turned a length into pixels already */
+	const auto value = std::get<float>(value_tok.value);
+	const auto has_unit = (value_tok.flags & css_parser_token::number_dimension) != 0;
+
+	if (!(value >= 0) || (is_length ? (!has_unit && value != 0) : has_unit)) {
+		/* A negative value, a length without a unit, a ratio with one */
+		return 0;
+	}
+
+	for (const auto &dev: media_devices) {
+		const auto have = dev.*what;
+
+		if (op == cmp::eq ? have == value : (op == cmp::min ? have >= value : have <= value)) {
+			res |= css_media_bit(dev.view);
+		}
+	}
+
+	return res;
+}
+
+/*
+ * The screens that match one media query, which is the components
+ * [first, last) of the prelude: `only screen and (max-width: 600px)`
+ */
+static auto
+media_query_views(const std::vector<css_consumed_block::consumed_block_ptr> &parts,
+				  std::size_t first, std::size_t last) -> std::uint8_t
+{
+	using tt = css_parser_token::token_type;
+
+	auto ident_is = [&](std::size_t i, const char *what) -> bool {
+		if (i >= last || !parts[i]->is_token()) {
+			return false;
+		}
+
+		const auto &tok = parts[i]->get_token_or_empty();
+		auto sv = tok.get_string_or_default("");
+
+		return tok.type == tt::ident_token && sv.size() == strlen(what) &&
+			   g_ascii_strncasecmp(sv.data(), what, sv.size()) == 0;
+	};
+
+	auto res = css_media_screens;
+	auto i = first;
+	auto need_and = false;
+
+	if (i < last && parts[i]->is_token()) {
+		/* A media type, which goes first: `not` and the types but a screen match nothing */
+		if (ident_is(i, "only")) {
+			i++;
+		}
+
+		if (!ident_is(i, "all") && !ident_is(i, "screen")) {
+			return 0;
+		}
+
+		i++;
+		need_and = true;
+	}
+
+	if (i == first) {
+		/* No type, so a feature is required */
+		if (i >= last) {
+			return 0;
+		}
+	}
+
+	while (i < last && res != 0) {
+		if (need_and) {
+			if (!ident_is(i, "and") || ++i >= last) {
+				return 0;
+			}
+		}
+
+		res &= media_feature_views(*parts[i]);
+		need_and = true;
+		i++;
+	}
+
+	return res;
+}
+
+auto css_parser::media_views(const css_consumed_block &at_rule) -> std::uint8_t
+{
+	if (is_applied_media(at_rule)) {
+		return css_media_all;
+	}
+
+	const auto &parts = at_rule.get_blocks_or_empty();
+
+	if (parts.empty() || !parts[0]->is_token()) {
+		return 0;
+	}
+
+	const auto &kw = parts[0]->get_token_or_empty();
+	auto kw_sv = kw.get_string_or_default("");
+
+	if (kw.type != css_parser_token::token_type::at_keyword_token || kw_sv.size() != 5 ||
+		g_ascii_strncasecmp(kw_sv.data(), "media", 5) != 0) {
+		return 0;
+	}
+
+	/* A list of queries matches where any of them does */
+	std::uint8_t res = 0;
+	std::size_t first = 1;
+
+	for (auto i = first; i <= parts.size(); i++) {
+		if (i == parts.size() ||
+			(parts[i]->is_token() &&
+			 parts[i]->get_token_or_empty().type == css_parser_token::token_type::comma_token)) {
+			res |= media_query_views(parts, first, i);
+			first = i + 1;
+		}
+	}
+
+	return res;
 }
 
 auto css_parser::media_block_consumer(std::unique_ptr<css_consumed_block> &top) -> bool
@@ -587,9 +839,16 @@ auto css_parser::at_rule_consumer(std::unique_ptr<css_consumed_block> &top,
 			break;
 		case css_parser_token::token_type::ocurlbrace_token:
 			if (top->tag == css_consumed_block::parser_tag_type::css_top_block &&
-				is_applied_media(*block)) {
-				/* The nested rules are attached to the top block */
+				(media_views(*block) & cur_media) != 0) {
+				/*
+				 * The nested rules are attached to the top block, for the
+				 * views that match this query and the enclosing ones
+				 */
+				const auto saved_media = cur_media;
+
+				cur_media &= media_views(*block);
 				ret = media_block_consumer(top);
+				cur_media = saved_media;
 				consumed_inline = true;
 			}
 			else {
@@ -977,7 +1236,7 @@ css_parser::consume_input(const std::string_view &sv)
 
 						for (auto &&selector: selectors_vec) {
 							style_object->add_selector_rule(std::move(selector),
-															declarations_vec);
+															declarations_vec, rule->media);
 						}
 					}
 				}
@@ -1182,14 +1441,16 @@ TEST_SUITE("css")
 	}
 
 	/* Number of the qualified rules that the parser delivers for a sheet */
-	static auto count_rules(rspamd_mempool_t * pool, const std::string &sheet) -> std::size_t
+	static auto count_rules(rspamd_mempool_t * pool, const std::string &sheet,
+							css_media_view view = css_media_view::base) -> std::size_t
 	{
 		css_parser parser(pool);
 		auto blocks = parser.consume_css_blocks(sheet);
 		std::size_t n = 0;
 
 		for (const auto &b: blocks->get_blocks_or_empty()) {
-			if (b->tag != css_consumed_block::parser_tag_type::css_qualified_rule) {
+			if (b->tag != css_consumed_block::parser_tag_type::css_qualified_rule ||
+				!(b->media & css_media_bit(view))) {
 				continue;
 			}
 
@@ -1286,6 +1547,94 @@ TEST_SUITE("css")
 		for (const auto &c: cases) {
 			CHECK_MESSAGE(count_rules(pool, c.first) == c.second, c.first);
 		}
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("rules of a conditional media query are read for the screens it matches")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "css", 0);
+
+		struct media_case {
+			std::string sheet;
+			std::size_t phone;
+			std::size_t desktop;
+		};
+
+		const std::vector<media_case> cases{
+			/* What every client matches is there for the screens as well */
+			{".a{}", 1, 1},
+			{"@media screen{.a{}}", 1, 1},
+			/* Widths: the phone is 375px wide, the desktop is 1024px */
+			{"@media (max-width:580px){.a{}}", 1, 0},
+			{"@media only screen and (max-width: 580px){.a{} .b{}} .c{}", 3, 1},
+			{"@media screen and (max-width:600px){.a{}}", 1, 0},
+			{"@media all and (max-width:375px){.a{}}", 1, 0},
+			{"@media (max-width:374px){.a{}}", 0, 0},
+			{"@media (max-width:1px){.a{}}", 0, 0},
+			{"@media (max-width:0){.a{}}", 0, 0},
+			{"@media (min-width:600px){.a{}}", 0, 1},
+			{"@media (min-width:1px){.a{}}", 1, 1},
+			{"@media (min-width:1025px){.a{}}", 0, 0},
+			{"@media (width:375px){.a{}}", 1, 0},
+			{"@media (max-device-width:480px){.a{}}", 1, 0},
+			{"@media (min-device-width:320px) and (max-device-width:480px){.a{}}", 1, 0},
+			{"@media (min-width:481px) and (max-width:768px){.a{}}", 0, 0},
+			{"@media (max-width:30em){.a{}}", 1, 0},
+			{"@media (MAX-WIDTH:580PX){.a{}}", 1, 0},
+			/* Other features of a screen */
+			{"@media (max-height:700px){.a{}}", 1, 0},
+			{"@media (orientation:portrait){.a{}}", 1, 0},
+			{"@media (orientation:landscape){.a{}}", 0, 1},
+			{"@media screen and (-webkit-min-device-pixel-ratio:0){.a{}}", 1, 1},
+			{"@media (-webkit-min-device-pixel-ratio:2){.a{}}", 1, 0},
+			{"@media (-webkit-max-device-pixel-ratio:1){.a{}}", 0, 1},
+			{"@media (-webkit-device-pixel-ratio:2){.a{}}", 1, 0},
+			/* A list matches where any of its queries does */
+			{"@media print,(max-width:600px){.a{}}", 1, 0},
+			{"@media (max-width:600px),(min-width:1000px){.a{}}", 1, 1},
+			{"@media screen,print{.a{}}", 1, 1},
+			{"@media print,(max-width:1px){.a{}}", 0, 0},
+			/* Nested queries must all match */
+			{"@media (max-width:600px){@media (min-width:300px){.a{}} .b{}}", 2, 0},
+			{"@media (max-width:600px){@media (min-width:400px){.a{}} .b{}}", 1, 0},
+			{"@media (max-width:600px){@media (min-width:600px){.a{}}} .b{}", 1, 1},
+			{"@media (max-width:600px){@media print{.a{}} .b{}}", 1, 0},
+			{"@media all{@media (max-width:600px){.a{}} .b{}}", 2, 1},
+			/* What is not understood matches no screen */
+			{"@media print and (max-width:600px){.a{}}", 0, 0},
+			{"@media not screen and (max-width:600px){.a{}}", 0, 0},
+			{"@media not all and (min-width:2000px){.a{}}", 0, 0},
+			{"@media (max-width:600px) or (min-width:1px){.a{}}", 0, 0},
+			{"@media screen (max-width:600px){.a{}}", 0, 0},
+			{"@media screen and{.a{}}", 0, 0},
+			{"@media and (max-width:600px){.a{}}", 0, 0},
+			{"@media only (max-width:600px){.a{}}", 0, 0},
+			{"@media (max-width:600px) and screen{.a{}}", 0, 0},
+			{"@media (max-width:600){.a{}}", 0, 0},
+			{"@media (max-width:-1px){.a{}}", 0, 0},
+			{"@media (max-width:50%){.a{}}", 0, 0},
+			{"@media (max-width:600foo){.a{}}", 0, 0},
+			{"@media (max-width){.a{}}", 0, 0},
+			{"@media (max-width:600px 1px){.a{}}", 0, 0},
+			{"@media (width<=600px){.a{}}", 0, 0},
+			{"@media (color){.a{}}", 0, 0},
+			{"@media (prefers-color-scheme:dark){.a{}}", 0, 0},
+			{"@media (min-resolution:2dppx){.a{}}", 0, 0},
+			{"@media (-webkit-min-device-pixel-ratio:2px){.a{}}", 0, 0},
+			{"@media [max-width:600px]{.a{}}", 0, 0},
+			{"@media screen and(max-width:600px){.a{}}", 0, 0},
+			{"@supports (max-width:600px){.a{}}", 0, 0},
+			{"@media{.a{}}", 0, 0},
+		};
+
+		for (const auto &c: cases) {
+			CHECK_MESSAGE(count_rules(pool, c.sheet, css_media_view::phone) == c.phone, c.sheet);
+			CHECK_MESSAGE(count_rules(pool, c.sheet, css_media_view::desktop) == c.desktop, c.sheet);
+		}
+
+		/* A client that applies no conditional rules gets none of them */
+		CHECK(count_rules(pool, "@media (max-width:600px){.a{}} @media (min-width:1px){.b{}} .c{}") == 1);
 
 		rspamd_mempool_delete(pool);
 	}

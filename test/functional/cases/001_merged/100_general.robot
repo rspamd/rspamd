@@ -83,6 +83,19 @@ HTML VISIBILITY - Transparent text
   Expect Symbol With Score And Exact Options  MANY_INVISIBLE_PARTS  0.05  1
   Expect Symbol With Exact Options  R_WHITE_ON_WHITE  span color #ffffff bgcolor #ffffff
 
+HTML VISIBILITY - Responsive content for a phone
+  [Documentation]  A block hidden inline and shown by a width media query is read on a phone
+  Scan File  ${RSPAMD_TESTDIR}/messages/html_visibility_responsive.eml
+  ...  Settings={symbols_enabled = [MANY_INVISIBLE_PARTS, HIDDEN_TEXT]}
+  Do Not Expect Symbol  MANY_INVISIBLE_PARTS
+  Do Not Expect Symbol  HIDDEN_TEXT
+
+HTML VISIBILITY - Media query that no screen matches
+  Scan File  ${RSPAMD_TESTDIR}/messages/html_visibility_responsive_no_screen.eml
+  ...  Settings={symbols_enabled = [MANY_INVISIBLE_PARTS, HIDDEN_TEXT]}
+  Expect Symbol With Score And Exact Options  MANY_INVISIBLE_PARTS  0.05  1
+  Expect Symbol With Score And Exact Options  HIDDEN_TEXT  2.44  244
+
 HTML VISIBILITY - Significant hidden content
   [Template]  Check Hidden Content Amount
   large_zero  5  500

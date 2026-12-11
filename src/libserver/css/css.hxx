@@ -48,9 +48,19 @@ public:
 	css_style_sheet(rspamd_mempool_t *pool);
 	~css_style_sheet(); /* must be declared separately due to pimpl */
 	auto add_selector_rule(std::unique_ptr<css_selector> &&selector,
-						   css_declarations_block_ptr decls) -> void;
+						   css_declarations_block_ptr decls,
+						   std::uint8_t media = css_media_all) -> void;
 
-	auto check_tag_block(const rspamd::html::html_tag *tag) -> rspamd::html::html_block *;
+	/*
+	 * The block of the rules that match the tag in the view. For a screen
+	 * view this is nullptr unless a rule of a media query is among them:
+	 * the tag is the same there as in the base view otherwise
+	 */
+	auto check_tag_block(const rspamd::html::html_tag *tag,
+						 css_media_view view = css_media_view::base) -> rspamd::html::html_block *;
+
+	/* The screen views that have rules of their own, as bits */
+	auto conditional_views() const -> std::uint8_t;
 
 private:
 	class impl;

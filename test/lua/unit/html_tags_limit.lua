@@ -471,6 +471,24 @@ context("HTML past the tags limit", function()
     assert_true(has(r.text, "SHOWN") and has(r.text, "SHOWNB") and has(r.text, "SHOWNC"), "text is missing")
   end)
 
+  test("a media query shows text after the limit as it does in the tree", function()
+    local r = inspect('<html><head><style>.k{display:none} ' ..
+        '@media only screen and (max-width:580px){.m{display:block!important} .k{display:block}} ' ..
+        '@media (max-width:1px){.n{display:block!important}}</style></head><body>' ..
+        string.rep("<i>", 8200) ..
+        '<div class="m" style="display:none">SHOWNM</div><div class="k">SHOWNK</div>' ..
+        '<div class="n" style="display:none">HIDONE</div>' ..
+        '<div style="display:none"><span class="m" style="display:none">HIDTWO</span></div>SHOWN')
+    assert_not_nil(r, "failed to load message")
+    for _, w in ipairs({ "SHOWN", "SHOWNM", "SHOWNK" }) do
+      assert_true(has(r.text, w), w .. " is missing")
+    end
+    for _, w in ipairs({ "HIDONE", "HIDTWO" }) do
+      assert_false(has(r.text, w), w .. " is visible")
+      assert_true(has(r.invisible, w), w .. " is not in the hidden text")
+    end
+  end)
+
   test("a hidden link after the limit is flagged as the tree flags it", function()
     local links = '<div style="display:none"><a href="http://hid.example.net/x">text</a></div>' ..
         '<a href="http://vis.example.net/x">text</a>'
