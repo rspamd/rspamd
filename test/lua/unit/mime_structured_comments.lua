@@ -110,6 +110,14 @@ context("Comments in structured MIME headers", function()
     { '(a \\) b) base64', 'base64' },
     { '(7bit) base64', 'base64' },
     { '(' .. string.rep('x', 300) .. ') base64', 'base64' },
+    -- Any number of leading comments and spaces takes no room
+    { string.rep('(c)', 100) .. 'base64', 'base64' },
+    { string.rep('(c) ', 100) .. 'base64', 'base64' },
+    { string.rep('( ) \t', 100) .. 'base64 ' .. string.rep('(c) ', 100), 'base64' },
+    { 'base64' .. string.rep(' (c)', 100), 'base64' },
+    -- Separators between tokens are one space, the tokens stay apart
+    { 'ba' .. string.rep('(c) ', 100) .. 'se64', 'unknown' },
+    { 'quoted-printable(c)(c)  (c)', 'quoted-printable' },
     { 'base64 (unterminated', 'base64' },
     { '(base64) 7bit', '7bit' },
     -- A comment separates tokens, it does not join them

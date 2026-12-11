@@ -460,15 +460,18 @@ rspamd_mime_parse_cte(const char *in, gsize len)
 /*
  * Copies a Content-Transfer-Encoding value to `buf' without its RFC 5322
  * comments (they can be nested), returns the length of the copy. This is not
- * done in place and not after a truncation, as a long leading comment must
- * not hide the mechanism: `(long comment) base64'. A comment separates
- * tokens, so it is replaced by a space: `ba(c)se64' is not base64.
+ * done in place and not after a truncation, as leading comments must not hide
+ * the mechanism, however long or many they are: `(c)(c)(c) base64'. So what
+ * stands before the first token takes no room in the copy at all. A comment
+ * separates tokens, as a space does, and any run of them between two tokens
+ * is a single space: `ba(c)se64' is not base64.
  */
 static gsize
 rspamd_mime_cte_strip_comments(const char *in, char *buf, gsize buflen)
 {
 	unsigned int depth = 0;
 	gsize olen = 0;
+	gboolean separated = FALSE;
 
 	for (const char *p = in; *p != '\0'; p++) {
 		if (depth > 0) {
@@ -483,14 +486,24 @@ rspamd_mime_cte_strip_comments(const char *in, char *buf, gsize buflen)
 				depth--;
 			}
 		}
-		else if (olen + 1 >= buflen) {
-			break;
-		}
 		else if (*p == '(') {
 			depth = 1;
-			buf[olen++] = ' ';
+			separated = TRUE;
+		}
+		else if (g_ascii_isspace(*p)) {
+			separated = TRUE;
 		}
 		else {
+			/* A separator is written only when a token follows another one */
+			if (olen + (separated && olen > 0 ? 2 : 1) >= buflen) {
+				break;
+			}
+
+			if (separated && olen > 0) {
+				buf[olen++] = ' ';
+			}
+
+			separated = FALSE;
 			buf[olen++] = *p;
 		}
 	}
