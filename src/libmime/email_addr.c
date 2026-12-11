@@ -259,6 +259,55 @@ rspamd_email_address_squeeze_at(rspamd_mempool_t *pool, const char *start,
 	return res;
 }
 
+/*
+ * Whether the quoted string that ends at `quote' is the local part of a bare
+ * addr-spec: `"alice"@example.com', or with CFWS around `@' (the comments are
+ * stripped already), `"alice" @ example.com'. A quoted string is far more
+ * often a display name, and `@' can stand in one: `"Name" @home <a@b.c>'. So
+ * with spaces before `@' the mailbox must also end after the domain.
+ * The lookahead stops at the next quote, so it never reads a byte twice.
+ */
+static gboolean
+rspamd_email_address_is_quoted_local_part(const char *quote, const char *end)
+{
+	const char *p = quote + 1, *domain;
+
+	if (p < end && *p == '@') {
+		return TRUE;
+	}
+
+	while (p < end && g_ascii_isspace(*p)) {
+		p++;
+	}
+
+	if (p >= end || *p != '@') {
+		return FALSE;
+	}
+
+	p++;
+
+	while (p < end && g_ascii_isspace(*p)) {
+		p++;
+	}
+
+	domain = p;
+
+	while (p < end && !g_ascii_isspace(*p) && *p != ',' && *p != ';' &&
+		   *p != '<' && *p != '"') {
+		p++;
+	}
+
+	if (p == domain) {
+		return FALSE;
+	}
+
+	while (p < end && g_ascii_isspace(*p)) {
+		p++;
+	}
+
+	return p == end || *p == ',' || *p == ';';
+}
+
 static inline int
 rspamd_email_address_check_and_add(const char *start, gsize len,
 								   GPtrArray *res,
@@ -512,7 +561,7 @@ rspamd_email_address_from_mime(rspamd_mempool_t *pool, const char *hdr,
 				c = p;
 			}
 			else if (*p == '"') {
-				if (p + 1 < end && p[1] == '@') {
+				if (rspamd_email_address_is_quoted_local_part(p, end)) {
 					/* A bare quoted local part belongs to the mailbox. */
 					g_string_truncate(ns, name_before_quote);
 					c = quote_start;
