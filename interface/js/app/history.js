@@ -2,8 +2,8 @@
  * Copyright (C) 2017 Vsevolod Stakhov <vsevolod@highsecure.ru>
  */
 
-define(["app/common", "app/libft", "app/tab-utils", "tabulator"],
-    (common, libft, tabUtils, Tabulator) => {
+define(["app/common", "app/libft", "app/tab-utils", "tabulator", "bootstrap"],
+    (common, libft, tabUtils, Tabulator, bootstrap) => {
         "use strict";
         const ui = {};
         let prevVersion = null;
@@ -382,6 +382,190 @@ define(["app/common", "app/libft", "app/tab-utils", "tabulator"],
             e.preventDefault();
             ui.getErrors();
         });
+
+        // ── Add sender IP, address or domain to a writable map ───────────────
+
+        const addToMap = (() => {
+            const KINDS = {
+                ip: {
+                    label: "IP address",
+                    hint: /(^|[^a-z])ip|radix|addr/i,
+                    validate: (v) => {
+                        const parts = v.split("/");
+                        if (parts.length > 2) return false;
+                        const [addr, mask] = parts;
+                        const v4 = (/^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/).test(addr);
+                        const v6 = !v4 && (/^[0-9a-f:.]+$/i).test(addr) && addr.split(":").length > 2 &&
+                            addr.split(":").length <= 9 && (addr.match(/::/g) || []).length <= 1 &&
+                            addr.split(":").every((g) => g.length <= 4 || g.indexOf(".") >= 0);
+                        if (!v4 && !v6) return false;
+                        if (parts.length === 1) return true;
+                        const n = Number(mask);
+                        return (/^\d{1,3}$/).test(mask) && n <= (v4 ? 32 : 128);
+                    },
+                },
+                sender: {
+                    label: "Sender address",
+                    hint: /from|sender|mail|addr/i,
+                    validate: (v) => (/^[^\s@<>]+@[^\s@<>]+$/).test(v),
+                },
+                domain: {
+                    label: "Sender domain",
+                    hint: /dom/i,
+                    validate: (v) => v.length <= 253 &&
+                        (/^([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]{2,63}\.?$/i).test(v),
+                },
+            };
+            const LIST_HINTS = {
+                whitelist: /white|allow|trust|pass|good|ham/i,
+                blacklist: /black|block|deny|reject|bad|spam/i,
+            };
+
+            const dialog = document.getElementById("addToMapDialog");
+            const form = document.getElementById("addToMapForm");
+            const input = document.getElementById("addToMapValue");
+            const select = document.getElementById("addToMapSelect");
+            const confirmBtn = document.getElementById("addToMapConfirm");
+            const notice = document.getElementById("addToMapNotice");
+            let current = null;
+
+            function showNotice(cls, text) {
+                notice.className = "alert mb-0 " + cls;
+                notice.textContent = text;
+            }
+            function clearNotice() {
+                notice.className = "alert d-none mb-0";
+                notice.textContent = "";
+            }
+            function setBusy(busy) {
+                confirmBtn.disabled = busy || !select.value;
+            }
+
+            // Entries are the first token of each line; comments start with '#'.
+            function mapHasEntry(text, value) {
+                const needle = value.toLowerCase();
+                return text.split(/\r?\n/).some((line) => {
+                    const [token] = line.replace(/#.*$/, "").trim()
+                        .split(/\s+/);
+                    return token !== "" && token.toLowerCase() === needle;
+                });
+            }
+
+            function fillMaps(maps) {
+                const {kind, list} = current;
+                const scored = maps
+                    .filter((m) => m.editable !== false)
+                    .map((m) => {
+                        const text = (m.uri || "") + " " + (m.description || "");
+                        const score = (LIST_HINTS[list].test(text) ? 2 : 0) + (KINDS[kind].hint.test(text) ? 1 : 0);
+                        return {m: m, score: score};
+                    })
+                    .sort((a, b) => b.score - a.score || String(a.m.uri).localeCompare(String(b.m.uri)));
+
+                select.replaceChildren(common.el("option", {value: "", text: "Select a map", disabled: true}));
+                scored.forEach(({m}) => {
+                    const desc = m.description ? " (" + m.description + ")" : "";
+                    select.append(common.el("option", {value: String(m.map), text: m.uri + desc}));
+                });
+                // Preselect only a confident match, otherwise make the user pick.
+                select.value = (scored.length && scored[0].score >= 2) ? String(scored[0].m.map) : "";
+                if (!scored.length) {
+                    showNotice("alert-warning", "No writable maps found on this server.");
+                }
+                setBusy(false);
+            }
+
+            function open(list, kind, value) {
+                current = {list: list, kind: kind, server: common.getServer()};
+                document.getElementById("addToMapTitle").textContent =
+                    "Add " + KINDS[kind].label.toLowerCase() + " to " + list;
+                document.getElementById("addToMapValueLabel").textContent = KINDS[kind].label;
+                document.getElementById("addToMapServer").textContent = "Server: " + current.server;
+                input.value = value;
+                input.classList.remove("is-invalid");
+                clearNotice();
+                select.replaceChildren(common.el("option", {value: "", text: "Loading maps…", disabled: true}));
+                select.value = "";
+                setBusy(true);
+                bootstrap.Modal.getOrCreateInstance(dialog).show();
+
+                common.query("maps", {
+                    success: ([{data}]) => fillMaps(Array.isArray(data) ? data : []),
+                    error: () => showNotice("alert-danger", "Cannot receive the list of maps."),
+                    errorMessage: "Cannot receive maps list",
+                    server: current.server,
+                });
+            }
+
+            function submit() {
+                const value = input.value.trim();
+                const feedback = document.getElementById("addToMapValueFeedback");
+                clearNotice();
+                if (!KINDS[current.kind].validate(value)) {
+                    feedback.textContent = "This is not a valid " + KINDS[current.kind].label.toLowerCase() + ".";
+                    input.classList.add("is-invalid");
+                    return;
+                }
+                input.classList.remove("is-invalid");
+                const mapId = select.value;
+                if (!mapId) return;
+                const mapName = select.options[select.selectedIndex].textContent;
+
+                setBusy(true);
+                // Read the map fresh right before writing, so concurrent edits
+                // made since the dialog opened are kept.
+                common.query("getmap", {
+                    headers: {Map: mapId},
+                    params: {dataType: "text"},
+                    server: current.server,
+                    errorMessage: "Cannot receive map data",
+                    error: () => setBusy(false),
+                    success: ([{data}]) => {
+                        const text = (typeof data === "string") ? data : "";
+                        if (mapHasEntry(text, value)) {
+                            showNotice("alert-info", value + " is already in " + mapName + ". Nothing was changed.");
+                            setBusy(false);
+                            return;
+                        }
+                        const updated = text + ((text === "" || text.endsWith("\n")) ? "" : "\n") + value + "\n";
+                        common.query("savemap", {
+                            method: "POST",
+                            headers: {Map: mapId},
+                            params: {data: updated, dataType: "text"},
+                            server: current.server,
+                            errorMessage: "Save map error",
+                            error: () => setBusy(false),
+                            success: () => {
+                                // alertMessage renders HTML: escape the sender-controlled value.
+                                common.alertMessage("alert-success",
+                                    "Added " + common.escapeHTML(value) + " to " + common.escapeHTML(mapName));
+                                bootstrap.Modal.getOrCreateInstance(dialog).hide();
+                            },
+                        });
+                    },
+                });
+            }
+
+            form.addEventListener("submit", (e) => {
+                e.preventDefault();
+                if (!confirmBtn.disabled) submit();
+            });
+            select.addEventListener("change", () => setBusy(false));
+            input.addEventListener("input", () => input.classList.remove("is-invalid"));
+            dialog.addEventListener("hidden.bs.modal", () => { current = null; });
+
+            common.delegate(document, "click", ".history-add-map", (e, btn) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (common.read_only) return;
+                const {list, kind, value} = btn.dataset;
+                if (!KINDS[kind] || !LIST_HINTS[list]) return;
+                open(list, kind, value);
+            });
+
+            return {open: open};
+        })();
+        ui.addToMap = addToMap.open;
 
         return ui;
     });
