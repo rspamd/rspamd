@@ -70,15 +70,29 @@ context("MIME address list parser", function()
     { '"<x@evil.example>" <"a\\">b"@example.com>',
       { { user = 'a">b', domain = 'example.com', name = '<x@evil.example>', valid = true } } },
     -- An unclosed quote in an angle address is not a quoted local part
+    { '<"a\\"b>c"@example.com>',
+      { { addr = 'a"b>c@example.com', user = 'a"b>c', domain = 'example.com', valid = true } } },
+    -- An unclosed quote with escaped quotes after it: the address still ends at `>'
+    { '<"a\\"@example.com>, b@example.org',
+      { { domain = 'example.com', valid = false },
+        { addr = 'b@example.org', valid = true } } },
+    { '<"a\\"\\"\\"@example.com>, <"c>d"@example.org>',
+      { { domain = 'example.com', valid = false },
+        { user = 'c>d', domain = 'example.org', valid = true } } },
     { '<"x@a.example>, <alice@example.com>',
       { { domain = 'a.example' },
         { addr = 'alice@example.com', valid = true } } },
 
     -- CFWS around `@' (RFC 5322 3.4.1)
+    -- `raw' is the address as it is written, `addr' is the normalised one
     { 'alice @ example.com',
-      { { addr = 'alice@example.com', user = 'alice', domain = 'example.com', valid = true } } },
+      { { addr = 'alice@example.com', raw = 'alice @ example.com', user = 'alice',
+          domain = 'example.com', valid = true } } },
     { '<alice@ example.com>',
-      { { addr = 'alice@example.com', domain = 'example.com', valid = true } } },
+      { { addr = 'alice@example.com', raw = '<alice@ example.com>', domain = 'example.com',
+          valid = true } } },
+    { '<alice@example.com>',
+      { { addr = 'alice@example.com', raw = '<alice@example.com>', valid = true } } },
     { 'Name <alice (c) @ (c) example.com>',
       { { addr = 'alice@example.com', name = 'Name', valid = true } } },
     { 'John @john <j@example.com>',
@@ -141,6 +155,17 @@ context("MIME address list parser", function()
     -- Empty group: no members, no entries (same as `undisclosed-recipients:,')
     { 'undisclosed-recipients:;', {} },
   }
+
+  -- The lookahead for a quoted local part looks at every byte once: with a
+  -- scan from each escaped quote this input takes many seconds
+  test("Parse MIME addr list: escaped quotes in an unclosed local part are read once", function()
+    local started = os.clock()
+    local res = util.parse_mail_address('<"' .. string.rep('\\"', 200000) .. '@example.com>')
+    assert_true(os.clock() - started < 2, 'parsing takes too long')
+    assert_not_nil(res)
+    assert_equal(1, #res)
+    assert_equal('example.com', res[1].domain)
+  end)
 
   fun.each(function(case)
     test("Parse MIME addr list: " .. case[1], function()

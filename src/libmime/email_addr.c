@@ -267,6 +267,9 @@ rspamd_email_address_check_and_add(const char *start, gsize len,
 								   int max_elements)
 {
 	struct rspamd_email_address addr;
+	/* The address as it is written, which is what `raw' reports */
+	const char *raw = start;
+	gsize raw_len = len;
 
 	g_assert(res != NULL);
 
@@ -285,12 +288,16 @@ rspamd_email_address_check_and_add(const char *start, gsize len,
 	rspamd_smtp_addr_parse(start, len, &addr);
 
 	if (addr.flags & RSPAMD_EMAIL_ADDR_VALID) {
+		addr.raw = raw;
+		addr.raw_len = raw_len;
 		rspamd_email_address_add(pool, res, &addr, ns);
 	}
 	else {
 		/* Try heuristic */
 		if (rspamd_email_address_parse_heuristic(start,
 												 len, &addr)) {
+			addr.raw = raw;
+			addr.raw_len = raw_len;
 			rspamd_email_address_add(pool, res, &addr, ns);
 
 			return 1;
@@ -313,7 +320,7 @@ rspamd_email_address_from_mime(rspamd_mempool_t *pool, const char *hdr,
 	gboolean seen_at = FALSE, seen_obrace = FALSE;
 
 	const char *p = hdr, *end = hdr + len, *c = hdr, *t;
-	const char *quote_start = NULL;
+	const char *quote_start = NULL, *quote_scanned = NULL;
 	gsize name_before_quote = 0;
 	GString *ns, *cpy;
 	unsigned int comment_depth;
@@ -540,27 +547,36 @@ rspamd_email_address_from_mime(rspamd_mempool_t *pool, const char *hdr,
 				 * e.g. <"a>b"@example.com>, so the address does not end
 				 * there. Be conservative: skip only a closed quoted string
 				 * that is followed by `@', which makes it a local part.
+				 *
+				 * A quote that a failed lookahead has passed over is an
+				 * escaped one, and a lookahead from it would walk the same
+				 * bytes to the same end, so it is not repeated: every byte
+				 * is looked at once, however many quotes there are.
 				 */
-				const char *q = p + 1;
+				if (quote_scanned == NULL || p >= quote_scanned) {
+					const char *q = p + 1;
 
-				while (q < end && *q != '"') {
-					if (*q == '\\' && q + 1 < end) {
+					while (q < end && *q != '"') {
+						if (*q == '\\' && q + 1 < end) {
+							q++;
+						}
+
 						q++;
 					}
 
-					q++;
-				}
+					quote_scanned = q;
 
-				if (q < end) {
-					const char *at = q + 1;
+					if (q < end) {
+						const char *at = q + 1;
 
-					while (at < end && g_ascii_isspace(*at)) {
-						at++;
-					}
+						while (at < end && g_ascii_isspace(*at)) {
+							at++;
+						}
 
-					if (at < end && *at == '@') {
-						seen_at = TRUE;
-						p = at;
+						if (at < end && *at == '@') {
+							seen_at = TRUE;
+							p = at;
+						}
 					}
 				}
 			}
