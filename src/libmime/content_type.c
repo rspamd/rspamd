@@ -1138,7 +1138,7 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 	while (p < end) {
 		switch (state) {
 		case parse_type:
-			if (g_ascii_isspace(*p) || *p == ';') {
+			if (*p == ';') {
 				/* We have type without subtype */
 				val.type.begin = c;
 				val.type.len = p - c;
@@ -1151,22 +1151,29 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 				next_state = parse_subtype;
 				p++;
 			}
-			else if (*p == '(') {
-				/* type(comment)/subtype */
+			else if (g_ascii_isspace(*p) || *p == '(') {
+				/* `type (comment) (comment) /subtype': the slash may still follow */
 				val.type.begin = c;
 				val.type.len = p - c;
-				obraces = 1;
-				ebraces = 0;
-				p++;
-				state = parse_comment;
-				next_state = parse_after_type;
+				state = parse_after_type;
 			}
 			else {
 				p++;
 			}
 			break;
 		case parse_after_type:
-			if (*p == '/') {
+			/* Any number of spaces and comments stand between the type and `/' */
+			if (g_ascii_isspace(*p)) {
+				p++;
+			}
+			else if (*p == '(') {
+				obraces = 1;
+				ebraces = 0;
+				p++;
+				state = parse_comment;
+				next_state = parse_after_type;
+			}
+			else if (*p == '/') {
 				p++;
 				state = parse_space;
 				next_state = parse_subtype;
@@ -1403,7 +1410,8 @@ rspamd_content_type_parser(char *in, gsize len, rspamd_mempool_t *pool)
 				p++;
 
 				if (ebraces == obraces && p < end) {
-					if (next_state == parse_after_subtype ||
+					if (next_state == parse_after_type ||
+						next_state == parse_after_subtype ||
 						next_state == parse_param_after_name) {
 						/* These states skip spaces and comments on their own */
 						state = next_state;
