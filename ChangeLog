@@ -1,3 +1,27 @@
+4.3.3: 11 Dec 2026
+
+  ** Incompatible changes **
+  * [Feature] Soft reject a message that hung workers twice within hang_blacklist_window (1h) for hang_blacklist_ttl (1d), keyed by a fingerprint of its Message-ID, Date, From and body (no strike when other workers stall at the same time; hang_blacklist_strikes = 0 turns it off)
+
+  ** Features **
+  * [Feature] Name the phase, symbol and task a worker was executing when it lost heartbeats, and send SIGABRT one check before SIGKILL so a stuck worker logs a backtrace
+  * [Feature] Name the MIME step, part number and Lua stack of a hung worker
+  * [Feature] Let a fixed message out of the hang blacklist: let one scan through every hang_blacklist_probe_interval (10 min, doubled on each new hang), drop the entry after a full scan, and add the ignore_hang_blacklist flag (rspamc --ignore-hang-blacklist)
+  * [Feature] Add the HANG_BLACKLISTED symbol, the hang_blocked symbol flag (used by clickhouse, elastic and history_redis), task:get_hang_fingerprint(), and the /hangblacklist and /hangblacklistdelete controller endpoints
+
+  ** Bug fixes **
+  * [Fix] mime: Close nested comments and ignore quotes inside them when reading addresses (`((a)) "<x@evil.example>" <alice@example.com>` gave x@evil.example, so DMARC checked another domain), do not end an angle address at `>` in a quoted local part, and allow CFWS around `@`
+  * [Fix] mime: Read a quoted local part followed by spaces before `@`, read an unclosed quoted local part in linear time, and report the raw address as written
+  * [Fix] mime: Keep Content-Type parameters next to spaces and comments (`x=a ; boundary=real` had no boundary) and allow comments around the type, `/`, the subtype and `=`
+  * [Fix] mime: Skip comments in Content-Transfer-Encoding (`base64 (comment)` was not decoded and leading comments could hide the mechanism)
+  * [Fix] mime: Allow comments around the type and `=` in Content-Disposition (the file name was lost)
+  * [Fix] html: Do not count content shown by a width media query as hidden (HIDDEN_TEXT and MANY_INVISIBLE_PARTS fired on responsive messages)
+  * [Fix] url: Do not flag percent-encoded zero width spaces in the path, query and fragment (ZERO_WIDTH_SPACE_URL fired on Gmail links to Google Maps)
+  * [Fix] ratelimit: Do not rewind the leak clock of a bucket on update (busy buckets leaked many times faster than configured)
+  * [Fix] proxy: Close milter connections on termination (a busy proxy waited for the shutdown timeout while new MTA connections were not accepted and their mail was delivered unscanned)
+  * [Fix] Refork a worker that recovers and exits after a heartbeat kill (the worker count went down by one with each stall)
+  * [Fix] Detect a worker that hangs before its first heartbeat by counting from the fork time, and only log a worker that is still starting
+
 4.3.2: 05 Dec 2026
 
   ** Incompatible changes **
