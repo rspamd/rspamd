@@ -3,7 +3,9 @@
 
   # https://tools.ietf.org/html/rfc2045#section-5.1
 
-  ccontent = ctext | FWS | '(' @{ fcall balanced_ccontent; };
+  # RFC 5322 quoted-pair: an escaped character, e.g. "\)" inside a comment
+  quoted_pair = "\\" (32..126 | "\t");
+  ccontent = ctext | FWS | quoted_pair | '(' @{ fcall balanced_ccontent; };
   balanced_ccontent := ccontent* ')' @{ fret; };
   comment        =   "(" (FWS? ccontent)* FWS? ")";
   CFWS           =   ((FWS? comment)+ FWS?) | FWS;
@@ -17,7 +19,8 @@
   attribute = (quoted_string | (token -- ('"' | '='))+) >Param_Name_Start %Param_Name_End;
   # An empty value (name=;) is none, but for a piece, and the parameters
   # after it are read
-  parameter = (CFWS? attribute FWS? "=" FWS? value? CFWS?) %Param_End;
+  # Comments are allowed between any tokens: name (c) = (c) value
+  parameter = (CFWS? attribute CFWS? "=" CFWS? value? CFWS?) %Param_End;
 
   ietf_token = token+;
   custom_x_token = /x/i "-" token+;
@@ -25,7 +28,7 @@
   disposition_type = /inline/i %Disposition_Inline | /attachment/i %Disposition_Attachment
     | extension_token >Disposition_Start %Disposition_End;
   disposition_parm = parameter;
-  content_disposition = disposition_type (";" disposition_parm)*;
+  content_disposition = CFWS? disposition_type CFWS? (";" disposition_parm)*;
 
   prepush {
     if (top >= RSPAMD_RAGEL_MAX_COMMENT_NESTING) {

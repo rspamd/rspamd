@@ -30,6 +30,95 @@ context("MIME address list parser", function()
     { 'Тест <a@example.com>',
       { { addr = 'a@example.com', name = 'Тест', valid = true } } },
 
+    -- Comments: can be nested (RFC 5322 3.2.2) and must never change which
+    -- mailbox is extracted; a quote inside a comment is plain comment text
+    { '(a) "<x@evil.example>" <alice@example.com>',
+      { { addr = 'alice@example.com', name = '<x@evil.example>', valid = true } } },
+    { '((a) ) "<x@evil.example>" <alice@example.com>',
+      { { addr = 'alice@example.com', name = '<x@evil.example>', valid = true } } },
+    { '((a)) "<x@evil.example>" <alice@example.com>',
+      { { addr = 'alice@example.com', name = '<x@evil.example>', valid = true } } },
+    { '((a)) <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a(b(c))d) <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a)(b) <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a)"Name" <alice@example.com>',
+      { { addr = 'alice@example.com', name = 'Name', valid = true } } },
+    { '(a "<x@evil.example>") <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '(a \\) "<x@evil.example>") <alice@example.com>',
+      { { addr = 'alice@example.com', valid = true } } },
+    { 'alice@example.com ((nested) comment)',
+      { { addr = 'alice@example.com', valid = true } } },
+    { '"Paren ((a)) Name" <alice@example.com>',
+      { { addr = 'alice@example.com', name = 'Paren ((a)) Name', valid = true } } },
+    { 'Smile :) <alice@example.com>',
+      { { addr = 'alice@example.com', name = 'Smile :)', valid = true } } },
+    { 'alice(c)@(c)example.com',
+      { { addr = 'alice@example.com', valid = true } } },
+
+    -- A quoted local part can hold `>' and a whole fake address: the domain
+    -- is the one after the quoted string
+    { '<"a>b"@example.com>',
+      { { user = 'a>b', domain = 'example.com', valid = true } } },
+    { '<"<x@evil.example>"@example.com>',
+      { { user = '<x@evil.example>', domain = 'example.com', valid = true } } },
+    { 'Name <"<x@evil.example>" @ example.com>',
+      { { user = '<x@evil.example>', domain = 'example.com', name = 'Name', valid = true } } },
+    { '"<x@evil.example>" <"a\\">b"@example.com>',
+      { { user = 'a">b', domain = 'example.com', name = '<x@evil.example>', valid = true } } },
+    -- An unclosed quote in an angle address is not a quoted local part
+    { '<"a\\"b>c"@example.com>',
+      { { addr = 'a"b>c@example.com', user = 'a"b>c', domain = 'example.com', valid = true } } },
+    -- An unclosed quote with escaped quotes after it: the address still ends at `>'
+    { '<"a\\"@example.com>, b@example.org',
+      { { domain = 'example.com', valid = false },
+        { addr = 'b@example.org', valid = true } } },
+    { '<"a\\"\\"\\"@example.com>, <"c>d"@example.org>',
+      { { domain = 'example.com', valid = false },
+        { user = 'c>d', domain = 'example.org', valid = true } } },
+    { '<"x@a.example>, <alice@example.com>',
+      { { domain = 'a.example' },
+        { addr = 'alice@example.com', valid = true } } },
+
+    -- CFWS around `@' (RFC 5322 3.4.1)
+    -- `raw' is the address as it is written, `addr' is the normalised one
+    { 'alice @ example.com',
+      { { addr = 'alice@example.com', raw = 'alice @ example.com', user = 'alice',
+          domain = 'example.com', valid = true } } },
+    { '<alice@ example.com>',
+      { { addr = 'alice@example.com', raw = '<alice@ example.com>', domain = 'example.com',
+          valid = true } } },
+    { '<alice@example.com>',
+      { { addr = 'alice@example.com', raw = '<alice@example.com>', valid = true } } },
+    { 'Name <alice (c) @ (c) example.com>',
+      { { addr = 'alice@example.com', name = 'Name', valid = true } } },
+    -- ... and after a bare quoted local part
+    { '"alice" @example.com',
+      { { addr = 'alice@example.com', user = 'alice', domain = 'example.com',
+          raw = '"alice" @example.com', valid = true } } },
+    { '"alice" @ example.com',
+      { { addr = 'alice@example.com', user = 'alice', domain = 'example.com', valid = true } } },
+    { '"alice"\t@example.com',
+      { { addr = 'alice@example.com', user = 'alice', domain = 'example.com', valid = true } } },
+    { '"alice" (c) @ (c) example.com (c)',
+      { { addr = 'alice@example.com', user = 'alice', domain = 'example.com', valid = true } } },
+    { '"al\\"ice" @example.com',
+      { { user = 'al"ice', domain = 'example.com', valid = true } } },
+    { '"a, b" @example.com , "Quoted Name" <other@example.org>; "c" @example.net',
+      { { user = 'a, b', domain = 'example.com', valid = true },
+        { addr = 'other@example.org', name = 'Quoted Name', valid = true },
+        { addr = 'c@example.net', user = 'c', valid = true } } },
+    -- A quoted display name stays one when a mailbox follows `@'
+    { '"Name" @john <j@example.com>',
+      { { addr = 'j@example.com', name = 'Name @john', valid = true } } },
+    { '"Name" @ john <j@example.com>',
+      { { addr = 'j@example.com', valid = true } } },
+    { 'John @john <j@example.com>',
+      { { addr = 'j@example.com', name = 'John @john', valid = true } } },
+
     -- Comma-separated lists
     { 'a@example.com,b@example.org',
       { { addr = 'a@example.com', valid = true },
@@ -87,6 +176,17 @@ context("MIME address list parser", function()
     -- Empty group: no members, no entries (same as `undisclosed-recipients:,')
     { 'undisclosed-recipients:;', {} },
   }
+
+  -- The lookahead for a quoted local part looks at every byte once: with a
+  -- scan from each escaped quote this input takes many seconds
+  test("Parse MIME addr list: escaped quotes in an unclosed local part are read once", function()
+    local started = os.clock()
+    local res = util.parse_mail_address('<"' .. string.rep('\\"', 200000) .. '@example.com>')
+    assert_true(os.clock() - started < 2, 'parsing takes too long')
+    assert_not_nil(res)
+    assert_equal(1, #res)
+    assert_equal('example.com', res[1].domain)
+  end)
 
   fun.each(function(case)
     test("Parse MIME addr list: " .. case[1], function()
