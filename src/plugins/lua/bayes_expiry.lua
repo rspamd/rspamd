@@ -29,7 +29,7 @@ local dynconf = require "lua_dynconf"
 local settings = {
   interval = 60, -- one iteration step per minute
   count = 1000, -- check up to 1000 keys on each iteration
-  epsilon_common = 0.01, -- eliminate common if spam to ham rate is equal to this epsilon
+  epsilon_common = 0.01, -- token is common if its two leading classes differ by at most this share of total
   common_ttl = 10 * 86400, -- TTL of discriminated common elements
   significant_factor = 3.0 / 4.0, -- which tokens should we update
   cluster_nodes = 0,
@@ -363,15 +363,19 @@ local expiry_script = [[
     if total == 0 then
       is_common = true
     else
-      -- For multi-class, check if any class dominates significantly
-      local max_count = 0
+      -- Find the two most frequent classes
+      local max_count, second_count = 0, 0
       for _, count in pairs(class_counts) do
         if count > max_count then
+          second_count = max_count
           max_count = count
+        elseif count > second_count then
+          second_count = count
         end
       end
-      -- Token is common if no class has more than (1 - epsilon) of total
-      is_common = (max_count / total) <= (1 - ${epsilon_common})
+      -- Token is common if the two leading classes are within epsilon of
+      -- each other; for two classes this is |spam - ham| <= total * epsilon
+      is_common = (max_count - second_count) <= total * ${epsilon_common}
     end
 
     if is_common then
