@@ -1153,8 +1153,8 @@ lua_dkim_sign_handler(lua_State *L)
 		return 1;
 	}
 
-	hdr = rspamd_dkim_sign(task, selector, domain, 0,
-						   expire, arc_idx, arc_cv, ctx);
+	hdr = rspamd_dkim_sign(task, selector, domain, expire,
+						   0, arc_idx, arc_cv, ctx);
 
 	if (hdr) {
 
