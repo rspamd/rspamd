@@ -426,6 +426,18 @@ SUBJECT_HAS_CURRENCY
   ...  Settings={symbols_enabled = [SUBJECT_HAS_CURRENCY]}
   Expect Symbol  SUBJECT_HAS_CURRENCY
 
+CHARSET_HIDDEN_URL
+  # No charset, Shift_JIS is guessed: its lead byte takes the first letter of the link
+  Scan File  ${RSPAMD_TESTDIR}/messages/charset_hidden_url.eml
+  ...  Settings={symbols_enabled = [CHARSET_HIDDEN_URL]}
+  Expect Symbol With Exact Options  CHARSET_HIDDEN_URL  hidden.example.com
+
+CHARSET_HIDDEN_URL shown link
+  # The link is in both reads, with another tail in the single-byte one
+  Scan File  ${RSPAMD_TESTDIR}/messages/charset_shown_url.eml
+  ...  Settings={symbols_enabled = [CHARSET_HIDDEN_URL]}
+  Do Not Expect Symbol  CHARSET_HIDDEN_URL
+
 DATE_FAR_FUTURE_NO_TZ
   Scan File  ${RSPAMD_TESTDIR}/messages/date_no_tz_future.eml
   ...  Settings={symbols_enabled = [INVALID_DATE, DATE_FAR_FUTURE_NO_TZ, DATE_IN_FUTURE]}

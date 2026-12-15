@@ -234,6 +234,50 @@ else
   }
 end
 
+rspamd_config:register_symbol {
+  callback = function(task)
+    -- Links that only a read of a part in a single-byte charset has, while the
+    -- charset guessed for the part hides them
+    local hidden = task:get_urls_filtered({ 'charset_hidden' })
+
+    if not hidden or not hidden[1] then
+      return false
+    end
+
+    -- A link that the guessed charset shows with other text around it is the
+    -- same link with another tail: only domains that are not shown count
+    local shown = {}
+    for _, u in ipairs(task:get_urls_filtered(nil, { 'charset_hidden' }) or {}) do
+      shown[(u:get_tld() or u:get_host() or ''):lower()] = true
+    end
+
+    local seen = {}
+    local domains = {}
+    for _, u in ipairs(hidden) do
+      local dom = (u:get_tld() or u:get_host() or ''):lower()
+      -- A name with bytes of the text around it is no link that is hidden
+      if dom ~= '' and not dom:find('[\128-\255]') and not shown[dom] and not seen[dom] then
+        seen[dom] = true
+        domains[#domains + 1] = u:get_host() or dom
+        if #domains >= 5 then
+          break
+        end
+      end
+    end
+
+    if domains[1] then
+      return true, 1.0, domains
+    end
+
+    return false
+  end,
+  name = 'CHARSET_HIDDEN_URL',
+  score = 4.0,
+  one_shot = true,
+  description = 'URL is hidden by the charset guessed for its part and shown by clients that do not guess',
+  group = 'url',
+}
+
 rspamd_config.ENVFROM_PRVS = {
   callback = function(task)
     --[[
