@@ -2082,13 +2082,18 @@ proxy_strip_query_args(struct rspamd_http_message *msg,
  * Ingress sanitiser for the privileged message source controls.
  *
  * Called on the client message before anything is forwarded or scanned, and
- * before proxy_check_file() may open anything at all. When this connection is
- * not permitted to use privileged inputs:
+ * before proxy_check_file() may open anything at all.
  *
- *  - a File/Path header or query argument is a hard error (400), the named
- *    object is never opened, mapped nor stat'ed;
- *  - the reserved Shm* headers and query arguments are removed, so that a
- *    client can never override the values that the proxy generates itself.
+ * Query arguments never carry a privileged control, whatever the transport: a
+ * query string is all that a forged or redirected GET can set, so File/Path
+ * there are a hard error (400) and the reserved Shm* ones are dropped.
+ *
+ * When this connection is not permitted to use privileged inputs:
+ *
+ *  - a File/Path header is a hard error (400), the named object is never
+ *    opened, mapped nor stat'ed;
+ *  - the reserved Shm* headers are removed, so that a client can never
+ *    override the values that the proxy generates itself.
  *
  * The decision comes from the accepted transport only, never from the request.
  */
@@ -2100,6 +2105,30 @@ proxy_sanitize_privileged_inputs(struct rspamd_http_message *msg,
 	unsigned int i;
 	struct http_parser_url u;
 	gboolean has_file_arg = FALSE;
+
+	proxy_strip_query_args(msg, proxy_privileged_shm_args,
+						   G_N_ELEMENTS(proxy_privileged_shm_args));
+
+	if (msg->url != NULL && msg->url->len > 0 &&
+		http_parser_parse_url(RSPAMD_FSTRING_DATA(msg->url),
+							  RSPAMD_FSTRING_LEN(msg->url), 0, &u) == 0 &&
+		(u.field_set & (1 << UF_QUERY))) {
+		const char *query = RSPAMD_FSTRING_DATA(msg->url) +
+							u.field_data[UF_QUERY].off;
+
+		if (proxy_query_has_arg(query, query + u.field_data[UF_QUERY].len,
+								proxy_privileged_file_args,
+								G_N_ELEMENTS(proxy_privileged_file_args))) {
+			msg_info_session("deny file message source query argument from "
+							 "%s: file inputs must be passed as request headers",
+							 rspamd_inet_address_to_string_pretty(session->client_addr));
+			*err_code = 400;
+			*err_status = "File and shm message sources are not allowed "
+						  "as query arguments";
+
+			return FALSE;
+		}
+	}
 
 	if (session->allow_file_shm) {
 		return TRUE;
@@ -2117,28 +2146,12 @@ proxy_sanitize_privileged_inputs(struct rspamd_http_message *msg,
 		}
 	}
 
-	proxy_strip_query_args(msg, proxy_privileged_shm_args,
-						   G_N_ELEMENTS(proxy_privileged_shm_args));
-
 	for (i = 0; i < G_N_ELEMENTS(proxy_privileged_file_args); i++) {
 		if (rspamd_http_message_find_header(msg,
 											proxy_privileged_file_args[i])) {
 			has_file_arg = TRUE;
 			break;
 		}
-	}
-
-	if (!has_file_arg && msg->url != NULL && msg->url->len > 0 &&
-		http_parser_parse_url(RSPAMD_FSTRING_DATA(msg->url),
-							  RSPAMD_FSTRING_LEN(msg->url), 0, &u) == 0 &&
-		(u.field_set & (1 << UF_QUERY))) {
-		const char *query = RSPAMD_FSTRING_DATA(msg->url) +
-							u.field_data[UF_QUERY].off;
-
-		has_file_arg = proxy_query_has_arg(query,
-										   query + u.field_data[UF_QUERY].len,
-										   proxy_privileged_file_args,
-										   G_N_ELEMENTS(proxy_privileged_file_args));
 	}
 
 	if (has_file_arg) {
@@ -2161,11 +2174,7 @@ proxy_check_file(struct rspamd_http_message *msg,
 				 struct rspamd_proxy_session *session)
 {
 	const rspamd_ftok_t *tok;
-	rspamd_ftok_t srch;
 	char *file_str;
-	GHashTable *query_args;
-	struct http_parser_url u;
-	static const char *proxy_file_arg[] = {"File"};
 
 	if (!session->allow_file_shm) {
 		/*
@@ -2177,6 +2186,10 @@ proxy_check_file(struct rspamd_http_message *msg,
 		return TRUE;
 	}
 
+	/*
+	 * Only the header form exists: a `File` query argument has been refused by
+	 * proxy_sanitize_privileged_inputs() on every transport
+	 */
 	tok = rspamd_http_message_find_header(msg, "File");
 
 	if (tok) {
@@ -2195,45 +2208,6 @@ proxy_check_file(struct rspamd_http_message *msg,
 		/* Remove header after processing */
 		rspamd_http_message_remove_header(msg, "File");
 		session->fname = file_str;
-	}
-	else {
-		/* Need to parse query URL */
-		if (http_parser_parse_url(RSPAMD_FSTRING_DATA(msg->url),
-								  RSPAMD_FSTRING_LEN(msg->url), 0, &u) != 0) {
-			msg_err_session("bad request url: %V", msg->url);
-
-			return FALSE;
-		}
-
-		if (u.field_set & (1 << UF_QUERY)) {
-			/* In case if we have a query, we need to store it somewhere */
-			query_args = rspamd_http_message_parse_query(msg);
-			srch.begin = "File";
-			srch.len = strlen("File");
-			tok = g_hash_table_lookup(query_args, &srch);
-
-			if (tok) {
-				file_str = rspamd_mempool_ftokdup(session->pool, tok);
-				session->map = rspamd_file_xmap(file_str, PROT_READ,
-												&session->map_len, TRUE);
-
-				if (session->map == NULL) {
-					if (session->map_len != 0) {
-						msg_err_session("cannot map %s: %s", file_str,
-										strerror(errno));
-						g_hash_table_unref(query_args);
-
-						return FALSE;
-					}
-				}
-
-				/* We need to create a new URL with file attribute removed */
-				proxy_drop_query_args(msg, &u, proxy_file_arg, 1);
-				session->fname = file_str;
-			}
-
-			g_hash_table_unref(query_args);
-		}
 	}
 
 	return TRUE;

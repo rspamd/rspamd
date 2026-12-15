@@ -624,6 +624,26 @@ rspamd_controller_task_set_transport(struct rspamd_controller_session *session,
 }
 
 /*
+ * For the tasks that are handed to a Lua handler (`/lua` and the plugin
+ * endpoints), to be called right after `rspamd_controller_task_set_transport`.
+ *
+ * Such a handler replies with whatever it derives from the message (the
+ * selectors plugin returns the very data a client supplied selector extracts),
+ * so over TCP these endpoints only ever work on an inline body: a file or a shm
+ * segment named by the client would be read back to it. Unix sockets keep the
+ * capability, as they do everywhere else.
+ */
+static void
+rspamd_controller_task_inline_body_only(struct rspamd_controller_session *session,
+										struct rspamd_task *task)
+{
+	if (session->from_addr == NULL ||
+		rspamd_inet_address_get_af(session->from_addr) != AF_UNIX) {
+		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT;
+	}
+}
+
+/*
  * A leaky bucket of failed authentication attempts for a single source address.
  * `penalty` is decayed lazily on access, so no timer is needed to drain it.
  */
@@ -2396,6 +2416,7 @@ rspamd_controller_handle_lua(struct rspamd_http_connection_entry *conn_ent,
 	task->sock = -1;
 	session->task = task;
 	rspamd_controller_task_set_transport(session, task);
+	rspamd_controller_task_inline_body_only(session, task);
 
 	if (msg->body_buf.len > 0) {
 		if (!rspamd_task_load_message(task, msg, msg->body_buf.begin, msg->body_buf.len)) {
@@ -3773,6 +3794,7 @@ rspamd_controller_run_lua_plugin(struct rspamd_http_connection_entry *conn_ent,
 	task->sock = -1;
 	session->task = task;
 	rspamd_controller_task_set_transport(session, task);
+	rspamd_controller_task_inline_body_only(session, task);
 
 	if (msg->body_buf.len > 0) {
 		if (!rspamd_task_load_message(task, msg, msg->body_buf.begin, msg->body_buf.len)) {

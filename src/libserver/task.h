@@ -148,6 +148,9 @@ enum rspamd_task_stage {
  * privileged message source controls (File/Path/Shm*). Derived solely from
  * the accepted socket and the worker's allow_file_and_shm_inputs option;
  * NEVER from client supplied headers or request metadata.
+ *
+ * The tasks of the controller `/lua` and plugin endpoints never have it over
+ * TCP, whatever the option says.
  */
 #define RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT (1u << 9u)
 /*
