@@ -299,6 +299,80 @@ TEST_SUITE("mime charset converter")
 		rspamd_mempool_delete(pool);
 	}
 
+	TEST_CASE("ISO-2022-CN-CNS is not converted by ICU that crashes on it")
+	{
+		/*
+		 * ICU-23165, fixed in ICU 78.1: the converter of ISO-2022-CN-CNS takes
+		 * the designator of ISO-IR-165 (ESC $ ) E) without that table loaded
+		 * and reads the next double-byte character through a null pointer.
+		 * The last two names have no alias: ICU reads the options after a
+		 * comma on its own, so the converter is told by what was opened
+		 */
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(),
+										"charset_iso2022_cn_cns", 0);
+		UVersionInfo icu_version;
+
+		u_getVersion(icu_version);
+		const bool icu_crashes = icu_version[0] < 78;
+
+		for (const char *label: {"ISO-2022-CN-CNS", "x-ISO-2022-CN-CNS",
+								 "ISO_2022,locale=zh,version=2",
+								 "ISO_2022,locale=zh_TW,version=2",
+								 "ISO_2022,version=2,locale=zh"}) {
+			INFO("label: ", std::string{label});
+			char input[] = "\033$)E\016ABCD\017Z!x";
+			GError *err = nullptr;
+			gsize olen = 0;
+			UErrorCode uc_err = U_ZERO_ERROR;
+			auto *conv = rspamd_mime_get_converter_cached(label, pool, TRUE, &uc_err);
+			auto *res = rspamd_mime_text_to_utf8(pool, input, sizeof(input) - 1,
+												 label, &olen, &err);
+
+			if (icu_crashes) {
+				CHECK(conv == nullptr);
+				CHECK(U_FAILURE(uc_err));
+				CHECK(res == nullptr);
+				CHECK(err != nullptr);
+			}
+
+			if (err) {
+				g_error_free(err);
+			}
+
+			/* The RFC 2047 and RFC 2231 decoders convert this way */
+			auto *in = g_byte_array_new(), *out = g_byte_array_new();
+			g_byte_array_append(in, (const guint8 *) input, sizeof(input) - 1);
+			bool converted = rspamd_mime_to_utf8_byte_array(in, out, pool, label);
+
+			if (icu_crashes) {
+				CHECK(!converted);
+			}
+
+			g_byte_array_free(in, TRUE);
+			g_byte_array_free(out, TRUE);
+		}
+
+		/* The other versions of the converter load every table they take */
+		for (const char *label: {"ISO-2022-CN", "ISO-2022-CN-EXT"}) {
+			INFO("label: ", std::string{label});
+			/* GB 2312 by ESC $ ) A: U+4E2D U+6587 */
+			char input[] = "\033$)A\016VPND\017";
+			GError *err = nullptr;
+			gsize olen = 0;
+			auto *res = rspamd_mime_text_to_utf8(pool, input, sizeof(input) - 1,
+												 label, &olen, &err);
+
+			REQUIRE(res != nullptr);
+			CHECK(std::string(res, olen) == "\xe4\xb8\xad\xe6\x96\x87");
+
+			if (err) {
+				g_error_free(err);
+			}
+		}
+
+		rspamd_mempool_delete(pool);
+	}
+
 	TEST_CASE("converters survive more distinct charsets than one cache holds")
 	{
 		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(),

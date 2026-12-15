@@ -125,6 +125,16 @@ struct rspamd_charset_converter *rspamd_mime_get_converter_cached(
 	UErrorCode *err);
 
 /**
+ * Whether data may be converted from a charset by the ICU in use: ICU before
+ * 78.1 crashes on crafted input in ISO-2022-CN-CNS (ICU-23165). The cached
+ * converters check this themselves, this is for the code that passes a name to
+ * ICU directly
+ * @param charset any name ICU opens a converter by
+ * @return FALSE if ICU must not convert from this charset
+ */
+gboolean rspamd_mime_charset_is_safe(const char *charset);
+
+/**
  * Performs charset->utf16 conversion
  * @param cnv
  * @param dest
