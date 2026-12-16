@@ -1349,6 +1349,10 @@ static void rspamd_message_utf16_other_order_urls(struct rspamd_task *task,
 												  enum rspamd_url_find_type how,
 												  enum rspamd_url_flags url_flags,
 												  uint16_t *cur_url_order);
+static void rspamd_message_guessed_charset_urls(struct rspamd_task *task,
+												struct rspamd_mime_part *part,
+												struct rspamd_mime_text_part *text_part,
+												uint16_t *cur_url_order);
 
 static gboolean
 rspamd_message_process_text_part_maybe(struct rspamd_task *task,
@@ -1443,6 +1447,7 @@ rspamd_message_process_text_part_maybe(struct rspamd_task *task,
 		rspamd_message_utf16_other_order_urls(task, mime_part, text_part->real_charset,
 											  IS_TEXT_PART_HTML(text_part), how,
 											  RSPAMD_URL_FLAG_FROM_TEXT, cur_url_order);
+		rspamd_message_guessed_charset_urls(task, mime_part, text_part, cur_url_order);
 	}
 	rspamd_worker_activity_leave(&act_scope);
 
@@ -2132,7 +2137,8 @@ rspamd_message_content_url_callback(struct rspamd_url *url, gsize start_offset,
  */
 static void
 rspamd_message_other_read_url(struct rspamd_task *task, struct rspamd_mime_part *part,
-							  struct rspamd_url *url, gboolean of_part)
+							  struct rspamd_url *url, gboolean of_part,
+							  enum rspamd_url_flags other_flags)
 {
 	khash_t(rspamd_url_hash) *set = MESSAGE_FIELD(task, urls);
 	khiter_t k = kh_get(rspamd_url_hash, set, url);
@@ -2140,6 +2146,8 @@ rspamd_message_other_read_url(struct rspamd_task *task, struct rspamd_mime_part 
 	gboolean shown_as_other;
 
 	if (k == kh_end(set)) {
+		url->flags |= other_flags;
+
 		if (rspamd_url_set_add_or_increase(set, url, false, task->cfg ? task->cfg->max_urls : 0) &&
 			of_part && part->urls) {
 			g_ptr_array_add(part->urls, url);
@@ -2190,28 +2198,23 @@ rspamd_message_other_read_url(struct rspamd_task *task, struct rspamd_mime_part 
 }
 
 /*
- * UTF-16 without a byte order mark is read in the byte order its data looks
- * like, which padding can choose: clients that read it in the other order
- * show the links of that read, which are added as well
+ * The links of a part as clients that read it in the charset `other` show
+ * them: only those that the first read of the part did not find are added,
+ * with `other_flags`; `url_flags` tell where the ones in its text are found
  */
 static void
-rspamd_message_utf16_other_order_urls(struct rspamd_task *task,
-									  struct rspamd_mime_part *part,
-									  const char *charset, gboolean html,
-									  enum rspamd_url_find_type how,
-									  enum rspamd_url_flags url_flags,
-									  uint16_t *cur_url_order)
+rspamd_message_other_charset_urls(struct rspamd_task *task,
+								  struct rspamd_mime_part *part,
+								  const char *other, gboolean html,
+								  enum rspamd_url_find_type how,
+								  enum rspamd_url_flags url_flags,
+								  enum rspamd_url_flags other_flags,
+								  uint16_t *cur_url_order)
 {
-	const char *other = rspamd_mime_utf16_other_order(charset, part->parsed_data.begin,
-													  part->parsed_data.len);
-	struct rspamd_message_content_url_cbd cbd = {.task = task, .part = part, .only_new = TRUE, .url_flags = url_flags};
+	struct rspamd_message_content_url_cbd cbd = {.task = task, .part = part, .only_new = TRUE, .url_flags = url_flags | other_flags};
 	GByteArray in, *utf;
 	GPtrArray *newlines = NULL;
 	rspamd_ftok_t text;
-
-	if (other == NULL) {
-		return;
-	}
 
 	in.data = (uint8_t *) part->parsed_data.begin;
 	in.len = part->parsed_data.len;
@@ -2238,11 +2241,12 @@ rspamd_message_utf16_other_order_urls(struct rspamd_task *task,
 												   cur_url_order);
 
 		for (unsigned int i = 0; i < other_part_urls->len; i++) {
-			rspamd_message_other_read_url(task, part, g_ptr_array_index(other_part_urls, i), TRUE);
+			rspamd_message_other_read_url(task, part, g_ptr_array_index(other_part_urls, i), TRUE,
+										  other_flags);
 		}
 
 		kh_foreach_key(other_urls, url, {
-			rspamd_message_other_read_url(task, part, url, FALSE);
+			rspamd_message_other_read_url(task, part, url, FALSE, other_flags);
 		});
 
 		kh_destroy(rspamd_url_hash, other_urls);
@@ -2289,6 +2293,54 @@ rspamd_message_utf16_other_order_urls(struct rspamd_task *task,
 								 rspamd_message_content_url_callback, &cbd,
 								 task->cfg ? task->cfg->lua_state : NULL);
 	}
+}
+
+/*
+ * UTF-16 without a byte order mark is read in the byte order its data looks
+ * like, which padding can choose: clients that read it in the other order
+ * show the links of that read, which are added as well
+ */
+static void
+rspamd_message_utf16_other_order_urls(struct rspamd_task *task,
+									  struct rspamd_mime_part *part,
+									  const char *charset, gboolean html,
+									  enum rspamd_url_find_type how,
+									  enum rspamd_url_flags url_flags,
+									  uint16_t *cur_url_order)
+{
+	const char *other = rspamd_mime_utf16_other_order(charset, part->parsed_data.begin,
+													  part->parsed_data.len);
+
+	if (other != NULL) {
+		rspamd_message_other_charset_urls(task, part, other, html, how, url_flags, 0,
+										  cur_url_order);
+	}
+}
+
+/*
+ * A charset guessed from the data of a part (it declares none, or one that
+ * is not known or that its data does not fit) is chosen by the sender of the
+ * data. Where a byte that is ASCII may be a part of something else in that
+ * charset, text around a link can hide it from this read, while clients that
+ * do not guess read the bytes in a single-byte charset and show the link.
+ * The links of such a read are added: only those with a scheme, as what is
+ * around a name is not the text that the first read has
+ */
+static void
+rspamd_message_guessed_charset_urls(struct rspamd_task *task,
+									struct rspamd_mime_part *part,
+									struct rspamd_mime_text_part *text_part,
+									uint16_t *cur_url_order)
+{
+	if (!(text_part->flags & RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED) ||
+		text_part->real_charset == NULL ||
+		!rspamd_mime_charset_hides_ascii(text_part->real_charset, task->task_pool)) {
+		return;
+	}
+
+	rspamd_message_other_charset_urls(task, part, "windows-1252", IS_TEXT_PART_HTML(text_part),
+									  RSPAMD_URL_FIND_STRICT, RSPAMD_URL_FLAG_FROM_TEXT,
+									  RSPAMD_URL_FLAG_CHARSET_HIDDEN, cur_url_order);
 }
 
 void rspamd_message_process(struct rspamd_task *task)

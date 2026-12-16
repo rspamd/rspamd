@@ -165,6 +165,31 @@ rspamd_mime_utf16_other_order(const char *charset, const char *data, gsize len)
 	return rspamd_mime_utf16_data_is_be(data, len) ? "UTF-16LE" : "UTF-16BE";
 }
 
+gboolean
+rspamd_mime_charset_hides_ascii(const char *charset, rspamd_mempool_t *pool)
+{
+	UErrorCode uc_err = U_ZERO_ERROR;
+	struct rspamd_charset_converter *conv;
+
+	conv = rspamd_mime_get_converter_cached(charset, pool, TRUE, &uc_err);
+
+	if (conv == NULL || conv->is_internal) {
+		/* The internal tables are single-byte ones that keep ASCII */
+		return FALSE;
+	}
+
+	switch (ucnv_getType(conv->d.conv)) {
+	case UCNV_SBCS:
+	case UCNV_LATIN_1:
+	case UCNV_US_ASCII:
+	case UCNV_UTF8:
+	case UCNV_CESU8:
+		return FALSE;
+	default:
+		return TRUE;
+	}
+}
+
 int32_t
 rspamd_converter_to_uchars(struct rspamd_charset_converter *cnv,
 						   UChar *dest,
@@ -1072,6 +1097,7 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 
 			checked = TRUE;
 			text_part->real_charset = charset;
+			text_part->flags |= RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED;
 		}
 		else if (valid_utf8) {
 			SET_PART_UTF(text_part);
@@ -1097,6 +1123,7 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 				msg_info_task("detected charset: %s", charset);
 				checked = TRUE;
 				text_part->real_charset = charset;
+				text_part->flags |= RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED;
 			}
 			else if (valid_utf8) {
 				/* We already know that the input is valid utf, so skip heuristic */
@@ -1142,6 +1169,8 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 			return;
 		}
 
+		const char *before_check = charset_tok.begin;
+
 		if (rspamd_mime_charset_utf_check(&charset_tok, part_content->data,
 										  part_content->len, !checked)) {
 			if (checked) {
@@ -1162,6 +1191,11 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 		}
 		else {
 			const char *canon_charset;
+
+			if (charset_tok.begin != before_check) {
+				/* Declared as UTF-8 or ASCII, which its data is not: guessed */
+				text_part->flags |= RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED;
+			}
 
 			charset = charset_tok.begin;
 			/* CED may emit a non-IANA name; resolve aliases before conversion */
