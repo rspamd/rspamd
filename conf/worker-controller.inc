@@ -23,6 +23,9 @@ static_dir = "${WWWDIR}";
 # metadata keys, which make rspamd read a path or map a shared memory object
 # chosen by the client. TCP listeners only: unix sockets always permit these
 # inputs, since filesystem permissions control access there.
+# Only real request headers are honoured: the same names given as query
+# arguments are refused.
+# The `/lua` and `/plugins/...` endpoints never take them over TCP.
 # Do not enable on a listener reachable from untrusted networks. Neither
 # `password`/`enable_password`, nor a `secure_ip` match, nor an encrypted
 # connection authorizes this capability: it is a separate one.

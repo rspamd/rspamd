@@ -161,6 +161,8 @@ rspamd_protocol_escape_braces(struct rspamd_task *task, rspamd_ftok_t *in)
 /* Methods of the check commands, also the Allow field of a 405 reply */
 #define RSPAMD_PROTOCOL_CHECK_METHODS "GET, POST"
 
+static gboolean rspamd_protocol_is_privileged_header(const rspamd_ftok_t *hn_tok);
+
 static gboolean
 rspamd_protocol_handle_url(struct rspamd_task *task,
 						   struct rspamd_http_message *msg)
@@ -319,6 +321,27 @@ rspamd_protocol_handle_url(struct rspamd_task *task,
 				/* The header name would be cut at the NUL byte */
 				msg_debug_protocol("skip query key with a NUL byte");
 				continue;
+			}
+
+			if (rspamd_protocol_is_privileged_header(key)) {
+				/*
+				 * A query argument is all that a forged or redirected GET can
+				 * carry, so the privileged message source controls are only
+				 * ever taken from real request headers, whatever the transport
+				 */
+				msg_info_protocol("deny privileged message source query "
+								  "argument %T from %s: file/shm inputs must be "
+								  "passed as request headers",
+								  key,
+								  rspamd_inet_address_to_string_pretty(task->client_addr));
+				g_set_error(&task->err, rspamd_protocol_quark(), 400,
+							"file and shm message sources are not allowed "
+							"as query arguments");
+				/* This is a client error, so report it as a genuine 400 */
+				task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+				g_hash_table_unref(query_args);
+
+				return FALSE;
 			}
 
 			key_cpy = rspamd_mempool_ftokdup(task->task_pool, key);
