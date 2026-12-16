@@ -82,6 +82,7 @@
 #include "rspamd_cxx_unit_symcache_profile.hxx"
 #include "rspamd_cxx_unit_fast_random_fork.hxx"
 #include "rspamd_cxx_unit_worker_activity.hxx"
+#include "rspamd_cxx_unit_rdns_short_reply.hxx"
 
 static gboolean verbose = false;
 static const GOptionEntry entries[] =
