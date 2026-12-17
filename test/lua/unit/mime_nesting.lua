@@ -34,18 +34,20 @@ context("MIME nesting depth", function()
     return table.concat(buf)
   end
 
+  -- No boundary starts with another one (d3 and d30): a line that only starts
+  -- with a boundary is a delimiter for some readers, and is parsed as such
   local function chain(depth)
     local buf = {}
 
     for i = 1, depth do
       buf[#buf + 1] = string.format(
-          "Content-Type: multipart/mixed; boundary=\"d%d\"\r\n\r\n--d%d\r\n", i, i)
+          "Content-Type: multipart/mixed; boundary=\"d%d_\"\r\n\r\n--d%d_\r\n", i, i)
     end
 
     buf[#buf + 1] = "Content-Type: text/plain\r\n\r\nsee http://deep.example.org/ now\r\n"
 
     for i = depth, 1, -1 do
-      buf[#buf + 1] = string.format("--d%d--\r\n", i)
+      buf[#buf + 1] = string.format("--d%d_--\r\n", i)
     end
 
     return table.concat(buf)
