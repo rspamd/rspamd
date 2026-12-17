@@ -608,12 +608,20 @@ local headers_unique = {
   ['Subject'] = 0.7
 }
 
+-- Headers that must not repeat in a MIME part either: readers do not agree on
+-- which one of two they take, so a part can be shown as what is not scanned
+local part_headers_unique = {
+  'Content-Type',
+  'Content-Transfer-Encoding',
+}
+
 local multiple_unique_headers_id = rspamd_config:register_symbol {
   name = 'MULTIPLE_UNIQUE_HEADERS',
   callback = function(task)
     local res = 0
     local max_mult = 0.0
     local res_tbl = {}
+    local repeated = {}
     local found = 0
 
     for hdr, mult in pairs(headers_unique) do
@@ -622,9 +630,24 @@ local multiple_unique_headers_id = rspamd_config:register_symbol {
 
       if hc > 1 then
         res = res + 1
+        repeated[hdr] = true
         table.insert(res_tbl, hdr)
         if max_mult < mult then
           max_mult = mult
+        end
+      end
+    end
+
+    -- The headers of the message are checked above, these are of its parts
+    for _, part in ipairs(task:get_parts() or {}) do
+      for _, hdr in ipairs(part_headers_unique) do
+        if not repeated[hdr] and part:get_header_count(hdr) > 1 then
+          res = res + 1
+          repeated[hdr] = true
+          table.insert(res_tbl, hdr)
+          if max_mult < headers_unique[hdr] then
+            max_mult = headers_unique[hdr]
+          end
         end
       end
     end

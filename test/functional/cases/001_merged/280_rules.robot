@@ -377,6 +377,16 @@ PHISH_SENDER_A_2
   ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
   Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  From
 
+Repeated Content-Transfer-Encoding in a MIME part
+  Scan File  ${RSPAMD_TESTDIR}/messages/part_dup_cte.eml
+  ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
+  Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  Content-Transfer-Encoding
+
+Repeated Content-Type in a MIME part
+  Scan File  ${RSPAMD_TESTDIR}/messages/part_dup_ct.eml
+  ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
+  Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  Content-Type
+
 PHISH_SENDER_B
   Scan File  ${RSPAMD_TESTDIR}/messages/phish_sender2.eml
   ...  Settings={symbols_enabled = [BROKEN_HEADERS]}

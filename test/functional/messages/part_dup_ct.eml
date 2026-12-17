@@ -1,0 +1,18 @@
+From: sender@example.com
+To: rcpt@example.com
+Subject: test
+Date: Mon, 14 Dec 2026 10:00:00 +0000
+Message-ID: <part-dup-ct@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="XX"
+
+--XX
+Content-Type: multipart/alternative; boundary="AA"
+Content-Type: multipart/alternative; boundary="BB"
+
+--AA
+Content-Type: text/plain
+
+first
+--AA--
+--XX--
