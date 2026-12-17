@@ -428,7 +428,19 @@ rspamd_mime_parse_cte(const char *in, gsize len)
 	uint64_t h;
 	enum rspamd_cte ret = RSPAMD_CTE_UNKNOWN;
 
+	const char *params = memchr(in, ';', len);
+
+	if (params != NULL) {
+		/* The mechanism has no parameters, but readers cut them off */
+		len = params - in;
+	}
+
 	in = rspamd_string_len_strip(in, &len, " \t;,.+-#!`~'");
+
+	if (len == 3 && memcmp(in, "uue", 3) == 0) {
+		return RSPAMD_CTE_UUE;
+	}
+
 	h = rspamd_cryptobox_fast_hash_specific(RSPAMD_CRYPTOBOX_XXHASH64,
 											in, len, 0xdeadbabe);
 
@@ -811,6 +823,14 @@ rspamd_mime_part_get_cte(struct rspamd_task *task, struct rspamd_mime_part *part
 			hlen = rspamd_mime_cte_strip_comments(cur->value, lc_buf, sizeof(lc_buf));
 			rspamd_str_lc(lc_buf, hlen);
 			cte = rspamd_mime_parse_cte(lc_buf, hlen);
+
+			if (cte == RSPAMD_CTE_UNKNOWN && cur->decoded != NULL &&
+				strstr(cur->value, "=?") != NULL) {
+				/* Some readers decode an encoded word here as well */
+				hlen = rspamd_mime_cte_strip_comments(cur->decoded, lc_buf, sizeof(lc_buf));
+				rspamd_str_lc(lc_buf, hlen);
+				cte = rspamd_mime_parse_cte(lc_buf, hlen);
+			}
 
 			if (cte != RSPAMD_CTE_UNKNOWN) {
 				part->cte = cte;
