@@ -80,6 +80,28 @@ context("Base64 encoding", function()
     end
   end)
 
+  test("Base64 padding inside the data", function()
+    local cases = {
+      -- Encoded pieces one after another: a padding ends a quantum
+      { "foobar", "Zm8=b2Jhcg==" },
+      { "foobar", "Zg==b29iYXI=" },
+      { "foobar", "Zm8=\r\nb2Jhcg==" },
+      { "foobar", "Zg=\r\n=b29iYXI=" },
+      { "fofoobar", "Zm8=Zm8=b2Jhcg==" },
+      -- A single '=' where two are needed is no padding: it is skipped, and
+      -- takes no valid character with it
+      { "foobar", "Zm=9vYmFy" },
+      { "foobar", "=Zm9vYmFy" },
+      { "foobar", "Z=m9vYmFy" },
+      { "foobar", "Zm9v=YmFy" },
+    }
+
+    for _, c in ipairs(cases) do
+      local b = tostring(util.decode_base64(c[2]))
+      assert_equal(b, c[1], c[2] .. " is decoded as " .. b)
+    end
+  end)
+
   test("Base64 line split encode test", function()
     local text = [[
 Man is distinguished, not only by his reason, but by this singular passion from
