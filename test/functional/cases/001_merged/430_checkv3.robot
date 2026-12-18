@@ -9,6 +9,8 @@ ${MESSAGE}             ${RSPAMD_TESTDIR}/messages/spam_message.eml
 ${ALT_RELATED}         ${RSPAMD_TESTDIR}/messages/alternative-related.eml
 ${MIXED_RELATED_HTML}  ${RSPAMD_TESTDIR}/messages/mixed-related-html-only.eml
 ${SETTINGS_NOSYMBOLS}  {symbols_enabled = []}
+${CANON_DIR}           ${RSPAMD_TESTDIR}/messages/canonical
+${DMARC_SETTINGS}      {symbols_enabled = [DMARC_CHECK, DKIM_CHECK, SPF_CHECK]}
 
 *** Test Cases ***
 GTUBE via checkv3
@@ -108,6 +110,122 @@ checkv3 via rspamc with metadata-header
   ${result} =  Run Rspamc  -p  -h  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_NORMAL}  --protocol-v3
   ...  --metadata-header=X-V3-Custom=from-rspamc  ${MESSAGE}
   Check Rspamc  ${result}  TEST_V3_META_HEADER (
+
+checkv3 canonical replaces parts, subject and text
+  [Documentation]  Parts, text and Subject come from the canonical part,
+  ...              headers stay those of the message
+  &{meta} =  Create Dictionary  test_canonical=1
+  Scan File V3  ${CANON_DIR}/content.eml  metadata=${meta}
+  ...  canonical=${CANON_DIR}/content_canonical.eml
+  ...  Settings={symbols_enabled = [TEST_V3_CANONICAL]}
+  Expect Symbol With Exact Options  TEST_V3_CANONICAL
+  ...  subject=Facture impayée  header_subject=hello  raw_only=yes
+  ...  file=invoice.exe  text=This text is only in the canonical message  charset=UTF-8
+
+checkv3 without canonical
+  [Documentation]  The same message without the canonical part is read as before
+  &{meta} =  Create Dictionary  test_canonical=1
+  Scan File V3  ${CANON_DIR}/content.eml  metadata=${meta}
+  ...  Settings={symbols_enabled = [TEST_V3_CANONICAL]}
+  Expect Symbol With Exact Options  TEST_V3_CANONICAL
+  ...  subject=hello  header_subject=hello  raw_only=yes  text=hello  charset=UTF-8
+
+checkv3 canonical text with no charset in the message
+  [Documentation]  8bit text without a charset is read as the client decoded
+  ...              it, not with a charset guessed from its content
+  &{meta} =  Create Dictionary  test_canonical=1
+  Scan File V3  ${CANON_DIR}/charset_undeclared.eml  metadata=${meta}
+  ...  canonical=${CANON_DIR}/charset_undeclared_canonical.eml
+  ...  Settings={symbols_enabled = [TEST_V3_CANONICAL]}
+  Expect Symbol With Option  TEST_V3_CANONICAL
+  ...  text=Facture impayée, réglez avant vendredi
+  Expect Symbol With Option  TEST_V3_CANONICAL  charset=UTF-8
+
+checkv3 GTUBE only in canonical
+  Scan File V3  ${CANON_DIR}/content.eml  canonical=${GTUBE}
+  ...  Settings=${SETTINGS_NOSYMBOLS}
+  Expect Symbol  GTUBE
+
+checkv3 GTUBE only in message
+  Scan File V3  ${GTUBE}  canonical=${CANON_DIR}/content_canonical.eml
+  ...  Settings=${SETTINGS_NOSYMBOLS}
+  Do Not Expect Symbol  GTUBE
+
+checkv3 canonical keeps DKIM of the message
+  [Documentation]  DKIM is verified on the message as received, the canonical
+  ...              part has another body and other headers
+  Scan File V3  ${RSPAMD_TESTDIR}/messages/dmarc/pass_none.eml
+  ...  canonical=${CANON_DIR}/dmarc_pass_none.eml
+  ...  Settings=${DMARC_SETTINGS}
+  Expect Symbol  R_DKIM_ALLOW
+  Expect Symbol  DMARC_POLICY_ALLOW
+
+checkv3 two From headers without canonical
+  &{meta} =  Create Dictionary  ip=1.2.3.4  from=foo@example.net
+  Scan File V3  ${CANON_DIR}/two_from.eml  metadata=${meta}
+  ...  Settings=${DMARC_SETTINGS}
+  Expect Symbol  DMARC_NA
+  Do Not Expect Symbol  DMARC_POLICY_REJECT
+
+checkv3 two From headers with canonical
+  [Documentation]  DMARC checks the From the client shows
+  &{meta} =  Create Dictionary  ip=1.2.3.4  from=foo@example.net
+  Scan File V3  ${CANON_DIR}/two_from.eml  metadata=${meta}
+  ...  canonical=${CANON_DIR}/two_from_canonical.eml
+  ...  Settings=${DMARC_SETTINGS}
+  Expect Symbol  DMARC_POLICY_REJECT
+  Do Not Expect Symbol  DMARC_NA
+
+checkv3 two From headers with canonical keep the header anomaly
+  [Documentation]  From addresses come from the canonical part, the headers
+  ...              counted are those of the message
+  Scan File V3  ${CANON_DIR}/two_from.eml
+  ...  canonical=${CANON_DIR}/two_from_canonical.eml
+  ...  Settings={symbols_enabled = [MULTIPLE_FROM, MULTIPLE_UNIQUE_HEADERS]}
+  Expect Symbol  MULTIPLE_UNIQUE_HEADERS
+  Do Not Expect Symbol  MULTIPLE_FROM
+
+checkv3 canonical does not set message flags
+  [Documentation]  Flags such as broken headers describe the message as received
+  ${canon} =  Set Variable  ${RSPAMD_TMPDIR}/canonical-broken-headers.eml
+  Create File  ${canon}  Subject : hello\nContent-Type: text/plain\n\nhello\n
+  Scan File V3  ${CANON_DIR}/content.eml  canonical=${canon}
+  ...  Settings={symbols_enabled = [BROKEN_HEADERS]}
+  Do Not Expect Symbol  BROKEN_HEADERS
+  Scan File V3  ${canon}  Settings={symbols_enabled = [BROKEN_HEADERS]}
+  Expect Symbol  BROKEN_HEADERS
+  Remove File  ${canon}
+
+checkv3 canonical is dropped by set_message
+  [Documentation]  Once the content is replaced, the canonical part no longer
+  ...              describes it
+  &{meta} =  Create Dictionary  test_canonical_set_message=1
+  Scan File V3  ${CANON_DIR}/content.eml  metadata=${meta}
+  ...  canonical=${CANON_DIR}/content_canonical.eml
+  ...  Settings={symbols_enabled = [TEST_V3_CANONICAL_SET_MESSAGE]}
+  Expect Symbol With Exact Options  TEST_V3_CANONICAL_SET_MESSAGE  subject=hello
+
+checkv3 canonical over the parts limit is not used
+  [Documentation]  A canonical part that cannot be parsed whole is not used,
+  ...              the message is scanned as received
+  ${parts} =  Evaluate  '--b\\n\\nx\\n' * 10001
+  ${canon} =  Set Variable  ${RSPAMD_TMPDIR}/canonical-parts-limit.eml
+  Create File  ${canon}  Subject: canonical\nContent-Type: multipart/mixed; boundary=b\n\n${parts}--b--\n
+  &{meta} =  Create Dictionary  test_canonical=1
+  Scan File V3  ${CANON_DIR}/content.eml  metadata=${meta}  canonical=${canon}
+  ...  Settings={symbols_enabled = [TEST_V3_CANONICAL]}
+  Expect Symbol With Exact Options  TEST_V3_CANONICAL
+  ...  subject=hello  header_subject=hello  raw_only=yes  text=hello  charset=UTF-8
+  Remove File  ${canon}
+
+checkv3 empty canonical part
+  Scan File V3 Expect Error  ${GTUBE}  500  canonical=${EMPTY}
+
+checkv3 unknown part with canonical
+  Scan File V3 Expect Error  ${GTUBE}  500  canonical=${GTUBE}  extra_part=other
+
+checkv3 unknown third part
+  Scan File V3 Expect Error  ${GTUBE}  500  extra_part=canonica
 
 checkv3 content negotiation on normal worker
   [Documentation]  Accept / Accept-Encoding content negotiation for /checkv3

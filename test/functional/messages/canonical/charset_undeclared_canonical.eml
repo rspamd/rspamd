@@ -1,0 +1,9 @@
+From: <foo@example.net>
+To: bar@example.com
+Subject: charset
+Message-ID: <charset@example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: base64
+
+RmFjdHVyZSBpbXBhecOpZSwgcsOpZ2xleiBhdmFudCB2ZW5kcmVkaQo=

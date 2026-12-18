@@ -1,0 +1,7 @@
+From: <foo@example.net>
+From: Bank <foo@reject.cacophony.za.org>
+To: bar@example.com
+Subject: hello
+Message-ID: <two-from@example.net>
+
+hello

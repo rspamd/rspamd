@@ -1763,6 +1763,73 @@ rspamd_message_new(struct rspamd_task *task)
 	return msg;
 }
 
+/*
+ * The client parsed the message and sent it written again as a canonical
+ * MIME message. Its parts and its From, To, Cc, Bcc, Subject and Message-ID
+ * replace the ones read from the message, so that rules see what the client
+ * shows. The headers and the raw content stay those of the message: DKIM, ARC
+ * and raw regexps work on what was received.
+ * If the canonical message cannot be parsed whole, the message is kept as it
+ * was parsed.
+ */
+static void
+rspamd_message_apply_canonical(struct rspamd_task *task)
+{
+	struct rspamd_message *msg = task->message, *canon;
+	struct rspamd_task_data_storage saved = task->msg;
+	/* Flags such as broken headers describe the message as received */
+	uint32_t saved_flags = task->flags;
+	enum rspamd_mime_parse_error ret;
+	GError *err = NULL;
+	GPtrArray *tmp;
+	struct rspamd_worker_activity_scope act_scope;
+
+	canon = rspamd_message_new(task);
+	task->message = canon;
+	task->msg.begin = task->canonical_msg.begin;
+	task->msg.len = task->canonical_msg.len;
+
+	RSPAMD_TASK_STEP_ENTER(&act_scope, task, -1, "mime_parse_canonical");
+	ret = rspamd_mime_parse_task(task, &err);
+	rspamd_worker_activity_leave(&act_scope);
+
+	task->message = msg;
+	task->msg = saved;
+	task->flags = saved_flags;
+
+	if (ret != RSPAMD_MIME_PARSE_OK) {
+		msg_warn_task("cannot parse canonical message, use the message as received: %e",
+					  err);
+
+		if (err) {
+			g_error_free(err);
+		}
+
+		rspamd_message_unref(canon);
+
+		return;
+	}
+
+	/* The parts read from the message are freed with canon */
+	tmp = msg->parts;
+	msg->parts = canon->parts;
+	canon->parts = tmp;
+	tmp = msg->text_parts;
+	msg->text_parts = canon->text_parts;
+	canon->text_parts = tmp;
+
+	/* Allocated in the task pool */
+	msg->from_mime = canon->from_mime;
+	msg->rcpt_mime = canon->rcpt_mime;
+	msg->subject = canon->subject;
+	msg->message_id = canon->message_id;
+
+	msg_info_task("use canonical message: %ud parts (length %uz)",
+				  msg->parts->len, task->canonical_msg.len);
+
+	rspamd_message_unref(canon);
+}
+
 gboolean
 rspamd_message_parse(struct rspamd_task *task)
 {
@@ -1885,6 +1952,9 @@ rspamd_message_parse(struct rspamd_task *task)
 		rspamd_worker_activity_leave(&act_scope);
 	}
 
+	if (task->canonical_msg.len > 0) {
+		rspamd_message_apply_canonical(task);
+	}
 
 	if (MESSAGE_FIELD(task, message_id) == NULL) {
 		MESSAGE_FIELD(task, message_id) = "undef";
