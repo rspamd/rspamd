@@ -68,6 +68,15 @@ requires input.
 -d *user@domain*, \--deliver=*user@domain*
 :	Emulate that message was delivered to specified user (for LDA/statistics)
 
+\--identity-tenant=*tenant*
+:	Assert the tenant that the message is scanned for (sent as the `Identity-Tenant` request header, or in the metadata with \--protocol-v3). A tenant id is 1 to 64 characters of a-z, 0-9, `_` and `-`, and starts with a letter or a digit. Rspamd honours identity assertions only from a source that is trusted for them: a unix socket, or a client of a connector that has the `identity` trust bit. From any other client they are silently dropped.
+
+\--identity-account=*user@domain*
+:	Assert the account (a mailbox or a login) that the message is scanned for (`Identity-Account`). Subject to the same trust rule as \--identity-tenant.
+
+\--identity-lane=*lane*
+:	Assert the lane of the message: `inbound` or `outbound` (`Identity-Lane`). Subject to the same trust rule as \--identity-tenant.
+
 -F *user@domain*, \--from=*user@domain*
 :	Emulate that message has specified SMTP FROM address
 

@@ -55,6 +55,18 @@ Redis override that touches a non-dynamic path is ignored
   Redis Remove Override  aliases  4
   Tagged Recipient Should Be Reported
 
+Stored override of an option that is gone does not block the rest
+  [Documentation]  aliases.expand_multiple was dynamic and does nothing now. An override that an
+  ...              earlier version has stored for it is taken, so the options next to it apply
+  Redis Write Override  aliases  5
+  ...  {"expand_multiple": false, "enable_plus_aliases": false, "enable_gmail_rules": false}
+  Wait Until Keyword Succeeds  20x  0.5s  Tagged Recipient Should Not Be Reported
+  Wait Until Keyword Succeeds  20x  0.5s
+  ...  Rspamd Log Should Contain  dynamic option `expand_multiple` of the aliases module is ignored
+  Redis Remove Override  aliases  6
+  Wait Until Keyword Succeeds  20x  0.5s  Tagged Recipient Should Be Reported
+  Wait Until Keyword Succeeds  20x  0.5s  Module Should Have No Overrides  aliases
+
 Controller override of a Lua module option takes effect and is reset
   [Documentation]  Written through /plugins/dynconf/set: stored in Redis, applied by the
   ...              controller at once and picked up by the scanning worker through its check

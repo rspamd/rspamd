@@ -14,12 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ]] --
 
--- Forwarding detection rules moved to: src/plugins/lua/aliases.lua
---
--- All forwarding detection functionality has been integrated into the aliases
--- plugin to ensure correct execution order (prefilter stage before classification).
---
--- Symbols now registered by aliases plugin (enabled by default since 3.14.2):
+-- The forwarding detectors live in the `forwarding` module:
+-- src/plugins/lua/forwarding.lua, enabled by default
+-- (conf/modules.d/forwarding.conf). It registers the symbols of the group
+-- `forwarding`:
 --   FWD_GOOGLE, FWD_YANDEX, FWD_MAILRU
 --   FWD_SRS, FWD_SIEVE, FWD_CPANEL
 --   FORWARDED

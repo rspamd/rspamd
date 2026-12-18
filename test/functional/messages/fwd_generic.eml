@@ -1,0 +1,12 @@
+Received: from mx.forwarder.example (mx.forwarder.example [192.0.2.25])
+	by mx.example.com (Postfix) with ESMTP id 4F1D2A0B7C
+	for <first-hop@forwarder.example>; Thu, 03 Dec 2026 10:00:00 +0000 (UTC)
+From: Sender <sender@origin.example>
+To: first-hop@forwarder.example
+Subject: A message that somebody has passed on
+Date: Thu, 03 Dec 2026 10:00:00 +0000
+Message-ID: <fwd-generic-1@origin.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+This message was sent to one mailbox and has reached another one.

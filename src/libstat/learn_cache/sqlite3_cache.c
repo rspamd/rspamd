@@ -19,6 +19,7 @@
 #include "stat_api.h"
 #include "stat_internal.h"
 #include "cryptobox.h"
+#include "libserver/mempool_vars_internal.h"
 #include "ucl.h"
 #include "fstring.h"
 #include "message.h"
@@ -176,8 +177,14 @@ int rspamd_stat_cache_sqlite3_check(struct rspamd_task *task,
 
 		rspamd_cryptobox_hash_init(&st, NULL, 0);
 
-		user = rspamd_mempool_get_variable(task->task_pool, "stat_user");
+		user = rspamd_mempool_get_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_USER);
 		/* Use dedicated hash space for per users cache */
+		if (user != NULL) {
+			rspamd_cryptobox_hash_update(&st, user, strlen(user));
+		}
+
+		/* And for each tenant and account that a key of statistics is made of */
+		user = rspamd_mempool_get_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_IDENTITY);
 		if (user != NULL) {
 			rspamd_cryptobox_hash_update(&st, user, strlen(user));
 		}

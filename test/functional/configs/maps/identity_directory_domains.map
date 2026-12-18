@@ -1,0 +1,7 @@
+# Domains of the map backend of 193_identity_directory
+map.example map-tenant
+# Redis has this one too, with another owner
+conflict.example map-tenant
+# ... and this one with the same owner
+same.example map-tenant
+wide.example {"tenant":"map-tenant","flags":["subdomains"]}

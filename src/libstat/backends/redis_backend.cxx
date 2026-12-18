@@ -22,6 +22,7 @@
 #include "stat_internal.h"
 #include "upstream.h"
 #include "libserver/mempool_vars_internal.h"
+#include "libserver/scan_identity.h"
 #include "contrib/fmt/include/fmt/base.h"
 
 #include "libutil/cxx/error.hxx"
@@ -229,12 +230,29 @@ get_class_label(struct rspamd_statfile_config *stcf)
 }
 
 /*
- * Non-static for lua unit testing
+ * Expands the key pattern of a statfile for a task.
+ *
+ * Codes: `%s` is "RS", `%l` the label of the statfile, `%u` the authenticated
+ * user, `%r` the principal recipient (or what the `per_user` function has
+ * returned), `%t` the tenant and `%a` the account of the scan identity, `%%`
+ * a percent sign. A `d` after a code is accepted and ignored.
+ *
+ * `%u`, `%r` and `%l` expand to nothing when the task has no such value, so
+ * tasks without one share a key. `%t` and `%a` never do: a pattern that
+ * names what the scan identity does not have gives no key at all, `unset`
+ * tells which of the two is missing and 0 is returned. A scan with no tenant
+ * must not read or learn the statistics of all the tenants together.
+ *
+ * @param target the key in the task pool; NULL only measures the pattern
+ * @param unset "tenant" or "account" when there is no key for that reason
+ * @return the length of the key, 0 if there is none
  */
-gsize rspamd_redis_expand_object(const char *pattern,
-								 struct redis_stat_ctx *ctx,
-								 struct rspamd_task *task,
-								 char **target)
+static gsize
+rspamd_redis_expand_object(const char *pattern,
+						   struct redis_stat_ctx *ctx,
+						   struct rspamd_task *task,
+						   char **target,
+						   const char **unset)
 {
 	gsize tlen = 0;
 	const char *p = pattern, *elt;
@@ -248,6 +266,8 @@ gsize rspamd_redis_expand_object(const char *pattern,
 	lua_State *L = nullptr;
 	struct rspamd_task **ptask;
 	const char *rcpt = nullptr;
+	const struct rspamd_scan_identity *id = nullptr;
+	bool tenant_used = false, account_used = false;
 	int err_idx;
 
 	g_assert(ctx != nullptr);
@@ -256,6 +276,10 @@ gsize rspamd_redis_expand_object(const char *pattern,
 
 	L = RSPAMD_LUA_CFG_STATE(task->cfg);
 	g_assert(L != nullptr);
+
+	if (unset != nullptr) {
+		*unset = nullptr;
+	}
 
 	if (ctx->enable_users) {
 		if (ctx->cbref_user == -1) {
@@ -284,7 +308,7 @@ gsize rspamd_redis_expand_object(const char *pattern,
 		}
 
 		if (rcpt) {
-			rspamd_mempool_set_variable(task->task_pool, "stat_user",
+			rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_USER,
 										(gpointer) rcpt, nullptr);
 			msg_debug_bayes("redis expansion: found recipient '%s'", rcpt);
 		}
@@ -294,8 +318,48 @@ gsize rspamd_redis_expand_object(const char *pattern,
 		}
 	}
 
+	/*
+	 * The value of a code; nullptr expands to nothing. `known` is false for
+	 * a character that is no code.
+	 */
+	const auto value_of = [&](char code, bool &known) -> const char * {
+		known = true;
+
+		switch (code) {
+		case 'u':
+			return GET_TASK_ELT(task, auth_user);
+		case 'r':
+			return rcpt != nullptr ? rcpt : rspamd_task_get_principal_recipient(task);
+		case 'l':
+			/* Label miss is OK */
+			return stcf->label;
+		case 's':
+			return "RS";
+		case 't':
+		case 'a':
+			if (id == nullptr) {
+				id = rspamd_task_get_identity(task);
+			}
+
+			if (code == 't') {
+				tenant_used = true;
+
+				return id->tenant;
+			}
+
+			account_used = true;
+
+			return id->account;
+		default:
+			known = false;
+			return nullptr;
+		}
+	};
+
 	/* Length calculation */
 	while (*p) {
+		bool known;
+
 		switch (state) {
 		case just_char:
 			if (*p == '%') {
@@ -307,48 +371,34 @@ gsize rspamd_redis_expand_object(const char *pattern,
 			p++;
 			break;
 		case percent_char:
-			switch (*p) {
-			case '%':
-				tlen++;
-				state = just_char;
-				break;
-			case 'u':
-				elt = GET_TASK_ELT(task, auth_user);
-				if (elt) {
+			elt = value_of(*p, known);
+
+			if (known) {
+				if (elt != nullptr) {
 					tlen += strlen(elt);
 				}
-				break;
-			case 'r':
 
-				if (rcpt == nullptr) {
-					elt = rspamd_task_get_principal_recipient(task);
-				}
-				else {
-					elt = rcpt;
+				if ((*p == 't' || *p == 'a') && (elt == nullptr || *elt == '\0')) {
+					/* No key for a scan that nobody owns: see above */
+					if (unset != nullptr && *unset == nullptr) {
+						*unset = *p == 't' ? "tenant" : "account";
+					}
+
+					if (target != nullptr) {
+						*target = nullptr;
+					}
+
+					return 0;
 				}
 
-				if (elt) {
-					tlen += strlen(elt);
-				}
-				break;
-			case 'l':
-				if (stcf->label) {
-					tlen += strlen(stcf->label);
-				}
-				/* Label miss is OK */
-				break;
-			case 's':
-				tlen += sizeof("RS") - 1;
-				break;
-			default:
-				state = just_char;
-				tlen++;
-				break;
-			}
-
-			if (state == percent_char) {
 				state = mod_char;
 			}
+			else {
+				/* `%%` and everything that is no code: the character itself */
+				state = just_char;
+				tlen++;
+			}
+
 			p++;
 			break;
 
@@ -380,6 +430,8 @@ gsize rspamd_redis_expand_object(const char *pattern,
 
 	/* Expand string */
 	while (*p && d < end) {
+		bool known;
+
 		switch (state) {
 		case just_char:
 			if (*p == '%') {
@@ -391,46 +443,20 @@ gsize rspamd_redis_expand_object(const char *pattern,
 			p++;
 			break;
 		case percent_char:
-			switch (*p) {
-			case '%':
-				*d++ = *p;
-				state = just_char;
-				break;
-			case 'u':
-				elt = GET_TASK_ELT(task, auth_user);
-				if (elt) {
+			elt = value_of(*p, known);
+
+			if (known) {
+				if (elt != nullptr) {
 					d += rspamd_strlcpy(d, elt, end - d);
 				}
-				break;
-			case 'r':
-				if (rcpt == nullptr) {
-					elt = rspamd_task_get_principal_recipient(task);
-				}
-				else {
-					elt = rcpt;
-				}
 
-				if (elt) {
-					d += rspamd_strlcpy(d, elt, end - d);
-				}
-				break;
-			case 'l':
-				if (stcf->label) {
-					d += rspamd_strlcpy(d, stcf->label, end - d);
-				}
-				break;
-			case 's':
-				d += rspamd_strlcpy(d, "RS", end - d);
-				break;
-			default:
-				state = just_char;
-				*d++ = *p;
-				break;
-			}
-
-			if (state == percent_char) {
 				state = mod_char;
 			}
+			else {
+				state = just_char;
+				*d++ = *p;
+			}
+
 			p++;
 			break;
 
@@ -447,6 +473,22 @@ gsize rspamd_redis_expand_object(const char *pattern,
 			}
 			break;
 		}
+	}
+
+	if (tenant_used || account_used) {
+		/*
+		 * The cache of learned messages hashes this together with the
+		 * tokens: what one tenant has learned is not "learned already" for
+		 * another one. Only what the key is made of gets there. A tenant id
+		 * has no line feed in it, so the two parts cannot run into each other.
+		 */
+		const auto ident = fmt::format("{}\n{}",
+									   tenant_used ? id->tenant : "",
+									   account_used ? id->account : "");
+
+		rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_IDENTITY,
+									rspamd_mempool_strdup(task->task_pool, ident.c_str()),
+									nullptr);
 	}
 
 	return tlen;
@@ -671,16 +713,32 @@ rspamd_redis_runtime(struct rspamd_task *task,
 {
 	struct redis_stat_ctx *ctx = REDIS_CTX(c);
 	char *object_expanded = nullptr;
+	const char *unset = nullptr;
 
 	g_assert(ctx != nullptr);
 	g_assert(stcf != nullptr);
 
 	if (rspamd_redis_expand_object(ctx->redis_object, ctx, task,
-								   &object_expanded) == 0) {
-		msg_err_task("expansion for %s failed for symbol %s "
-					 "(maybe learning per user classifier with no user or recipient)",
-					 learn ? "learning" : "classifying",
-					 stcf->symbol);
+								   &object_expanded, &unset) == 0) {
+		if (unset != nullptr) {
+			/*
+			 * Not a failure: the key is made of the scan identity and this
+			 * scan has nothing to make it of. The caller is told why.
+			 */
+			msg_debug_bayes("no key for %s: the pattern '%s' of %s needs the %s "
+							"and the scan has none",
+							learn ? "learning" : "classifying",
+							ctx->redis_object, stcf->symbol, unset);
+			rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_STAT_UNSET,
+										(gpointer) unset, nullptr);
+		}
+		else {
+			msg_err_task("expansion for %s failed for symbol %s "
+						 "(maybe learning per user classifier with no user or recipient)",
+						 learn ? "learning" : "classifying",
+						 stcf->symbol);
+		}
+
 		return nullptr;
 	}
 	else {
@@ -1523,7 +1581,8 @@ rspamd_redis_total_learns(struct rspamd_task *task, gpointer runtime,
 {
 	auto *rt = REDIS_RUNTIME(runtime);
 
-	return rt->learned;
+	/* A task that has no key has no runtime either */
+	return rt != nullptr ? rt->learned : 0;
 }
 
 gulong
@@ -1559,9 +1618,14 @@ ucl_object_t *
 rspamd_redis_get_stat(gpointer runtime,
 					  gpointer ctx)
 {
-	auto *rt = REDIS_RUNTIME(runtime);
+	/*
+	 * The statistics belong to the backend and not to a task: the runtime is
+	 * NULL when the key pattern has expanded to nothing for the task that
+	 * asks (`rspamc stat` has no recipient, no user and no tenant)
+	 */
+	auto *backend = REDIS_CTX(ctx);
 
-	return ucl_object_ref(rt->ctx->cur_stat);
+	return backend != nullptr ? ucl_object_ref(backend->cur_stat) : nullptr;
 }
 
 gpointer

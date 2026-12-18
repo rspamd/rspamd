@@ -40,6 +40,54 @@ local function starts(where, st)
   return string.sub(where, 1, string.len(st)) == st
 end
 
+--[[[
+-- @function lua_maps.strip_source_flags(line)
+-- Takes off what the source of a map may have before its path or its
+-- scheme, as the maps code reads it: `sign+`, `fallback+` and
+-- `key=<base32 key>+` (or `key=` and 64 hex digits), in any order and number.
+-- What is left tells a source (`/path`, `file://`, `http(s)://`) from a line
+-- of a map that is written in place.
+-- @param {string} line an element of a map definition
+-- @return {string} the rest of it; the line itself when it has no such flags
+--]]
+local function strip_source_flags(line)
+  while true do
+    local head = line:sub(1, 9):lower()
+
+    if head:sub(1, 5) == 'sign+' then
+      line = line:sub(6)
+    elseif head == 'fallback+' then
+      line = line:sub(10)
+    elseif head:sub(1, 4) == 'key=' then
+      local plus = line:find('+', 5, true)
+      local key, rest
+
+      if plus then
+        key, rest = line:sub(5, plus - 1), line:sub(plus + 1)
+      elseif #line > 4 + 64 then
+        key, rest = line:sub(5, 4 + 64), line:sub(4 + 64 + 1)
+      end
+
+      -- A key is base32 or hex: anything else is a line that looks alike
+      if not key or not key:find('^%w+$') then
+        return line
+      end
+
+      line = rest
+
+      local sep = line:sub(1, 1)
+
+      if sep == '+' or sep == ':' then
+        line = line:sub(2)
+      end
+    else
+      return line
+    end
+  end
+end
+
+exports.strip_source_flags = strip_source_flags
+
 local function cut_prefix(where, st)
   return string.sub(where, #st + 1)
 end
@@ -340,7 +388,20 @@ local function rspamd_map_add_from_ucl(opt, mtype, description, callback)
     end,
     on_load = function(t, cb)
       t.__data:on_load(cb)
-    end
+    end,
+    -- True when the data is there: a map that was never read has no keys,
+    -- and that is not an empty map (see `map:is_loaded`). What is written
+    -- in the configuration or asked from an external source on every
+    -- request is never waited for.
+    is_loaded = function(t)
+      local data = t.__data
+
+      if type(data) == 'userdata' then
+        return data:is_loaded()
+      end
+
+      return true
+    end,
   }
   local ret_mt = {
     __index = function(t, k, key_callback, task_or_ctx)
@@ -437,7 +498,11 @@ local function rspamd_map_add_from_ucl(opt, mtype, description, callback)
     end
 
     if opt[1] then
+      -- A list of sources or the lines of a map: the first element tells,
+      -- whatever flags it has before its scheme
       local function check_plain_map(line)
+        line = strip_source_flags(line)
+
         return lua_util.str_startswith(line, 'http')
             or lua_util.str_startswith(line, 'file:')
             or lua_util.str_startswith(line, '/')

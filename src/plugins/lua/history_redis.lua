@@ -145,6 +145,12 @@ local function normalise_results(tbl, task)
 
   tbl.user = task:get_user() or 'unknown'
 
+  -- Who the scan was for (the scan identity). A scan with no tenant or no
+  -- account has no such field: nothing that reads the rows needs them
+  tbl.tenant = task:get_tenant()
+  tbl.account = task:get_account()
+  tbl.lane = task:get_lane()
+
   -- Retrieve fuzzy hashes that matched during scanning
   local fuzzy_hashes = task:get_mempool():get_variable('fuzzy_hashes', 'fstrings')
   if fuzzy_hashes and #fuzzy_hashes > 0 then

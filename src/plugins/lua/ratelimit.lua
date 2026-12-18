@@ -114,10 +114,12 @@ local keywords = {
     end,
   },
   ['from'] = {
+    -- The canonical form of the sender (the options of the `identity`
+    -- section): a tag or the letter case gives no bucket of its own
     ['get_value'] = function(task)
       local from = task:get_from(0)
       if ((from or E)[1] or E).addr then
-        return string.lower(from[1]['addr'])
+        return lua_util.mailbox_key(from[1])
       end
       return nil
     end,
@@ -156,6 +158,7 @@ local keywords = {
     end,
   },
   ['to'] = {
+    -- Canonical as well, see task:get_principal_recipient()
     ['get_value'] = function(task)
       return task:get_principal_recipient()
     end,

@@ -562,7 +562,6 @@ end
 
 local function process_redis_opts(options, redis_params)
   local default_timeout = 1.0
-  local default_expand_keys = false
 
   if not redis_params['timeout'] or redis_params['timeout'] == default_timeout then
     if options['timeout'] then
@@ -580,10 +579,11 @@ local function process_redis_opts(options, redis_params)
     redis_params['redis_version'] = tonumber(options['redis_version'])
   end
 
-  if type(options['expand_keys']) == 'boolean' then
+  -- As for every other option, the first section that sets it wins: the
+  -- callers go from the options of a module to the global ones. The default
+  -- is applied when all of them have been seen (maybe_return_cached)
+  if redis_params['expand_keys'] == nil and type(options['expand_keys']) == 'boolean' then
     redis_params['expand_keys'] = options['expand_keys']
-  else
-    redis_params['expand_keys'] = default_expand_keys
   end
 
   if not redis_params['db'] then
@@ -681,6 +681,10 @@ local function enrich_defaults(rspamd_config, module, redis_params)
 end
 
 local function maybe_return_cached(redis_params)
+  if redis_params.expand_keys == nil then
+    redis_params.expand_keys = false
+  end
+
   local h = calculate_redis_hash(redis_params)
 
   if cached_results[h] then
@@ -1165,6 +1169,36 @@ local gen_meta = {
   mime_from_domain = function(task)
     return ((task:get_from('mime') or E)[1] or E)['domain']
   end,
+  -- The scan identity. A scan with no tenant or no account has these unset:
+  -- there is no placeholder value
+  tenant = function(task)
+    return task:get_tenant()
+  end,
+  account = function(task)
+    return task:get_account()
+  end,
+  account_domain = function(task)
+    local a = task:get_account()
+    if not a then
+      return
+    end
+    -- An account that is a bare login has no domain
+    return string.match(a, '.*@(.+)')
+  end,
+  lane = function(task)
+    return task:get_lane()
+  end,
+}
+
+-- An unset variable of a template is left there as its bare name (`${ip}`
+-- gives `ip`). That must not happen to these: the key of a scan with no
+-- tenant would be the key of a tenant that is called `tenant`. They expand
+-- to an empty string, which no tenant and no account can be.
+local unset_is_empty = {
+  tenant = true,
+  account = true,
+  account_domain = true,
+  lane = true,
 }
 
 local function gen_get_esld(f)
@@ -1187,7 +1221,11 @@ gen_meta.esld_mime_from_domain = gen_get_esld(gen_meta.mime_from_domain)
 gen_meta.esld_from_domain_or_helo_domain = gen_get_esld(gen_meta.from_domain_or_helo_domain)
 gen_meta.esld_smtp_from_domain_or_helo_domain = gen_meta.esld_from_domain_or_helo_domain
 
+-- Returns the lazy table of the template variables of a task and the list
+-- that gets the name of every variable that was asked for and has no value
 local function get_key_expansion_metadata(task)
+  -- Both a list and a set of the names
+  local unset = {}
 
   local md_mt = {
     __index = function(self, k)
@@ -1200,15 +1238,98 @@ local function get_key_expansion_metadata(task)
         v = gen_meta[k](task)
         rawset(self, k, v)
       end
+      -- An empty string is no value either (the domain of the null sender):
+      -- it expands as it always has, to nothing, and is told as unset
+      if v == nil or v == '' then
+        if not unset[k] then
+          unset[k] = true
+          unset[#unset + 1] = k
+        end
+        if v == nil and unset_is_empty[k] then
+          return ''
+        end
+      end
       return v
     end,
   }
 
   local lazy_meta = {}
   setmetatable(lazy_meta, md_mt)
-  return lazy_meta
+  return lazy_meta, unset
 
 end
+
+--[[[
+-- @function lua_redis.expand_key(task, key)
+-- Expands the variables of a key template for a task, the way a request does
+-- with its keys when `expand_keys` is set. The variables are written as
+-- `${name}` or `$name`: `principal_recipient`, `principal_recipient_domain`,
+-- `ip`, `from`, `from_domain`, `from_domain_or_helo_domain`, `mime_from`,
+-- `mime_from_domain`, the `esld_` forms of the domains, and those of the scan
+-- identity: `tenant`, `account`, `account_domain` and `lane`.
+--
+-- A variable that has no value for the task is left as its bare name, except
+-- for the identity ones, which give an empty string: a scan with no tenant
+-- never gets the key of a tenant. The second result tells which variables
+-- had no value, for a caller that must not use such a key at all. A value
+-- that is an empty string (the address and the domain of the null sender)
+-- is no value: it expands to nothing and is in that list.
+-- @param {rspamd_task} task task object
+-- @param {string} key key template
+-- @return {string} the expanded key
+-- @return {table} list of the (lowercased) names of the variables of the key that have no value, nil if there is none
+--]]
+local function expand_key(task, key)
+  local m, unset = get_key_expansion_metadata(task)
+  local expanded = lutil.template(key, m)
+
+  if unset[1] then
+    -- Only the list part goes out
+    local names = {}
+    for i, name in ipairs(unset) do
+      names[i] = name
+    end
+    return expanded, names
+  end
+
+  return expanded
+end
+
+exports.expand_key = expand_key
+
+--[[[
+-- @function lua_redis.key_variables(key)
+-- Lists the variables of a key template (see `lua_redis.expand_key`) without
+-- a task: what a configuration needs to check a template when it is loaded.
+-- @param {string} key key template
+-- @return {table} list of the (lowercased) names of the variables of the key, each once, in the order of the template
+-- @return {table} list of those of them that are not variables at all, so that no task ever has a value for them; nil if there is none
+--]]
+local function key_variables(key)
+  local names, unknown = {}, {}
+  local seen = {}
+
+  lutil.template(key, setmetatable({}, {
+    __index = function(_, k)
+      k = string.lower(k)
+
+      if not seen[k] then
+        seen[k] = true
+        names[#names + 1] = k
+
+        if not gen_meta[k] then
+          unknown[#unknown + 1] = k
+        end
+      end
+
+      return ''
+    end,
+  }))
+
+  return names, unknown[1] and unknown or nil
+end
+
+exports.key_variables = key_variables
 
 -- Performs async call to redis hiding all complexity inside function
 -- task - rspamd_task

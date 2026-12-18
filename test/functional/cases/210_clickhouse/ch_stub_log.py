@@ -39,6 +39,21 @@ def _main_inserts(path):
     return res
 
 
+def stub_main_rows(path):
+    """Every row that was inserted into the main table, as a dictionary of
+    column name -> field text (TabSeparated, not unescaped)"""
+    rows = []
+    for cols, body in _main_inserts(path):
+        for line in body.split('\n'):
+            if not line:
+                continue
+            fields = line.split('\t')
+            assert len(fields) == len(cols), \
+                'row has %d fields for %d columns: %r' % (len(fields), len(cols), line)
+            rows.append(dict(zip([c.strip('`') for c in cols], fields)))
+    return rows
+
+
 def stub_main_insert_count(path):
     """Number of INSERTs into the main table seen so far"""
     return len(_main_inserts(path))

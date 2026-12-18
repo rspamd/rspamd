@@ -23,6 +23,7 @@ local rspamd_util = require "rspamd_util"
 local rspamd_cdb = require "rspamd_cdb"
 local lua_util = require "lua_util"
 local rspamd_i64 = require "rspamd_int64"
+local lua_bayes_keys = require "lua_bayes_keys"
 local ucl = require "ucl"
 
 local N = "statistics_dump"
@@ -110,6 +111,41 @@ migrate:option "-b --batch-size"
        :argname("<elts>")
        :convert(tonumber)
        :default(1000)
+
+-- Canonicalize
+local canonicalize = parser:command "canonicalize canon"
+                           :description(
+    "Move per-user bayes statistics to the canonical form of each user. " ..
+        "Statistics are kept for the principal recipient, which is canonical now " ..
+        "(lowercased, tags stripped, the rules of the `identity` section): what was " ..
+        "learned for `user+tag@example.com` is moved to `user@example.com`. When " ..
+        "several old users become one, or the canonical user has statistics " ..
+        "already, the learn counts and the counters of every token are added up; " ..
+        "the text of a token is kept from whichever user had it first. Only reports " ..
+        "what it would do unless --write is given. Run it when every scanner runs " ..
+        "the new version; running it again finds nothing left to do. The cache of " ..
+        "learned messages is not moved: a message that was learned for the old form " ..
+        "of a user can be learned once more.")
+canonicalize:flag "-w --write"
+            :description "Change the data (the default is a dry run that only reports)"
+canonicalize:option "-b --batch-size"
+            :description "Number of keys to ask Redis for in one SCAN step"
+            :argname("<elts>")
+            :convert(tonumber)
+            :default(1000)
+canonicalize:option "--max-batches"
+            :description "Stop after this many SCAN steps and print a continuation token (0: unlimited)"
+            :argname("<n>")
+            :convert(tonumber)
+            :default(0)
+canonicalize:option "--resume"
+            :description "Continue from the token printed by the previous run with the same configuration and mode"
+            :argname("<token>")
+canonicalize:flag "--lua-users"
+            :description("Also for a classifier whose `per_user` is a Lua function: " ..
+    "only right when that function returns the principal recipient")
+canonicalize:flag "-q --quiet"
+            :description "Print the summary only, not every user"
 
 local function load_config(opts)
   local _r, err = rspamd_config:load_ucl(opts['config'])
@@ -247,6 +283,12 @@ local function check_redis_classifier(cls, cfg)
       end
     end
 
+    -- `per_user` as a string is the code of a function that names the user
+    local per_user = cls.per_user
+    if per_user == nil then
+      per_user = cls.users_enabled
+    end
+
     table.insert(classifiers, {
       name = cls_name,
       symbol_spam = symbol_spam,
@@ -254,6 +296,7 @@ local function check_redis_classifier(cls, cfg)
       symbols = symbols,
       redis_params = redis_params,
       prefix_pattern = prefix_pattern,
+      lua_users = type(per_user) == 'string',
     })
   end
 end
@@ -1326,6 +1369,663 @@ local function migrate_handler(opts)
       stats.checked, stats.correct, stats.migrated, stats.tokens, stats.errors)
 end
 
+-- Canonicalize: per-user statistics move to the canonical form of the user
+
+-- The plans of a run are remembered up to this many keys, then forgotten
+local canon_plan_cache_max = 50000
+-- Targets of a dry run that are remembered to tell merges (see canon_note_target)
+local canon_targets_max = 100000
+
+local function canon_fail(fmt, ...)
+  rspamd_logger.errx(fmt, ...)
+  os.exit(1)
+end
+
+-- Runs groups of commands on a connection, every group as a whole inside one
+-- MULTI/EXEC: a group is applied completely or not at all
+local function canon_exec_groups(conn, groups)
+  local i = 1
+
+  while i <= #groups do
+    local queued = 0
+
+    conn:add_cmd('MULTI', {})
+
+    while i <= #groups and (queued == 0 or queued + #groups[i] <= pipeline_max - 2) do
+      for _, cmd in ipairs(groups[i]) do
+        local is_ok, err = conn:add_cmd(cmd[1], cmd[2])
+
+        if not is_ok then
+          return false, err
+        end
+      end
+
+      queued = queued + #groups[i]
+      i = i + 1
+    end
+
+    conn:add_cmd('EXEC', {})
+
+    local replies = { conn:exec() }
+    local ok, reply = replies[#replies - 1], replies[#replies]
+
+    if not ok or type(reply) ~= 'table' then
+      return false, reply or 'no reply to EXEC'
+    end
+  end
+
+  return true
+end
+
+-- Commands that add a hash to another one: numbers of the fields that
+-- `summed(field)` accepts are added up, every other field is written when
+-- the target has none
+local function canon_merge_hash_cmds(cmds, target, flat, summed)
+  for j = 1, #flat, 2 do
+    local field, value = flat[j], flat[j + 1]
+
+    if summed(field) and tonumber(value) then
+      cmds[#cmds + 1] = { 'HINCRBYFLOAT', { target, field, tostring(value) } }
+    else
+      cmds[#cmds + 1] = { 'HSETNX', { target, field, tostring(value) } }
+    end
+  end
+end
+
+local function canon_is_learn_count(field)
+  return field:sub(1, 7) == 'learns_'
+end
+
+local function canon_is_token_counter(field)
+  return field ~= 'tokens'
+end
+
+-- What is known of a classifier before Redis is asked anything
+local function canon_prepare(cls, opts)
+  local matchers, heads = {}, {}
+
+  if cls.lua_users and not opts.lua_users then
+    canon_fail("classifier %s takes its user from a Lua function (`per_user` is code): " ..
+        "its keys are what that function returns. Use --lua-users to move them anyway, " ..
+        "which is only right when the function returns the principal recipient",
+        cls.name)
+  end
+
+  for _, s in ipairs(cls.symbols) do
+    local matcher, head = lua_bayes_keys.user_matcher(cls.prefix_pattern, s.stat_label)
+
+    if not matcher then
+      canon_fail("classifier %s (key pattern %s) has nothing to move: %s",
+          cls.name, cls.prefix_pattern, head)
+    end
+
+    matchers[#matchers + 1] = { sym = s, matcher = matcher }
+    heads[#heads + 1] = head
+  end
+
+  local write_servers = cls.redis_params.write_servers
+  local all_ups = write_servers and write_servers:all_upstreams()
+  local shards, shard_by_name = {}, {}
+
+  if all_ups and #all_ups > 0 then
+    for _, up in ipairs(all_ups) do
+      local res, conn = connect_to_upstream(up, cls.redis_params)
+
+      if not res then
+        canon_fail("cannot connect to redis shard %s, nothing is done", up:get_name())
+      end
+
+      local shard = { name = up:get_name(), conn = conn }
+      shards[#shards + 1] = shard
+      shard_by_name[shard.name] = shard
+    end
+  else
+    local res, conn = lua_redis.redis_connect_sync(cls.redis_params, true)
+
+    if not res then
+      canon_fail("cannot connect to redis server: %s", cls.redis_params)
+    end
+
+    shards[1] = { name = 'redis', conn = conn }
+  end
+
+  local matcher_of, symbol_stats = {}, {}
+  for _, m in ipairs(matchers) do
+    matcher_of[m.sym.symbol] = m.matcher
+    symbol_stats[m.sym.symbol] = { users = 0, moved = 0, merged = 0, left = 0 }
+  end
+
+  local ctx = {
+    cls = cls,
+    opts = opts,
+    matchers = matchers,
+    matcher_of = matcher_of,
+    -- Token keys start with what every key of the classifier starts with
+    scan_match = escape_redis_glob(lua_bayes_keys.common_head(heads)) .. '*_*',
+    shards = shards,
+    plans = {},
+    nplans = 0,
+    targets = {},
+    ntargets = 0,
+    batches = 0,
+    stats = {
+      token_keys = 0,
+      token_errors = 0,
+      symbols = symbol_stats,
+    },
+  }
+
+  -- The shard that a key lives on, as the scanner chooses it
+  function ctx.shard_of(key)
+    if #shards == 1 then
+      return shards[1]
+    end
+
+    local up = write_servers:get_upstream_by_hash(key)
+    local shard = up and shard_by_name[up:get_name()]
+
+    if not shard then
+      canon_fail("no redis shard for the key %s, stopped", key)
+    end
+
+    return shard
+  end
+
+  -- One more SCAN step may be made
+  function ctx.may_scan()
+    if opts.max_batches > 0 and ctx.batches >= opts.max_batches then
+      return false
+    end
+
+    ctx.batches = ctx.batches + 1
+
+    return true
+  end
+
+  -- What is to be done with the key of a user: nil when it stays. `only`
+  -- limits the look to one statfile.
+  function ctx.plan(key, only)
+    local plan = ctx.plans[key]
+
+    if plan == nil then
+      plan = false
+
+      for _, m in ipairs(matchers) do
+        local user = key:match(m.matcher)
+
+        if user then
+          local canon = lua_bayes_keys.canonical_user(user)
+
+          if canon and canon ~= user then
+            if not plan then
+              plan = {
+                old = key,
+                user = user,
+                canon = canon,
+                new = lua_bayes_keys.expand(cls.prefix_pattern,
+                    { r = canon, l = m.sym.stat_label }),
+                symbols = {},
+              }
+            end
+
+            plan.symbols[m.sym.symbol] = true
+          end
+        end
+      end
+
+      if ctx.nplans >= canon_plan_cache_max then
+        ctx.plans = {}
+        ctx.nplans = 0
+      end
+
+      ctx.plans[key] = plan
+      ctx.nplans = ctx.nplans + 1
+    end
+
+    if plan and (not only or plan.symbols[only]) then
+      return plan
+    end
+
+    return nil
+  end
+
+  return ctx
+end
+
+-- Step one: the hashes of the tokens. One walk over the keys of a shard; a
+-- key is moved when it is `<user key>_<token id>` of a user that the
+-- statfiles list and whose canonical form is another one.
+local function canon_move_tokens(ctx, shard, cursor)
+  local conn = shard.conn
+  local batch_size = tostring(ctx.opts.batch_size)
+
+  repeat
+    if not ctx.may_scan() then
+      return cursor
+    end
+
+    conn:add_cmd('SCAN', { cursor, 'MATCH', ctx.scan_match, 'COUNT', batch_size })
+    local ok, res = conn:exec()
+
+    if not ok or type(res) ~= 'table' then
+      canon_fail("SCAN has failed on %s: %s", shard.name, res)
+    end
+
+    cursor = tostring(res[1])
+
+    local found, unknown = {}, {}
+
+    for _, key in ipairs(res[2] or E) do
+      local user_key = lua_bayes_keys.split_token_key(key)
+      local plan = user_key and ctx.plan(user_key)
+
+      if plan then
+        if plan.listed == nil and not plan.asked then
+          plan.asked = true
+          unknown[#unknown + 1] = plan
+        end
+
+        found[#found + 1] = { key = key, plan = plan }
+      end
+    end
+
+    -- Only keys of users that a statfile lists are statistics
+    local asks = {}
+    for _, plan in ipairs(unknown) do
+      for sym in pairs(plan.symbols) do
+        asks[#asks + 1] = { plan = plan, sym = sym }
+      end
+    end
+
+    for i = 1, #asks, pipeline_max do
+      local last = math.min(i + pipeline_max - 1, #asks)
+
+      for j = i, last do
+        conn:add_cmd('SISMEMBER', { asks[j].sym .. '_keys', asks[j].plan.old })
+      end
+
+      local replies = { conn:exec() }
+
+      for j = i, last do
+        local rok, member = replies[(j - i) * 2 + 1], replies[(j - i) * 2 + 2]
+
+        if not rok then
+          canon_fail("SISMEMBER has failed on %s: %s", shard.name, member)
+        end
+
+        local plan = asks[j].plan
+        plan.listed = plan.listed or tonumber(member) == 1
+      end
+    end
+
+    local todo = {}
+    for _, f in ipairs(found) do
+      if f.plan.listed then
+        todo[#todo + 1] = f
+      end
+    end
+
+    -- Token keys are hashes; anything else under such a name is not ours
+    -- and stays (asking for its fields would be an error reply)
+    local hashes = {}
+
+    for i = 1, #todo, pipeline_max do
+      local last = math.min(i + pipeline_max - 1, #todo)
+
+      for j = i, last do
+        conn:add_cmd('TYPE', { todo[j].key })
+      end
+
+      local replies = { conn:exec() }
+
+      for j = i, last do
+        local rok, ktype = replies[(j - i) * 2 + 1], replies[(j - i) * 2 + 2]
+
+        if rok and tostring(ktype) == 'hash' then
+          hashes[#hashes + 1] = todo[j]
+        else
+          ctx.stats.token_errors = ctx.stats.token_errors + 1
+        end
+      end
+    end
+
+    todo = hashes
+    ctx.stats.token_keys = ctx.stats.token_keys + #todo
+
+    if ctx.opts.write then
+      for i = 1, #todo, pipeline_max do
+        local last = math.min(i + pipeline_max - 1, #todo)
+
+        for j = i, last do
+          conn:add_cmd('HGETALL', { todo[j].key })
+        end
+
+        local replies = { conn:exec() }
+        -- Per target shard: what is written there and what is deleted here
+        local by_target = {}
+
+        for j = i, last do
+          local rok, flat = replies[(j - i) * 2 + 1], replies[(j - i) * 2 + 2]
+          local item = todo[j]
+
+          if rok and type(flat) == 'table' and #flat == 0 then
+            -- Gone since the SCAN step (it may name a key twice): nothing to move
+            ctx.stats.token_keys = ctx.stats.token_keys - 1
+          elseif rok and type(flat) == 'table' then
+            local target_key = item.plan.new .. item.key:sub(#item.plan.old + 1)
+            local target = ctx.shard_of(item.plan.new)
+            local t = by_target[target.name]
+
+            if not t then
+              t = { shard = target, write = {}, delete = {} }
+              by_target[target.name] = t
+            end
+
+            local cmds = {}
+            canon_merge_hash_cmds(cmds, target_key, flat, canon_is_token_counter)
+
+            if target == shard then
+              -- One transaction: the counters are added and the old key goes
+              cmds[#cmds + 1] = { 'DEL', { item.key } }
+              t.write[#t.write + 1] = cmds
+            else
+              t.write[#t.write + 1] = cmds
+              t.delete[#t.delete + 1] = { { 'DEL', { item.key } } }
+            end
+          else
+            canon_fail("cannot read %s on %s: %s; stopped, run again to go on",
+                item.key, shard.name, flat)
+          end
+        end
+
+        for _, t in pairs(by_target) do
+          local wok, werr = canon_exec_groups(t.shard.conn, t.write)
+
+          if not wok then
+            canon_fail("cannot write tokens to %s: %s; stopped, run again to go on",
+                t.shard.name, werr)
+          end
+
+          if #t.delete > 0 then
+            wok, werr = canon_exec_groups(conn, t.delete)
+
+            if not wok then
+              canon_fail("tokens were copied to %s but cannot be deleted on %s: %s; " ..
+                  "stopped: running again would count them twice",
+                  t.shard.name, shard.name, werr)
+            end
+          end
+        end
+      end
+    end
+  until cursor == '0'
+end
+
+-- In a dry run nothing appears in Redis, so the targets are remembered to
+-- tell that a second old user goes to the same canonical one
+local function canon_note_target(ctx, sym, target)
+  local id = sym .. '\0' .. target
+
+  if ctx.targets[id] then
+    return true
+  end
+
+  if ctx.ntargets < canon_targets_max then
+    ctx.targets[id] = true
+    ctx.ntargets = ctx.ntargets + 1
+  else
+    ctx.targets_dropped = true
+  end
+
+  return false
+end
+
+-- The sorted set of the stored tokens of a user: its members are token keys
+local function canon_move_zset(ctx, shard, target, plan)
+  local old_z, new_z = plan.old .. '_z', plan.new .. '_z'
+  local cursor = '0'
+  local same = target == shard
+
+  repeat
+    shard.conn:add_cmd('ZSCAN', { old_z, cursor, 'COUNT', tostring(ctx.opts.batch_size) })
+    local ok, res = shard.conn:exec()
+
+    if not ok or type(res) ~= 'table' then
+      -- No such set, or something else under this name
+      return
+    end
+
+    cursor = tostring(res[1])
+
+    local flat = res[2] or E
+    local write, delete = {}, {}
+
+    for j = 1, #flat, 2 do
+      local member, score = flat[j], flat[j + 1]
+      local new_member = member
+
+      if member:sub(1, #plan.old + 1) == plan.old .. '_' then
+        new_member = plan.new .. member:sub(#plan.old + 1)
+      end
+
+      local cmds = { { 'ZINCRBY', { new_z, tostring(score), new_member } } }
+
+      if same then
+        cmds[#cmds + 1] = { 'ZREM', { old_z, member } }
+      else
+        delete[#delete + 1] = { { 'ZREM', { old_z, member } } }
+      end
+
+      write[#write + 1] = cmds
+    end
+
+    local wok, werr = canon_exec_groups(target.conn, write)
+
+    if wok and #delete > 0 then
+      wok, werr = canon_exec_groups(shard.conn, delete)
+    end
+
+    if not wok then
+      canon_fail("cannot move the stored tokens of %s: %s; stopped", plan.old, werr)
+    end
+  until cursor == '0'
+end
+
+-- Step two: the users of one statfile on one shard. The hash with the learn
+-- counts moves, the stored tokens move, and the list of the statfile names
+-- the canonical user instead of the old one.
+local function canon_move_users(ctx, shard, sym, cursor)
+  local conn = shard.conn
+  local sym_keys = sym.symbol .. '_keys'
+  local stats = ctx.stats.symbols[sym.symbol]
+
+  repeat
+    if not ctx.may_scan() then
+      return cursor
+    end
+
+    conn:add_cmd('SSCAN', { sym_keys, cursor, 'COUNT', tostring(ctx.opts.batch_size) })
+    local ok, res = conn:exec()
+
+    if not ok or type(res) ~= 'table' then
+      canon_fail("SSCAN of %s has failed on %s: %s", sym_keys, shard.name, res)
+    end
+
+    cursor = tostring(res[1])
+
+    for _, key in ipairs(res[2] or E) do
+      stats.users = stats.users + 1
+
+      local plan = ctx.plan(key, sym.symbol)
+
+      if plan then
+        local target = ctx.shard_of(plan.new)
+
+        conn:add_cmd('HGETALL', { plan.old })
+        local mok, meta = conn:exec()
+
+        if not mok or type(meta) ~= 'table' then
+          canon_fail("cannot read %s on %s: %s", plan.old, shard.name, meta)
+        end
+
+        target.conn:add_cmd('SISMEMBER', { sym_keys, plan.new })
+        local eok, listed = target.conn:exec()
+
+        if not eok then
+          canon_fail("cannot ask for %s on %s: %s", plan.new, target.name, listed)
+        end
+
+        local merge = tonumber(listed) == 1
+
+        if not ctx.opts.write then
+          merge = canon_note_target(ctx, sym.symbol, plan.new) or merge
+        end
+
+        stats.moved = stats.moved + 1
+        if merge then
+          stats.merged = stats.merged + 1
+        end
+
+        if not ctx.opts.quiet then
+          io.write(string.format('%s: %s -> %s%s\n', sym.symbol, plan.old, plan.new,
+              merge and ' (merge)' or ''))
+        end
+
+        if ctx.opts.write then
+          canon_move_zset(ctx, shard, target, plan)
+
+          local write = {}
+          canon_merge_hash_cmds(write, plan.new, meta, canon_is_learn_count)
+          write[#write + 1] = { 'SADD', { sym_keys, plan.new } }
+
+          -- The hash goes with the first statfile that lists the user; for
+          -- the next one it is empty and only the lists change
+          local delete = {
+            { 'DEL', { plan.old } },
+            { 'SREM', { sym_keys, plan.old } },
+          }
+          local wok, werr
+
+          if target == shard then
+            for _, cmd in ipairs(delete) do
+              write[#write + 1] = cmd
+            end
+
+            wok, werr = canon_exec_groups(conn, { write })
+          else
+            wok, werr = canon_exec_groups(target.conn, { write })
+
+            if wok then
+              wok, werr = canon_exec_groups(conn, { delete })
+            end
+          end
+
+          if not wok then
+            canon_fail("cannot move %s to %s: %s; stopped, run again to go on",
+                plan.old, plan.new, werr)
+          end
+        end
+      elseif not lua_bayes_keys.canonical_user(key:match(ctx.matcher_of[sym.symbol]) or '') then
+        -- Not a mailbox and not a name: such a user stays as it is
+        stats.left = stats.left + 1
+      end
+    end
+  until cursor == '0'
+end
+
+-- Stable step order allows a new process to resume even if the configuration
+-- loader enumerates its statfiles or upstreams in another order.
+local function canon_run(ctx)
+  local steps = {}
+  table.sort(ctx.shards, function(a, b) return a.name < b.name end)
+  table.sort(ctx.matchers, function(a, b) return a.sym.symbol < b.sym.symbol end)
+  local signature = require('rspamd_cryptobox_hash').create()
+  local function add_step(shard, sym)
+    steps[#steps + 1] = { shard = shard, sym = sym }
+    signature:update(shard.name .. '\0' .. (sym and sym.symbol or '') .. '\0' ..
+        (sym and sym.stat_label or '') .. '\0')
+  end
+  signature:update(table.concat({ ctx.cls.name, ctx.cls.prefix_pattern,
+      tostring(ctx.cls.redis_params.db), ctx.opts.write and 'write' or 'dry-run' }, '\0') .. '\0')
+  for _, shard in ipairs(ctx.shards) do
+    add_step(shard)
+  end
+  for _, shard in ipairs(ctx.shards) do
+    for _, m in ipairs(ctx.matchers) do
+      add_step(shard, m.sym)
+    end
+  end
+
+  local id = signature:hex()
+  local first, cursor = 1, '0'
+  if ctx.opts.resume then
+    local saved, index, pos = ctx.opts.resume:match('^(%x+):(%d+):(%d+)$')
+    first = tonumber(index)
+    if saved ~= id or not first or not steps[first] then
+      canon_fail('invalid continuation token for this classifier and mode')
+    end
+    cursor = pos
+  end
+
+  for i = first, #steps do
+    local step = steps[i]
+    if step.sym then
+      cursor = canon_move_users(ctx, step.shard, step.sym, cursor)
+    else
+      cursor = canon_move_tokens(ctx, step.shard, cursor)
+    end
+    if cursor then
+      return string.format('%s:%d:%s', id, i, cursor)
+    end
+    cursor = '0'
+  end
+end
+
+local function canonicalize_handler(opts)
+  local selected = select_classifier(opts)
+
+  if not opts.batch_size or opts.batch_size < 1 then
+    canon_fail("--batch-size must be a positive number")
+  end
+
+  opts.batch_size = math.floor(opts.batch_size)
+  opts.max_batches = math.floor(opts.max_batches or 0)
+
+  for _, cls in ipairs(selected) do
+    local ctx = canon_prepare(cls, opts)
+    local stats = ctx.stats
+
+    rspamd_logger.messagex("classifier %s, key pattern %s: %s", cls.name, cls.prefix_pattern,
+        opts.write and "moving the statistics of users to their canonical form" or
+            "dry run, nothing is changed (use --write to change the data)")
+
+    -- All the tokens first: a user that the statfiles do not list any more
+    -- could not be told from a foreign key
+    local resume = canon_run(ctx)
+
+    local verb = opts.write and 'moved' or 'to move'
+
+    io.write(string.format('classifier %s: mode=%s complete=%s scan_steps=%d\n', cls.name,
+        opts.write and 'write' or 'dry-run', resume and 'no' or 'yes', ctx.batches))
+    io.write(string.format('token keys %s: %d (not hashes, left alone: %d)\n', verb,
+        stats.token_keys, stats.token_errors))
+
+    for _, m in ipairs(ctx.matchers) do
+      local st = stats.symbols[m.sym.symbol]
+
+      io.write(string.format('%s: users seen=%d, %s=%d, merged into a user that exists=%s%d, ' ..
+          'left alone (no canonical form)=%d\n',
+          m.sym.symbol, st.users, verb, st.moved,
+          ctx.targets_dropped and 'at least ' or '', st.merged, st.left))
+    end
+
+    if resume then
+      io.write(string.format('stopped after %d SCAN steps; continue with --resume %s\n',
+          ctx.batches, resume))
+    end
+  end
+end
+
 local function handler(args)
   local opts = parser:parse(args)
 
@@ -1382,6 +2082,8 @@ local function handler(args)
     restore_handler(opts)
   elseif command == 'migrate' then
     migrate_handler(opts)
+  elseif command == 'canonicalize' then
+    canonicalize_handler(opts)
   else
     parser:error('command %s is not implemented', command)
   end

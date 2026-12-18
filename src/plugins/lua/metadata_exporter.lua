@@ -938,6 +938,13 @@ local function get_general_metadata(task, flatten, no_content)
     r.ip = 'unknown'
   end
   r.user = task:get_user() or 'unknown'
+  -- Who the scan was for (the scan identity). A lane is always there. A scan
+  -- with no tenant or no account has no such field in the structured forms;
+  -- the flat form feeds templates, where a variable must have a value, and
+  -- gets an empty string: any word could be the id of a tenant
+  r.tenant = task:get_tenant() or (flatten and '' or nil)
+  r.account = task:get_account() or (flatten and '' or nil)
+  r.lane = task:get_lane()
   r.qid = task:get_queue_id() or 'unknown'
   r.subject = task:get_subject() or 'unknown'
   r.action = task:get_metric_action()
