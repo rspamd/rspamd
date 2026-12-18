@@ -248,13 +248,18 @@ lua_udp_maybe_push_error(struct lua_udp_cbdata *cbd, const char *err)
 		lua_pushboolean(L, false);
 		lua_pushstring(L, err);
 
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
 		if (cbd->item) {
-			rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+			rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 		}
 
 		if (lua_pcall(L, 2, 0, 0) != 0) {
 			msg_info("callback call failed: %s", lua_tostring(L, -1));
 		}
+
+		rspamd_worker_activity_leave(&act_scope);
 
 		lua_settop(L, top);
 		lua_udp_callback_done(&cbs);
@@ -279,13 +284,18 @@ lua_udp_push_data(struct lua_udp_cbdata *cbd, const char *data,
 		lua_pushboolean(L, true);
 		lua_pushlstring(L, data, len);
 
+		struct rspamd_worker_activity_scope act_scope;
+		rspamd_worker_activity_scope_init(&act_scope);
+
 		if (cbd->item) {
-			rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+			rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 		}
 
 		if (lua_pcall(L, 2, 0, 0) != 0) {
 			msg_info("callback call failed: %s", lua_tostring(L, -1));
 		}
+
+		rspamd_worker_activity_leave(&act_scope);
 
 		lua_settop(L, top);
 		lua_udp_callback_done(&cbs);

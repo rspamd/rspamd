@@ -210,6 +210,33 @@ local function bound_profile(task, settings_id)
   return nil
 end
 
+-- Task flags that describe what rspamd itself has done to the message, so a
+-- client must not be able to assert them through its own settings
+local client_forbidden_flags = {
+  -- Makes the reply carry the message body back (see the `body_block` protocol
+  -- flag); it is only meaningful once task:set_message() has replaced the body
+  message_rewrite = true,
+}
+
+-- Removes the flags above from client supplied settings, in place
+local function sanitize_client_settings(task, settings_obj)
+  if type(settings_obj) ~= 'table' or type(settings_obj.flags) ~= 'table' then
+    return settings_obj
+  end
+
+  local flags = {}
+  for _, fl in ipairs(settings_obj.flags) do
+    if client_forbidden_flags[tostring(fl):lower()] then
+      rspamd_logger.warnx(task, 'ignore flag %s in client supplied settings', fl)
+    else
+      flags[#flags + 1] = fl
+    end
+  end
+  settings_obj.flags = flags
+
+  return settings_obj
+end
+
 -- Checks for overridden settings within query params and returns 4 values:
 -- * Apply element
 -- * Settings ID element if found
@@ -236,7 +263,7 @@ local function check_query_settings(task)
         rspamd_logger.warnx(task, "both settings-id '%s' and settings headers are presented, ignore settings-id; ",
             tostring(settings_id))
       end
-      local settings_obj = parser:get_object()
+      local settings_obj = sanitize_client_settings(task, parser:get_object())
 
       -- Treat as low priority
       return settings_obj, nil, 1, profile

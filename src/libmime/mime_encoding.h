@@ -67,6 +67,16 @@ char *rspamd_mime_text_to_utf8(rspamd_mempool_t *pool,
 const char *rspamd_mime_utf16_other_order(const char *charset, const char *data, gsize len);
 
 /**
+ * Whether a byte that is ASCII may be something else in `charset`: part of a
+ * multi-byte character (Shift_JIS, GBK, UTF-16) or of an escape sequence
+ * (ISO-2022, UTF-7). A reader that takes the same bytes for a single-byte
+ * charset then sees ASCII text that a reader of `charset` does not
+ * @param charset canonical charset name (rspamd_mime_detect_charset)
+ * @param pool
+ */
+gboolean rspamd_mime_charset_hides_ascii(const char *charset, rspamd_mempool_t *pool);
+
+/**
  * Converts data from `in` to `out`,
  * returns `FALSE` if `enc` is not a valid iconv charset
  *
@@ -123,6 +133,16 @@ struct rspamd_charset_converter *rspamd_mime_get_converter_cached(
 	rspamd_mempool_t *pool,
 	gboolean is_canon,
 	UErrorCode *err);
+
+/**
+ * Whether data may be converted from a charset by the ICU in use: ICU before
+ * 78.1 crashes on crafted input in ISO-2022-CN-CNS (ICU-23165). The cached
+ * converters check this themselves, this is for the code that passes a name to
+ * ICU directly
+ * @param charset any name ICU opens a converter by
+ * @return FALSE if ICU must not convert from this charset
+ */
+gboolean rspamd_mime_charset_is_safe(const char *charset);
 
 /**
  * Performs charset->utf16 conversion

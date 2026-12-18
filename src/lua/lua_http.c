@@ -464,14 +464,19 @@ lua_http_push_error(struct lua_http_cbdata *cbd, const char *err)
 	lua_pushstring(L, err);
 
 
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+
 	if (cbd->item) {
-		rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+		rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 	}
 
 	if (lua_pcall(L, 1, 0, 0) != 0) {
 		msg_info("callback call failed: %s", lua_tostring(L, -1));
 		lua_pop(L, 1);
 	}
+
+	rspamd_worker_activity_leave(&act_scope);
 
 	lua_thread_pool_restore_callback(&lcbd);
 }
@@ -576,15 +581,20 @@ lua_http_finish_handler(struct rspamd_http_connection *conn,
 	/* Headers as caseless table */
 	rspamd_lua_caseless_table_push_from_http(L, msg->headers);
 
+	struct rspamd_worker_activity_scope act_scope;
+	rspamd_worker_activity_scope_init(&act_scope);
+
 	if (cbd->item) {
 		/* Replace watcher to deal with nested calls */
-		rspamd_symcache_set_cur_item(cbd->task, cbd->item);
+		rspamd_symcache_set_cur_item_scoped(cbd->task, cbd->item, &act_scope);
 	}
 
 	if (lua_pcall(L, 4, 0, err_idx) != 0) {
 		msg_info("callback call failed: %s", lua_tostring(L, -1));
 		lua_pop(L, 1);
 	}
+
+	rspamd_worker_activity_leave(&act_scope);
 
 	lua_pop(L, 1); /* Remove traceback function */
 

@@ -182,18 +182,30 @@ Encoded delimiters in a query value cannot smuggle a privileged argument
   Expect Symbol  SIMPLE_TEST
   Expect Symbol With Exact Options  FILE_SHM_PROBE  none
 
-Permissive proxy keeps the arguments next to a File query argument
-  [Documentation]  Taking File out of the URL must not damage the delimiter
-  ...              in front of the next argument, or the upstream loses it.
+Permissive proxy refuses the File query argument as well
+  [Documentation]  A query string is all that a forged or redirected GET can
+  ...              carry, so a privileged message source is only ever taken
+  ...              from a real request header, even where they are allowed.
   ${data} =  Get Binary File  ${MESSAGE}
   ${headers} =  Create Dictionary  Queue-Id=${TEST NAME}
   ...  Rcpt=qfilekeep-rcpt@example.net
   @{result} =  HTTP Status And Reason  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
   ...  /checkv2?File=${BENIGN_FILE}&From=qfilekeep@example.net  ${data}  ${headers}
-  Should Be Equal As Integers  ${result}[0]  200
-  ${json} =  Evaluate  __import__('json').loads($result[2])
-  Set Test Variable  ${SCAN_RESULT}  ${json}
-  Expect Symbol With Exact Options  REQUEST_ARG_PROBE  From=qfilekeep@example.net
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${DENIED}
+  @{result} =  HTTP Status And Reason  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  ...  /checkv2?Path=${BENIGN_FILE}  ${data}  ${headers}
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${DENIED}
+
+Permissive proxy hands a File header over to the upstream
+  [Documentation]  The header form keeps working: the proxy maps the file and
+  ...              the upstream scans what is in it.
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  Scan File  /dev/null  File=${BENIGN_FILE}
+  ...  From=hfilekeep@example.net  Rcpt=hfilekeep-rcpt@example.net
+  Expect Symbol  SIMPLE_TEST
+  Expect URL  file-by-reference.example.net
 
 Client Shm headers cannot override a permissive proxy's own triplet
   [Documentation]  The other proxy worker does forward through shared memory,

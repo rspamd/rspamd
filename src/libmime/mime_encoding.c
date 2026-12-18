@@ -165,6 +165,31 @@ rspamd_mime_utf16_other_order(const char *charset, const char *data, gsize len)
 	return rspamd_mime_utf16_data_is_be(data, len) ? "UTF-16LE" : "UTF-16BE";
 }
 
+gboolean
+rspamd_mime_charset_hides_ascii(const char *charset, rspamd_mempool_t *pool)
+{
+	UErrorCode uc_err = U_ZERO_ERROR;
+	struct rspamd_charset_converter *conv;
+
+	conv = rspamd_mime_get_converter_cached(charset, pool, TRUE, &uc_err);
+
+	if (conv == NULL || conv->is_internal) {
+		/* The internal tables are single-byte ones that keep ASCII */
+		return FALSE;
+	}
+
+	switch (ucnv_getType(conv->d.conv)) {
+	case UCNV_SBCS:
+	case UCNV_LATIN_1:
+	case UCNV_US_ASCII:
+	case UCNV_UTF8:
+	case UCNV_CESU8:
+		return FALSE;
+	default:
+		return TRUE;
+	}
+}
+
 int32_t
 rspamd_converter_to_uchars(struct rspamd_charset_converter *cnv,
 						   UChar *dest,
@@ -254,6 +279,69 @@ rspamd_charset_internal_table(const char *name)
 }
 
 /*
+ * ICU before 78.1 crashes on crafted input in ISO-2022-CN-CNS (ICU-23165): its
+ * converter takes the designator of ISO-IR-165 without having that table
+ * loaded and reads the next double-byte character through a null pointer.
+ * This is the name of that converter as ICU itself reports it
+ */
+#define RSPAMD_ICU_ISO_2022_CN_CNS "ISO_2022,locale=zh,version=2"
+#define RSPAMD_ICU_ISO_2022_CN_CNS_FIXED 78
+
+/* By the version of the library in use, which is not always the headers' one */
+static gboolean
+rspamd_icu_has_iso_2022_cn_cns_crash(void)
+{
+	UVersionInfo icu_version;
+
+	u_getVersion(icu_version);
+
+	return icu_version[0] < RSPAMD_ICU_ISO_2022_CN_CNS_FIXED;
+}
+
+/*
+ * Whether ICU must not convert with this converter. The name is the one of
+ * the opened converter and not the requested one: ICU reads the options after
+ * a comma on its own ("ISO_2022,locale=zh_TW,version=2"), so this converter
+ * can be opened with no alias of it involved
+ */
+static gboolean
+rspamd_icu_converter_is_unsafe(UConverter *conv)
+{
+	UErrorCode uc_err = U_ZERO_ERROR;
+	const char *name;
+
+	if (!rspamd_icu_has_iso_2022_cn_cns_crash()) {
+		return FALSE;
+	}
+
+	name = ucnv_getName(conv, &uc_err);
+
+	return U_SUCCESS(uc_err) && name != NULL &&
+		   strcmp(name, RSPAMD_ICU_ISO_2022_CN_CNS) == 0;
+}
+
+gboolean
+rspamd_mime_charset_is_safe(const char *charset)
+{
+	UErrorCode uc_err = U_ZERO_ERROR;
+	UConverter *conv;
+	gboolean ret = TRUE;
+
+	if (!rspamd_icu_has_iso_2022_cn_cns_crash()) {
+		return TRUE;
+	}
+
+	conv = ucnv_open(charset, &uc_err);
+
+	if (conv != NULL) {
+		ret = !rspamd_icu_converter_is_unsafe(conv);
+		ucnv_close(conv);
+	}
+
+	return ret;
+}
+
+/*
  * The cache key of a charset name: the name ICU resolves it to, so that
  * spellings of one charset share an entry, or the name itself when ICU has
  * no such alias
@@ -331,6 +419,13 @@ rspamd_mime_get_converter_cached(const char *enc,
 		if (table == NULL) {
 			conv = g_malloc0(sizeof(*conv));
 			conv->d.conv = ucnv_open(canon_name, err);
+
+			if (conv->d.conv != NULL && rspamd_icu_converter_is_unsafe(conv->d.conv)) {
+				/* As a charset with no converter: nothing is cached for it */
+				ucnv_close(conv->d.conv);
+				conv->d.conv = NULL;
+				*err = U_UNSUPPORTED_ERROR;
+			}
 
 			if (conv->d.conv != NULL) {
 				conv->canon_name = g_strdup(canon_name);
@@ -1002,6 +1097,7 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 
 			checked = TRUE;
 			text_part->real_charset = charset;
+			text_part->flags |= RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED;
 		}
 		else if (valid_utf8) {
 			SET_PART_UTF(text_part);
@@ -1027,6 +1123,7 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 				msg_info_task("detected charset: %s", charset);
 				checked = TRUE;
 				text_part->real_charset = charset;
+				text_part->flags |= RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED;
 			}
 			else if (valid_utf8) {
 				/* We already know that the input is valid utf, so skip heuristic */
@@ -1072,6 +1169,8 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 			return;
 		}
 
+		const char *before_check = charset_tok.begin;
+
 		if (rspamd_mime_charset_utf_check(&charset_tok, part_content->data,
 										  part_content->len, !checked)) {
 			if (checked) {
@@ -1092,6 +1191,11 @@ void rspamd_mime_text_part_maybe_convert(struct rspamd_task *task,
 		}
 		else {
 			const char *canon_charset;
+
+			if (charset_tok.begin != before_check) {
+				/* Declared as UTF-8 or ASCII, which its data is not: guessed */
+				text_part->flags |= RSPAMD_MIME_TEXT_PART_FLAG_CHARSET_GUESSED;
+			}
 
 			charset = charset_tok.begin;
 			/* CED may emit a non-IANA name; resolve aliases before conversion */

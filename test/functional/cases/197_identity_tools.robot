@@ -156,6 +156,11 @@ RESOLVE - ERRORS
   ...  /identity/resolve?connector=nobody&rcpt=x@acme.example  headers=${headers}
   Should Be Equal As Integers  ${result}[0]  404
   Should Contain  ${result}[1].decode()  no connector is named
+  # Resolve accepts scan arguments in the query, with the same source restrictions.
+  @{result} =  HTTP  GET  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}
+  ...  /identity/resolve?connector=mx&rcpt=x@acme.example&File=unused  headers=${headers}
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1].decode()  file and shm message sources are not allowed as query arguments
   # A directory that fails: an error identity, and why
   Resolve  query=connector=msa&user=bob@acme.example  TLS-Cert-Subject=CN=bob
   Identity Is  status=error  lane=outbound  source=none

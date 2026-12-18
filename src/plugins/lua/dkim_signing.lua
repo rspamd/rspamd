@@ -40,6 +40,7 @@ local settings = {
   domain = {},
   path = string.format('%s/%s/%s', rspamd_paths['DBDIR'], 'dkim', '$domain.$selector.key'),
   sign_local = true,
+  signature_ttl = 0,
   selector = 'dkim',
   symbol = 'DKIM_SIGNED',
   try_fallback = true,
@@ -52,7 +53,13 @@ local settings = {
 
 local N = 'dkim_signing'
 local redis_params
-local sign_func = rspamd_plugins.dkim.sign
+
+local function sign_func(task, params)
+  if settings.signature_ttl > 0 and params.expire == nil then
+    params.expire = os.time() + settings.signature_ttl
+  end
+  return rspamd_plugins.dkim.sign(task, params)
+end
 
 local function insert_sign_results(task, ret, hdr, dkim_params)
   if settings.use_milter_headers then

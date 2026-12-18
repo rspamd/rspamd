@@ -760,7 +760,7 @@ rdns_process_udp_read(int fd, struct rdns_io_channel *ioc)
 	/* First read packet from socket */
 	if (resolver->curve_plugin == NULL) {
 		r = recv(fd, in, sizeof(in), 0);
-		if (r > (int) (sizeof(struct dns_header) + sizeof(struct dns_query))) {
+		if (r >= (int) sizeof(struct dns_header)) {
 			req = rdns_find_dns_request(in, ioc);
 		}
 	}
@@ -769,7 +769,7 @@ rdns_process_udp_read(int fd, struct rdns_io_channel *ioc)
 															sizeof(in), resolver->curve_plugin->data, &req,
 															ioc->saddr, ioc->slen);
 		if (req == NULL &&
-			r > (int) (sizeof(struct dns_header) + sizeof(struct dns_query))) {
+			r >= (int) sizeof(struct dns_header)) {
 			req = rdns_find_dns_request(in, ioc);
 		}
 	}

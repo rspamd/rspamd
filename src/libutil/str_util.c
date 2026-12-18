@@ -2808,6 +2808,46 @@ rspamd_decode_qp_buf(const char *in, gsize inlen,
 				continue;
 			}
 			else {
+				if (c == ' ' || c == '\t') {
+					/*
+					 * RFC 2045, 6.7: blanks between '=' and the line break are
+					 * transport padding of a soft line break, to be removed
+					 */
+					const char *t = p;
+					gssize tremain = remain;
+
+					while (tremain > 0 && (*t == ' ' || *t == '\t')) {
+						t++;
+						tremain--;
+					}
+
+					if (tremain > 0 && (*t == '\r' || *t == '\n')) {
+						if (*t == '\r' && tremain > 1 && t[1] == '\n') {
+							t++;
+							tremain--;
+						}
+
+						p = t + 1;
+						remain = tremain - 1;
+
+						continue;
+					}
+				}
+
+				if (c == '=') {
+					/* Literal, but the next one may start a valid sequence */
+					if (end - o > 0) {
+						*o++ = '=';
+						p--;
+						remain++;
+					}
+					else {
+						return (-1);
+					}
+
+					continue;
+				}
+
 				/* Hack, hack, hack, treat =<garbage> as =<garbage> */
 				if (end - o > 1) {
 					*o++ = '=';
@@ -2836,7 +2876,14 @@ rspamd_decode_qp_buf(const char *in, gsize inlen,
 				}
 				else {
 					/* Treat =<good><rubbish> as =<good><rubbish> */
-					if (end - o > 2) {
+					if (c == '=' && end - o > 1) {
+						/* As above: this one is read again */
+						*o++ = '=';
+						*o++ = *(p - 2);
+						p--;
+						remain++;
+					}
+					else if (end - o > 2) {
 						*o++ = '=';
 						*o++ = *(p - 2);
 						*o++ = *(p - 1);

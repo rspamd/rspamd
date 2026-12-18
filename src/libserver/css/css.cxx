@@ -39,6 +39,8 @@ public:
 		/* Source order: at equal specificity a later rule wins */
 		unsigned order;
 		std::uint64_t specificity;
+		/* The views the rule belongs to, see css_media_view */
+		std::uint8_t media;
 	};
 	using selectors_bucket = std::vector<selector_entry>;
 	/*
@@ -53,6 +55,8 @@ public:
 	selectors_hash id_selectors;
 	selectors_bucket universal_selectors;
 	unsigned next_order = 0;
+	/* The screen views that some rule of a media query belongs to */
+	std::uint8_t conditional_views = 0;
 	/* Scratch space for the lookup, kept to avoid an allocation per tag */
 	std::vector<const selector_entry *> matched;
 	ankerl::unordered_dense::set<const selectors_bucket *> visited_classes;
@@ -73,11 +77,21 @@ css_style_sheet::~css_style_sheet()
 {
 }
 
-auto css_style_sheet::add_selector_rule(std::unique_ptr<css_selector> &&selector,
-										css_declarations_block_ptr decls) -> void
+auto css_style_sheet::conditional_views() const -> std::uint8_t
 {
-	if (pimpl->next_order >= impl::max_selectors) {
+	return pimpl->conditional_views;
+}
+
+auto css_style_sheet::add_selector_rule(std::unique_ptr<css_selector> &&selector,
+										css_declarations_block_ptr decls,
+										std::uint8_t media) -> void
+{
+	if (pimpl->next_order >= impl::max_selectors || (media & css_media_all) == 0) {
 		return;
+	}
+
+	if (!(media & css_media_bit(css_media_view::base))) {
+		pimpl->conditional_views |= media & css_media_screens;
 	}
 
 	const auto &key = selector->key();
@@ -107,11 +121,20 @@ auto css_style_sheet::add_selector_rule(std::unique_ptr<css_selector> &&selector
 	msg_debug_css("added selector: %s", selector->debug_str().c_str());
 	auto specificity = selector->specificity();
 	bucket->push_back(impl::selector_entry{std::move(selector), std::move(decls),
-										   pimpl->next_order++, specificity});
+										   pimpl->next_order++, specificity, media});
 }
 
-auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag) -> rspamd::html::html_block *
+auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag,
+									  css_media_view view) -> rspamd::html::html_block *
 {
+	const auto view_bit = css_media_bit(view);
+	const auto is_base = view == css_media_view::base;
+
+	if (!is_base && !(pimpl->conditional_views & view_bit)) {
+		/* Nothing is different on this screen */
+		return nullptr;
+	}
+
 	auto &budget = pimpl->match_budget;
 	if (!tag || !budget.consume(1 + tag->components.size())) {
 		return nullptr;
@@ -120,14 +143,21 @@ auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag) -> rspa
 	auto &matched = pimpl->matched;
 	matched.clear();
 	pimpl->visited_classes.clear();
+	auto has_conditional = false;
 
 	auto collect = [&](const impl::selectors_bucket &bucket) {
 		for (const auto &entry: bucket) {
+			if (!(entry.media & view_bit)) {
+				/* A rule of a media query that this view does not match */
+				continue;
+			}
 			if (!budget.consume()) {
 				return;
 			}
 			if (entry.selector->matches(tag, budget)) {
 				matched.push_back(&entry);
+				has_conditional = has_conditional ||
+								  !(entry.media & css_media_bit(css_media_view::base));
 			}
 		}
 	};
@@ -200,7 +230,7 @@ auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag) -> rspa
 	collect(pimpl->universal_selectors);
 
 	/* Do not apply a partial cascade when the document budget runs out. */
-	if (budget.remaining == 0 || matched.empty()) {
+	if (budget.remaining == 0 || matched.empty() || (!is_base && !has_conditional)) {
 		return nullptr;
 	}
 

@@ -84,6 +84,8 @@
 #include "rspamd_cxx_unit_monotonic_clock.hxx"
 #include "rspamd_cxx_unit_symcache_profile.hxx"
 #include "rspamd_cxx_unit_fast_random_fork.hxx"
+#include "rspamd_cxx_unit_worker_activity.hxx"
+#include "rspamd_cxx_unit_rdns_short_reply.hxx"
 #include "rspamd_cxx_unit_mailbox_canon.hxx"
 #include "rspamd_cxx_unit_scan_identity.hxx"
 #include "rspamd_cxx_unit_identity_resolve.hxx"

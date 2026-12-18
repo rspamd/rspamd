@@ -19,6 +19,8 @@ mime = true;
 # metadata keys, which make rspamd read a path or map a shared memory object
 # chosen by the client. TCP listeners only: unix sockets always permit these
 # inputs, since filesystem permissions control access there.
+# Only real request headers are honoured: the same names given as query
+# arguments are refused.
 # Do not enable on a listener reachable from untrusted networks. Authentication
 # and encryption do NOT authorize this capability.
 # `true` here for backwards compatibility; it becomes `false` by default in the

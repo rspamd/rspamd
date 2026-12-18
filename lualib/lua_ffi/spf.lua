@@ -64,8 +64,8 @@ struct rspamd_task;
 int rspamd_spf_resolve(struct rspamd_task *task, spf_cb_t callback,
 		void *cbdata);
 const char * rspamd_spf_get_domain (struct rspamd_task *task);
-struct spf_resolved * spf_record_ref (struct spf_resolved *rec);
-void spf_record_unref (struct spf_resolved *rec);
+struct spf_resolved * spf_record_ref_internal (struct spf_resolved *rec, const char *loc);
+void spf_record_unref_internal (struct spf_resolved *rec, const char *loc);
 char * spf_addr_mask_to_string (struct spf_addr *addr);
 struct spf_addr * spf_addr_match_task (struct rspamd_task *task, struct spf_resolved *rec);
 ]]
@@ -134,7 +134,7 @@ local function spf_resolve(task, cb)
 end
 
 local function spf_unref(rec)
-  ffi.C.spf_record_unref(rec)
+  ffi.C.spf_record_unref_internal(rec, 'lua_ffi/spf')
 end
 
 return {

@@ -1367,6 +1367,8 @@ lua_url_all(lua_State *L)
  * - `zw_spaces`: URL has some zero width spaces
  * - `url_displayed`: URL has some other url-like string in visible part
  * - `image`: URL is from src attribute of img HTML tag
+ * - `charset_hidden`: URL is hidden by the charset guessed for its part and
+ * shown by clients that do not guess
  * @return {table} URL flags
  */
 #define PUSH_FLAG(fl)                                         \

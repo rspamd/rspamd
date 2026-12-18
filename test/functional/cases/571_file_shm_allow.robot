@@ -12,6 +12,8 @@ ${RSPAMD_SCOPE}    Suite
 ${RSPAMD_URL_TLD}  ${RSPAMD_TESTDIR}/../lua/unit/test_tld.dat
 # Matches options.max_message in configs/file_shm_allow.conf
 ${MAX_MESSAGE}     ${65536}
+${DENIED}          file and shm message sources are not allowed on this connection
+${QUERY_DENIED}    file and shm message sources are not allowed as query arguments
 
 *** Test Cases ***
 File message source still works over TCP
@@ -53,6 +55,59 @@ V3 file metadata still works over TCP
   ...  From=allowv3file@example.net  Rcpt=allowv3file-rcpt@example.net
   Expect Symbol  SIMPLE_TEST
   Expect URL  file-by-reference.example.net
+
+File query argument is refused where file inputs are allowed
+  [Documentation]  A query string is all that a forged or redirected GET can
+  ...              carry, so the privileged message sources are only ever taken
+  ...              from real request headers, whatever the option says.
+  @{result} =  HTTP Status And Reason  GET  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
+  ...  /checkv2?File=${BENIGN_FILE}
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${QUERY_DENIED}
+  @{result} =  HTTP Status And Reason  GET  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
+  ...  /checkv2?path=${BENIGN_FILE}
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${QUERY_DENIED}
+  @{result} =  HTTP Status And Reason  GET  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
+  ...  /checkv2?Shm=/rspamd-never-opened
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${QUERY_DENIED}
+
+File query argument is refused by the controller
+  @{result} =  HTTP Status And Reason  GET  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}
+  ...  /checkv2?File=${BENIGN_FILE}
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${QUERY_DENIED}
+
+Client settings cannot make the reply echo a referenced file
+  [Documentation]  body_block makes the reply carry the message back once it
+  ...              has been rewritten. The rewrite flag is rspamd's own to set:
+  ...              a client asserting it through its settings would get the
+  ...              content of any file it names read back to it.
+  ${headers} =  Create Dictionary  File=${BENIGN_FILE}  Flags=body_block
+  ...  Settings={"flags":["message_rewrite"]}
+  @{result} =  HTTP With Headers  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL}
+  ...  /checkv2  ${EMPTY}  ${headers}
+  Should Be Equal As Integers  ${result}[0]  200
+  ${body} =  Evaluate  $result[1].decode('utf-8', 'replace')
+  Should Contain  ${body}  file-by-reference.example.net
+  Should Not Contain  ${body}  for details
+  Dictionary Should Not Contain Key  ${result}[2]  Message-Offset
+
+Controller plugin endpoints take no File header over TCP
+  [Documentation]  A plugin handler replies with what it derives from the
+  ...              message, the selectors one with whatever a client supplied
+  ...              selector extracts, so a referenced file would be read back.
+  ${headers} =  Create Dictionary  File=${BENIGN_FILE}
+  @{result} =  HTTP Status And Reason  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}
+  ...  /plugins/selectors/check_message?selector=words('raw')  x  ${headers}
+  Should Be Equal As Integers  ${result}[0]  400
+  Should Contain  ${result}[1]  ${DENIED}
+  # The endpoint itself is there and works on an inline body
+  ${data} =  Get Binary File  ${MESSAGE}
+  @{result} =  HTTP Status And Reason  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}
+  ...  /plugins/selectors/check_message?selector=words('raw')  ${data}
+  Should Be Equal As Integers  ${result}[0]  200
 
 File larger than max_message is rejected
   [Documentation]  A by-reference file must obey the very same size limit as

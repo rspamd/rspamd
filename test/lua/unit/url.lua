@@ -434,6 +434,42 @@ context("URL check functions", function()
     assert_not_nil(u, "cannot parse url with BOM in path")
     assert_equal("path", u:get_path())
     assert_true(u:get_flags().zw_spaces, "no zw_spaces flag for BOM in path")
+
+    -- Percent encoded zero width spaces outside of the host are just data
+    local encoded_cases = {
+      "https://www.google.com/maps/search/6560+Edenvale+Blvd+%0D%0A%E2%80%8BEden+Prairie,+MN+55346?entry=gmail&source=g",
+      "http://example.com/path?q=a%E2%80%8Bb text",
+      "http://example.com/path#a%EF%BB%BFb text",
+      -- Along with other raw non-ASCII characters
+      "http://example.com/caf\195\169/a%E2%80%8Bb text",
+    }
+
+    for _, c in ipairs(encoded_cases) do
+      u = url.create(pool, c)
+      assert_not_nil(u, "cannot parse " .. c)
+      assert_nil(u:get_flags().zw_spaces, "unexpected zw_spaces flag for " .. c)
+    end
+
+    -- They are still dropped from the decoded parts
+    u = url.create(pool, "http://example.com/pa%E2%80%8Bth text")
+    assert_not_nil(u, "cannot parse url with encoded ZWSP in path")
+    assert_equal("path", u:get_path())
+
+    -- Raw ones are flagged in any part
+    for _, c in ipairs({
+      "http://example.com/path?q=a\226\128\139b text",
+      "http://example.com/path#a\226\128\139b text",
+    }) do
+      u = url.create(pool, c)
+      assert_not_nil(u, "cannot parse " .. c)
+      assert_true(u:get_flags().zw_spaces, "no zw_spaces flag for " .. c)
+    end
+
+    -- In the host the encoded ones are flagged as well
+    u = url.create(pool, "http://exa%E2%80%8Bmple.com/ text")
+    assert_not_nil(u, "cannot parse url with encoded ZWSP in host")
+    assert_equal("example.com", u:get_host())
+    assert_true(u:get_flags().zw_spaces)
   end)
 
   test("URL regexp issue", function()

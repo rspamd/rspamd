@@ -5124,13 +5124,93 @@ auto html_process_input(struct rspamd_task *task,
 	 * the same tag and spend the shared budget twice */
 	ankerl::unordered_dense::map<const html_tag *, html_block *> img_cascade_blocks;
 
+	/*
+	 * What a block gets after its own declarations: relative sizes are resolved
+	 * once a stylesheet block has been merged, then come the formatting
+	 * elements, the display of the tag and the visibility
+	 */
+	auto complete_block = [&hc](const html_tag *tag, html_block *bl, bool css_merged) -> void {
+		if (css_merged) {
+			/*
+			 * The parent has already propagated into this block, so a
+			 * relative size coming from the stylesheet is still relative
+			 * and would never be compared against the visibility limits
+			 */
+			if (tag->parent && tag->parent->block) {
+				bl->resolve_sizes(*tag->parent->block,
+								  html_tag_bounded_by_parent(tag));
+			}
+			else {
+				static const html_block undefined_parent{};
+				bl->resolve_sizes(undefined_parent);
+			}
+		}
+
+		if (tag->formatting != 0 && tag->formatting <= hc->formatting_lists.size()) {
+			/*
+			 * As if these elements were open here again: what they set goes
+			 * over what the parent gave, the inner ones over the outer ones.
+			 * They stand before this element, so their blocks are ready
+			 */
+			for (const auto *fmt: hc->formatting_lists[tag->formatting - 1]) {
+				if (fmt->block) {
+					bl->propagate_block(*fmt->block, false);
+				}
+			}
+		}
+
+		/* Preserve inherited display:none when assigning tag defaults. */
+		if (!bl->has_display(html_block::hint) &&
+			!(bl->has_display(html_block::inherited) &&
+			  bl->display == css::css_display_value::DISPLAY_HIDDEN)) {
+			/* If we have no display field, we can check it by tag */
+			if (tag->flags & CM_HEAD) {
+				bl->set_display(css::css_display_value::DISPLAY_HIDDEN,
+								html_block::set);
+			}
+			else if (tag->flags & (CM_BLOCK | CM_TABLE)) {
+				bl->set_display(css::css_display_value::DISPLAY_BLOCK,
+								html_block::implicit);
+			}
+			else if (tag->flags & CM_ROW) {
+				bl->set_display(css::css_display_value::DISPLAY_TABLE_ROW,
+								html_block::implicit);
+			}
+			else {
+				bl->set_display(css::css_display_value::DISPLAY_INLINE,
+								html_block::implicit);
+			}
+		}
+
+		bl->compute_visibility();
+	};
+
+	/*
+	 * The screens that have rules of their own, in media queries. An element
+	 * that hides itself is laid out again for these: content that a query
+	 * shows, as the part of a responsive message that is made for a phone,
+	 * is read by those who open the message there, so it is not hidden text
+	 */
+	const auto conditional_views = hc->css_style ? hc->css_style->conditional_views() : 0;
+	constexpr css::css_media_view screen_views[] = {css::css_media_view::phone,
+													css::css_media_view::desktop};
+
 	/* Propagate styles */
-	hc->traverse_block_tags([&hc, &pool, &img_cascade_blocks](const html_tag *tag) -> bool {
+	hc->traverse_block_tags([&](const html_tag *tag) -> bool {
+		/* The block as the element and its ancestors define it, without the stylesheet */
+		html_block own_block{};
+		const auto in_stylesheet = hc->css_style && tag->id != Tag_UNKNOWN && tag->id < Tag_MAX;
+		auto css_merged = false;
+
+		if (conditional_views != 0 && tag->block) {
+			own_block = *tag->block;
+		}
+
 		/*
 		 * Unknown elements have negative ids and are inline elements to
 		 * a browser: class, id and universal rules apply to them
 		 */
-		if (hc->css_style && tag->id != Tag_UNKNOWN && tag->id < Tag_MAX) {
+		if (in_stylesheet) {
 			auto *css_block = hc->css_style->check_tag_block(tag);
 
 			if (html_tag_has_image(tag)) {
@@ -5156,59 +5236,44 @@ auto html_process_input(struct rspamd_task *task,
 					tag->block = css_block;
 				}
 
-				/*
-				 * The parent has already propagated into this block, so a
-				 * relative size coming from the stylesheet is still relative
-				 * and would never be compared against the visibility limits
-				 */
-				if (tag->parent && tag->parent->block) {
-					tag->block->resolve_sizes(*tag->parent->block,
-											  html_tag_bounded_by_parent(tag));
-				}
-				else {
-					static const html_block undefined_parent{};
-					tag->block->resolve_sizes(undefined_parent);
-				}
-			}
-		}
-		if (tag->block && tag->formatting != 0 && tag->formatting <= hc->formatting_lists.size()) {
-			/*
-			 * As if these elements were open here again: what they set goes
-			 * over what the parent gave, the inner ones over the outer ones.
-			 * They stand before this element, so their blocks are ready
-			 */
-			for (const auto *fmt: hc->formatting_lists[tag->formatting - 1]) {
-				if (fmt->block) {
-					tag->block->propagate_block(*fmt->block, false);
-				}
+				css_merged = true;
 			}
 		}
 
 		if (tag->block) {
-			/* Preserve inherited display:none when assigning tag defaults. */
-			if (!tag->block->has_display(html_block::hint) &&
-				!(tag->block->has_display(html_block::inherited) &&
-				  tag->block->display == css::css_display_value::DISPLAY_HIDDEN)) {
-				/* If we have no display field, we can check it by tag */
-				if (tag->flags & CM_HEAD) {
-					tag->block->set_display(css::css_display_value::DISPLAY_HIDDEN,
-											html_block::set);
-				}
-				else if (tag->flags & (CM_BLOCK | CM_TABLE)) {
-					tag->block->set_display(css::css_display_value::DISPLAY_BLOCK,
-											html_block::implicit);
-				}
-				else if (tag->flags & CM_ROW) {
-					tag->block->set_display(css::css_display_value::DISPLAY_TABLE_ROW,
-											html_block::implicit);
-				}
-				else {
-					tag->block->set_display(css::css_display_value::DISPLAY_INLINE,
-											html_block::implicit);
+			complete_block(tag, tag->block, css_merged);
+
+			/*
+			 * Hidden by what the element itself says, not by an ancestor: a
+			 * query cannot show what is inside of a hidden element
+			 */
+			if (conditional_views != 0 && in_stylesheet &&
+				tag->block->visibility_mask == html_block::invisible_flag &&
+				!(tag->parent && tag->parent->block &&
+				  tag->parent->block->visibility_mask == html_block::invisible_flag)) {
+				for (auto view: screen_views) {
+					if (!(conditional_views & css::css_media_bit(view))) {
+						continue;
+					}
+
+					auto *screen_css = hc->css_style->check_tag_block(tag, view);
+
+					if (!screen_css) {
+						continue;
+					}
+
+					auto screen_block = own_block;
+
+					screen_block.set_block(*screen_css);
+					complete_block(tag, &screen_block, true);
+
+					if (screen_block.visibility_mask != html_block::invisible_flag) {
+						/* The descendants are on that screen as well */
+						*tag->block = screen_block;
+						break;
+					}
 				}
 			}
-
-			tag->block->compute_visibility();
 
 			for (const auto *cld_tag: tag->children) {
 
@@ -5855,8 +5920,16 @@ auto html_process_input(struct rspamd_task *task,
 				html_process_block_tag(pool, &tag, hc);
 			}
 
-			if (hc->css_style && rules_matched < max_past_limit_blocks &&
-				tag.id != Tag_UNKNOWN && tag.id < Tag_MAX) {
+			static const html_block undefined_parent{};
+			/* The block without the stylesheet, for the screens of the media queries */
+			html_block own_block{};
+			const auto in_stylesheet = hc->css_style && tag.id != Tag_UNKNOWN && tag.id < Tag_MAX;
+
+			if (conditional_views != 0 && tag.block) {
+				own_block = *tag.block;
+			}
+
+			if (in_stylesheet && rules_matched < max_past_limit_blocks) {
 				if (auto *css_block = hc->css_style->check_tag_block(&tag)) {
 					rules_matched++;
 
@@ -5870,9 +5943,38 @@ auto html_process_input(struct rspamd_task *task,
 			}
 
 			if (tag.block) {
-				static const html_block undefined_parent{};
-
 				tag.block->resolve_sizes(undefined_parent);
+			}
+
+			/* As in the tree: what a media query shows on a screen is not hidden */
+			auto hides = [&](const html_block &b) -> bool {
+				return hides_by_itself(b) || (b.visibility_prop_mask && b.visibility_hidden);
+			};
+
+			if (conditional_views != 0 && in_stylesheet && tag.block && hides(*tag.block)) {
+				for (auto view: screen_views) {
+					if (rules_matched >= max_past_limit_blocks) {
+						break;
+					}
+
+					auto *screen_css = hc->css_style->check_tag_block(&tag, view);
+
+					if (!screen_css) {
+						continue;
+					}
+
+					rules_matched++;
+
+					auto screen_block = own_block;
+
+					screen_block.set_block(*screen_css);
+					screen_block.resolve_sizes(undefined_parent);
+
+					if (!hides(screen_block)) {
+						*tag.block = screen_block;
+						break;
+					}
+				}
 			}
 
 			return tag.block;

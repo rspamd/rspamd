@@ -377,6 +377,16 @@ PHISH_SENDER_A_2
   ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
   Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  From
 
+Repeated Content-Transfer-Encoding in a MIME part
+  Scan File  ${RSPAMD_TESTDIR}/messages/part_dup_cte.eml
+  ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
+  Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  Content-Transfer-Encoding
+
+Repeated Content-Type in a MIME part
+  Scan File  ${RSPAMD_TESTDIR}/messages/part_dup_ct.eml
+  ...  Settings={symbols_enabled = [MULTIPLE_UNIQUE_HEADERS]}
+  Expect Symbol With Score And Exact Options  MULTIPLE_UNIQUE_HEADERS  7.0  Content-Type
+
 PHISH_SENDER_B
   Scan File  ${RSPAMD_TESTDIR}/messages/phish_sender2.eml
   ...  Settings={symbols_enabled = [BROKEN_HEADERS]}
@@ -425,6 +435,18 @@ SUBJECT_HAS_CURRENCY
   Scan File  ${RSPAMD_TESTDIR}/messages/currency.eml
   ...  Settings={symbols_enabled = [SUBJECT_HAS_CURRENCY]}
   Expect Symbol  SUBJECT_HAS_CURRENCY
+
+CHARSET_HIDDEN_URL
+  # No charset, Shift_JIS is guessed: its lead byte takes the first letter of the link
+  Scan File  ${RSPAMD_TESTDIR}/messages/charset_hidden_url.eml
+  ...  Settings={symbols_enabled = [CHARSET_HIDDEN_URL]}
+  Expect Symbol With Exact Options  CHARSET_HIDDEN_URL  hidden.example.com
+
+CHARSET_HIDDEN_URL shown link
+  # The link is in both reads, with another tail in the single-byte one
+  Scan File  ${RSPAMD_TESTDIR}/messages/charset_shown_url.eml
+  ...  Settings={symbols_enabled = [CHARSET_HIDDEN_URL]}
+  Do Not Expect Symbol  CHARSET_HIDDEN_URL
 
 DATE_FAR_FUTURE_NO_TZ
   Scan File  ${RSPAMD_TESTDIR}/messages/date_no_tz_future.eml

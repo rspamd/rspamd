@@ -2,7 +2,7 @@
 
 -- KEYS: Input parameters
 -- KEYS[1] - prefix: The Redis key prefix used to store the bucket information.
--- KEYS[2] - now: The current time in milliseconds.
+-- KEYS[2] - now: The current time in milliseconds (used merely to initialize a new bucket).
 -- KEYS[3] - dynamic_rate_multiplier: A multiplier to adjust the rate limit dynamically.
 -- KEYS[4] - dynamic_burst_multiplier: A multiplier to adjust the burst limit dynamically.
 -- KEYS[5] - max_dyn_rate: The maximum allowed value for the dynamic rate multiplier.
@@ -102,7 +102,10 @@ else
 end
 
 -- 6. Set the updated values back to Redis and update the expiration time for the bucket
-redis.call('HMSET', prefix, 'b', tostring(burst), 'p', tostring(pending), 'l', KEYS[2])
+-- The leak clock (`l`) is deliberately left intact: it is advanced by the check script only,
+-- otherwise the time between the last check and this update would never be leaked, or
+-- would be leaked twice if `now` is behind the stored value
+redis.call('HMSET', prefix, 'b', tostring(burst), 'p', tostring(pending))
 redis.call('EXPIRE', prefix, KEYS[7])
 
 -- 7. Return the updated burst value, dynamic rate multiplier, and dynamic burst multiplier

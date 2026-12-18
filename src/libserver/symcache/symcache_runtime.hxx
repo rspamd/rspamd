@@ -119,6 +119,8 @@ class symcache_runtime {
 		passthrough,
 	};
 	bool profile;
+	/* Some item was not run because of a passthrough result or the score limit */
+	bool items_skipped_by_result;
 	/* Every item of the task is timed precisely (RSPAMD_TASK_FLAG_PROFILE) */
 	bool profile_all;
 	/* Precise timings, indexed as dynamic_items; nullptr when nothing is timed */
@@ -160,6 +162,12 @@ class symcache_runtime {
 	static auto should_skip(const cache_item *item, check_status status) -> bool;
 	/* Marks every not started item of the stages before `stage` as skipped */
 	auto sweep_earlier_stages(struct rspamd_task *task, exec_stage stage) -> void;
+	/**
+	 * Task soft rejected by the hang blacklist, idempotent stage: only the
+	 * symbols with the `hang_blocked` flag run, the others are marked skipped
+	 * (so that no dependency of a flagged symbol can start them)
+	 */
+	auto skip_unflagged_idempotent(struct rspamd_task *task) -> void;
 
 public:
 	/**
@@ -283,6 +291,15 @@ public:
 	auto get_cur_item() const -> auto
 	{
 		return cur_item;
+	}
+
+	/**
+	 * True if any item was not run because of a passthrough result or the
+	 * score limit (the task was not really scanned in full)
+	 */
+	auto skipped_by_result() const -> bool
+	{
+		return items_skipped_by_result;
 	}
 
 	/**

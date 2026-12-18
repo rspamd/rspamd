@@ -3,7 +3,9 @@
 
   # https://tools.ietf.org/html/rfc2045#section-5.1
 
-  ccontent = ctext | FWS | '(' @{ fcall balanced_ccontent; };
+  # RFC 5322 quoted-pair: an escaped character, e.g. "\)" inside a comment
+  quoted_pair = "\\" (32..126 | "\t");
+  ccontent = ctext | FWS | quoted_pair | '(' @{ fcall balanced_ccontent; };
   balanced_ccontent := ccontent* ')' @{ fret; };
   comment        =   "(" (FWS? ccontent)* FWS? ")";
   CFWS           =   ((FWS? comment)+ FWS?) | FWS;
@@ -13,11 +15,17 @@
                     (((FWS? qcontent)* FWS?) >Quoted_Str_Start %Quoted_Str_End)
                   DQUOTE) CFWS?;
   token = 0x21..0x27 | 0x2a..0x2b | 0x2c..0x2e | 0x30..0x39 | 0x41..0x5a | 0x5e..0x7e;
-  value = (quoted_string | (token -- ('"' | 0x3d | utf8_2c | utf8_3c | utf8_4c))+) >Param_Value_Start %Param_Value_End;
+  # Readers take an unquoted value up to a space, a `;' or a comment, whatever
+  # it is made of: tspecials (name[1].exe), raw 8bit bytes, an encoded word.
+  # The Content-Type parser reads `name' the same way
+  uvalue_char = (0x21..0x7e | 0x80..0xff) - (";" | "(");
+  uvalue = (uvalue_char - '"') uvalue_char*;
+  value = (quoted_string | uvalue) >Param_Value_Start %Param_Value_End;
   attribute = (quoted_string | (token -- ('"' | '='))+) >Param_Name_Start %Param_Name_End;
   # An empty value (name=;) is none, but for a piece, and the parameters
   # after it are read
-  parameter = (CFWS? attribute FWS? "=" FWS? value? CFWS?) %Param_End;
+  # Comments are allowed between any tokens: name (c) = (c) value
+  parameter = (CFWS? attribute CFWS? "=" CFWS? value? CFWS?) %Param_End;
 
   ietf_token = token+;
   custom_x_token = /x/i "-" token+;
@@ -25,7 +33,7 @@
   disposition_type = /inline/i %Disposition_Inline | /attachment/i %Disposition_Attachment
     | extension_token >Disposition_Start %Disposition_End;
   disposition_parm = parameter;
-  content_disposition = disposition_type (";" disposition_parm)*;
+  content_disposition = CFWS? disposition_type CFWS? (";" disposition_parm)*;
 
   prepush {
     if (top >= RSPAMD_RAGEL_MAX_COMMENT_NESTING) {

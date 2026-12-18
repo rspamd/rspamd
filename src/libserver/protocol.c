@@ -161,9 +161,12 @@ rspamd_protocol_escape_braces(struct rspamd_task *task, rspamd_ftok_t *in)
 /* Methods of the check commands, also the Allow field of a 405 reply */
 #define RSPAMD_PROTOCOL_CHECK_METHODS "GET, POST"
 
-void rspamd_protocol_query_to_headers(struct rspamd_task *task,
-									  struct rspamd_http_message *msg,
-									  const char *const *skip)
+static gboolean rspamd_protocol_is_privileged_header(const rspamd_ftok_t *hn_tok);
+
+gboolean
+rspamd_protocol_query_to_headers(struct rspamd_task *task,
+								 struct rspamd_http_message *msg,
+								 const char *const *skip)
 {
 	GHashTable *query_args;
 	GHashTableIter it;
@@ -173,7 +176,7 @@ void rspamd_protocol_query_to_headers(struct rspamd_task *task,
 	query_args = rspamd_http_message_parse_query(msg);
 
 	if (query_args == NULL) {
-		return;
+		return TRUE;
 	}
 
 	/* Insert the query params as HTTP headers */
@@ -190,6 +193,27 @@ void rspamd_protocol_query_to_headers(struct rspamd_task *task,
 			/* The header name would be cut at the NUL byte */
 			msg_debug_protocol("skip query key with a NUL byte");
 			continue;
+		}
+
+		if (rspamd_protocol_is_privileged_header(key)) {
+			/*
+			 * A query argument is all that a forged or redirected GET can
+			 * carry, so the privileged message source controls are only
+			 * ever taken from real request headers, whatever the transport
+			 */
+			msg_info_protocol("deny privileged message source query "
+							  "argument %T from %s: file/shm inputs must be "
+							  "passed as request headers",
+							  key,
+							  rspamd_inet_address_to_string_pretty(task->client_addr));
+			g_set_error(&task->err, rspamd_protocol_quark(), 400,
+						"file and shm message sources are not allowed "
+						"as query arguments");
+			/* This is a client error, so report it as a genuine 400 */
+			task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+			g_hash_table_unref(query_args);
+
+			return FALSE;
 		}
 
 		for (const char *const *cur = skip; cur != NULL && *cur != NULL; cur++) {
@@ -213,6 +237,8 @@ void rspamd_protocol_query_to_headers(struct rspamd_task *task,
 	}
 
 	g_hash_table_unref(query_args);
+
+	return TRUE;
 }
 
 static gboolean
@@ -354,8 +380,7 @@ rspamd_protocol_handle_url(struct rspamd_task *task,
 	}
 
 	if (u.field_set & (1u << UF_QUERY)) {
-		/* In case if we have a query, we need to store it somewhere */
-		rspamd_protocol_query_to_headers(task, msg, NULL);
+		return rspamd_protocol_query_to_headers(task, msg, NULL);
 	}
 
 	return TRUE;
@@ -508,6 +533,12 @@ rspamd_protocol_handle_flag(struct rspamd_task *task, const char *str,
 	CHECK_TASK_FLAG("no_stat", RSPAMD_TASK_FLAG_NO_STAT);
 	CHECK_TASK_FLAG("ssl", RSPAMD_TASK_FLAG_SSL);
 	CHECK_TASK_FLAG("profile", RSPAMD_TASK_FLAG_PROFILE);
+
+	if (!known && COMPARE_FLAG_LIT("ignore_hang_blacklist")) {
+		task->hang_bypass = TRUE;
+		known = TRUE;
+		msg_debug_protocol("add flag ignore_hang_blacklist");
+	}
 
 	CHECK_PROTOCOL_FLAG("milter", RSPAMD_TASK_PROTOCOL_FLAG_MILTER);
 	CHECK_PROTOCOL_FLAG("zstd", RSPAMD_TASK_PROTOCOL_FLAG_COMPRESSED);

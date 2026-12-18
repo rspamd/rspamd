@@ -1,0 +1,19 @@
+From: sender@example.com
+To: rcpt@example.com
+Subject: test
+Date: Mon, 14 Dec 2026 10:00:00 +0000
+Message-ID: <part-dup-cte@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="XX"
+
+--XX
+Content-Type: text/plain
+
+see attached
+--XX
+Content-Type: application/octet-stream; name="a.bin"
+Content-Transfer-Encoding: 7bit
+Content-Transfer-Encoding: base64
+
+TVogZmlyc3QgaGFsZiBvZiBhIGZpbGU=
+--XX--

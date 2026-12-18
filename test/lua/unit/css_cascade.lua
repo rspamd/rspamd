@@ -230,4 +230,88 @@ context("CSS cascade", function()
     assert_equal('HID', invisible('#p .h{display:none} .x.y.z.w .h{display:block}',
         '<div id="p" class="x y z w"><span class="h">HID</span></div>'))
   end)
+
+  -- 8. media queries: what a screen shows is not hidden text
+  local mobile = '@media only screen and (max-width: 580px) { .d { display: none !important } ' ..
+      '.m { display: block !important; max-height: none !important; overflow: visible !important } }'
+
+  test("content shown by a width media query is not hidden", function()
+    -- the block of a responsive message that is made for a phone
+    assert_equal('', invisible(mobile, '<div class="d">DESK</div>' ..
+        '<div class="m" style="display: none; max-height: 0; overflow: hidden;"><p>SHOWN</p></div>'))
+    assert_equal('', invisible('@media (max-width:600px){.m{display:block!important}}',
+        '<table><tr class="m" style="display:none"><td>SHOWN</td></tr></table>'))
+    -- hidden by the stylesheet, shown by a later rule of a query
+    assert_equal('', invisible('.m{display:none} @media screen and (max-width:480px){.m{display:block}}',
+        '<div class="m">SHOWN</div>'))
+    -- other ways to hide and to show
+    assert_equal('', invisible('@media (max-width:600px){.m{max-height:none!important;overflow:visible!important}}',
+        '<div class="m" style="max-height:0;overflow:hidden">SHOWN</div>'))
+    assert_equal('', invisible('@media (max-width:600px){.m{font-size:14px!important}}',
+        '<span class="m" style="font-size:0">SHOWN</span>'))
+    assert_equal('', invisible('@media (max-width:600px){.m{visibility:visible!important}}',
+        '<span class="m" style="visibility:hidden">SHOWN</span>'))
+    -- a wide screen, a list of queries, a query inside of a query
+    assert_equal('', invisible('.w{display:none} @media (min-width:600px){.w{display:block}}',
+        '<div class="w">SHOWN</div>'))
+    assert_equal('', invisible('@media print, screen and (max-device-width:480px){.m{display:block!important}}',
+        '<div class="m" style="display:none">SHOWN</div>'))
+    assert_equal('', invisible('@media screen{@media (max-width:600px){.m{display:block!important}}}',
+        '<div class="m" style="display:none">SHOWN</div>'))
+  end)
+
+  test("a media query shows only what its rules win", function()
+    -- the inline style wins over a normal declaration
+    assert_equal('HID', invisible('@media (max-width:600px){.m{display:block}}',
+        '<div class="m" style="display:none">HID</div>'))
+    -- and a more specific rule over a less specific one
+    assert_equal('HID', invisible('#i{display:none} @media (max-width:600px){.m{display:block}}',
+        '<div class="m" id="i">HID</div>'))
+    -- hidden again by a query of the same screen
+    assert_equal('HID', invisible('@media (max-width:600px){.m{display:block!important}} ' ..
+        '@media (max-width:480px){.m{display:none!important}}',
+        '<div class="m" style="display:none">HID</div>'))
+    -- only one of the two ways to hide is undone
+    assert_equal('HID', invisible('@media (max-width:600px){.m{display:block!important}}',
+        '<div class="m" style="display:none;font-size:0">HID</div>'))
+    -- display does not undo opacity
+    assert_equal('HID', invisible('@media (max-width:600px){.m{display:block!important}}',
+        '<div class="m" style="opacity:0">HID</div>'))
+    -- a rule for another element
+    assert_equal('HID', invisible('@media (max-width:600px){.k{display:block!important}}',
+        '<div class="m" style="display:none">HID</div>'))
+  end)
+
+  test("a media query that no screen matches shows nothing", function()
+    local body = '<div class="m" style="display:none">HID</div>'
+    for _, q in ipairs({ '(max-width:1px)', '(max-width:300px)', '(min-width:5000px)', 'print',
+                         'print and (max-width:600px)', 'not screen and (max-width:600px)',
+                         '(min-width:481px) and (max-width:768px)', '(max-width:600)',
+                         '(prefers-color-scheme:dark)', '(max-width:600px) and (color)' }) do
+      assert_equal('HID', invisible('@media ' .. q .. '{.m{display:block!important}}', body), q)
+    end
+    assert_equal('HID', invisible('@supports (max-width:600px){.m{display:block!important}}', body))
+  end)
+
+  test("a media query does not show what an ancestor hides", function()
+    assert_equal('HID', invisible('@media (max-width:600px){.m{display:block!important}}',
+        '<div style="display:none"><span class="m">HID</span></div>'))
+    assert_equal('HID', invisible('@media (max-width:600px){.m{display:block!important}}',
+        '<div style="display:none"><span class="m" style="display:none">HID</span></div>'))
+    -- what is hidden inside of a shown block stays hidden
+    assert_equal('HID', invisible('@media (max-width:600px){.m{display:block!important}}',
+        '<div class="m" style="display:none">SHOWN<span style="display:none">HID</span></div>'))
+    -- a shown block inside of a shown block
+    assert_equal('', invisible('@media (max-width:600px){.m{display:block!important}}',
+        '<div class="m" style="display:none">SHOWN<span class="m" style="display:none">TOO</span></div>'))
+  end)
+
+  test("a media query hides nothing", function()
+    -- what a phone does not show is read on a desktop
+    assert_equal('', invisible(mobile, '<div class="d">SHOWN</div>'))
+    assert_equal('', invisible('@media (min-width:1px){.d{display:none!important}}',
+        '<div class="d">SHOWN</div>'))
+    assert_equal('', invisible('@media (max-width:600px){.d{font-size:0}}',
+        '<div class="d">SHOWN</div>'))
+  end)
 end)

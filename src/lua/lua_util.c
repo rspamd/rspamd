@@ -20,6 +20,7 @@
 #include "libmime/email_addr.h"
 #include "libmime/content_type.h"
 #include "libmime/mime_headers.h"
+#include "libmime/mime_encoding.h"
 #include "libutil/hash.h"
 #include "libutil/str_util.h"
 #include "libutil/cxx/utf8_util.h"
@@ -2268,6 +2269,12 @@ lua_util_to_utf8(lua_State *L)
 	}
 
 	if (t->len > (G_MAXINT32 / 2 - 16)) {
+		lua_pushnil(L);
+		return 1;
+	}
+
+	if (!rspamd_mime_charset_is_safe(charset)) {
+		/* ICU would crash on this input, see rspamd_mime_charset_is_safe */
 		lua_pushnil(L);
 		return 1;
 	}

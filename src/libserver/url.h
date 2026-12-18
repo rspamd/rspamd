@@ -60,9 +60,12 @@ enum rspamd_url_flags {
 	RSPAMD_URL_FLAG_REDIRECT_TARGET = 1u << 24u,
 	RSPAMD_URL_FLAG_INVISIBLE = 1u << 25u,
 	RSPAMD_URL_FLAG_SPECIAL = 1u << 26u,
+	/* Found only when a part with a guessed charset is read as clients that do not guess */
+	RSPAMD_URL_FLAG_CHARSET_HIDDEN = 1u << 27u,
 
 };
-#define RSPAMD_URL_MAX_FLAG_SHIFT (26u)
+/* The number of flags: shifts are below it */
+#define RSPAMD_URL_MAX_FLAG_SHIFT (28u)
 
 /*
  * Flags that should propagate from an outer (parent) URL to an inner URL

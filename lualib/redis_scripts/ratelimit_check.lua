@@ -10,7 +10,7 @@
 -- KEYS[7]: Enable dynamic ratelimits
 
 -- Redis keys used:
--- l: Last hit (time in milliseconds)
+-- l: Last leak time (in milliseconds), advanced by this script only
 -- b: Current burst (number of tokens in the bucket)
 -- p: Pending messages (number of messages in processing)
 -- dr: Current dynamic rate multiplier (*10000)
@@ -55,27 +55,32 @@ pending = pending + nrcpt -- this message
 -- Perform leak
 if burst + pending > 0 then
   -- If we have any time passed
-  if burst > 0 and last < now then
-    if enable_dynamic then
-      dynr = tonumber(redis.call('HGET', prefix, 'dr'))
-      if dynr then
-        dynr = dynr / 10000.0
-        if dynr == 0 then
-          dynr = 0.0001
+  if last < now then
+    if burst > 0 then
+      if enable_dynamic then
+        dynr = tonumber(redis.call('HGET', prefix, 'dr'))
+        if dynr then
+          dynr = dynr / 10000.0
+          if dynr == 0 then
+            dynr = 0.0001
+          end
+        else
+          dynr = 1.0
         end
       else
         dynr = 1.0
       end
-    else
-      dynr = 1.0
+      leak_rate = leak_rate * dynr
+      leaked = ((now - last) * leak_rate)
+      if leaked > burst then
+        leaked = burst
+      end
+      burst = burst - leaked
+      redis.call('HINCRBYFLOAT', prefix, 'b', -(leaked))
     end
-    leak_rate = leak_rate * dynr
-    leaked = ((now - last) * leak_rate)
-    if leaked > burst then
-      leaked = burst
-    end
-    burst = burst - leaked
-    redis.call('HINCRBYFLOAT', prefix, 'b', -(leaked))
+    -- This script is the only one that moves the leak clock of an existing
+    -- bucket: it is advanced even for an empty bucket, so the tokens added
+    -- later do not leak for the time when the bucket was idle
     redis.call('HSET', prefix, 'l', tostring(now))
   end
 

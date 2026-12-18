@@ -210,24 +210,35 @@ repeat:
 				break;
 			}
 			if ((q = base64_table_dec[*c++]) >= 254) {
-				leftover++;
-
 				if (q == 254) {
-					if (inlen-- != 0) {
+					/*
+					 * Two pads end a quantum of one byte, and more data may
+					 * follow it. A single '=' here is not a padding: it is
+					 * skipped as any other invalid character, and must not
+					 * take a valid one with it
+					 */
+					const uint8_t *t = c;
+					size_t tlen = inlen;
+
+					while (tlen > 0 && base64_table_dec[*t] == 255) {
+						t++;
+						tlen--;
+					}
+
+					if (tlen > 0 && base64_table_dec[*t] == 254) {
+						c = t + 1;
+						inlen = tlen - 1;
 						leftover = 0;
-						q = base64_table_dec[*c++];
-						ret = ((q == 254) && (inlen == 0)) ? 1 : 0;
-						break;
+						ret = (inlen == 0) ? 1 : 0;
 					}
 					else {
-						ret = 1;
-						break;
+						ret = (tlen == 0) ? 1 : 0;
 					}
 				}
 				else {
-					leftover--;
+					ret = 0;
 				}
-				/* If we get here, there was an error: */
+
 				break;
 			}
 			*o++ = carry | (q >> 2);
@@ -242,12 +253,13 @@ repeat:
 			}
 			if ((q = base64_table_dec[*c++]) >= 254) {
 				/*
-				 * When q == 254, the input char is '='. Return 1 and EOF.
-				 * When q == 255, the input char is invalid. Return 0 and EOF.
+				 * When q == 254, the input char is '=': a quantum of two bytes.
+				 * When q == 255, the input char is invalid and is skipped.
 				 */
-				if (q == 254 && inlen == 0) {
-					ret = 1;
+				if (q == 254) {
+					/* The quantum is over, whatever follows starts a new one */
 					leftover = 0;
+					ret = (inlen == 0) ? 1 : 0;
 				}
 				else {
 					ret = 0;

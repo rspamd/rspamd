@@ -34,9 +34,13 @@ CHECK HEADERS WITHOUT TEST SYMBOL
   # Check My-Spamd-Bar header
   Expect Added Header  My-Spamd-Bar  /
   Do Not Expect Removed Header  My-Spamd-Bar
-  # Check X-Spam-Level header
+  # A header that is not added must still be removed, or a forged one survives
   Do Not Expect Added Header  X-Spam-Level
   Expect Removed Header  X-Spam-Level
+  Do Not Expect Added Header  X-OS-Fingerprint
+  Expect Removed Header  X-OS-Fingerprint
+  # Check remove-headers routine
+  Expect Removed Header  X-Test-Remove
 
 CHECK HEADERS FROM LOCAL IP
   # Only the routines listed in local_headers run for local connections

@@ -845,7 +845,9 @@ local function get_extra_tables()
 end
 
 local function clickhouse_collect(task)
-  if task:has_flag('skip') then
+  -- A message soft rejected by the hang blacklist is skipped but not parsed:
+  -- it still gets a row (the message level columns keep their defaults)
+  if task:has_flag('skip') and not lua_util.is_hang_blocked(task) then
     return
   end
 
@@ -1048,7 +1050,8 @@ local function clickhouse_collect(task)
   local digest = ''
 
   if settings.enable_digest then
-    digest = task:get_digest()
+    -- nil for a task without a parsed message
+    digest = task:get_digest() or ''
   end
 
   local task_uuid = ''
@@ -2160,7 +2163,7 @@ if opts then
       name = 'CLICKHOUSE_COLLECT',
       type = 'idempotent',
       callback = clickhouse_collect,
-      flags = 'empty,explicit_disable,ignore_passthrough',
+      flags = 'empty,explicit_disable,ignore_passthrough,hang_blocked',
       augmentations = { string.format("timeout=%f", settings.timeout) },
     })
     rspamd_config:register_finish_script(function(task)
