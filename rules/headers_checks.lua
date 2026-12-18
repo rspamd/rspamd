@@ -483,7 +483,7 @@ rspamd_config.PREVIOUSLY_DELIVERED = {
       return false
     end
     for _, rcvd in ipairs(rcvds) do
-      local _, _, addr = rcvd['decoded']:lower():find("%sfor%s<(.-)>")
+      local _, _, addr = rcvd['decoded']:lower():find("%sfor%s<([^<>]*)>")
       if addr then
         for _, toa in ipairs(to) do
           if toa and toa.addr:lower() == addr then
