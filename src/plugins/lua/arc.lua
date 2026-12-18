@@ -880,7 +880,7 @@ local function prepare_arc_selector(task, sel)
 
     local function arc_result_from_ar(ar_header)
       ar_header = ar_header or ""
-      for k, v in string.gmatch(ar_header, "(%w+)=(%w+)") do
+      for k, v in string.gmatch(ar_header, "%f[%w](%w+)=(%w+)") do
         if k == 'arc' then
           return v
         end
@@ -1108,7 +1108,8 @@ if settings.adjust_dmarc and settings.whitelisted_signers_map then
       return nil
     end
     -- Some implementations put an address there
-    domain = domain:match('^<?(.-)>?$'):match('([^@]*)$'):gsub('%.$', '')
+    domain = domain:match('^<?(.-)>?$')
+    domain = (domain:match('^.*@(.*)$') or domain):gsub('%.$', '')
     if domain == '' then
       return nil
     end

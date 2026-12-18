@@ -172,7 +172,11 @@ local function relationship_part_name(source_part)
     return '_rels/.rels'
   end
 
-  local directory, filename = source_part:match('^(.-)([^/]+)$')
+  -- Greedy up to the last '/': a lazy directory rescans the name at every byte
+  local directory, filename = source_part:match('^(.*/)([^/]+)$')
+  if not directory then
+    directory, filename = '', source_part
+  end
   return string.format('%s_rels/%s.rels', directory, filename)
 end
 
@@ -533,7 +537,7 @@ exports.open = function(data, requested_options, requested_state)
 end
 
 local function relationship_short_type(relationship_type)
-  return relationship_type:match('([^/]+)$') or relationship_type
+  return relationship_type:match('^.*/([^/]+)$') or relationship_type
 end
 
 -- Summarise the risk-relevant relationships of an opened package: embedded

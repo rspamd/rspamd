@@ -25,7 +25,9 @@ local function mid_check_func(task)
     task:insert_result('MID_BARE_IP', 1.0)
   end
   -- Check for non-FQDN RHS
-  if mid:find("@[^%.]+>?$") then
+  -- An '@' with no dot after it; matching stops at the next '@' so that a
+  -- run of them is scanned once
+  if mid:find("@[^%.@]*[^%.]$") then
     task:insert_result('MID_RHS_NOT_FQDN', 1.0)
   end
   -- Check for missing <>'s
@@ -41,7 +43,7 @@ local function mid_check_func(task)
   local fd
   if (from and from[1] and from[1].domain and from[1].domain ~= '') then
     fd = from[1].domain:lower()
-    local _, _, md = mid:find("@([^>]+)>?$")
+    local _, _, md = mid:find("@([^>@]+)>?$")
     -- See if all or part of the From address
     -- can be found in the Message-ID
     -- extract tld
@@ -63,7 +65,7 @@ local function mid_check_func(task)
   local to = task:get_recipients(2)
   if (to and to[1] and to[1].domain and to[1].domain ~= '') then
     local td = to[1].domain:lower()
-    local _, _, md = mid:find("@([^>]+)>?$")
+    local _, _, md = mid:find("@([^>@]+)>?$")
     -- Skip if from domain == to domain
     if ((fd and fd ~= td) or not fd) then
       -- See if all or part of the To address

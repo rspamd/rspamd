@@ -229,7 +229,7 @@ local function prepare_dkim_signing(N, task, settings)
   local hdom = ((hfrom or E)[1] or E).domain
   local edom = ((efrom or E)[1] or E).domain
   local tdom = ((eto or E)[1] or E).domain
-  local udom = string.match(auser or '', '.*@(.*)')
+  local udom = string.match(auser or '', '^.*@(.*)')
 
   local function get_dkim_domain(dtype)
     if settings[dtype] == 'header' then

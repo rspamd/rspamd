@@ -49,7 +49,7 @@ rspamd_config.HAS_X_AS = {
     if not xas then
       return false
     end
-    local _, _, auth = xas:find('[^:]+:%s(.+)$')
+    local _, _, auth = xas:find('[^:]:%s(.+)$')
     if auth then
       -- TODO: see if we can parse an e-mail address from auth
       --       and see if it matches the from address or not

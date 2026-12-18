@@ -60,7 +60,7 @@ end
 
 local function get_domain_from_addr(addr)
   if not addr then return nil end
-  return string.match(addr, '.*@(.+)')
+  return string.match(addr, '^.*@(.+)')
 end
 
 -- Determine our user/domain - same identity for both incoming and outgoing mail
