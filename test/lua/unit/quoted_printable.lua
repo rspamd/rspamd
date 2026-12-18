@@ -133,6 +133,41 @@ context("Quoted-Printable encoding", function()
       'Soft newline followed by hard newline (CRLF)',
     },
     {
+      'foo= \t \r\nbar',
+      'foobar',
+      'Soft newline with transport padding (CRLF)',
+    },
+    {
+      'foo=\t\nbar=  \rbaz',
+      'foobarbaz',
+      'Soft newline with transport padding (LF and CR)',
+    },
+    {
+      'foo= \r\n\r\nbar',
+      'foo\r\nbar',
+      'Padded soft newline followed by hard newline',
+    },
+    {
+      'foo= bar=  ',
+      'foo= bar=  ',
+      'Blanks after = that do not end a line are kept',
+    },
+    {
+      'a==41b',
+      'a=Ab',
+      'A literal = does not hide the sequence after it',
+    },
+    {
+      'a=4=41b',
+      'a=4Ab',
+      'A broken sequence does not hide the one after it',
+    },
+    {
+      'a===',
+      'a===',
+      'Only literal =',
+    },
+    {
       '=gB',
       '=gB',
       'Second character is okay, the first character is garbage'

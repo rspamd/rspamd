@@ -178,6 +178,9 @@ lol
 }]]
                 },
   {
+    -- A line that starts with `--' and the boundary is a delimiter for some
+    -- readers (RFC 2046, 5.1.1), and `-----' closes this multipart for them:
+    -- the part they show is the third one
     message = [[
 From: <>
 Content-Type: multipart/mixed; boundary="-"
@@ -216,10 +219,18 @@ f
             "boundary": "-",
             "detected_type": "text/plain",
             "headers": []
+        },
+        {
+            "content": "--\nWBR yours\n--\na",
+            "size": 17,
+            "type": "text/plain",
+            "boundary": "-",
+            "detected_type": "text/plain",
+            "headers": []
         }
     ],
     "newlines": "lf",
-    "digest": "c3922025e94361c8769330b991c33353",
+    "digest": "099abeb0c89435e339b86ba6f8b0a302",
     "envelope": {
         "recipients_smtp": [
             {

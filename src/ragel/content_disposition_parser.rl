@@ -122,6 +122,8 @@
   include content_disposition "content_disposition.rl";
 
   main := content_disposition;
+  # Where the parser goes on after a parameter that it cannot read
+  disposition_params := (";" disposition_parm)*;
 
 }%%
 
@@ -148,7 +150,36 @@ rspamd_content_disposition_parser (const char *data, size_t len, struct rspamd_c
   eof = pe;
 
   %% write init;
-  %% write exec;
+
+  for (;;) {
+    %% write exec;
+
+    if (p >= pe || cs != %%{ write error; }%%) {
+      break;
+    }
+
+    /*
+     * A parameter that cannot be read must not hide the ones after it, as
+     * readers find them: `foo; filename=a.exe'. Each round starts at a `;'
+     * after the previous one, so this is linear
+     */
+    const unsigned char *semi = memchr (p, ';', pe - p);
+
+    if (semi == NULL) {
+      break;
+    }
+
+    p = semi;
+    cs = content_type_parser_en_disposition_params;
+    top = 0;
+    qstart = NULL;
+    qend = NULL;
+    pname_start = NULL;
+    pname_end = NULL;
+    pvalue_start = NULL;
+    pvalue_end = NULL;
+    value_seen = FALSE;
+  }
 
   if (st_storage.data) {
     free (st_storage.data);

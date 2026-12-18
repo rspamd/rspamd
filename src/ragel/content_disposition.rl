@@ -15,7 +15,12 @@
                     (((FWS? qcontent)* FWS?) >Quoted_Str_Start %Quoted_Str_End)
                   DQUOTE) CFWS?;
   token = 0x21..0x27 | 0x2a..0x2b | 0x2c..0x2e | 0x30..0x39 | 0x41..0x5a | 0x5e..0x7e;
-  value = (quoted_string | (token -- ('"' | 0x3d | utf8_2c | utf8_3c | utf8_4c))+) >Param_Value_Start %Param_Value_End;
+  # Readers take an unquoted value up to a space, a `;' or a comment, whatever
+  # it is made of: tspecials (name[1].exe), raw 8bit bytes, an encoded word.
+  # The Content-Type parser reads `name' the same way
+  uvalue_char = (0x21..0x7e | 0x80..0xff) - (";" | "(");
+  uvalue = (uvalue_char - '"') uvalue_char*;
+  value = (quoted_string | uvalue) >Param_Value_Start %Param_Value_End;
   attribute = (quoted_string | (token -- ('"' | '='))+) >Param_Name_Start %Param_Name_End;
   # An empty value (name=;) is none, but for a piece, and the parameters
   # after it are read
