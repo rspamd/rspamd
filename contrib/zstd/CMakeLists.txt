@@ -21,7 +21,8 @@ SET(ZSTDSRC
 		zstd_fast.c
 		zstd_lazy.c
 		zstd_ldm.c
-		zstd_opt.c)
+		zstd_opt.c
+		zstd_preSplit.c)
 
 ADD_LIBRARY(rspamd-zstd STATIC ${ZSTDSRC})
 ADD_DEFINITIONS(-DZSTD_DISABLE_ASM -DZSTD_DISABLE_DEPRECATE_WARNINGS)
