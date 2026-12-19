@@ -466,6 +466,9 @@ local function ann_push_task_result(rule, task, verdict, score, set)
       learn_type = 'ham'
     end
 
+    -- Fixed when the push starts: set.training_profile may change meanwhile
+    local train_key
+
     local function vectors_len_cb(err, data)
       if not err and type(data) == 'table' then
         local nspam, nham = data[1], data[2]
@@ -485,7 +488,7 @@ local function ann_push_task_result(rule, task, verdict, score, set)
             if manual_train and has_llm_provider and not has_symbols_provider then
               target_key = neural_common.pending_train_key(rule, set) .. '_' .. learn_type .. '_set'
             else
-              target_key = (set.training_profile or set.ann).redis_key .. '_' .. learn_type .. '_set'
+              target_key = train_key .. '_' .. learn_type .. '_set'
             end
 
             local function learn_vec_cb(redis_err)
@@ -553,11 +556,11 @@ local function ann_push_task_result(rule, task, verdict, score, set)
         elseif type(data) == 'string' then
           -- nil return value
           rspamd_logger.infox(task, "cannot learn %s ANN %s:%s; redis_key: %s: locked for learning: %s",
-            learn_type, rule.prefix, set.name, (set.training_profile or set.ann).redis_key, data)
+            learn_type, rule.prefix, set.name, train_key, data)
         else
           rspamd_logger.errx(task, 'cannot check if we can train %s:%s : type of Redis key %s is %s, expected table' ..
             'please remove this key from Redis manually if you perform upgrade from the previous version',
-            rule.prefix, set.name, (set.training_profile or set.ann).redis_key, type(data))
+            rule.prefix, set.name, train_key, type(data))
         end
       end
     end
@@ -565,20 +568,27 @@ local function ann_push_task_result(rule, task, verdict, score, set)
     -- Check if we can learn
     -- For manual training, bypass can_store_vectors check (it may not be set yet)
     if set.can_store_vectors or manual_train then
-      if not set.ann and not set.training_profile then
-        -- No ANN and no best-known profile discovered by process_existing_ann
-        -- yet — bootstrap a fresh profile for the current configuration.
-        set.ann = new_ann_profile(task, rule, set, 0)
+      -- An external-only model (digest 'external:<version>') keeps its key
+      local ann_is_target = set.ann and (set.ann.digest == set.digest or
+          tostring(set.ann.digest):sub(1, 9) == 'external:')
+      if not set.training_profile and not ann_is_target then
+        -- No profile matching the current configuration exactly — bootstrap
+        -- a fresh one for training; a drifted set.ann keeps serving inference.
+        set.training_profile = new_ann_profile(task, rule, set, 0)
+        if not set.ann then
+          set.ann = set.training_profile
+        end
         lua_util.debugm(N, task,
-          'requested new profile for %s, no ann/training target (manual_train=%s)',
+          'requested new profile for %s, no exact-match training target (manual_train=%s)',
           set.name, manual_train)
       end
 
+      train_key = (set.training_profile or set.ann).redis_key
       lua_redis.exec_redis_script(neural_common.redis_script_id.vectors_len,
         { task = task, is_write = false },
         vectors_len_cb,
         {
-          (set.training_profile or set.ann).redis_key,
+          train_key,
         })
     else
       lua_util.debugm(N, task,
@@ -1129,20 +1139,23 @@ local function process_existing_ann(_, ev_base, rule, set, profiles)
     fallback_tail[#fallback_tail + 1] = candidates[i]
   end
 
+  set.training_profile = nil
   if sel_elt then
     -- Track the best-known profile as the training target independently of
     -- the currently loaded ANN (set.ann).  This lets training vectors flow
     -- into a freshly-registered profile even while its ANN hasn't been
     -- trained yet — otherwise workers keep writing to the last-loaded ANN's
     -- key and the new profile's training sets stay empty forever.
-    set.training_profile = {
+    -- Only an exact match qualifies: vectors are built from the current
+    -- set.symbols, and maybe_train_existing_ann only trains an exact match.
+    set.training_profile = min_diff == 0 and {
       redis_key = sel_elt.redis_key,
       version = sel_elt.version,
       digest = sel_elt.digest,
       symbols = sel_elt.symbols,
       distance = min_diff,
       providers_digest = sel_elt.providers_digest,
-    }
+    } or nil
     -- We can load element from ANN
     if set.ann then
       -- Providers schema acts as the dominant identity when configured: even
