@@ -1,3 +1,33 @@
+4.3.4: 19 Dec 2026
+
+  ** Incompatible changes **
+  * [Fix] Take File, Path and Shm arguments only from request headers: the scanner and the controller answer 400 to them as query arguments and the proxy refuses File and Path (with allow_file_and_shm_inputs a forged GET to a loopback scanner could read local files)
+  * [Fix] Drop message_rewrite from client settings with a warning and refuse file and shm input over TCP in the controller /lua and /plugins endpoints (Unix sockets keep it)
+
+  ** Features **
+  * [Feature] Read a text part whose guessed charset is multi-byte or stateful once more as windows-1252 and add the links only that read finds, with the charset_hidden URL flag
+  * [Rules] Add CHARSET_HIDDEN_URL for a part with a guessed charset that has links only clients that do not guess show
+  * [Rules] Count repeated Content-Type and Content-Transfer-Encoding headers of MIME parts in MULTIPLE_UNIQUE_HEADERS
+  * [Feature] dkim_signing: Add the signature_ttl option to set a signature expiration (0, the default, turns it off)
+
+  ** Bug fixes **
+  * [Fix] mime: Also parse a part whole when a bare CR or a boundary in another case splits it (RFC 2046 readers show it whole), and parse the pieces after `--boundaryANYTHING` lines that some readers take as delimiters (at most 16 extra readings per message)
+  * [Fix] mime: Decode Content-Transfer-Encoding with parameters after the mechanism (`base64; x=y`), `uue` and encoded words (such parts were not decoded, so the file a user gets was not scanned)
+  * [Fix] mime: Read unquoted Content-Disposition values up to a space, a semicolon or a comment (`invoice[1].exe` and 8bit names had no extension to check) and go on after a parameter that cannot be read
+  * [Fix] mime: Decode base64 with padding inside the data as mail clients do (concatenated base64 pieces were decoded with a shift)
+  * [Fix] mime: Remove padded soft line breaks in quoted-printable and do not take the next character with a literal `=` (`==41`)
+  * [Fix] Do not convert ISO-2022-CN-CNS with ICU before 78.1, which crashes on crafted input (a text part, encoded word, RFC 2231 parameter or attached message crashed a worker)
+  * [Fix] Avoid quadratic Lua pattern scans of sender data in rules (Message-ID checks, HAS_X_AS, CTYPE_MISSING_DISPOSITION, PREVIOUSLY_DELIVERED), forged_recipients, ooxml, dmarc, ARF parsers, arc, settings, multimap, url_redirector and other modules (a crafted Received header held a worker for seconds)
+  * [Fix] dns: Do not drop short UDP replies without records (NODATA or NXDOMAIN for a short name timed out and SPF a/mx mechanisms gave a temporary error)
+  * [Fix] protocol: Keep rcpt ESMTP arguments aligned with recipients when one does not parse (the next recipients got the wrong arguments)
+  * [Fix] milter_headers: Remove forged X-Spam-Level and X-OS-Fingerprint headers when no new one is added (they were kept on clean mail)
+  * [Fix] rbl: Apply exclude_users and exclude_local to BSNREP (outgoing mail spent the query limit of the zone and could get BSNREP scores)
+  * [Fix] dkim: Pass the expire argument of Lua signing as the expiration and not as the body length
+  * [Fix] url: List the special flag in rspamd_url.flags, url:get_flags() and the extended URLs of the protocol reply
+  * [Fix] lua_ffi: Declare the exported SPF refcount functions
+  * [Fix] bayes_expiry: Treat a token as common only when its two leading classes differ by at most epsilon_common (since 3.13.0 tokens up to 99% one-sided got common_ttl)
+  * [Fix] Update bundled zstd to 1.6.0 (upstream fixes for malformed streaming input, dictionaries and small output buffers)
+
 4.3.3: 11 Dec 2026
 
   ** Incompatible changes **
