@@ -3089,6 +3089,65 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 }
 
 /*
+ * Data of an inline v3 part, decompressed when the part has
+ * Content-Encoding: zstd. Sets *compressed accordingly.
+ */
+static gboolean
+rspamd_protocol_v3_part_data(struct rspamd_task *task,
+							 const struct rspamd_multipart_entry_c *part,
+							 struct rspamd_task_data_storage *out,
+							 gboolean *compressed)
+{
+	*compressed = FALSE;
+
+	if (part->content_encoding && part->content_encoding_len > 0 &&
+		rspamd_substring_search_caseless(part->content_encoding,
+										 part->content_encoding_len,
+										 "zstd", 4) != -1) {
+		GError *derr = NULL;
+		rspamd_fstring_t *decompressed;
+
+		if (!rspamd_libs_reset_decompression(task->cfg->libs_ctx)) {
+			g_set_error(&task->err, rspamd_protocol_quark(), 500,
+						"cannot init decompressor");
+			return FALSE;
+		}
+
+		decompressed = rspamd_zstd_decompress_bounded(task->cfg->libs_ctx->in_zstream,
+													  part->data, part->data_len,
+													  task->cfg->max_message, &derr);
+
+		if (decompressed == NULL) {
+			int http_code = 400;
+
+			if (derr != NULL && derr->code == RSPAMD_DECOMPRESS_ERROR_TOO_LARGE) {
+				http_code = 413;
+			}
+
+			g_set_error(&task->err, rspamd_protocol_quark(), http_code,
+						"message decompression error: %s",
+						derr ? derr->message : "unknown error");
+			g_clear_error(&derr);
+			return FALSE;
+		}
+
+		rspamd_mempool_add_destructor(task->task_pool,
+									  (rspamd_mempool_destruct_t) rspamd_fstring_free,
+									  decompressed);
+		out->begin = decompressed->str;
+		out->len = decompressed->len;
+		*compressed = TRUE;
+	}
+	else {
+		/* Zero-copy: point directly into the multipart buffer */
+		out->begin = part->data;
+		out->len = part->data_len;
+	}
+
+	return TRUE;
+}
+
+/*
  * Handle v3 multipart/form-data request.
  */
 gboolean
@@ -3254,13 +3313,39 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 								  (rspamd_mempool_destruct_t) rspamd_multipart_form_free,
 								  form);
 
-	/* Enforce single message per request: expect at most 2 parts (metadata + message) */
+	/*
+	 * Enforce single message per request: metadata, message and the optional
+	 * canonical part
+	 */
+	const struct rspamd_multipart_entry_c *canonical_part =
+		rspamd_multipart_form_find(form, "canonical", sizeof("canonical") - 1);
 	gsize nparts = rspamd_multipart_form_nparts(form);
-	if (nparts > 2) {
+	gsize max_parts = canonical_part ? 3 : 2;
+
+	if (nparts > max_parts) {
 		g_set_error(&task->err, rspamd_protocol_quark(), 400,
-					"v3 request must contain at most 2 parts (metadata + message), got %lu",
+					"v3 request must contain at most %lu parts (metadata, message%s), got %lu",
+					(unsigned long) max_parts, canonical_part ? ", canonical" : "",
 					(unsigned long) nparts);
 		return FALSE;
+	}
+
+	if (canonical_part) {
+		gboolean compressed;
+
+		if (canonical_part->data_len == 0) {
+			g_set_error(&task->err, rspamd_protocol_quark(), 400,
+						"empty 'canonical' part in v3 request");
+			return FALSE;
+		}
+
+		if (!rspamd_protocol_v3_part_data(task, canonical_part,
+										  &task->canonical_msg, &compressed)) {
+			return FALSE;
+		}
+
+		msg_debug_protocol("v3: got canonical message of length %uz",
+						   task->canonical_msg.len);
 	}
 
 	/* Find metadata part */
@@ -3449,54 +3534,18 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 			return FALSE;
 		}
 
-		/* Check for per-part zstd compression */
-		if (msg_part->content_encoding && msg_part->content_encoding_len > 0 &&
-			rspamd_substring_search_caseless(msg_part->content_encoding,
-											 msg_part->content_encoding_len,
-											 "zstd", 4) != -1) {
-			/* Decompress message */
-			GError *derr = NULL;
-			rspamd_fstring_t *decompressed;
+		gboolean compressed;
 
-			if (!rspamd_libs_reset_decompression(task->cfg->libs_ctx)) {
-				g_set_error(&task->err, rspamd_protocol_quark(), 500,
-							"cannot init decompressor");
-				return FALSE;
-			}
+		if (!rspamd_protocol_v3_part_data(task, msg_part, &task->msg, &compressed)) {
+			return FALSE;
+		}
 
-			decompressed = rspamd_zstd_decompress_bounded(task->cfg->libs_ctx->in_zstream,
-														  msg_part->data, msg_part->data_len,
-														  task->cfg->max_message, &derr);
-
-			if (decompressed == NULL) {
-				int http_code = 400;
-
-				if (derr != NULL && derr->code == RSPAMD_DECOMPRESS_ERROR_TOO_LARGE) {
-					http_code = 413;
-				}
-
-				g_set_error(&task->err, rspamd_protocol_quark(), http_code,
-							"message decompression error: %s",
-							derr ? derr->message : "unknown error");
-				g_clear_error(&derr);
-				return FALSE;
-			}
-
-			rspamd_mempool_add_destructor(task->task_pool,
-										  (rspamd_mempool_destruct_t) rspamd_fstring_free,
-										  decompressed);
-			task->msg.begin = decompressed->str;
-			task->msg.len = decompressed->len;
+		if (compressed) {
 			task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_COMPRESSED;
 
 			msg_info_protocol("v3: loaded message from zstd compressed part; "
 							  "compressed: %ul; uncompressed: %ul",
-							  (gulong) msg_part->data_len, (gulong) decompressed->len);
-		}
-		else {
-			/* Zero-copy: point directly into the multipart buffer */
-			task->msg.begin = msg_part->data;
-			task->msg.len = msg_part->data_len;
+							  (gulong) msg_part->data_len, (gulong) task->msg.len);
 		}
 
 		if (task->msg.len == 0) {

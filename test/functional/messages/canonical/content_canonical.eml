@@ -1,0 +1,19 @@
+From: <foo@example.net>
+To: bar@example.com
+Subject: =?utf-8?b?RmFjdHVyZSBpbXBhecOpZQ==?=
+Message-ID: <content@example.net>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="=_canonical_1"
+
+--=_canonical_1
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: base64
+
+VGhpcyB0ZXh0IGlzIG9ubHkgaW4gdGhlIGNhbm9uaWNhbCBtZXNzYWdlCg==
+--=_canonical_1
+Content-Type: application/octet-stream; name="invoice.exe"
+Content-Disposition: attachment; filename="invoice.exe"
+Content-Transfer-Encoding: base64
+
+TVogZmFrZSBleGUK
+--=_canonical_1--

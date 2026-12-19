@@ -219,6 +219,7 @@ struct rspamd_task {
 	const char *hostname;                               /**< hostname reported by MTA						*/
 	khash_t(rspamd_req_headers_hash) * request_headers; /**< HTTP headers in a request						*/
 	struct rspamd_task_data_storage msg;                /**< message buffer									*/
+	struct rspamd_task_data_storage canonical_msg;      /**< the message as the client parsed it, written again (checkv3 "canonical" part) */
 	struct rspamd_http_connection *http_conn;           /**< HTTP server connection							*/
 	struct rspamd_async_session *s;                     /**< async session object							*/
 	struct rspamd_scan_result *result;                  /**< Metric result									*/

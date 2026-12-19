@@ -1,0 +1,8 @@
+From: <foo@example.net>
+To: bar@example.com
+Subject: hello
+X-Raw-Only: yes
+Message-ID: <content@example.net>
+Content-Type: text/plain
+
+hello
