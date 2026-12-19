@@ -1138,7 +1138,7 @@ local gen_meta = {
     if not p then
       return
     end
-    return string.match(p, '.*@(.*)')
+    return string.match(p, '^.*@(.*)')
   end,
   ip = function(task)
     local i = task:get_ip()

@@ -1506,13 +1506,15 @@ exports.anonymize_message = function(task, settings)
     return 'anonymous@example.com'
   end
 
+  -- The patterns start at a run boundary and never cross '<', so that a
+  -- failed match is not retried from every byte of a long run
   local function anonymize_received_header(hdr)
-    local processed = string.gsub(hdr.value, '%d+%.%d+%.%d+%.%d+', 'x.x.x.x')
-    processed = string.gsub(processed, '%x+:%x+:%x+:%x+:%x+:%x+:%x+:%x+', 'x:x:x:x:x:x:x:x')
+    local processed = string.gsub(hdr.value, '%f[%d]%d+%.%d+%.%d+%.%d+', 'x.x.x.x')
+    processed = string.gsub(processed, '%f[%x]%x+:%x+:%x+:%x+:%x+:%x+:%x+:%x+', 'x:x:x:x:x:x:x:x')
     -- Anonymize email addresses in "for <email@domain.com>" clauses
-    processed = string.gsub(processed, 'for%s+<([^@>]+)@([^>]+)>', 'for <anonymous@%2>')
+    processed = string.gsub(processed, 'for%s+<([^@<>]+)@([^<>]+)>', 'for <anonymous@%2>')
     -- Anonymize email addresses in "envelope-from <email@domain.com>" clauses
-    processed = string.gsub(processed, 'envelope%-from%s+<([^@>]+)@([^>]+)>', 'envelope-from <anonymous@%2>')
+    processed = string.gsub(processed, 'envelope%-from%s+<([^@<>]+)@([^<>]+)>', 'envelope-from <anonymous@%2>')
     return processed
   end
 

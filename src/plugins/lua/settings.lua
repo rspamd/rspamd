@@ -896,7 +896,7 @@ local function process_settings_table(tbl, allow_ids, mempool, is_static)
             local user = {}
             if uname then
               user[1] = {}
-              local localpart, domainpart = string.gmatch(uname, "(.+)@(.+)")()
+              local localpart, domainpart = string.match(uname, "^(.+)@(.+)$")
               if localpart then
                 user[1]["user"] = localpart
                 user[1]["domain"] = domainpart

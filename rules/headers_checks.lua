@@ -1070,6 +1070,12 @@ rspamd_config:register_symbol {
   description = 'Some of the recipients match the envelope',
 }
 
+-- Plain searches: 'filename=.+%.asc' rescans the header from every 'filename='
+local function cd_has_asc_filename(cd)
+  local _, e = cd:find('filename=', 1, true)
+  return e ~= nil and cd:find('.asc', e + 2, true) ~= nil
+end
+
 -- TODO: rewrite this rule, it should not touch headers directly
 rspamd_config.CTYPE_MISSING_DISPOSITION = {
   callback = function(task)
@@ -1083,7 +1089,7 @@ rspamd_config.CTYPE_MISSING_DISPOSITION = {
         local cd = p:get_header('Content-Disposition')
         if (not cd) or (cd and cd:lower():find('^attachment') == nil) then
           local ci = p:get_header('Content-ID')
-          if ci or (#parts > 1 and (cd and cd:find('filename=.+%.asc') ~= nil))
+          if ci or (#parts > 1 and (cd and cd_has_asc_filename(cd)))
           then
             return false
           end

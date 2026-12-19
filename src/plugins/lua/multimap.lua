@@ -979,7 +979,7 @@ local function apply_hostname_filter(task, filter, hostname, r)
     end
     -- No suffix list loaded or nothing matched: use the last label of the eSLD
     local tld = rspamd_util.get_tld(hostname)
-    return tld:match('[^.]*$') or tld
+    return tld:match('^.*%.(.*)$') or tld
   else
     if not r['re_filter'] then
       local pat = string.match(filter, 'tld:regexp:(.+)')
@@ -1018,7 +1018,7 @@ local function apply_url_filter(task, filter, url, r)
     end
     -- No suffix list loaded or nothing matched: use the last label of the eSLD
     local tld = url:get_tld()
-    return tld and (tld:match('[^.]*$') or tld)
+    return tld and (tld:match('^.*%.(.*)$') or tld)
   elseif filter == 'full' then
     return url:get_text()
   elseif filter == 'is_phished' then

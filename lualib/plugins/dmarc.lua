@@ -269,7 +269,12 @@ local function dmarc_parse_record(record)
   local elts = {}
 
   for part in rest:gmatch('[^;\\]+') do
-    local key, value = part:match('^%s*([%w_%-]+)%s*=%s*(.-)%s*$')
+    -- Trailing spaces are cut by a second greedy match: `(.-)%s*$` is quadratic
+    -- on a long run of spaces inside the value
+    local key, value = part:match('^%s*([%w_%-]+)%s*=%s*(.*)$')
+    if key then
+      value = value:match('^(.*%S)') or ''
+    end
 
     if key and #value > 0 then
       key = key:lower()

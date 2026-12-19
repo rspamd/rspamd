@@ -103,7 +103,7 @@ local function parse_field_block(lines, start_line)
       local name, value = line:match('^([^:]+):%s?(.*)$')
       if name then
         flush()
-        current_name = name:lower():gsub('%s+$', '')
+        current_name = name:lower():match('^(.*%S)') or ''
         current_value_parts = { value or '' }
       end
       -- else: malformed line - skip it
@@ -351,7 +351,7 @@ local function derive_source_ip(headers, headers_multi)
   if recv then
     local first_valid
     for _, hdr in ipairs(recv) do
-      for cand in hdr:gmatch('%[([^%]]+)%]') do
+      for cand in hdr:gmatch('%[([^%[%]]+)%]') do
         local ipstr, ipobj = validate_ip(cand)
         if ipstr then
           if not is_nonpublic_ip(ipobj) then
@@ -360,7 +360,7 @@ local function derive_source_ip(headers, headers_multi)
           first_valid = first_valid or ipstr
         end
       end
-      for cand in hdr:gmatch('%(([^%)]+)%)') do
+      for cand in hdr:gmatch('%(([^%(%)]+)%)') do
         local ipstr, ipobj = validate_ip(cand)
         if ipstr then
           if not is_nonpublic_ip(ipobj) then
@@ -385,7 +385,7 @@ local function derive_arrival_date(headers, headers_multi)
   local recv = headers_multi and headers_multi['received']
   if recv and recv[1] then
     -- The date is the clause following the last ';' of a Received header.
-    local d = recv[1]:match('.*;%s*(.+)$')
+    local d = recv[1]:match('^.*;%s*(.+)$')
     if d then
       d = str_trim(d)
       if d ~= '' then

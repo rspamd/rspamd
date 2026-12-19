@@ -52,7 +52,7 @@ local function string_identity(str)
     return nil
   end
 
-  str = str:match('<([^>]*)>') or str
+  str = str:match('<([^<>]*)>') or str
   -- One pass: `^%s*(.-)%s*$` is quadratic on a long run of spaces
   str = lua_util.str_trim(str)
 

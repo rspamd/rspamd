@@ -266,7 +266,7 @@ local function clean_location(task, loc)
   end
 
   loc = loc:gsub('^[%z\1-\32]+', '')
-  loc = loc:gsub('[%z\1-\32]+$', '')
+  loc = loc:match('^(.*[^%z\1-\32])') or ''
   loc = loc:gsub('[\t\r\n]', '')
 
   local scheme = loc:match('^(%a[%w+.-]*):')

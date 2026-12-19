@@ -63,8 +63,11 @@ local function entity_content_info(headers, pool)
   local ctype, boundary, cte
 
   for line in string.gmatch(unfolded .. '\n', '([^\n]*)\n') do
-    local name, value = string.match(line, '^([^:]+):[ \t]*(.-)[ \t\r]*$')
+    -- The tail is cut by a second greedy match: `(.-)[ \t\r]*$` is quadratic
+    -- on a long run of spaces inside the value
+    local name, value = string.match(line, '^([^:]+):[ \t]*(.*)$')
     if name then
+      value = string.match(value, '^(.*[^ \t\r])') or ''
       name = string.lower(name)
       if name == 'content-type' then
         local parsed = rspamd_util.parse_content_type(value, pool)
