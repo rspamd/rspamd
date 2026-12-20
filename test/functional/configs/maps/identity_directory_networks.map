@@ -1,0 +1,4 @@
+# Networks of the map backend of 193_identity_directory
+192.0.2.0/24 net-tenant
+192.0.2.128/25 {"tenant":"narrow-tenant","flags":["exclusive"]}
+198.51.100.7 Not A Tenant

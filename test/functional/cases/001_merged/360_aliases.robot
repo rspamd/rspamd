@@ -23,30 +23,63 @@ PLUS ADDRESSING - BASIC
   Expect Symbol  TAGGED_RCPT
   Expect Symbol  LOCAL_INBOUND
 
-# Message classification tests
+ADDRESS VIEW - THE REWRITE IS SEEN BY EVERY RULE
+  [Documentation]  What the opt-in does: a rule that asks for no flavour
+  ...  gets the rewritten addresses (365_aliases_default has the same scan
+  ...  with nothing rewritten)
+  Scan File  ${RSPAMD_TESTDIR}/messages/aliases_plus.eml
+  ...  From=first.last+promo@gmail.com
+  ...  Rcpt=view-user+tag@example.com
+  Expect Symbol With Exact Options  ADDR_VIEW
+  ...  smtp_from=firstlast@gmail.com
+  ...  smtp_rcpt=view-user@example.com
+  ...  mime_from=sender@external.com
+  ...  mime_rcpt=user@example.com
+  ...  rewritten=smtp_from
+  ...  rewritten=smtp_rcpt
+  ...  rewritten=mime_rcpt
+  Expect Symbol With Exact Options  TAGGED_FROM  promo
+  Expect Symbol With Exact Options  TAGGED_RCPT  tag
 
-CLASSIFICATION - INTERNAL MAIL
-  [Documentation]  Test internal mail classification (local -> local)
+# Lane tests: LOCAL_INBOUND and LOCAL_OUTBOUND tell the lane of the scan
+# identity. A credential decides, addresses and the client address do not;
+# there is no INTERNAL_MAIL any more
+
+LANE - LOCAL ADDRESSES FROM LOOPBACK ARE INBOUND
+  [Documentation]  A local sender and a local recipient from the loopback
+  ...  address, with no credential: this was INTERNAL_MAIL when the domains
+  ...  of the addresses decided. Anybody can write a local sender.
   Scan File  ${RSPAMD_TESTDIR}/messages/aliases_internal.eml
   ...  From=user1@example.com
   ...  Rcpt=user2@example.com
   ...  IP=127.0.0.1
-  Expect Symbol  INTERNAL_MAIL
-  Do Not Expect Symbol  LOCAL_INBOUND
+  Expect Symbol  LOCAL_INBOUND
   Do Not Expect Symbol  LOCAL_OUTBOUND
+  Do Not Expect Symbol  INTERNAL_MAIL
 
-CLASSIFICATION - OUTBOUND MAIL
-  [Documentation]  Test outbound mail classification (local -> external)
+LANE - AUTHENTICATED MAIL IS OUTBOUND
+  [Documentation]  Test the outbound lane (an authenticated sender)
   Scan File  ${RSPAMD_TESTDIR}/messages/aliases_outbound.eml
   ...  From=user@example.com
   ...  Rcpt=external@foreign.com
   ...  IP=127.0.0.1
+  ...  User=user@example.com
   Expect Symbol  LOCAL_OUTBOUND
   Do Not Expect Symbol  LOCAL_INBOUND
   Do Not Expect Symbol  INTERNAL_MAIL
 
-CLASSIFICATION - INBOUND MAIL
-  [Documentation]  Test inbound mail classification (external -> local)
+LANE - A LOCAL SENDER FROM LOOPBACK IS NOT OUTBOUND
+  [Documentation]  The same message with no credential: neither the domain
+  ...  of the sender nor a local client address makes a scan outbound
+  Scan File  ${RSPAMD_TESTDIR}/messages/aliases_outbound.eml
+  ...  From=user-noauth@example.com
+  ...  Rcpt=external@foreign.com
+  ...  IP=127.0.0.1
+  Expect Symbol  LOCAL_INBOUND
+  Do Not Expect Symbol  LOCAL_OUTBOUND
+
+LANE - INBOUND MAIL
+  [Documentation]  Test the inbound lane (external -> local)
   Scan File  ${RSPAMD_TESTDIR}/messages/aliases_inbound.eml
   ...  From=external@foreign.com
   ...  Rcpt=support@example.com
@@ -111,31 +144,53 @@ RSPAMD INLINE ALIAS
   Expect Symbol  ALIAS_RESOLVED
   Expect Symbol  LOCAL_INBOUND
 
-# Local domain detection tests
+# The lane does not look at the domains: `local_domains` is gone
 
-LOCAL DOMAIN - POSITIVE
-  [Documentation]  Test local domain detection for example.com
+LANE - AUTHENTICATED MAIL TO A LOCAL RECIPIENT IS OUTBOUND
+  [Documentation]  This was INTERNAL_MAIL: the sender has logged in, so the
+  ...  scan is of the outbound lane whoever the recipient is
   Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
   ...  From=user@example.com
   ...  Rcpt=other@example.com
   ...  IP=127.0.0.1
-  Expect Symbol  INTERNAL_MAIL
+  ...  User=user@example.com
+  Expect Symbol  LOCAL_OUTBOUND
+  Do Not Expect Symbol  LOCAL_INBOUND
+  Do Not Expect Symbol  INTERNAL_MAIL
 
-LOCAL DOMAIN - SUBDOMAIN
-  [Documentation]  Test local domain detection for mail.example.com
+LANE - NO DOMAIN IS LOCAL
+  [Documentation]  This was INTERNAL_MAIL too (both domains were listed in
+  ...  `local_domains`); with no credential it is inbound
   Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
   ...  From=user@mail.example.com
   ...  Rcpt=other@example.com
   ...  IP=127.0.0.1
-  Expect Symbol  INTERNAL_MAIL
+  Expect Symbol  LOCAL_INBOUND
+  Do Not Expect Symbol  INTERNAL_MAIL
 
-LOCAL DOMAIN - NEGATIVE
-  [Documentation]  Test that external domain is not detected as local
+LANE - EXTERNAL SENDER
+  [Documentation]  An external sender to a local recipient is inbound
   Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
   ...  From=user@foreign.com
   ...  Rcpt=other@example.com
   Expect Symbol  LOCAL_INBOUND
   Do Not Expect Symbol  INTERNAL_MAIL
+
+LANE - NEITHER ADDRESS IS OURS
+  [Documentation]  Mail between two domains that were not in `local_domains`
+  ...  had no direction symbol at all; every scan has a lane
+  Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
+  ...  From=user@foreign.com
+  ...  Rcpt=other@elsewhere.example
+  Expect Symbol  LOCAL_INBOUND
+  Do Not Expect Symbol  LOCAL_OUTBOUND
+
+REMOVED OPTIONS ARE TOLD ABOUT
+  [Documentation]  The configuration of this suite still sets options of
+  ...  the address based classification, as a configuration of an older
+  ...  version does: each one is named in the log and is ignored
+  Rspamd Log Should Contain  option `local_domains` of the aliases module is ignored
+  Rspamd Log Should Contain  option `expand_multiple` of the aliases module is ignored
 
 # Combined tests
 
@@ -197,3 +252,31 @@ RCPT CROSS-DOMAIN ALIAS - NOT FORGED
   Expect Symbol  ALIAS_RESOLVED
   Do Not Expect Symbol  FORGED_RECIPIENTS
   Do Not Expect Symbol  FORGED_SENDER
+
+# Forwarding detection is a module of its own: with the rewrite on it still
+# looks at the addresses as they were received
+
+FORWARDING - GOOGLE WITH THE REWRITE ON
+  [Documentation]  The tag of the envelope sender is what tells a Google
+  ...  forward; the rewrite strips it from the sender that other rules see
+  Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
+  ...  From=someone+caf_=fwd-target+box=example.com@gmail.com
+  ...  Rcpt=fwd-target+box@example.com
+  Expect Symbol With Exact Options  FWD_GOOGLE  someone@gmail.com
+  Expect Symbol  ALIAS_RESOLVED
+  Expect Symbol With Exact Options  TAGGED_RCPT  box
+
+FORWARDING - SRS WITH AN ALIASED RECIPIENT
+  [Documentation]  The SRS sender names the recipient as it was received,
+  ...  not what the alias table makes of it (postmaster -> root)
+  Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
+  ...  From=SRS0=x1y2=ab=example.com=postmaster@forwarder.example
+  ...  Rcpt=postmaster@example.com
+  Expect Symbol  FWD_SRS
+  Expect Symbol  ALIAS_RESOLVED
+
+*** Keywords ***
+Rspamd Log Should Contain
+  [Arguments]  ${text}
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  Should Contain  ${log}  ${text}  msg=no '${text}' in rspamd.log  values=false

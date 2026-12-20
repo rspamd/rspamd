@@ -1079,6 +1079,7 @@ rspamd_lua_init(bool wipe_mem)
 	luaopen_shingle(L);
 	luaopen_fasttext(L);
 	luaopen_static_embed(L);
+	luaopen_lru(L);
 	luaopen_pdf_text(L);
 	luaopen_ooxml(L);
 	luaopen_svg(L);

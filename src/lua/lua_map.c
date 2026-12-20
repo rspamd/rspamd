@@ -120,7 +120,11 @@ LUA_FUNCTION_DEF(map, set_sign_key);
 
 /***
  * @method map:set_callback(cb)
- * Set callback for a specified callback map.
+ * Set callback for a specified callback map. The callback gets the content
+ * of the map each time the map is read. It is not called for a map that has
+ * nothing in it, unless an earlier read has given it some content: then it
+ * is called with an empty string (or an empty text), so that it can drop
+ * what it holds.
  * @param {function} cb map callback function
  */
 LUA_FUNCTION_DEF(map, set_callback);
@@ -172,6 +176,18 @@ LUA_FUNCTION_DEF(map, get_data_digest);
 LUA_FUNCTION_DEF(map, get_nelts);
 
 /***
+ * @method map:is_loaded()
+ * Tells whether the data of a map has been read in this process at least
+ * once: at start (files, static data, cached copies of HTTP maps) or by a
+ * worker later on. A map that was read stays loaded when an update of it
+ * fails, as it keeps the data it has. A map that was never read has no keys
+ * because nothing is known about it, which this method tells from a map that
+ * was read and is empty. A file that does not exist was not read.
+ * @return {boolean} true if the map has been read
+ */
+LUA_FUNCTION_DEF(map, is_loaded);
+
+/***
  * @method map:trigger_hyperscan_compilation()
  * Trigger hyperscan compilation for regexp scopes that may have been updated by this map
  * This should be called after map loading is complete for maps that update regexp scopes
@@ -191,6 +207,7 @@ static const struct luaL_reg maplib_m[] = {
 	LUA_INTERFACE_DEF(map, on_load),
 	LUA_INTERFACE_DEF(map, get_data_digest),
 	LUA_INTERFACE_DEF(map, get_nelts),
+	LUA_INTERFACE_DEF(map, is_loaded),
 	LUA_INTERFACE_DEF(map, trigger_hyperscan_compilation),
 	{"__tostring", rspamd_lua_class_tostring},
 	{NULL, NULL}};
@@ -202,6 +219,8 @@ struct lua_map_callback_data {
 	int ref;
 	gboolean opaque;
 	gboolean by_line;
+	/* The callback holds what a read that was not empty has given to it */
+	gboolean has_content;
 	rspamd_fstring_t *data;
 	struct rspamd_lua_map *lua_map;
 };
@@ -668,14 +687,30 @@ lua_map_fin(struct map_cb_data *data, void **target)
 			return;
 		}
 
+		const char *content = "";
+		gsize content_len = 0;
+
+		if (cbdata->data != NULL && cbdata->data->len != 0) {
+			content = cbdata->data->str;
+			content_len = cbdata->data->len;
+		}
+
 		if (cbdata->ref == -1) {
 			msg_err_map("map has no callback set");
 		}
-		else if (cbdata->data != NULL && cbdata->data->len != 0) {
+		else if (content_len != 0 || cbdata->has_content) {
+			/*
+			 * A map with nothing in it is not told to a callback that holds
+			 * nothing. One that holds what an earlier read has given must
+			 * hear that the map is empty now, or it would serve what was
+			 * removed from the map for good.
+			 */
 			struct lua_callback_state cbs;
 			gboolean pooled;
 			lua_State *L = lua_map_callback_state_get(cbdata->cfg, cbdata->L,
 													  &cbs, &pooled);
+
+			cbdata->has_content = content_len != 0;
 
 			lua_pushcfunction(L, &rspamd_lua_traceback);
 			int err_idx = lua_gettop(L);
@@ -683,10 +718,10 @@ lua_map_fin(struct map_cb_data *data, void **target)
 			lua_rawgeti(L, LUA_REGISTRYINDEX, cbdata->ref);
 
 			if (!cbdata->opaque) {
-				lua_pushlstring(L, cbdata->data->str, cbdata->data->len);
+				lua_pushlstring(L, content, content_len);
 			}
 			else {
-				lua_new_text(L, cbdata->data->str, cbdata->data->len, 0);
+				lua_new_text(L, content, content_len, 0);
 			}
 
 			pmap = lua_newuserdata(L, sizeof(void *));
@@ -1377,6 +1412,22 @@ lua_map_get_nelts(lua_State *L)
 
 	if (map != NULL) {
 		lua_pushinteger(L, map->map->nelts);
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
+lua_map_is_loaded(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct rspamd_lua_map *map = lua_check_map(L, 1);
+
+	if (map != NULL) {
+		lua_pushboolean(L, map->map->has_data);
 	}
 	else {
 		return luaL_error(L, "invalid arguments");

@@ -72,6 +72,7 @@ const char *rspamd_shingle_classname = "rspamd{shingle}";
 const char *rspamd_fasttext_classname = "rspamd{fasttext}";
 const char *rspamd_caseless_table_classname = "rspamd{caseless_table}";
 const char *rspamd_static_embed_classname = "rspamd{static_embed}";
+const char *rspamd_lru_classname = "rspamd{lru}";
 const char *rspamd_pdf_encoding_classname = "rspamd{pdf_encoding}";
 const char *rspamd_pdf_text_builder_classname = "rspamd{pdf_text_builder}";
 const char *rspamd_pdf_cmap_classname = "rspamd{pdf_cmap}";
@@ -146,6 +147,7 @@ RSPAMD_CONSTRUCTOR(rspamd_lua_init_classnames)
 	CLASS_PUT_STR(fasttext);
 	CLASS_PUT_STR(caseless_table);
 	CLASS_PUT_STR(static_embed);
+	CLASS_PUT_STR(lru);
 	CLASS_PUT_STR(pdf_encoding);
 	CLASS_PUT_STR(pdf_text_builder);
 	CLASS_PUT_STR(pdf_cmap);

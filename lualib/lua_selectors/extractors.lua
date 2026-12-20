@@ -30,6 +30,46 @@ local lua_crypto_addresses
 
 local HOSTNAME = rspamd_util.get_hostname()
 
+-- What `identity(field)` can give: the fields of task:get_identity() and its
+-- flags by their names
+local identity_field_names = { 'tenant', 'account', 'account_domain', 'lane', 'status',
+                               'source', 'connector', 'n_tenants', 'n_unowned' }
+local identity_flag_names = { 'authoritative', 'multi_account', 'disabled',
+                              'sender_mismatch', 'sealed' }
+local identity_flags = {}
+local identity_args = {}
+for _, n in ipairs(identity_field_names) do
+  identity_args[#identity_args + 1] = n
+end
+for _, n in ipairs(identity_flag_names) do
+  identity_flags[n] = true
+  identity_args[#identity_args + 1] = n
+end
+
+-- Domain of an account, nil for an account that is not a mailbox
+local function account_domain(account)
+  if not account then
+    return nil
+  end
+  return string.match(account, '.*@(.+)')
+end
+
+-- The fields that need no table of the whole identity
+local identity_accessors = {
+  tenant = function(task)
+    return task:get_tenant()
+  end,
+  account = function(task)
+    return task:get_account()
+  end,
+  account_domain = function(task)
+    return account_domain(task:get_account())
+  end,
+  lane = function(task)
+    return task:get_lane()
+  end,
+}
+
 local url_flags_ts = T.array(T.enum(lua_util.keys(rspamd_url.flags))):optional()
 
 local function gen_exclude_flags_filter(exclude_flags)
@@ -680,6 +720,64 @@ or shingles cannot be computed.]],
     end,
     ['description'] = [[Returns the string 'true' if the task has an authenticated user,
 otherwise 'false'. Useful as a cheap proxy for outbound/submission traffic.]],
+  },
+  -- Tenant of the scan identity
+  ['tenant'] = {
+    ['get_value'] = function(task)
+      local tenant = task:get_tenant()
+      if not tenant then
+        return nil
+      end
+      return tenant, 'string'
+    end,
+    ['description'] = [[Get the tenant of the scan identity. A scan that has no single tenant
+(not resolved, cross tenant, ambiguous, failed) yields nothing, never a placeholder.]],
+  },
+  -- Account of the scan identity
+  ['account'] = {
+    ['get_value'] = function(task)
+      local account = task:get_account()
+      if not account then
+        return nil
+      end
+      return account, 'string'
+    end,
+    ['description'] = [[Get the account of the scan identity: the canonical mailbox or the login
+the scan is for. It is a lookup key, not an address. A scan with no single owner yields nothing.]],
+  },
+  -- Lane of the scan identity
+  ['lane'] = {
+    ['get_value'] = function(task)
+      return task:get_lane(), 'string'
+    end,
+    ['description'] = [[Get the lane of the scan identity: `inbound`, `outbound` or `unknown`.
+It comes from the transport or a trusted credential, never from the addresses of the message.]],
+  },
+  -- Any field of the scan identity
+  ['identity'] = {
+    ['get_value'] = function(task, args)
+      local field = args[1]
+      local value
+
+      if identity_accessors[field] then
+        value = identity_accessors[field](task)
+      elseif identity_flags[field] then
+        value = task:get_identity().flags[field] or false
+      else
+        value = task:get_identity()[field]
+      end
+
+      if value == nil then
+        return nil
+      end
+      return tostring(value), 'string'
+    end,
+    ['description'] = [[Get a field of the scan identity. The argument is one of `tenant`, `account`,
+`account_domain`, `lane`, `status`, `source`, `connector`, `n_tenants`, `n_unowned`, or the name of
+a flag (`authoritative`, `multi_account`, `disabled`, `sender_mismatch`, `sealed`), which gives the
+string `true` or `false`. A field that is not set (`tenant`, `account`, `account_domain`,
+`connector`) yields nothing.]],
+    ['args_schema'] = { T.enum(identity_args) }
   },
   -- Number of Received headers (hop count)
   ['received_count'] = {

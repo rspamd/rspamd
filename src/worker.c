@@ -82,6 +82,11 @@ struct rspamd_worker_session {
 	gboolean allow_file_shm;
 	/* Whether the peer is strictly local (unix socket or loopback) */
 	gboolean is_local;
+	/*
+	 * The identity connectors that list the socket peer. Decided at accept
+	 * time from the peer address only.
+	 */
+	struct rspamd_identity_peer identity_peer;
 	/* Whether this session is currently accounted in worker->nconns */
 	gboolean counted;
 };
@@ -212,6 +217,9 @@ rspamd_worker_body_handler(struct rspamd_http_connection *conn,
 	else {
 		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_LOCAL_CLIENT;
 	}
+
+	/* Before the request is parsed: its headers are judged by this */
+	rspamd_task_set_identity_peer(task, &session->identity_peer);
 
 	/* Set up async session */
 	task->s = rspamd_task_create_session(task, task->task_pool, rspamd_task_fin,
@@ -468,6 +476,11 @@ accept_socket(EV_P_ ev_io *w, int revents)
 	is_unix = (rspamd_inet_address_get_af(addr) == AF_UNIX);
 	session->allow_file_shm = is_unix || ctx->allow_file_and_shm_inputs;
 	session->is_local = is_unix || rspamd_worker_addr_is_loopback(addr);
+	/*
+	 * Step one of the identity connector match: which connectors list this
+	 * socket peer. The request can later only choose among them.
+	 */
+	rspamd_identity_match_peer(ctx->cfg, addr, &session->identity_peer);
 
 	/*
 	 * Only a genuinely local peer is exempt from the encryption requirement.

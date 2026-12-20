@@ -1,0 +1,3 @@
+# Logins of the map backend of 193_identity_directory: compared exactly
+bob@example.com {"tenant":"login-tenant","account":"bob@example.com"}
+"Odd Login" login-tenant

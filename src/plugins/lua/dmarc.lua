@@ -464,7 +464,9 @@ local function dmarc_validate_policy(task, policy, hdrfromdom, dmarc_esld)
 
     check_exclude_recipients = function()
       if settings.reporting.exclude_recipients then
-        local rcpt = task:get_principal_recipient()
+        -- The map is written with addresses, so it is asked with one: the
+        -- principal recipient of the task is a key (no tag, folded domain)
+        local rcpt = lua_util.get_recipient_address(task)
         if rcpt then
           check_map(settings.reporting.exclude_recipients, rcpt, check_exclude_rua,
             string.format('recipient %s', rcpt))

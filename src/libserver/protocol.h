@@ -88,6 +88,19 @@ gboolean rspamd_protocol_handle_control(struct rspamd_task *task,
 										const ucl_object_t *control);
 
 /**
+ * Add scan arguments from the query string to the request headers.
+ * File and shared memory inputs are only accepted as actual headers.
+ * @param task
+ * @param msg
+ * @param skip NULL, or a NULL terminated list of argument names that are
+ * left out (compared without case): what the command reads itself
+ * @return FALSE with task->err set on a forbidden message source
+ */
+gboolean rspamd_protocol_query_to_headers(struct rspamd_task *task,
+										  struct rspamd_http_message *msg,
+										  const char *const *skip);
+
+/**
  * Process HTTP request to the task structure
  * @param task
  * @param msg

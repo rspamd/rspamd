@@ -18,6 +18,36 @@ limitations under the License.
 -- @module lua_settings
 -- This module contains internal helpers for the settings infrastructure in Rspamd
 -- More details at https://rspamd.com/doc/configuration/settings.html
+--
+-- A plugin that has settings of its own for a scan (from a database, from a
+-- policy service and so on) does not apply them itself: it collects them as a
+-- layer with `lua_settings.collect_layer`. The `settings` plugin merges all
+-- the collected layers and applies the result once, in its `SETTINGS_APPLY`
+-- prefilter, so the layers of different sources are combined in a defined
+-- order instead of replacing each other.
+--
+-- @example
+-- local lua_settings = require "lua_settings"
+-- local lua_util = require "lua_util"
+--
+-- rspamd_config:register_symbol({
+--   name = 'MY_SETTINGS',
+--   type = 'prefilter',
+--   -- Above the priority of the settings symbols, so before SETTINGS_APPLY
+--   priority = lua_util.symbols_priorities.top + 1,
+--   flags = 'empty,nostat,explicit_disable,ignore_passthrough',
+--   callback = function(task)
+--     local ok, err = lua_settings.collect_layer(task, {
+--       level = 'per_user',
+--       rank = 10,
+--       name = 'my settings',
+--       apply = { actions = { reject = 20 } },
+--     })
+--     if not ok then
+--       rspamd_logger.errx(task, 'cannot collect settings: %s', err)
+--     end
+--   end,
+-- })
 --]]
 
 local exports = {}
@@ -323,5 +353,72 @@ exports.default_symbols = function()
 end
 
 exports.load_all_settings = register_settings_cb
+
+--[[[
+-- @function lua_settings.collect_layer(task, layer)
+-- Collects a settings layer for a task. Nothing is applied by this call: the
+-- `settings` plugin merges the collected layers and applies the result once
+-- (`SETTINGS_APPLY`, a prefilter of the priority
+-- `lua_util.symbols_priorities.top`), a single layer included. This is the
+-- way for a plugin to add settings of its own to a scan; `task:set_settings`
+-- replaces whatever settings the task has instead.
+--
+-- The layer has to be collected before `SETTINGS_APPLY` runs: from a
+-- connection filter, from a prefilter of a higher priority, or from a
+-- prefilter of the same priority that `SETTINGS_APPLY` is told to wait for
+-- with `rspamd_config:register_dependency('SETTINGS_APPLY', 'MY_SYMBOL')`.
+-- A layer collected later is not applied.
+--
+-- `layer` is a table with the following fields, `level` and `apply` being
+-- mandatory; any other field is an error:
+--
+-- * `level`: the level of the layer, a name or a number: `config` (0),
+--   `profile` (1), `rule` (2), `per_user` (3) or `http` (4)
+-- * `rank`: an integer that orders the layers of one level, 0 by default
+-- * `name`: a name for the logs
+-- * `settings_id`: the settings id that this layer stands for, by its name or
+--   by its numeric id; it has to be a registered one
+-- * `apply`: the settings, a table in the format described at
+--   https://rspamd.com/doc/configuration/settings.html
+--
+-- The layers are merged in the order of (level, rank), and those equal in
+-- both in the order of collection: a higher layer overrides what a lower one
+-- sets, see `task:add_settings_layer` for the rules. After the merge the
+-- settings id of the task is the one of the highest layer that has an id.
+-- @param {rspamd_task} task task object
+-- @param {table} layer layer description
+-- @return {boolean,string} true if the layer has been collected; nil and an
+-- error message otherwise (nothing is collected then)
+--]]
+local function collect_layer(task, layer)
+  if type(task) ~= 'userdata' then
+    return nil, string.format('collect_layer: a task is expected, got %s', type(task))
+  end
+
+  if type(layer) ~= 'table' then
+    return nil, string.format('collect_layer: a layer table is expected, got %s',
+        type(layer))
+  end
+
+  local id_name = layer.settings_id
+
+  if type(id_name) == 'string' and not tonumber(id_name) then
+    -- A settings id by its name: the caller's table is left as it is
+    local named = lua_util.shallowcopy(layer)
+    named.settings_id = numeric_settings_id(id_name)
+
+    local ok, err = task:add_settings_layer(named)
+
+    if not ok then
+      return nil, string.format("%s (settings id '%s')", err, id_name)
+    end
+
+    return ok
+  end
+
+  return task:add_settings_layer(layer)
+end
+
+exports.collect_layer = collect_layer
 
 return exports

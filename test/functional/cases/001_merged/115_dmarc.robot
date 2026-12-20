@@ -252,7 +252,25 @@ DMARC REPORT NO RUA DOMAIN SKIPS REDIS
   Should Be Equal As Integers  ${exists}  0
   ...  msg=DMARC report key should NOT exist for domain without rua
 
+DMARC REPORT IS NOT KEPT FOR AN EXCLUDED RECIPIENT
+  [Documentation]  reporting.exclude_recipients lists addresses, so it is asked with the
+  ...  recipient as an address: lowercased, the tag kept. The principal recipient of the
+  ...  scan is a canonical key with no tag and would not be found there
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/fail_reject.eml
+  ...  Settings=${DMARC_SETTINGS}
+  ...  IP=1.2.3.4
+  ...  From=foo@example.net
+  ...  Deliver-To=Dmarc-NoReport+Tag@example.net
+  Expect Symbol  DMARC_POLICY_REJECT
+  Wait Until Keyword Succeeds  30x  1s  Rspamd Log Should Contain
+  ...  DMARC reporting suppressed: recipient dmarc-noreport+tag@example.net
+
 *** Keywords ***
+Rspamd Log Should Contain
+  [Arguments]  ${text}
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log  encoding_errors=ignore
+  Should Contain  ${log}  ${text}  msg=no '${text}' in rspamd.log  values=false
+
 Check DMARC With Obsolete From
   [Arguments]  ${whitespace}
   ${file} =  Set Variable  ${RSPAMD_TMPDIR}/obsolete-from.eml

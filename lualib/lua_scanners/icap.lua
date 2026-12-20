@@ -644,20 +644,25 @@ local function icap_check(task, content, digest, rule, maybe_part)
                 end
               end
 
-              -- F-Secure extra headers
-              if icap_headers['server'] and string.find(icap_headers['server'], 'f-secure icap server') then
+              -- F-Secure extra headers; only header names are lowercased
+              if icap_headers['server'] and
+                  string.find(icap_headers['server']:lower(), 'f-secure icap server', 1, true) then
 
                 if rule.x_rcpt_header then
-                  local rcpt_to = task:get_principal_recipient()
+                  -- An address for the server: the principal recipient of
+                  -- the task is a key (no tag, folded domain), not one
+                  local rcpt_to = lua_util.get_recipient_address(task)
                   if rcpt_to then
                     add_respond_header('X-Rcpt-To', rcpt_to)
                   end
                 end
 
                 if rule.x_from_header then
-                  local mail_from = task:get_principal_recipient()
-                  if mail_from and mail_from[1] then
-                    add_respond_header('X-Rcpt-To', mail_from[1].addr)
+                  -- SMTP sender, else the MIME one; nothing for a null sender
+                  local mail_from = task:get_from()
+                  if mail_from and mail_from[1] and mail_from[1].addr and
+                      mail_from[1].addr ~= '' then
+                    add_respond_header('X-Mail-From', mail_from[1].addr)
                   end
                 end
 
