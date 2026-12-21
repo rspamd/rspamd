@@ -66,7 +66,7 @@ local your_webcam = [[/webcam/{words}]]
 local your_onan = [[/(?:mast[ur]{2}bati(?:on|ng)|onanism|solitary)/{words}]]
 local password_in_words = [[/^pass(?:(?:word)|(?:phrase))$/i{words}]]
 -- Wallet symbols that gate the scam rule: only currencies with a verified
--- checksum. The format-only ETHEREUM_ADDR_MAYBE and MONERO_ADDR_MAYBE stay out:
+-- checksum. The format-only ETHEREUM_ADDR_MAYBE, MONERO_ADDR_MAYBE and NANO_ADDR_MAYBE stay out:
 -- any 0x + 40 hex token (a SHA-1, a constant quoted from code) passes as the
 -- former, which made ordinary list mail score as a scam.
 local wallet_symbols = {

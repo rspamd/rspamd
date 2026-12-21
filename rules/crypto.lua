@@ -61,6 +61,9 @@ local wallet_checks = {
   monero = { symbol = 'MONERO_ADDR_MAYBE',
     description = 'Message has a possible Monero wallet address (format-only: standard, ' ..
         'subaddress or integrated address shape; Keccak-256 checksum not verified)' },
+  nano = { symbol = 'NANO_ADDR_MAYBE',
+    description = 'Message has a possible Nano (XNO) wallet address (format-only: nano_ or ' ..
+        'xrb_ prefix, base32 alphabet and length; BLAKE2b checksum not verified)' },
 }
 
 local function check_crypto_addresses(task)
