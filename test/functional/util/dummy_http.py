@@ -181,6 +181,13 @@ class MainHandler(tornado.web.RequestHandler):
             time.sleep(1.5)
             self.set_status(302)
             self.set_header("Location", "http://slow-target.example.net:%s/hello" % self.request.host.split(":")[-1])
+        elif path == "/asm/unsubscribe":
+            # On redirector_skip_urls_map: must never be requested
+            self.set_status(302)
+            self.set_header("Location", "http://unsubscribed-target.example.net:%s/hello" % self.request.host.split(":")[-1])
+        elif path == "/redir_to_unsubscribe":
+            # Leads to a url on redirector_skip_urls_map
+            self.redirect(f"{self.request.protocol}://{self.request.host}/asm/unsubscribe?upn=chain")
         elif path == "/redirect1":
             # Send an HTTP redirect to the bind address of the server
             self.redirect(f"{self.request.protocol}://{self.request.host}/hello")
