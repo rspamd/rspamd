@@ -50,6 +50,7 @@ extern "C" {
 #define RSPAMD_WORD_FLAG_CONFUSABLE_CANDIDATE (1u << 16)
 #define RSPAMD_WORD_FLAG_INVISIBLE (1u << 17)
 #define RSPAMD_WORD_FLAG_MIXED_NUMBERS (1u << 18)
+#define RSPAMD_WORD_FLAG_FROM_NAME (1u << 19) /* meta word from the From display name */
 
 /**
  * Word structure representing tokenized text
@@ -107,6 +108,7 @@ typedef rspamd_word_t rspamd_stat_token_t;
 #define RSPAMD_STAT_TOKEN_FLAG_CONFUSABLE_CANDIDATE RSPAMD_WORD_FLAG_CONFUSABLE_CANDIDATE
 #define RSPAMD_STAT_TOKEN_FLAG_INVISIBLE RSPAMD_WORD_FLAG_INVISIBLE
 #define RSPAMD_STAT_TOKEN_FLAG_MIXED_NUMBERS RSPAMD_WORD_FLAG_MIXED_NUMBERS
+#define RSPAMD_STAT_TOKEN_FLAG_FROM_NAME RSPAMD_WORD_FLAG_FROM_NAME
 
 #ifdef __cplusplus
 }
