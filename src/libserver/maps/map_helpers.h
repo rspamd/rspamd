@@ -124,6 +124,9 @@ void rspamd_regexp_list_dtor(struct map_cb_data *data);
 
 /**
  * FSM for lists parsing (support comments, blank lines and partial replies)
+ * @return end of the parsed data; if `final` is FALSE, then an entry at the end
+ * of the chunk can be incomplete: it is not inserted, and its start is returned.
+ * The next chunk must begin with the data from the returned position
  */
 char *
 rspamd_parse_kv_list(

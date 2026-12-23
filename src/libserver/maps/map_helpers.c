@@ -149,11 +149,14 @@ rspamd_parse_kv_list(
 	};
 
 	char *c, *p, *key = NULL, *value = NULL, *stripped_key, *stripped_value, *end;
+	/* Start of the current entry including its quote, if any */
+	char *entry;
 	struct rspamd_map *map = data->map;
 	unsigned int line_number = 0;
 
 	p = chunk;
 	c = p;
+	entry = p;
 	end = p + len;
 
 	while (p < end) {
@@ -163,6 +166,8 @@ rspamd_parse_kv_list(
 				p++;
 			}
 			else {
+				entry = p;
+
 				if (*p == '"') {
 					p++;
 					c = p;
@@ -468,8 +473,32 @@ rspamd_parse_kv_list(
 
 		data->state = map_skip_spaces_before_key;
 	}
+	else {
+		switch (data->state) {
+		case map_read_key:
+		case map_read_key_quoted:
+		case map_read_key_slashed:
+		case map_skip_spaces_after_key:
+		case map_backslash_quoted:
+		case map_backslash_slashed:
+		case map_read_key_after_slash:
+		case map_read_value:
+			/*
+			 * The rest of this entry is in the next chunk. A key that has been
+			 * read is not kept between the calls, so parse the entry again
+			 * from its start when all of it is there.
+			 */
+			g_free(key);
+			data->state = map_skip_spaces_before_key;
 
-	return c;
+			return entry;
+		default:
+			/* Between the entries or in a comment: nothing to repeat */
+			break;
+		}
+	}
+
+	return p;
 }
 
 /**

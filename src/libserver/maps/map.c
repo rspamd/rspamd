@@ -1231,13 +1231,15 @@ read_map_file_chunks(struct rspamd_map *map, struct map_cb_data *cbdata,
 	avail = buflen;
 	pos = bytes;
 
-	while ((r = read(fd, pos, avail)) > 0) {
+	/* The final chunk is found by len, so do not read more if the file has grown */
+	while ((r = read(fd, pos, MIN((gsize) avail, len))) > 0) {
 		char *end = bytes + (pos - bytes) + r;
 		msg_debug_map("%s: read map chunk, %z bytes", fname,
 					  r);
 		pos = rspamd_map_call_read(map, bytes, end - bytes, cbdata, r == len);
 
-		if (pos && pos > bytes && pos < end) {
+		if (pos && pos < end) {
+			/* Nothing is consumed when an element is larger than the buffer */
 			unsigned int remain = end - pos;
 
 			memmove(bytes, pos, remain);
