@@ -22,6 +22,8 @@
 #define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
 #include "doctest/doctest.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 #include <utility>
 #include <string>
@@ -637,6 +639,75 @@ TEST_SUITE("rspamd_maps")
 				CHECK(parse_kv_pieces(text, borders) == expected);
 			}
 		}
+	}
+
+	TEST_CASE("key/value map does not need a newline after its last line")
+	{
+		const std::vector<std::pair<std::string, std::string>> cases{
+			{"key", "key => default"},
+			{"key ", "key => default"},
+			{"key \t ", "key => default"},
+			{"key value", "key => value"},
+			{"key value ", "key => value"},
+			{"\"quoted key\"", "quoted key => default"},
+			{"\"quoted key\" ", "quoted key => default"},
+			{"\"quoted key\" value", "quoted key => value"},
+			{"\"\"", " => default"},
+			{"/re/", "/re/ => default"},
+			{"/re/i", "/re/i => default"},
+			{"/re/ ", "/re/ => default"},
+			{"/re/ 5", "/re/ => 5"},
+			/* Not closed */
+			{"\"key", "key => default"},
+			{"\"key\\", "key\\ => default"},
+			{"/re", "/re => default"},
+			{"/re\\", "/re\\ => default"},
+		};
+
+		for (const auto &c: cases) {
+			const auto &line = c.first;
+			CAPTURE(line);
+			const kv_entries expected{"first => 1", c.second};
+			CHECK(parse_kv_pieces("first 1\n" + line + "\n", {}) == expected);
+			CHECK(parse_kv_pieces("first 1\n" + line, {}) == expected);
+		}
+	}
+
+	TEST_CASE("key/value map is not read past its end")
+	{
+		const auto page_size = (std::size_t) sysconf(_SC_PAGESIZE);
+		auto *pages = (char *) mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE,
+									MAP_PRIVATE | MAP_ANON, -1, 0);
+		REQUIRE((void *) pages != MAP_FAILED);
+		REQUIRE(mprotect(pages + page_size, page_size, PROT_NONE) == 0);
+
+		const std::vector<std::pair<std::string, std::string>> cases{
+			{"\"\n", " => default"},
+			{"\"  ", " => default"},
+			{"key \f", "key => "},
+			{"key ", "key => default"},
+			{"key", "key => default"},
+			{"\"key\"", "key => default"},
+		};
+
+		for (const auto &c: cases) {
+			const auto &text = c.first;
+			CAPTURE(text);
+			kv_entries res;
+			struct rspamd_map map{};
+			map.name = (char *) "test";
+			struct map_cb_data cbd{};
+			cbd.map = &map;
+			cbd.cur_data = &res;
+
+			/* The next byte after the text is not accessible */
+			auto *chunk = pages + page_size - text.size();
+			memcpy(chunk, text.data(), text.size());
+			rspamd_parse_kv_list(chunk, (int) text.size(), &cbd, insert_kv_entry, "default", TRUE);
+			CHECK(res == kv_entries{c.second});
+		}
+
+		munmap(pages, page_size * 2);
 	}
 
 	/* Loads a key/value map from a file with the reader that is used in production */
