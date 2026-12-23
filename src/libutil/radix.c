@@ -250,7 +250,8 @@ int rspamd_radix_add_iplist(const char *list, const char *separators,
 		struct in6_addr ina6;
 		unsigned char buf[16];
 	} addr_buf;
-	unsigned int k = G_MAXINT;
+	unsigned int k;
+	unsigned long mask;
 	int af;
 	int res = 0, r;
 	struct addrinfo hints, *ai_res, *cur_ai;
@@ -260,6 +261,9 @@ int rspamd_radix_add_iplist(const char *list, const char *separators,
 	cur = strv;
 	while (*cur) {
 		af = AF_UNSPEC;
+		/* A mask applies to its own element only, no mask means a single address */
+		k = G_MAXINT;
+
 		if (**cur == '\0') {
 			cur++;
 			continue;
@@ -272,14 +276,17 @@ int rspamd_radix_add_iplist(const char *list, const char *separators,
 		if (ipnet != NULL) {
 			errno = 0;
 			/* Get mask */
-			k = strtoul(ipnet, &err_str, 10);
-			if (errno != 0) {
+			mask = strtoul(ipnet, &err_str, 10);
+			if (errno != 0 || err_str == ipnet) {
 				msg_warn_radix(
-					"%s: invalid netmask, error detected on symbol: %s, error: %s",
+					"%s: invalid netmask '%s' for %s, using it as a single address",
 					tree_name,
-					err_str,
-					strerror(errno));
-				k = G_MAXINT;
+					ipnet,
+					token);
+			}
+			else {
+				/* Too long masks are cut to the address length below */
+				k = MIN(mask, k);
 			}
 		}
 
@@ -327,13 +334,15 @@ int rspamd_radix_add_iplist(const char *list, const char *separators,
 					if ((r = getaddrinfo(token, NULL, &hints, &ai_res)) == 0) {
 						for (cur_ai = ai_res; cur_ai != NULL;
 							 cur_ai = cur_ai->ai_next) {
+							/* A name can have several addresses, keep the mask for each */
+							unsigned int plen = k;
 
 							if (cur_ai->ai_family == AF_INET) {
 								struct sockaddr_in *sin;
 
 								sin = (struct sockaddr_in *) cur_ai->ai_addr;
-								if (k > 32) {
-									k = 32;
+								if (plen > 32) {
+									plen = 32;
 								}
 
 								/* Convert to IPv4 mapped IPv6 */
@@ -343,20 +352,20 @@ int rspamd_radix_add_iplist(const char *list, const char *separators,
 								memcpy(addr_buf.buf + 12,
 									   &sin->sin_addr, 4);
 
-								k += 96;
+								plen += 96;
 
 								radix_insert_compressed(tree,
 														addr_buf.buf,
 														sizeof(addr_buf.buf),
-														128 - k, (uintptr_t) value);
+														128 - plen, (uintptr_t) value);
 								res++;
 							}
 							else if (cur_ai->ai_family == AF_INET6) {
 								struct sockaddr_in6 *sin6;
 
 								sin6 = (struct sockaddr_in6 *) cur_ai->ai_addr;
-								if (k > 128) {
-									k = 128;
+								if (plen > 128) {
+									plen = 128;
 								}
 
 								memcpy(addr_buf.buf, &sin6->sin6_addr,
@@ -364,7 +373,7 @@ int rspamd_radix_add_iplist(const char *list, const char *separators,
 								radix_insert_compressed(tree,
 														addr_buf.buf,
 														sizeof(addr_buf.buf),
-														128 - k, (uintptr_t) value);
+														128 - plen, (uintptr_t) value);
 								res++;
 							}
 						}
