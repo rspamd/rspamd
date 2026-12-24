@@ -2445,7 +2445,7 @@ rspamd_http_request_prelude_host(struct rspamd_http_connection *conn,
 }
 
 int rspamd_http_message_write_header(const char *mime_type, gboolean encrypted,
-									 char *repbuf, gsize replen, gsize bodylen, gsize enclen, const char *host,
+									 rspamd_fstring_t **repbuf, gsize bodylen, gsize enclen, const char *host,
 									 struct rspamd_http_connection *conn, struct rspamd_http_message *msg,
 									 rspamd_fstring_t **buf,
 									 struct rspamd_http_connection_private *priv,
@@ -2521,32 +2521,32 @@ int rspamd_http_message_write_header(const char *mime_type, gboolean encrypted,
 				/* Internal reply (encrypted) */
 				if (mime_type) {
 					meth_len =
-						rspamd_snprintf(repbuf, replen,
-										"HTTP/1.1 %d %T\r\n"
-										"%s"
-										"Server: %s\r\n"
-										"Date: %s\r\n"
-										"Content-Length: %z\r\n"
-										"Content-Type: %s", /* NO \r\n at the end ! */
-										msg->code, &status,
-										server_conn_header,
-										priv->ctx->config.server_hdr,
-										datebuf,
-										bodylen, mime_type);
+						rspamd_printf_fstring(repbuf,
+											  "HTTP/1.1 %d %T\r\n"
+											  "%s"
+											  "Server: %s\r\n"
+											  "Date: %s\r\n"
+											  "Content-Length: %z\r\n"
+											  "Content-Type: %s", /* NO \r\n at the end ! */
+											  msg->code, &status,
+											  server_conn_header,
+											  priv->ctx->config.server_hdr,
+											  datebuf,
+											  bodylen, mime_type);
 				}
 				else {
 					meth_len =
-						rspamd_snprintf(repbuf, replen,
-										"HTTP/1.1 %d %T\r\n"
-										"%s"
-										"Server: %s\r\n"
-										"Date: %s\r\n"
-										"Content-Length: %z", /* NO \r\n at the end ! */
-										msg->code, &status,
-										server_conn_header,
-										priv->ctx->config.server_hdr,
-										datebuf,
-										bodylen);
+						rspamd_printf_fstring(repbuf,
+											  "HTTP/1.1 %d %T\r\n"
+											  "%s"
+											  "Server: %s\r\n"
+											  "Date: %s\r\n"
+											  "Content-Length: %z", /* NO \r\n at the end ! */
+											  msg->code, &status,
+											  server_conn_header,
+											  priv->ctx->config.server_hdr,
+											  datebuf,
+											  bodylen);
 				}
 				enclen += meth_len;
 				/* External reply */
@@ -2776,10 +2776,10 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 {
 	struct rspamd_http_connection_private *priv = conn->priv;
 	struct rspamd_http_header *hdr, *hcur, *host_hdr;
-	char repbuf[512], *pbody;
+	char *pbody;
 	int i, hdrcount, meth_len = 0, preludelen = 0;
 	gsize bodylen, enclen = 0;
-	rspamd_fstring_t *buf;
+	rspamd_fstring_t *buf, *repbuf = NULL;
 	gboolean encrypted = FALSE;
 	unsigned char nonce[rspamd_cryptobox_MAX_NONCEBYTES], mac[rspamd_cryptobox_MAX_MACBYTES];
 	unsigned char *np = NULL, *mp = NULL, *meth_pos = NULL;
@@ -2920,6 +2920,12 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 		gboolean keep_method = conn->type == RSPAMD_HTTP_CLIENT &&
 							   msg->method != HTTP_INVALID;
 
+		/*
+		 * The inner status line (or the rest of the request line) and the first
+		 * headers. Neither the reason phrase nor the content type is bounded
+		 */
+		repbuf = rspamd_fstring_sized_new(512);
+
 		if (msg->body_iov_count > 0) {
 			pbody = NULL;
 			bodylen = msg->body_buf.len;
@@ -2980,25 +2986,25 @@ rspamd_http_connection_write_message_common(struct rspamd_http_connection *conn,
 
 			if (bodylen > 0) {
 				if (mime_type != NULL) {
-					preludelen = rspamd_snprintf(repbuf, sizeof(repbuf), "%s\r\n"
-																		 "Content-Length: %z\r\n"
-																		 "Content-Type: %s\r\n"
-																		 "\r\n",
-												 ENCRYPTED_VERSION, bodylen,
-												 mime_type);
+					preludelen = rspamd_printf_fstring(&repbuf, "%s\r\n"
+																"Content-Length: %z\r\n"
+																"Content-Type: %s\r\n"
+																"\r\n",
+													   ENCRYPTED_VERSION, bodylen,
+													   mime_type);
 				}
 				else {
-					preludelen = rspamd_snprintf(repbuf, sizeof(repbuf), "%s\r\n"
-																		 "Content-Length: %z\r\n"
-																		 ""
-																		 "\r\n",
-												 ENCRYPTED_VERSION, bodylen);
+					preludelen = rspamd_printf_fstring(&repbuf, "%s\r\n"
+																"Content-Length: %z\r\n"
+																""
+																"\r\n",
+													   ENCRYPTED_VERSION, bodylen);
 				}
 			}
 			else {
-				preludelen = rspamd_snprintf(repbuf, sizeof(repbuf),
-											 "%s\r\n\r\n",
-											 ENCRYPTED_VERSION);
+				preludelen = rspamd_printf_fstring(&repbuf,
+												   "%s\r\n\r\n",
+												   ENCRYPTED_VERSION);
 			}
 
 			enclen = crypto_box_noncebytes() +
@@ -3085,13 +3091,12 @@ priv->out = g_malloc0(sizeof(struct iovec) * priv->outlen);
 priv->wr_pos = 0;
 
 meth_len = rspamd_http_message_write_header(mime_type, encrypted,
-											repbuf, sizeof(repbuf), bodylen, enclen,
+											&repbuf, bodylen, enclen,
 											host, conn, msg,
 											&buf, priv, peer_key);
 priv->wr_total += buf->len;
 
-/* Setup external request body */
-priv->out[0].iov_base = buf->str;
+/* Setup external request body, its address is known when buf is complete */
 priv->out[0].iov_len = buf->len;
 
 /* Buf will be used eventually for encryption */
@@ -3103,7 +3108,7 @@ if (encrypted) {
 	meth_offset = buf->len;
 
 	if (conn->type == RSPAMD_HTTP_SERVER) {
-		buf = rspamd_fstring_append(buf, repbuf, meth_len);
+		buf = rspamd_fstring_append(buf, repbuf->str, meth_len);
 	}
 	else {
 		meth_len = strlen(http_method_str(msg->method)) + 1; /* + space */
@@ -3122,8 +3127,11 @@ if (encrypted) {
 		buf = rspamd_fstring_append(buf, "\r\n\r\n", 4);
 	}
 	else {
-		buf = rspamd_fstring_append(buf, repbuf, preludelen);
+		buf = rspamd_fstring_append(buf, repbuf->str, preludelen);
 	}
+
+	/* It is copied to buf, which lives as long as the write needs it */
+	rspamd_fstring_free(repbuf);
 
 	meth_pos = buf->str + meth_offset;
 	np = buf->str + nonce_offset;
@@ -3132,6 +3140,7 @@ if (encrypted) {
 
 /* During previous writes, buf might be reallocated and changed */
 priv->buf->data = buf;
+priv->out[0].iov_base = buf->str;
 
 if (encrypted) {
 	/* Finish external HTTP request */
