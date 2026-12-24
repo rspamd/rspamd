@@ -444,6 +444,14 @@ SPF COLON IN REDIRECT
   Expect Symbol  R_SPF_ALLOW
   Do Not Expect Symbol  R_SPF_FAIL
 
+SPF COLON IN REDIRECT AND EQUALS SIGN IN MACRO VALUE
+  [Documentation]  The domain starts after the first separator, not in the local part
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x=y@redireq.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_PERMFAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
 SPF DUAL PREFIX IPV4
   [Documentation]  a/24//64 gives a length to each family
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml

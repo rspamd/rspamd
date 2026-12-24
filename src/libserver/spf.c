@@ -2038,7 +2038,8 @@ parse_spf_redirect(struct spf_record *rec,
 	CHECK_REC(rec);
 	CHECK_NESTING(rec, resolved);
 
-	domain = strchr(addr->spf_string, '=');
+	/* The first of them: the value of a macro can have `=` after `redirect:` */
+	domain = strpbrk(addr->spf_string, "=:");
 
 	if (domain == NULL) {
 		/* Common mistake */
