@@ -207,7 +207,7 @@ local function handle_history_request(task, conn, from, to, reset)
       if err then
         rspamd_logger.errx(task, 'got error %s when resetting history',
             err)
-        conn:send_error(504, '{"error": "' .. err .. '"}')
+        conn:send_error(504, err)
       else
         conn:send_string('{"success":true}')
       end
@@ -277,7 +277,7 @@ local function handle_history_request(task, conn, from, to, reset)
       else
         rspamd_logger.errx(task, 'got error %s when getting history',
             err)
-        conn:send_error(504, '{"error": "' .. err .. '"}')
+        conn:send_error(504, err)
       end
     end
     lua_redis.rspamd_redis_make_request(task,
