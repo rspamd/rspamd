@@ -24,8 +24,10 @@ password = "q1";
 # opened by an IP address, as localhost, by the hostname of this machine, by a
 # name from `allowed_origins` or `neighbours`, or over https. Others are asked
 # for the password.
-# Programs (rspamc, curl, monitoring) are not checked for that. Commands that
-# change data need POST (curl -X POST) if there is no Password header.
+# Programs (rspamc, curl, monitoring, scripts) are not checked for that, unless
+# they send Origin or Accept-Language as browsers do: such a program should send
+# the Password header. Commands that change data need POST (curl -X POST) if
+# there is no Password header.
 secure_ip = "127.0.0.1";
 secure_ip = "::1";
 static_dir = "${WWWDIR}";

@@ -39,7 +39,10 @@ enum rspamd_http_origin_reason {
 	RSPAMD_HTTP_ORIGIN_OK = 0,
 	/** A page of another site has sent the request */
 	RSPAMD_HTTP_ORIGIN_OTHER_SITE,
-	/** A browser sends Origin with this method, so it has been removed on the way */
+	/**
+	 * A browser sends Origin with this method, so either it has been removed on
+	 * the way, or a program sends headers of a browser
+	 */
 	RSPAMD_HTTP_ORIGIN_REMOVED,
 	/** The page has a name that is not known: it can be a name of an attacker (DNS rebinding) */
 	RSPAMD_HTTP_ORIGIN_UNKNOWN_HOST,
@@ -50,7 +53,7 @@ enum rspamd_http_origin_reason {
 
 struct rspamd_http_origin_verdict {
 	enum rspamd_http_origin_reason reason;
-	/** The request has signs of a web browser */
+	/** The request has headers that browsers always send and programs usually do not */
 	gboolean is_browser;
 	/** Another site has not sent the request, though the host can still be unknown */
 	gboolean is_own_page;

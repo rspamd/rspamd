@@ -892,9 +892,10 @@ rspamd_controller_origin_hint(struct rspamd_controller_worker_ctx *ctx,
 		}
 		break;
 	case RSPAMD_HTTP_ORIGIN_REMOVED:
-		rspamd_printf_gstring(out, "A password is needed, as a web browser has sent this "
-								   "request but it has no Origin header: a proxy must not "
-								   "remove it.");
+		rspamd_printf_gstring(out, "A password is needed, as this request looks like the one "
+								   "of a web browser but has no Origin header: a proxy must "
+								   "not remove it. If a program has sent this request, it "
+								   "must send the Password header too.");
 		break;
 	case RSPAMD_HTTP_ORIGIN_UNKNOWN_HOST:
 		rspamd_printf_gstring(out, "A password is needed, as a web browser uses a name of "

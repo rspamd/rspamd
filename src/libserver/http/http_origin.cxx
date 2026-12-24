@@ -277,22 +277,24 @@ auto is_known(const rspamd_http_origins &origins, const std::optional<host_port>
 		   origins.hosts.contains(addr->host);
 }
 
-/* Programs send none of these headers, unless they are told to */
+/*
+ * Browsers always send Accept-Language: a page can change its value, but cannot
+ * remove it. A page can neither set nor remove the Sec-Fetch-* headers, and
+ * browsers send either all of them or none. So Sec-Fetch-Mode alone is a sign of
+ * a program, like fetch() of Node.js, which sends Accept-Language as well.
+ * User-Agent tells nothing, as many programs have Mozilla there
+ */
 auto has_browser_signs(struct rspamd_http_message *msg) -> bool
 {
-	constexpr const std::string_view browser_agent{"mozilla/"};
+	const auto has_header = [msg](const char *name) -> bool {
+		return rspamd_http_message_find_header(msg, name) != nullptr;
+	};
 
-	for (const auto *name: {"Origin", "Sec-Fetch-Site", "Accept-Language"}) {
-		if (rspamd_http_message_find_header(msg, name) != nullptr) {
-			return true;
-		}
+	if (has_header("Origin") || has_header("Sec-Fetch-Site")) {
+		return true;
 	}
 
-	const auto agents = header_values(msg, "User-Agent");
-
-	return std::any_of(agents.begin(), agents.end(), [&](const auto agent) {
-		return to_lower(agent.substr(0, browser_agent.size())) == browser_agent;
-	});
+	return has_header("Accept-Language") && !has_header("Sec-Fetch-Mode");
 }
 
 struct refusal {

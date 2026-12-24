@@ -11,8 +11,19 @@ import tempfile
 from controller_access import (ENABLE, PUBKEY, READ_ONLY, TRUSTED, Controller, check, find_cases,
                                main, password)
 
-AGENT = 'User-Agent', 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0'
+LANGUAGE = 'Accept-Language', 'en-US,en;q=0.5'
+BROWSER = [('User-Agent', 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0'), LANGUAGE]
 RSPAMC = 'User-Agent', 'rspamc-4.3'
+# Programs that send some of the headers of a browser, or its name
+PROGRAMS = [
+    # fetch() of Node.js
+    [('Accept', '*/*'), ('Accept-Language', '*'), ('Sec-Fetch-Mode', 'cors'),
+     ('User-Agent', 'node')],
+    [('User-Agent', 'Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) '
+                    'WindowsPowerShell/5.1.19041.1')],
+    [('User-Agent', 'Mozilla/5.0 (compatible; PRTG Network Monitor (www.paessler.com); Windows)')],
+    [('User-Agent', 'curl/8.5.0'), ('Accept', '*/*')],
+]
 PANEL = 'https://panel.example.com'
 NEIGHBOURS = '''neighbours {
   one { host = "http://10.0.0.6:11334"; path = "/"; }
@@ -65,45 +76,52 @@ def browser_table(ctl, name='rspamd.example.com'):
         ([], 'GET', '/auth', 200, ''),
         ([], 'POST', '/historyreset', 200, ''),
         ([host('anything.example.com')], 'POST', '/historyreset', 200, ''),
-        ([('User-Agent', 'curl/8.5.0'), host('anything.example.com')], 'GET', '/stat', 200, ''),
+        *[(headers + name, method, path, 200, '') for headers in PROGRAMS
+          for name in ([], [host('anything.example.com')])
+          for method, path in (('GET', '/stat'), ('POST', '/historyreset'))],
         # The web interface
-        ([AGENT], 'GET', '/auth', 200, ''),
-        ([AGENT, host('localhost:11334')], 'GET', '/auth', 200, ''),
-        ([AGENT, host('[::1]:11334')], 'GET', '/auth', 200, ''),
-        ([AGENT, host(own.upper() + ':11334')], 'GET', '/auth', 200, ''),
-        ([AGENT, origin('http://' + local)], 'POST', '/historyreset', 200, ''),
-        ([AGENT, host('localhost'), origin('http://localhost'), fetch_site('same-origin')],
+        (BROWSER, 'GET', '/auth', 200, ''),
+        ([*BROWSER, host('localhost:11334')], 'GET', '/auth', 200, ''),
+        ([*BROWSER, host('[::1]:11334')], 'GET', '/auth', 200, ''),
+        ([*BROWSER, host(own.upper() + ':11334')], 'GET', '/auth', 200, ''),
+        ([*BROWSER, origin('http://' + local)], 'POST', '/historyreset', 200, ''),
+        ([*BROWSER, host('localhost'), origin('http://localhost'), fetch_site('same-origin')],
          'POST', '/historyreset', 200, ''),
         # TLS is on a proxy: with its name in Host, and with it in a header
-        ([AGENT, host(name), origin('https://' + name), fetch_site('same-origin')],
+        ([*BROWSER, host(name), origin('https://' + name), fetch_site('same-origin')],
          'POST', '/historyreset', 200, ''),
-        ([AGENT, fetch_site('same-origin'), ('X-Forwarded-Host', name)], 'GET', '/auth', 200, ''),
-        ([AGENT, origin('https://' + local)], 'POST', '/historyreset', 200, ''),
-        ([AGENT, fetch_site('none')], 'GET', '/stat', 200, ''),
+        ([*BROWSER, fetch_site('same-origin'), ('X-Forwarded-Host', name)],
+         'GET', '/auth', 200, ''),
+        ([*BROWSER, origin('https://' + local)], 'POST', '/historyreset', 200, ''),
+        ([*BROWSER, fetch_site('none')], 'GET', '/stat', 200, ''),
         # Pages of other sites
-        ([AGENT, origin('https://evil.example')], 'POST', '/historyreset', 401,
+        ([*BROWSER, origin('https://evil.example')], 'POST', '/historyreset', 401,
          other_site + ' has sent this request (Origin: https://evil.example)'),
-        ([AGENT, origin('https://evil.example')], 'GET', '/auth', 401, 'allowed_origins = '
+        ([*BROWSER, origin('https://evil.example')], 'GET', '/auth', 401, 'allowed_origins = '
          '["https://evil.example"]'),
-        ([AGENT, origin('null')], 'POST', '/historyreset', 401, other_site),
-        ([AGENT, origin('http://127.0.0.1:1')], 'POST', '/historyreset', 401, other_site),
-        ([AGENT, origin('http://' + local), origin('http://' + local)], 'GET', '/auth', 401,
+        ([*BROWSER, origin('null')], 'POST', '/historyreset', 401, other_site),
+        ([*BROWSER, origin('http://127.0.0.1:1')], 'POST', '/historyreset', 401, other_site),
+        ([*BROWSER, origin('http://' + local), origin('http://' + local)], 'GET', '/auth', 401,
          other_site),
-        ([AGENT, fetch_site('cross-site')], 'GET', '/auth', 401, 'Sec-Fetch-Site: cross-site'),
-        ([AGENT, fetch_site('same-site')], 'GET', '/auth', 401, other_site),
-        ([AGENT, fetch_site('none')], 'POST', '/historyreset', 401, other_site),
-        ([AGENT], 'POST', '/historyreset', 401, 'no Origin header'),
-        ([('Accept-Language', 'en')], 'POST', '/historyreset', 401, 'no Origin header'),
+        ([*BROWSER, fetch_site('cross-site')], 'GET', '/auth', 401, 'Sec-Fetch-Site: cross-site'),
+        ([*BROWSER, fetch_site('same-site')], 'GET', '/auth', 401, other_site),
+        ([*BROWSER, fetch_site('none')], 'POST', '/historyreset', 401, other_site),
+        (BROWSER, 'POST', '/historyreset', 401, 'no Origin header'),
+        ([LANGUAGE], 'POST', '/historyreset', 401,
+         'If a program has sent this request, it must send the Password header too'),
+        # A page can change these headers
+        ([('User-Agent', 'curl/8.5.0'), ('Accept-Language', ''), host('rebound.example')],
+         'GET', '/auth', 401, '(Host: rebound.example)'),
         # A page of an attacker that has got the address of this server for its own name
-        ([AGENT, host('rebound.example:11334')], 'GET', '/auth', 401,
+        ([*BROWSER, host('rebound.example:11334')], 'GET', '/auth', 401,
          '(Host: rebound.example:11334)'),
-        ([AGENT, host('rebound.example'), origin('http://rebound.example')],
+        ([*BROWSER, host('rebound.example'), origin('http://rebound.example')],
          'POST', '/historyreset', 401, 'allowed_origins = ["rebound.example"]'),
-        ([AGENT, host('rebound.example'), ('X-Forwarded-Host', '127.0.0.1')], 'GET', '/auth', 401,
-         'Host: rebound.example'),
-        ([AGENT, ('X-Forwarded-Host', '127.0.0.1, rebound.example')], 'GET', '/auth', 401,
+        ([*BROWSER, host('rebound.example'), ('X-Forwarded-Host', '127.0.0.1')],
+         'GET', '/auth', 401, 'Host: rebound.example'),
+        ([*BROWSER, ('X-Forwarded-Host', '127.0.0.1, rebound.example')], 'GET', '/auth', 401,
          'X-Forwarded-Host: rebound.example'),
-        ([AGENT, host('10.0.0.1.example')], 'GET', '/auth', 401, 'name of this server'),
+        ([*BROWSER, host('10.0.0.1.example')], 'GET', '/auth', 401, 'name of this server'),
     ]
 
 
@@ -120,22 +138,22 @@ def case_trusted_browser(args, directory):
         check_table(ctl, with_password(table))
         # The mere presence of the header is not a password
         for value in ('', 'q1', 'wrong'):
-            code, body, _ = ctl.get('/auth', [AGENT, origin('https://evil.example'),
+            code, body, _ = ctl.get('/auth', [*BROWSER, origin('https://evil.example'),
                                               password(value)])
             check(code == 401 and ('default password' in hint_of(body)) == (value == 'q1'),
                   value, code, body)
         # A forwarded address that is not trusted has no shortcut to explain
         forwarded = ('X-Forwarded-For', '203.0.113.5')
-        check_table(ctl, [([forwarded, AGENT, host('rebound.example')], 'GET', '/auth', 401, ''),
+        check_table(ctl, [([forwarded, *BROWSER, host('rebound.example')], 'GET', '/auth', 401, ''),
                           ([forwarded], 'GET', '/auth', 401, '')])
 
 
 def case_hint_is_a_fix(args, directory):
     """What the hint tells to add makes the same request work"""
     requests = [
-        ('GET', [AGENT, host('rspamd.example.com:11334')]),
-        ('GET', [AGENT, host('mail_1.example.com')]),
-        ('POST', [AGENT, origin('https://Panel.example.com:8443')]),
+        ('GET', [*BROWSER, host('rspamd.example.com:11334')]),
+        ('GET', [*BROWSER, host('mail_1.example.com')]),
+        ('POST', [*BROWSER, origin('https://Panel.example.com:8443')]),
     ]
     options = []
     with Controller(args, directory / 'before', TRUSTED) as ctl:
@@ -152,7 +170,7 @@ def case_hint_is_a_fix(args, directory):
             code, body, _ = ctl.get('/auth', headers, method=method)
             check(code == 200, headers, 'got', code, body)
         # A name is not a site: https://rspamd.example.com is not listed
-        code, _, _ = ctl.get('/auth', [AGENT, origin('https://rspamd.example.com')])
+        code, _, _ = ctl.get('/auth', [*BROWSER, origin('https://rspamd.example.com')])
         check(code == 401, 'page of a listed name got', code)
         check('allowed_origins' not in ctl.log.read_text().replace('allowed_origins = [', ''),
               'warnings about good values')
@@ -194,13 +212,14 @@ def case_no_password(args, directory):
         table = browser_table(ctl)
         check_table(ctl, table)
         check(read_only(ctl) is False, 'no password at all', read_only(ctl))
-        code, body, _ = ctl.get('/auth', [AGENT, host('rebound.example')])
+        code, body, _ = ctl.get('/auth', [*BROWSER, host('rebound.example')])
         check('No password is configured, set one' in hint_of(body) and
               'allowed_origins = ["rebound.example"]' in hint_of(body), code, body)
     with Controller(args, directory / 'enable', passwords=f'enable_password = "{ENABLE}";') as ctl:
         check(read_only(ctl) is True, 'enable_password only', read_only(ctl))
         check(read_only(ctl, [password(ENABLE)]) is False, 'enable_password only, with it')
-        check(read_only(ctl, [AGENT, host('rebound.example')]) == 401, 'enable_password, rebound')
+        check(read_only(ctl, [*BROWSER, host('rebound.example')]) == 401,
+              'enable_password, rebound')
         code, body, _ = ctl.get('/historyreset', body=b'')
         check(code == 401 and not hint_of(body), 'privileged command', code, body)
     with Controller(args, directory / 'normal', passwords=f'password = "{READ_ONLY}";') as ctl:
@@ -252,43 +271,43 @@ def case_post_only(args, directory):
 
     with Controller(args, directory / 'trusted', TRUSTED, extra) as ctl:
         for path in commands:
-            for headers in ([], [AGENT], [AGENT, fetch_site('same-origin')],
-                            [('User-Agent', 'curl/8.5.0')], [RSPAMC, ('Accept-Language', 'en')],
-                            [('User-Agent', 'my rspamc')]):
+            for headers in ([], BROWSER, [*BROWSER, fetch_site('same-origin')],
+                            *PROGRAMS, [RSPAMC, LANGUAGE], [('User-Agent', 'my rspamc')]):
                 check_method(ctl, path, headers, True)
             check_method(ctl, path, [RSPAMC], False)
-            check_method(ctl, path, [AGENT, password(ENABLE)], False)
+            check_method(ctl, path, [*BROWSER, password(ENABLE)], False)
             check(ctl.get(path, body=b'')[0] not in (401, 405), 'POST', path)
         for path in ('/stat', '/auth', '/errors', '/history', plugin + 'dump', plugin + 'list'):
-            for headers in ([], [AGENT]):
+            for headers in ([], BROWSER):
                 check(ctl.get(path, headers)[0] == 200, 'GET', path, headers)
         # A picture in a page can start a scan that has no message
         for path in ('/scan', '/check', '/checkv2', '/checkv3'):
-            check_method(ctl, path, [AGENT], True)
-            check_method(ctl, path, [AGENT, password(READ_ONLY)], False)
-            check_method(ctl, path, [], False)
+            check_method(ctl, path, BROWSER, True)
+            check_method(ctl, path, [*BROWSER, password(READ_ONLY)], False)
+            for headers in ([], *PROGRAMS):
+                check_method(ctl, path, headers, False)
     with Controller(args, directory / 'query', extra=extra) as ctl:
         for path in commands:
             query = path + ('&' if '?' in path else '?') + auth
             check_method(ctl, query, [], True)
-            check_method(ctl, query, [AGENT, fetch_site('none')], True)
+            check_method(ctl, query, [*BROWSER, fetch_site('none')], True)
             check_method(ctl, query, [RSPAMC], False)
             check_method(ctl, path, [password(ENABLE)], False)
             check(ctl.get(query, body=b'')[0] not in (401, 405), 'POST', query)
         for path in ('/stat', '/history', plugin + 'dump'):
             check(ctl.get(f'{path}?{auth}')[0] == 200, 'GET with a query password', path)
-        check_method(ctl, '/checkv2?' + auth, [AGENT], True)
+        check_method(ctl, '/checkv2?' + auth, BROWSER, True)
         check_method(ctl, '/checkv2?' + auth, [], False)
 
 
 def case_query_password(args, directory):
-    evil = [AGENT, origin('https://evil.example')]
+    evil = [*BROWSER, origin('https://evil.example')]
     with Controller(args, directory) as ctl:
         query = '/auth?password=' + ENABLE
-        for headers, expected in (([], 200), ([AGENT], 200), ([AGENT, fetch_site('none')], 200),
-                                  ([AGENT, host('rspamd.example.com')], 200),
-                                  ([AGENT, fetch_site('same-origin')], 200),
-                                  (evil, 401), ([AGENT, fetch_site('cross-site')], 401)):
+        for headers, expected in (([], 200), (BROWSER, 200), ([*BROWSER, fetch_site('none')], 200),
+                                  ([*BROWSER, host('rspamd.example.com')], 200),
+                                  ([*BROWSER, fetch_site('same-origin')], 200),
+                                  (evil, 401), ([*BROWSER, fetch_site('cross-site')], 401)):
             code, body, _ = ctl.get(query, headers)
             check(code == expected, headers, 'got', code, body)
             check(code == 200 or 'password from the URL is ignored' in hint_of(body), body)
@@ -301,7 +320,7 @@ def case_query_password(args, directory):
         code = ctl.get('/auth', [password(ENABLE)])[0]
         check(code == 200, 'locked out by a page:', code)
         # Guesses are still counted
-        codes = [ctl.get(f'/auth?password=wrong{i}', [AGENT])[0] for i in range(30)]
+        codes = [ctl.get(f'/auth?password=wrong{i}', BROWSER)[0] for i in range(30)]
         check(codes[-1] == 429, 'guesses got', codes)
 
 
@@ -426,21 +445,21 @@ def case_listed_sites(args, directory):
     with Controller(args, directory / 'listed', TRUSTED + allowed, options=NEIGHBOURS) as ctl:
         for site in good:
             for headers in ([], [fetch_site('cross-site')]):
-                code, body, _ = ctl.get('/historyreset', [AGENT, origin(site), *headers], b'')
+                code, body, _ = ctl.get('/historyreset', [*BROWSER, origin(site), *headers], b'')
                 check(code == 200, site, 'got', code, body)
                 # Its method is wrong all the same
-                code, body, _ = ctl.get('/historyreset', [AGENT, origin(site), *headers])
+                code, body, _ = ctl.get('/historyreset', [*BROWSER, origin(site), *headers])
                 check(code == 405, site, 'with GET got', code, body)
         for site in bad:
-            code, body, _ = ctl.get('/historyreset', [AGENT, origin(site)], b'')
+            code, body, _ = ctl.get('/historyreset', [*BROWSER, origin(site)], b'')
             check(code == 401, site, 'got', code, body)
         for name in names:
-            code, body, _ = ctl.get('/auth', [AGENT, host(name)])
+            code, body, _ = ctl.get('/auth', [*BROWSER, host(name)])
             check(code == 200, name, 'got', code, body)
         check('neighbour' not in ctl.log.read_text(), 'warnings about good neighbours')
 
     with Controller(args, directory / 'cluster', TRUSTED, options=NEIGHBOURS) as ctl:
-        code, body, _ = ctl.get('/auth', [AGENT, host('ui.example.com:8080')])
+        code, body, _ = ctl.get('/auth', [*BROWSER, host('ui.example.com:8080')])
         check(code == 401 and 'like http://ui.example.com:8080), on all nodes' in hint_of(body),
               'hint for a cluster', code, body)
 
@@ -450,16 +469,16 @@ def case_listed_sites(args, directory):
         log = ctl.log.read_text()
         for value in invalid:
             check(f'ignore "{value}" in allowed_origins: ' in log, value, 'is not in the log')
-        code, _, _ = ctl.get('/auth', [AGENT, host('rspamd.example.com:11334')])
+        code, _, _ = ctl.get('/auth', [*BROWSER, host('rspamd.example.com:11334')])
         check(code == 401, 'an invalid value is used', code)
 
     with Controller(args, directory / 'any', TRUSTED + 'allowed_origins = "*";') as ctl:
         check('allowed_origins has "*"' in ctl.log.read_text(), 'no warning about *')
         for headers in ([origin('https://evil.example')], [host('rebound.example')],
                         [fetch_site('cross-site')], []):
-            code, body, _ = ctl.get('/historyreset', [AGENT, *headers], b'')
+            code, body, _ = ctl.get('/historyreset', [*BROWSER, *headers], b'')
             check(code == 200, headers, 'got', code, body)
-        check(ctl.get('/historyreset', [AGENT])[0] == 405, 'GET with *')
+        check(ctl.get('/historyreset', BROWSER)[0] == 405, 'GET with *')
 
 
 def case_plugin_attributes(args, directory):
