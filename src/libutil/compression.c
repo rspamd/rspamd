@@ -15,6 +15,7 @@
  */
 #include "config.h"
 #include "compression.h"
+#include "libcryptobox/cryptobox.h"
 
 GQuark
 rspamd_decompress_quark(void)
@@ -101,12 +102,7 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 			g_set_error(err, rspamd_decompress_quark(),
 						RSPAMD_DECOMPRESS_ERROR_DATA,
 						"decompression error: %s", ZSTD_getErrorName(r));
-			rspamd_fstring_free(body);
-			if (own_stream != NULL) {
-				ZSTD_freeDStream(own_stream);
-			}
-
-			return NULL;
+			goto fail;
 		}
 
 		if (zin.pos == zin.size && r == 0) {
@@ -121,12 +117,7 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 							RSPAMD_DECOMPRESS_ERROR_TOO_LARGE,
 							"decompressed size exceeds limit %" G_GSIZE_FORMAT,
 							max_out);
-				rspamd_fstring_free(body);
-				if (own_stream != NULL) {
-					ZSTD_freeDStream(own_stream);
-				}
-
-				return NULL;
+				goto fail;
 			}
 
 			body = rspamd_fstring_grow(body, zout.size + 1);
@@ -147,12 +138,7 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 				g_set_error(err, rspamd_decompress_quark(),
 							RSPAMD_DECOMPRESS_ERROR_TRUNCATED,
 							"truncated zstd input: the frame is incomplete");
-				rspamd_fstring_free(body);
-				if (own_stream != NULL) {
-					ZSTD_freeDStream(own_stream);
-				}
-
-				return NULL;
+				goto fail;
 			}
 
 			break;
@@ -166,6 +152,20 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 	}
 
 	return body;
+
+fail:
+	if (complete) {
+		/* Zstd can leave data after `zout.pos` as well, thus the whole buffer */
+		rspamd_explicit_memzero(body->str, body->allocated);
+	}
+
+	rspamd_fstring_free(body);
+
+	if (own_stream != NULL) {
+		ZSTD_freeDStream(own_stream);
+	}
+
+	return NULL;
 }
 
 rspamd_fstring_t *

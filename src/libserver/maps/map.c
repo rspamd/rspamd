@@ -707,6 +707,19 @@ rspamd_map_decode_secretbox_key(const char *in, gsize inlen, unsigned char out[3
 	return TRUE;
 }
 
+/* Decompressed data of an encrypted map are secret as well */
+static void
+rspamd_map_free_decompressed(struct rspamd_map_backend *bk,
+							 rspamd_fstring_t *decompressed)
+{
+	if (bk->is_encrypted) {
+		/* The unused rest of the buffer may have some of them from the heap */
+		rspamd_explicit_memzero(decompressed->str, decompressed->allocated);
+	}
+
+	rspamd_fstring_free(decompressed);
+}
+
 static inline gboolean
 rspamd_map_payload_is_zstd(const unsigned char *p, gsize len)
 {
@@ -992,7 +1005,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 												  (const unsigned char *) decompressed->str,
 												  decompressed->len)) {
 				msg_err_map("%s: failed to save cache file", bk->uri_log);
-				rspamd_fstring_free(decompressed);
+				rspamd_map_free_decompressed(bk, decompressed);
 				MAP_RELEASE(cbd->shmem_data, "shmem_data");
 				err_class = RSPAMD_MAP_ERROR_TRANSIENT;
 				goto err;
@@ -1011,7 +1024,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 				rspamd_map_call_read(map, decompressed->str, decompressed->len,
 									 &cbd->periodic->cbdata, TRUE);
 			}
-			rspamd_fstring_free(decompressed);
+			rspamd_map_free_decompressed(bk, decompressed);
 		}
 		else {
 			msg_info_map("%s(%s): read map data %z bytes, next check at %s",
@@ -1507,7 +1520,7 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 								 payload_len, decompressed->len);
 					rspamd_map_call_read(map, decompressed->str, decompressed->len,
 										 &periodic->cbdata, TRUE);
-					rspamd_fstring_free(decompressed);
+					rspamd_map_free_decompressed(bk, decompressed);
 
 					if (dec) {
 						rspamd_explicit_memzero(dec, declen);
@@ -2188,7 +2201,7 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 						 payload_len, decompressed->len);
 			rspamd_map_call_read(map, decompressed->str, decompressed->len,
 								 &periodic->cbdata, TRUE);
-			rspamd_fstring_free(decompressed);
+			rspamd_map_free_decompressed(bk, decompressed);
 			if (dec) {
 				rspamd_explicit_memzero(dec, declen);
 				g_free(dec);
