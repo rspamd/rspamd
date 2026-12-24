@@ -1897,7 +1897,8 @@ rspamd_fuzzy_decrypt_command(struct fuzzy_session *s, unsigned char *buf, gsize 
 	struct fuzzy_key *key = NULL;
 
 	if (s->ctx->default_key == NULL && s->ctx->dynamic_keys == NULL) {
-		msg_warn("received encrypted request when encryption is not enabled");
+		/* Anyone can send it, see the note on the debug level below */
+		msg_debug("received encrypted request when encryption is not enabled");
 		return FALSE;
 	}
 
@@ -2412,9 +2413,10 @@ rspamd_fuzzy_tcp_write_reply(struct fuzzy_tcp_session *session,
 			return FUZZY_TCP_WRITE_AGAIN;
 		}
 		else {
-			msg_err("error while writing TCP reply to %s: %s",
-					rspamd_inet_address_to_string(session->common.addr),
-					strerror(errno));
+			/* A client can reset its connection at any moment */
+			msg_debug_fuzzy_storage("error while writing TCP reply to %s: %s",
+									rspamd_inet_address_to_string(session->common.addr),
+									strerror(errno));
 
 			return FUZZY_TCP_WRITE_FATAL;
 		}
@@ -2514,9 +2516,9 @@ rspamd_fuzzy_tcp_io(EV_P_ ev_io *w, int revents)
 					 * creating a protocol-smuggling primitive. Reject here.
 					 */
 					if (real_len == 0 || real_len > FUZZY_TCP_BUFFER_LENGTH) {
-						msg_err("invalid frame length %d from %s, closing connection",
-								(int) real_len,
-								rspamd_inet_address_to_string(session->common.addr));
+						msg_debug_fuzzy_storage("invalid frame length %d from %s, closing connection",
+												(int) real_len,
+												rspamd_inet_address_to_string(session->common.addr));
 						rspamd_fuzzy_tcp_session_close(session);
 						return;
 					}
