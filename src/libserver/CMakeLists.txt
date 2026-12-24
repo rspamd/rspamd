@@ -28,6 +28,7 @@ SET(LIBRSPAMDSERVERSRC
         ${CMAKE_CURRENT_SOURCE_DIR}/redis_pool.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/roll_history.c
         ${CMAKE_CURRENT_SOURCE_DIR}/spf.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/spf_parser.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/ssl_util.c
         ${CMAKE_CURRENT_SOURCE_DIR}/symcache/symcache_impl.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/symcache/symcache_item.cxx

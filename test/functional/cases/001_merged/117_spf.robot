@@ -634,3 +634,63 @@ SPF REDIRECT WITHOUT A MATCH
   ...  IP=9.9.9.9  From=x@redirmid.org.org.za
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_FAIL
+
+SPF INCLUDED RECORD IS ABOUT ITS OWN DOMAIN
+  [Documentation]  `a` without a domain means the domain of the included record
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=192.0.2.52  From=x@incown.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF INCLUDED RECORD IS NOT ABOUT THE DOMAIN OF THE SENDER
+  [Documentation]  The address of the domain that has the include does not match
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=192.0.2.51  From=x@incown.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF MACROS OF DOMAINS IN AN INCLUDED RECORD
+  [Documentation]  %{d} is the domain of the included record, %{o} is that of the sender
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@incown.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF MACRO OF THE HELO
+  [Documentation]  %{h} is what the client has sent
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@helomacro.org.org.za  Helo=mx.example.net
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF IP4 NETWORK THAT IS TOO WIDE
+  [Documentation]  A network of less than 8 bits is not used
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@widenet.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF IP6 NETWORK THAT IS TOO WIDE
+  [Documentation]  A network of less than 8 bits is not used
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@widenet.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF WIDEST NETWORK
+  [Documentation]  A network of 8 bits is used
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=9.9.9.9  From=x@widenet.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF REDIRECT IS IGNORED BESIDE ALL
+  [Documentation]  RFC 7208 6.1: the domain has no record, that would give a permerror
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@redirall.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_PERMFAIL

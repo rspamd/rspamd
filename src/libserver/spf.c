@@ -17,31 +17,13 @@
 #include "config.h"
 #include "dns.h"
 #include "spf.h"
+#include "spf_parser.h"
 #include "rspamd.h"
 #include "message.h"
 #include "utlist.h"
 #include "libserver/mempool_vars_internal.h"
 #include "contrib/librdns/rdns.h"
 #include "contrib/mumhash/mum.h"
-
-#define SPF_VER1_STR "v=spf1"
-#define SPF_VER2_STR "spf2."
-#define SPF_SCOPE_PRA "pra"
-#define SPF_SCOPE_MFROM "mfrom"
-#define SPF_ALL "all"
-#define SPF_A "a"
-#define SPF_IP4 "ip4"
-#define SPF_IP4_ALT "ipv4"
-#define SPF_IP6 "ip6"
-#define SPF_IP6_ALT "ipv6"
-#define SPF_PTR "ptr"
-#define SPF_MX "mx"
-#define SPF_EXISTS "exists"
-#define SPF_INCLUDE "include"
-#define SPF_REDIRECT "redirect"
-#define SPF_EXP "exp"
-/* Of a domain name as text */
-#define SPF_MAX_DOMAIN_LEN 253
 
 struct spf_resolved_element {
 	GPtrArray *elts;
@@ -303,29 +285,6 @@ void spf_library_config(const ucl_object_t *obj)
 static gboolean start_spf_parse(struct spf_record *rec,
 								struct spf_resolved_element *resolved, char *begin);
 
-/* Determine spf mech */
-static spf_mech_t
-check_spf_mech(const char *elt, gboolean *need_shift)
-{
-	g_assert(elt != NULL);
-
-	*need_shift = TRUE;
-
-	switch (*elt) {
-	case '-':
-		return SPF_FAIL;
-	case '~':
-		return SPF_SOFT_FAIL;
-	case '+':
-		return SPF_PASS;
-	case '?':
-		return SPF_NEUTRAL;
-	default:
-		*need_shift = FALSE;
-		return SPF_PASS;
-	}
-}
-
 static const char *
 rspamd_spf_dns_action_to_str(spf_action_t act)
 {
@@ -362,21 +321,14 @@ rspamd_spf_dns_action_to_str(spf_action_t act)
 }
 
 static struct spf_addr *
-rspamd_spf_new_addr(struct spf_record *rec,
-					struct spf_resolved_element *resolved, const char *elt)
+rspamd_spf_new_addr(struct spf_resolved_element *resolved,
+					const struct rspamd_spf_term *term)
 {
-	gboolean need_shift = FALSE;
 	struct spf_addr *naddr;
 
 	naddr = g_malloc0(sizeof(*naddr));
-	naddr->mech = check_spf_mech(elt, &need_shift);
-
-	if (need_shift) {
-		naddr->spf_string = g_strdup(elt + 1);
-	}
-	else {
-		naddr->spf_string = g_strdup(elt);
-	}
+	naddr->mech = term->mech;
+	naddr->spf_string = g_strndup(term->text.begin, term->text.len);
 
 	g_ptr_array_add(resolved->elts, naddr);
 	naddr->prev = naddr;
@@ -925,25 +877,6 @@ spf_record_addr_set(struct spf_addr *addr, gboolean allow_any)
 	}
 }
 
-/*
- * RFC 7208 4.5: the version section is the literal `v=spf1` matched without
- * regard to case and terminated by SP or the end of the record. `v=spf10` is
- * explicitly not an SPF1 record, so it must neither be selected nor counted
- * towards the one-record limit. g_ascii_strncasecmp stops at the terminator,
- * which a TXT string as short as "" needs.
- */
-static inline gboolean
-spf_is_spf1_record(const char *txt)
-{
-	if (g_ascii_strncasecmp(txt, SPF_VER1_STR, sizeof(SPF_VER1_STR) - 1) != 0) {
-		return FALSE;
-	}
-
-	const char terminator = txt[sizeof(SPF_VER1_STR) - 1];
-
-	return terminator == '\0' || terminator == ' ';
-}
-
 static gboolean
 spf_process_txt_record(struct spf_record *rec, struct spf_resolved_element *resolved,
 					   struct rdns_reply *reply, struct rdns_reply_entry **pselected)
@@ -959,7 +892,7 @@ spf_process_txt_record(struct spf_record *rec, struct spf_resolved_element *reso
 	LL_FOREACH(reply->entries, elt)
 	{
 		if (elt->type == RDNS_REQUEST_TXT) {
-			if (spf_is_spf1_record(elt->content.txt.data)) {
+			if (rspamd_spf_is_spf1(elt->content.txt.data)) {
 				nspf1++;
 
 				if (selected == NULL) {
@@ -1393,179 +1326,14 @@ end:
 }
 
 /*
- * The syntax defined by the following BNF:
- * [ ":" domain-spec ] [ dual-cidr-length ]
- * ip4-cidr-length  = "/" 1*DIGIT
- * ip6-cidr-length  = "/" 1*DIGIT
- * dual-cidr-length = [ ip4-cidr-length ] [ "/" ip6-cidr-length ]
+ * The domain that `a`, `mx` or `ptr` is about, which is the one of the record
+ * if the term does not name another. A term with a bad prefix length has none
  */
 static const char *
-parse_spf_domain_mask(struct spf_record *rec, struct spf_addr *addr,
-					  struct spf_resolved_element *resolved,
-					  gboolean allow_mask)
+spf_term_domain(struct spf_record *rec, struct spf_resolved_element *resolved,
+				struct spf_addr *addr, const struct rspamd_spf_term *term)
 {
-	struct rspamd_task *task = rec->task;
-	enum {
-		parse_spf_elt = 0,
-		parse_semicolon,
-		parse_domain,
-		parse_slash,
-		parse_ipv4_mask,
-		parse_second_slash,
-		parse_ipv6_mask,
-		skip_garbage
-	} state = 0;
-	const char *p = addr->spf_string, *host, *c;
-	char *hostbuf;
-	char t;
-	/* Wide enough not to wrap on the digits of a term, and counted */
-	unsigned int cur_mask = 0, mask_digits = 0;
-	gboolean bad_mask = FALSE;
-
-	host = resolved->cur_domain;
-	c = p;
-
-	/*
-	 * An omitted prefix length means the address itself (RFC 7208, 5),
-	 * for each family separately: `a/24` leaves IPv6 exact
-	 */
-	addr->m.dual.mask_v4 = 32;
-	addr->m.dual.mask_v6 = 128;
-
-	while (*p) {
-		t = *p;
-
-		switch (state) {
-		case parse_spf_elt:
-			if (t == ':' || t == '=') {
-				state = parse_semicolon;
-			}
-			else if (t == '/') {
-				/* No domain but mask */
-				state = parse_slash;
-			}
-			p++;
-			break;
-		case parse_semicolon:
-			if (t == '/') {
-				/* Empty domain, technically an error */
-				state = parse_slash;
-				p++;
-			}
-			else {
-				c = p;
-				state = parse_domain;
-			}
-			break;
-		case parse_domain:
-			if (t == '/') {
-				hostbuf = rspamd_mempool_alloc(task->task_pool, p - c + 1);
-				rspamd_strlcpy(hostbuf, c, p - c + 1);
-				host = hostbuf;
-				state = parse_slash;
-			}
-			p++;
-			break;
-		case parse_slash:
-			c = p;
-			if (allow_mask) {
-				state = parse_ipv4_mask;
-			}
-			else {
-				state = skip_garbage;
-			}
-			cur_mask = 0;
-			mask_digits = 0;
-			break;
-		case parse_ipv4_mask:
-			if (g_ascii_isdigit(t)) {
-				if (cur_mask <= 128) {
-					cur_mask = cur_mask * 10 + (t - '0');
-				}
-				mask_digits++;
-			}
-			else if (t == '/') {
-				/*
-				 * `//64` has no IPv4 length at all: that family keeps its
-				 * default, it does not get a length of zero
-				 */
-				if (mask_digits > 0) {
-					if (cur_mask <= 32) {
-						addr->m.dual.mask_v4 = cur_mask;
-					}
-					else {
-						bad_mask = TRUE;
-					}
-
-					/* `/24//64`: this is the first of the two slashes */
-					state = parse_second_slash;
-				}
-				else {
-					/* `//64`: the first slash led here, this is the second */
-					state = parse_ipv6_mask;
-					cur_mask = 0;
-					mask_digits = 0;
-				}
-			}
-			else {
-				/* Not a length */
-				bad_mask = TRUE;
-			}
-			p++;
-			break;
-		case parse_second_slash:
-			if (t == '/') {
-				state = parse_ipv6_mask;
-				cur_mask = 0;
-				mask_digits = 0;
-			}
-			else {
-				/* `/24/64` is not a dual length */
-				bad_mask = TRUE;
-			}
-			p++;
-			break;
-		case parse_ipv6_mask:
-			if (g_ascii_isdigit(t)) {
-				if (cur_mask <= 128) {
-					cur_mask = cur_mask * 10 + (t - '0');
-				}
-				mask_digits++;
-			}
-			else {
-				bad_mask = TRUE;
-			}
-			p++;
-			break;
-		case skip_garbage:
-			p++;
-			break;
-		}
-	}
-
-	/* Process end states */
-	if (state == parse_ipv4_mask) {
-		if (mask_digits > 0 && cur_mask <= 32) {
-			addr->m.dual.mask_v4 = cur_mask;
-		}
-		else {
-			bad_mask = TRUE;
-		}
-	}
-	else if (state == parse_ipv6_mask || state == parse_second_slash) {
-		if (mask_digits > 0 && cur_mask <= 128 && state == parse_ipv6_mask) {
-			addr->m.dual.mask_v6 = cur_mask;
-		}
-		else {
-			bad_mask = TRUE;
-		}
-	}
-	else if (state == parse_slash && allow_mask) {
-		/* A slash and nothing after it */
-		bad_mask = TRUE;
-	}
-
-	if (bad_mask) {
+	if (term->error != RSPAMD_SPF_TERM_OK) {
 		/*
 		 * A length that is not one must not be read as some other length:
 		 * the term is not used at all
@@ -1577,51 +1345,23 @@ parse_spf_domain_mask(struct spf_record *rec, struct spf_addr *addr,
 		return NULL;
 	}
 
-	if (state == parse_domain && p - c > 0) {
-		hostbuf = rspamd_mempool_alloc(task->task_pool, p - c + 1);
-		rspamd_strlcpy(hostbuf, c, p - c + 1);
-		host = hostbuf;
+	addr->m.dual.mask_v4 = term->prefix_v4;
+	addr->m.dual.mask_v6 = term->prefix_v6;
+
+	if (term->value.len == 0) {
+		return resolved->cur_domain;
 	}
 
-	return host;
-}
-
-/*
- * A name that is too long to be asked for loses labels from the left until it
- * fits (RFC 7208, 7.3): the sender can make a macro value of any length, and
- * the mechanism still has to be checked
- */
-static const char *
-spf_fit_domain(struct spf_record *rec, const char *domain)
-{
-	gsize len = strlen(domain);
-
-	if (len > SPF_MAX_DOMAIN_LEN && domain[len - 1] == '.') {
-		/* The dot at the end is no part of the name, but the resolver counts it */
-		len--;
-		domain = rspamd_mempool_strdup_len(rec->task->task_pool, domain, len);
-	}
-
-	while (len > SPF_MAX_DOMAIN_LEN) {
-		const char *dot = strchr(domain, '.');
-
-		if (dot == NULL) {
-			break;
-		}
-
-		len -= dot + 1 - domain;
-		domain = dot + 1;
-	}
-
-	return domain;
+	return rspamd_mempool_ftokdup(rec->task->task_pool, &term->value);
 }
 
 static gboolean
 parse_spf_a(struct spf_record *rec,
-			struct spf_resolved_element *resolved, struct spf_addr *addr)
+			struct spf_resolved_element *resolved, struct spf_addr *addr,
+			const struct rspamd_spf_term *term)
 {
 	struct spf_dns_cb *cb;
-	const char *host = NULL;
+	const char *host;
 	struct rspamd_task *task = rec->task;
 
 	CHECK_REC(rec);
@@ -1634,13 +1374,12 @@ parse_spf_a(struct spf_record *rec,
 		return TRUE;
 	}
 
-	host = parse_spf_domain_mask(rec, addr, resolved, TRUE);
+	host = spf_term_domain(rec, resolved, addr, term);
 
 	if (host == NULL) {
 		return FALSE;
 	}
 
-	host = spf_fit_domain(rec, host);
 	rec->dns_requests++;
 	cb = rspamd_mempool_alloc0(task->task_pool, sizeof(struct spf_dns_cb));
 	cb->rec = rec;
@@ -1683,7 +1422,8 @@ parse_spf_a(struct spf_record *rec,
 
 static gboolean
 parse_spf_ptr(struct spf_record *rec,
-			  struct spf_resolved_element *resolved, struct spf_addr *addr)
+			  struct spf_resolved_element *resolved, struct spf_addr *addr,
+			  const struct rspamd_spf_term *term)
 {
 	struct spf_dns_cb *cb;
 	const char *host;
@@ -1700,7 +1440,7 @@ parse_spf_ptr(struct spf_record *rec,
 		return TRUE;
 	}
 
-	host = parse_spf_domain_mask(rec, addr, resolved, FALSE);
+	host = spf_term_domain(rec, resolved, addr, term);
 
 	if (!rec->from_addr) {
 		/* PTR requires from_addr to generate reverse DNS query */
@@ -1716,7 +1456,7 @@ parse_spf_ptr(struct spf_record *rec,
 	cb->addr = addr;
 	cb->initiated_by = SPF_RESOLVE_PTR;
 	cb->resolved = resolved;
-	cb->initiated_dns_name = rspamd_mempool_strdup(task->task_pool, host);
+	cb->initiated_dns_name = host;
 
 	ptr =
 		rdns_generate_ptr_from_str(rspamd_inet_address_to_string(
@@ -1747,7 +1487,8 @@ parse_spf_ptr(struct spf_record *rec,
 
 static gboolean
 parse_spf_mx(struct spf_record *rec,
-			 struct spf_resolved_element *resolved, struct spf_addr *addr)
+			 struct spf_resolved_element *resolved, struct spf_addr *addr,
+			 const struct rspamd_spf_term *term)
 {
 	struct spf_dns_cb *cb;
 	const char *host;
@@ -1763,13 +1504,12 @@ parse_spf_mx(struct spf_record *rec,
 		return TRUE;
 	}
 
-	host = parse_spf_domain_mask(rec, addr, resolved, TRUE);
+	host = spf_term_domain(rec, resolved, addr, term);
 
 	if (host == NULL) {
 		return FALSE;
 	}
 
-	host = spf_fit_domain(rec, host);
 	rec->dns_requests++;
 	cb = rspamd_mempool_alloc0(task->task_pool, sizeof(struct spf_dns_cb));
 	cb->rec = rec;
@@ -1811,164 +1551,47 @@ parse_spf_all(struct spf_record *rec, struct spf_addr *addr)
 }
 
 static gboolean
-parse_spf_ip4(struct spf_record *rec, struct spf_addr *addr)
+parse_spf_ip(struct spf_record *rec, struct spf_addr *addr,
+			 const struct rspamd_spf_term *term)
 {
-	/* ip4:addr[/mask] */
-	const char *semicolon, *slash;
-	gsize len;
-	char ipbuf[INET_ADDRSTRLEN + 1];
-	unsigned long mask;
-	static const uint32_t min_valid_mask = 8;
+	static const unsigned int min_valid_mask = 8;
+	const int version = term->kind == RSPAMD_SPF_TERM_IP4 ? 4 : 6;
+	const unsigned int mask = version == 4 ? term->prefix_v4 : term->prefix_v6;
 
-	/* The first of them: an IPv6 address has colons of its own after `=` */
-	semicolon = strpbrk(addr->spf_string, ":=");
-
-	if (semicolon == NULL) {
-		semicolon = strchr(addr->spf_string, '=');
-
-		if (semicolon == NULL) {
-			msg_notice_spf("invalid ip4 element for %s: %s, no '=' or ':'", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-	}
-
-	semicolon++;
-	slash = strchr(semicolon, '/');
-
-	if (slash) {
-		len = slash - semicolon;
-	}
-	else {
-		len = strlen(semicolon);
-	}
-
-	rspamd_strlcpy(ipbuf, semicolon, MIN(len + 1, sizeof(ipbuf)));
-
-	if (inet_pton(AF_INET, ipbuf, addr->addr4) != 1) {
-		msg_notice_spf("invalid ip4 element for %s: %s", addr->spf_string,
-					   rec->sender_domain);
+	if (term->error != RSPAMD_SPF_TERM_OK) {
+		msg_notice_spf("invalid %sip%d element for %s: %s",
+					   term->error == RSPAMD_SPF_TERM_BAD_PREFIX ? "mask for " : "",
+					   version, addr->spf_string, rec->sender_domain);
 		return FALSE;
 	}
 
-	if (slash) {
-		char *end = NULL;
-
-		mask = strtoul(slash + 1, &end, 10);
-		/* strtoul would take blanks and a sign too */
-		if (!g_ascii_isdigit(slash[1]) || mask > 32) {
-			msg_notice_spf("invalid mask for ip4 element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-
-		if (end != NULL && !g_ascii_isspace(*end) && *end != '\0') {
-			/* Invalid mask definition */
-			msg_notice_spf("invalid mask for ip4 element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-
+	if (version == 4) {
+		memcpy(addr->addr4, term->addr, sizeof(addr->addr4));
 		addr->m.dual.mask_v4 = mask;
-
-		if (mask < min_valid_mask) {
-			addr->flags |= RSPAMD_SPF_FLAG_INVALID;
-			msg_notice_spf("too wide SPF record for %s: %s/%d",
-						   rec->sender_domain,
-						   ipbuf, addr->m.dual.mask_v4);
-		}
+		addr->flags |= RSPAMD_SPF_FLAG_IPV4;
 	}
 	else {
-		addr->m.dual.mask_v4 = 32;
-	}
-
-	addr->flags |= RSPAMD_SPF_FLAG_IPV4 | RSPAMD_SPF_FLAG_RESOLVED;
-	msg_debug_spf("parsed ipv4 record %s/%d", ipbuf, addr->m.dual.mask_v4);
-
-	return TRUE;
-}
-
-static gboolean
-parse_spf_ip6(struct spf_record *rec, struct spf_addr *addr)
-{
-	/* ip6:addr[/mask] */
-	const char *semicolon, *slash;
-	gsize len;
-	char ipbuf[INET6_ADDRSTRLEN + 1];
-	unsigned long mask;
-	static const uint32_t min_valid_mask = 8;
-
-	/* The first of them: an IPv6 address has colons of its own after `=` */
-	semicolon = strpbrk(addr->spf_string, ":=");
-
-	if (semicolon == NULL) {
-		semicolon = strchr(addr->spf_string, '=');
-
-		if (semicolon == NULL) {
-			msg_notice_spf("invalid ip6 element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-	}
-
-	semicolon++;
-	slash = strchr(semicolon, '/');
-
-	if (slash) {
-		len = slash - semicolon;
-	}
-	else {
-		len = strlen(semicolon);
-	}
-
-	rspamd_strlcpy(ipbuf, semicolon, MIN(len + 1, sizeof(ipbuf)));
-
-	if (inet_pton(AF_INET6, ipbuf, addr->addr6) != 1) {
-		msg_notice_spf("invalid ip6 element for %s: %s", addr->spf_string,
-					   rec->sender_domain);
-		return FALSE;
-	}
-
-	if (slash) {
-		char *end = NULL;
-		mask = strtoul(slash + 1, &end, 10);
-		/* strtoul would take blanks and a sign too */
-		if (!g_ascii_isdigit(slash[1]) || mask > 128) {
-			msg_notice_spf("invalid mask for ip6 element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-
-		if (end != NULL && !g_ascii_isspace(*end) && *end != '\0') {
-			/* Invalid mask definition */
-			msg_notice_spf("invalid mask for ip6 element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-
+		memcpy(addr->addr6, term->addr, sizeof(addr->addr6));
 		addr->m.dual.mask_v6 = mask;
-
-		if (mask < min_valid_mask) {
-			addr->flags |= RSPAMD_SPF_FLAG_INVALID;
-			msg_notice_spf("too wide SPF record for %s: %s/%d",
-						   rec->sender_domain,
-						   ipbuf, addr->m.dual.mask_v6);
-		}
-	}
-	else {
-		addr->m.dual.mask_v6 = 128;
+		addr->flags |= RSPAMD_SPF_FLAG_IPV6;
 	}
 
-	addr->flags |= RSPAMD_SPF_FLAG_IPV6 | RSPAMD_SPF_FLAG_RESOLVED;
-	msg_debug_spf("parsed ipv6 record %s/%d", ipbuf, addr->m.dual.mask_v6);
+	if (mask < min_valid_mask) {
+		addr->flags |= RSPAMD_SPF_FLAG_INVALID;
+		msg_notice_spf("too wide SPF record for %s: %T/%ud",
+					   rec->sender_domain, &term->value, mask);
+	}
+
+	addr->flags |= RSPAMD_SPF_FLAG_RESOLVED;
+	msg_debug_spf("parsed ipv%d record %T/%ud", version, &term->value, mask);
 
 	return TRUE;
 }
-
 
 static gboolean
 parse_spf_include(struct spf_record *rec,
-				  struct spf_resolved_element *resolved, struct spf_addr *addr)
+				  struct spf_resolved_element *resolved, struct spf_addr *addr,
+				  const struct rspamd_spf_term *term)
 {
 	struct spf_dns_cb *cb;
 	const char *domain;
@@ -1976,22 +1599,8 @@ parse_spf_include(struct spf_record *rec,
 
 	CHECK_REC(rec);
 	CHECK_NESTING(rec, resolved);
-	/* The first of them: an IPv6 address has colons of its own after `=` */
-	domain = strpbrk(addr->spf_string, ":=");
 
-	if (domain == NULL) {
-		/* Common mistake */
-		domain = strchr(addr->spf_string, '=');
-
-		if (domain == NULL) {
-			msg_notice_spf("invalid include element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-	}
-
-	domain = spf_fit_domain(rec, domain + 1);
-
+	domain = rspamd_mempool_ftokdup(task->task_pool, &term->value);
 	rec->dns_requests++;
 
 	cb = rspamd_mempool_alloc0(task->task_pool, sizeof(struct spf_dns_cb));
@@ -2030,7 +1639,8 @@ parse_spf_exp(struct spf_record *rec, struct spf_addr *addr)
 
 static gboolean
 parse_spf_redirect(struct spf_record *rec,
-				   struct spf_resolved_element *resolved, struct spf_addr *addr)
+				   struct spf_resolved_element *resolved, struct spf_addr *addr,
+				   const struct rspamd_spf_term *term)
 {
 	struct spf_dns_cb *cb;
 	const char *domain;
@@ -2039,22 +1649,7 @@ parse_spf_redirect(struct spf_record *rec,
 	CHECK_REC(rec);
 	CHECK_NESTING(rec, resolved);
 
-	/* The first of them: the value of a macro can have `=` after `redirect:` */
-	domain = strpbrk(addr->spf_string, "=:");
-
-	if (domain == NULL) {
-		/* Common mistake */
-		domain = strchr(addr->spf_string, ':');
-
-		if (domain == NULL) {
-			msg_notice_spf("invalid redirect element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-	}
-
-	domain = spf_fit_domain(rec, domain + 1);
-
+	domain = rspamd_mempool_ftokdup(task->task_pool, &term->value);
 	rec->dns_requests++;
 	resolved->redirected = TRUE;
 
@@ -2087,7 +1682,8 @@ parse_spf_redirect(struct spf_record *rec,
 
 static gboolean
 parse_spf_exists(struct spf_record *rec,
-				 struct spf_resolved_element *resolved, struct spf_addr *addr)
+				 struct spf_resolved_element *resolved, struct spf_addr *addr,
+				 const struct rspamd_spf_term *term)
 {
 	struct spf_dns_cb *cb;
 	const char *host;
@@ -2103,19 +1699,7 @@ parse_spf_exists(struct spf_record *rec,
 		return TRUE;
 	}
 
-	host = strchr(addr->spf_string, ':');
-	if (host == NULL) {
-		host = strchr(addr->spf_string, '=');
-
-		if (host == NULL) {
-			msg_notice_spf("invalid exists element for %s: %s", addr->spf_string,
-						   rec->sender_domain);
-			return FALSE;
-		}
-	}
-
-	host = spf_fit_domain(rec, host + 1);
-
+	host = rspamd_mempool_ftokdup(task->task_pool, &term->value);
 	rec->dns_requests++;
 
 	cb = rspamd_mempool_alloc0(task->task_pool, sizeof(struct spf_dns_cb));
@@ -2140,261 +1724,44 @@ parse_spf_exists(struct spf_record *rec,
 	return FALSE;
 }
 
-static gsize
-rspamd_spf_split_elt(const char *val, gsize len, int *pos,
-					 gsize poslen, const char *delims)
-{
-	const char *p, *end;
-	unsigned int cur_pos = 0, cur_st = 0, nsub = 0;
-
-	p = val;
-	end = val + len;
-
-	while (p < end && cur_pos + 2 < poslen) {
-		if (strchr(delims, *p) != NULL) {
-			if (p - val > cur_st) {
-				pos[cur_pos] = cur_st;
-				pos[cur_pos + 1] = p - val;
-				cur_pos += 2;
-				nsub++;
-			}
-
-			/* A part never has a delimiter, even if there are several in a row */
-			cur_st = p - val + 1;
-			p++;
-		}
-		else {
-			p++;
-		}
-	}
-
-	if (cur_pos + 2 < poslen) {
-		if (end - val > cur_st) {
-			pos[cur_pos] = cur_st;
-			pos[cur_pos + 1] = end - val;
-			nsub++;
-		}
-	}
-	else {
-		pos[cur_pos] = p - val;
-		pos[cur_pos + 1] = end - val;
-		nsub++;
-	}
-
-	return nsub;
-}
-
-static gsize
-rspamd_spf_process_substitution(const char *macro_value,
-								gsize macro_len, unsigned int ndelim, const char *delims, gboolean reversed,
-								char *dest)
-{
-	/* Zero if there are several */
-	const char delim = delims[1] == '\0' ? delims[0] : '\0';
-	char *d = dest;
-	const char canon_delim = '.';
-	unsigned int vlen, i;
-	/* For 127 parts (RFC 7208, 7.3) with a delimiter at the end; what is left becomes one more part */
-	int pos[129 * 2], tlen;
-
-	if (!reversed && ndelim == 0 && delim == canon_delim) {
-		/* Trivial case */
-		memcpy(dest, macro_value, macro_len);
-
-		return macro_len;
-	}
-
-	vlen = rspamd_spf_split_elt(macro_value, macro_len,
-								pos, G_N_ELEMENTS(pos), delims);
-
-	if (vlen > 0) {
-		/*
-		 * RFC 7208, 7.3: split, reverse if asked, then keep the ndelim
-		 * right-hand parts (0 means all of them), and join with dots
-		 */
-		unsigned int first = 0, k;
-
-		if (ndelim > 0 && ndelim < vlen) {
-			first = vlen - ndelim;
-		}
-
-		for (k = first; k < vlen; k++) {
-			i = reversed ? vlen - 1 - k : k;
-			tlen = pos[i * 2 + 1] - pos[i * 2];
-			memcpy(d, &macro_value[pos[i * 2]], tlen);
-			d += tlen;
-
-			if (k != vlen - 1) {
-				*d++ = canon_delim;
-			}
-		}
-	}
-	else {
-		/* Trivial case */
-		memcpy(dest, macro_value, macro_len);
-
-		return macro_len;
-	}
-
-	return (d - dest);
-}
-
+/*
+ * Returns a term with its macros expanded, or the term itself if there are no
+ * macros, or if they are malformed or cannot be expanded
+ */
 static const char *
 expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 				 const char *begin, gboolean *macro_unresolved)
 {
-	const char *p, *macro_value = NULL;
-	char *c, *new, *tmp;
-	char delims[sizeof(".-+,/_=")]; /* each of the delimiters at most once */
-	unsigned int ndelims = 0;
-	gsize len = 0, macro_len = 0;
-	int state = 0, ndelim = 0;
-	char ip_buf[64 + 1]; /* cannot use INET6_ADDRSTRLEN as we use ptr lookup */
-	gboolean need_expand = FALSE, reversed;
-	struct rspamd_task *task;
+	const struct rspamd_spf_macro_values values = {
+		.sender = rec->sender,
+		.local_part = rec->local_part,
+		.sender_domain = rec->sender_domain,
+		.cur_domain = resolved->cur_domain,
+		.helo = rec->task->helo,
+		.addr = rec->from_addr,
+	};
+	struct rspamd_spf_expansion res;
 
-	g_assert(rec != NULL);
-	g_assert(begin != NULL);
+	*macro_unresolved = FALSE;
+	rspamd_spf_expand_macros(rec->task->task_pool, &values, begin, &res);
 
-	if (macro_unresolved) {
-		*macro_unresolved = FALSE;
-	}
-
-	task = rec->task;
-	p = begin;
-	/* Calculate length */
-	while (*p) {
-		switch (state) {
-		case 0:
-			/* Skip any character and wait for % in input */
-			if (*p == '%') {
-				state = 1;
-			}
-			else {
-				len++;
-			}
-
-			p++;
-			break;
-		case 1:
-			/* We got % sign, so we should whether wait for { or for - or for _ or for % */
-			if (*p == '%' || *p == '_') {
-				/* Just a single % sign or space */
-				len++;
-				state = 0;
-			}
-			else if (*p == '-') {
-				/* %20 */
-				len += sizeof("%20") - 1;
-				state = 0;
-			}
-			else if (*p == '{') {
-				state = 2;
-			}
-			else {
-				/* Something unknown */
-				msg_notice_spf(
-					"spf error for domain %s: unknown spf element",
-					rec->sender_domain);
-				return begin;
-			}
-			p++;
-
-			break;
-		case 2:
-			/* Read macro name */
-			switch (g_ascii_tolower(*p)) {
-			case 'i':
-				len += sizeof(ip_buf) - 1;
-				break;
-			case 's':
-				if (rec->sender) {
-					len += strlen(rec->sender);
-				}
-				else {
-					len += sizeof("unknown") - 1;
-				}
-				break;
-			case 'l':
-				if (rec->local_part) {
-					len += strlen(rec->local_part);
-				}
-				else {
-					len += sizeof("unknown") - 1;
-				}
-				break;
-			case 'o':
-				if (rec->sender_domain) {
-					len += strlen(rec->sender_domain);
-				}
-				else {
-					len += sizeof("unknown") - 1;
-				}
-				break;
-			case 'd':
-				if (resolved->cur_domain) {
-					len += strlen(resolved->cur_domain);
-				}
-				else {
-					len += sizeof("unknown") - 1;
-				}
-				break;
-			case 'v':
-				len += sizeof("in-addr") - 1;
-				break;
-			case 'h':
-				if (task->helo) {
-					len += strlen(task->helo);
-				}
-				else {
-					len += sizeof("unknown") - 1;
-				}
-				break;
-			default:
-				msg_notice_spf(
-					"spf error for domain %s: unknown or "
-					"unsupported spf macro %c in %s",
-					rec->sender_domain,
-					*p,
-					begin);
-				return begin;
-			}
-			p++;
-			state = 3;
-			break;
-		case 3:
-			/* Read modifier */
-			if (*p == '}') {
-				state = 0;
-				need_expand = TRUE;
-			}
-			else if (strchr("0123456789rR.-+,/_=", *p) == NULL) {
-				msg_notice_spf(
-					"spf error for domain %s: unknown or "
-					"unsupported spf macro %c in %s",
-					rec->sender_domain,
-					*p,
-					begin);
-				return begin;
-			}
-			p++;
-			break;
-
-		default:
-			g_assert_not_reached();
-		}
-	}
-
-	if (state != 0) {
-		/* Do not use a term without its tail in place of the malformed one */
+	switch (res.status) {
+	case RSPAMD_SPF_MACRO_NONE:
+		return begin;
+	case RSPAMD_SPF_MACRO_BAD_ESCAPE:
+		msg_notice_spf("spf error for domain %s: unknown spf element",
+					   rec->sender_domain);
+		return begin;
+	case RSPAMD_SPF_MACRO_BAD_CHAR:
+		msg_notice_spf("spf error for domain %s: unknown or unsupported spf macro %c in %s",
+					   rec->sender_domain, res.bad_char, begin);
+		return begin;
+	case RSPAMD_SPF_MACRO_UNFINISHED:
 		msg_notice_spf("spf error for domain %s: unfinished spf macro in %s",
 					   rec->sender_domain, begin);
 		return begin;
-	}
-
-	if (!need_expand) {
-		/* No expansion needed */
-		return begin;
+	case RSPAMD_SPF_MACRO_EXPANDED:
+		break;
 	}
 
 	/* Reduce TTL to avoid caching of records with macros */
@@ -2408,289 +1775,11 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 		/* Cannot expand macros without sender IP and sender, return original */
 		msg_debug_spf("SPF macro expansion skipped: missing required data (from_addr=%p, sender=%s) for %s",
 					  rec->from_addr, rec->sender ? rec->sender : "null", begin);
-		if (macro_unresolved) {
-			*macro_unresolved = TRUE;
-		}
+		*macro_unresolved = TRUE;
 		return begin;
 	}
 
-	new = rspamd_mempool_alloc(task->task_pool, len + 1);
-
-	c = new;
-	p = begin;
-	state = 0;
-	/* Begin macro expansion */
-
-	while (*p) {
-		switch (state) {
-		case 0:
-			/* Skip any character and wait for % in input */
-			if (*p == '%') {
-				state = 1;
-			}
-			else {
-				*c = *p;
-				c++;
-			}
-
-			p++;
-			break;
-		case 1:
-			/* We got % sign, so we should whether wait for { or for - or for _ or for % */
-			if (*p == '%') {
-				/* Just a single % sign or space */
-				*c++ = '%';
-				state = 0;
-			}
-			else if (*p == '_') {
-				*c++ = ' ';
-				state = 0;
-			}
-			else if (*p == '-') {
-				/* %20 */
-				*c++ = '%';
-				*c++ = '2';
-				*c++ = '0';
-				state = 0;
-			}
-			else if (*p == '{') {
-				state = 2;
-			}
-			else {
-				/* Something unknown */
-				msg_info_spf(
-					"spf error for domain %s: unknown spf element",
-					rec->sender_domain);
-				return begin;
-			}
-			p++;
-			break;
-		case 2:
-			/* Read macro name */
-			switch (g_ascii_tolower(*p)) {
-			case 'i':
-				if (rec->from_addr) {
-					if (rspamd_inet_address_get_af(rec->from_addr) == AF_INET) {
-						macro_len = rspamd_strlcpy(ip_buf,
-												   rspamd_inet_address_to_string(rec->from_addr),
-												   sizeof(ip_buf));
-						macro_value = ip_buf;
-					}
-					else if (rspamd_inet_address_get_af(rec->from_addr) == AF_INET6) {
-						/* See #3625 for details */
-						socklen_t slen;
-						struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)
-							rspamd_inet_address_get_sa(rec->from_addr, &slen);
-
-						/* Expand IPv6 address */
-#define IPV6_OCTET(x) bytes[(x)] >> 4, bytes[(x)] & 0xF
-						unsigned char *bytes = (unsigned char *) &sin6->sin6_addr;
-						macro_len = rspamd_snprintf(ip_buf, sizeof(ip_buf),
-													"%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd."
-													"%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd.%xd",
-													IPV6_OCTET(0), IPV6_OCTET(1),
-													IPV6_OCTET(2), IPV6_OCTET(3),
-													IPV6_OCTET(4), IPV6_OCTET(5),
-													IPV6_OCTET(6), IPV6_OCTET(7),
-													IPV6_OCTET(8), IPV6_OCTET(9),
-													IPV6_OCTET(10), IPV6_OCTET(11),
-													IPV6_OCTET(12), IPV6_OCTET(13),
-													IPV6_OCTET(14), IPV6_OCTET(15));
-						macro_value = ip_buf;
-#undef IPV6_OCTET
-					}
-					else {
-						macro_len = rspamd_snprintf(ip_buf, sizeof(ip_buf),
-													"127.0.0.1");
-						macro_value = ip_buf;
-					}
-				}
-				else {
-					macro_len = rspamd_snprintf(ip_buf, sizeof(ip_buf),
-												"127.0.0.1");
-					macro_value = ip_buf;
-				}
-				break;
-			case 's':
-				if (rec->sender) {
-					macro_len = strlen(rec->sender);
-					macro_value = rec->sender;
-				}
-				else {
-					macro_len = sizeof("unknown") - 1;
-					macro_value = "unknown";
-				}
-				break;
-			case 'l':
-				if (rec->local_part) {
-					macro_len = strlen(rec->local_part);
-					macro_value = rec->local_part;
-				}
-				else {
-					macro_len = sizeof("unknown") - 1;
-					macro_value = "unknown";
-				}
-				break;
-			case 'o':
-				if (rec->sender_domain) {
-					macro_len = strlen(rec->sender_domain);
-					macro_value = rec->sender_domain;
-				}
-				else {
-					macro_len = sizeof("unknown") - 1;
-					macro_value = "unknown";
-				}
-				break;
-			case 'd':
-				if (resolved && resolved->cur_domain) {
-					macro_len = strlen(resolved->cur_domain);
-					macro_value = resolved->cur_domain;
-				}
-				else {
-					macro_len = sizeof("unknown") - 1;
-					macro_value = "unknown";
-				}
-				break;
-			case 'v':
-				if (rec->from_addr) {
-					if (rspamd_inet_address_get_af(rec->from_addr) == AF_INET) {
-						macro_len = sizeof("in-addr") - 1;
-						macro_value = "in-addr";
-					}
-					else {
-						macro_len = sizeof("ip6") - 1;
-						macro_value = "ip6";
-					}
-				}
-				else {
-					macro_len = sizeof("in-addr") - 1;
-					macro_value = "in-addr";
-				}
-				break;
-			case 'h':
-				if (task->helo) {
-					tmp = strchr(task->helo, '@');
-					if (tmp) {
-						macro_len = strlen(tmp + 1);
-						macro_value = tmp + 1;
-					}
-					else {
-						macro_len = strlen(task->helo);
-						macro_value = task->helo;
-					}
-				}
-				else {
-					macro_len = sizeof("unknown") - 1;
-					macro_value = "unknown";
-				}
-				break;
-			default:
-				msg_info_spf(
-					"spf error for domain %s: unknown or "
-					"unsupported spf macro %c in %s",
-					rec->sender_domain,
-					*p,
-					begin);
-				return begin;
-			}
-
-			p++;
-			state = 3;
-			ndelim = 0;
-			ndelims = 0;
-			reversed = FALSE;
-			break;
-
-		case 3:
-			/* Read modifier */
-			if (*p == '}') {
-				state = 0;
-
-				if (ndelims == 0) {
-					delims[ndelims++] = '.';
-				}
-
-				delims[ndelims] = '\0';
-				len = rspamd_spf_process_substitution(macro_value,
-													  macro_len, ndelim, delims, reversed, c);
-
-				/*
-				 * The value comes from the sender: the local part, the HELO.
-				 * A slash in it must not become the start of a prefix length
-				 * of the term, which is parsed after the expansion; no name
-				 * that can be looked up has one
-				 */
-				for (gsize i = 0; i < len; i++) {
-					if (c[i] == '/') {
-						c[i] = '_';
-					}
-				}
-
-				c += len;
-			}
-			else if (*p == 'r' || *p == 'R') {
-				reversed = TRUE;
-			}
-			else if (g_ascii_isdigit(*p)) {
-				unsigned long nparts = strtoul(p, &tmp, 10);
-				ndelim = MIN(nparts, G_MAXINT);
-
-				if (tmp == NULL || tmp == p) {
-					p++;
-				}
-				else {
-					p = tmp;
-
-					continue;
-				}
-			}
-			else if (*p == '+' || *p == '-' ||
-					 *p == '.' || *p == ',' || *p == '/' || *p == '_' ||
-					 *p == '=') {
-				/* A part ends at any of the delimiters given (RFC 7208, 7.3) */
-				if (memchr(delims, *p, ndelims) == NULL) {
-					delims[ndelims++] = *p;
-				}
-			}
-			else {
-				msg_info_spf("spf error for domain %s: unknown or "
-							 "unsupported spf macro %c in %s",
-							 rec->sender_domain,
-							 *p,
-							 begin);
-				return begin;
-			}
-			p++;
-			break;
-		}
-	}
-	/* Null terminate */
-	*c = '\0';
-
-	return new;
-}
-
-/*
- * Tells if a term is the mechanism or the modifier named: the name in full,
- * followed by one of the characters that may follow it, or by the end of the
- * term if that is allowed. A term that only starts with a name is another
- * term: `allx` is not `all`.
- */
-static gboolean
-spf_term_is(const char *term, const char *name, const char *followers,
-			gboolean may_end)
-{
-	gsize nlen = strlen(name);
-
-	if (g_ascii_strncasecmp(term, name, nlen) != 0) {
-		return FALSE;
-	}
-
-	if (term[nlen] == '\0') {
-		return may_end;
-	}
-
-	return strchr(followers, term[nlen]) != NULL;
+	return res.text;
 }
 
 /* Read current element and try to parse record */
@@ -2698,12 +1787,11 @@ static gboolean
 spf_process_element(struct spf_record *rec,
 					struct spf_resolved_element *resolved,
 					const char *elt,
-					const char **elts)
+					gboolean has_all)
 {
-	struct spf_addr *addr = NULL;
-	gboolean res = FALSE;
-	const char *begin;
-	char t;
+	struct spf_addr *addr;
+	struct rspamd_spf_term term;
+	gboolean res = FALSE, macro_unresolved;
 
 	g_assert(elt != NULL);
 	g_assert(rec != NULL);
@@ -2712,145 +1800,61 @@ spf_process_element(struct spf_record *rec,
 		return TRUE;
 	}
 
-	gboolean macro_unresolved = FALSE;
-	begin = expand_spf_macro(rec, resolved, elt, &macro_unresolved);
-	addr = rspamd_spf_new_addr(rec, resolved, begin);
-	g_assert(addr != NULL);
+	rspamd_spf_parse_term(expand_spf_macro(rec, resolved, elt, &macro_unresolved), &term);
+
+	if (term.kind == RSPAMD_SPF_TERM_REDIRECT && has_all) {
+		/*
+		 * According to https://tools.ietf.org/html/rfc7208#section-6.1
+		 * There must be no ALL element anywhere in the record,
+		 * redirect must be ignored
+		 */
+		msg_notice_spf("ignore SPF redirect (%T) for domain %s as there is also all element",
+					   &term.text, rec->sender_domain);
+
+		return TRUE;
+	}
+
+	addr = rspamd_spf_new_addr(resolved, &term);
+
 	if (macro_unresolved) {
 		addr->flags |= RSPAMD_SPF_FLAG_MACRO_UNRESOLVED;
 	}
-	t = g_ascii_tolower(addr->spf_string[0]);
-	begin = addr->spf_string;
 
-	/* Now check what we have */
-	switch (t) {
-	case 'a':
-		/* all or a */
-		if (spf_term_is(begin, SPF_ALL, "", TRUE)) {
-			res = parse_spf_all(rec, addr);
-		}
-		else if (spf_term_is(begin, SPF_A, ":/", TRUE)) {
-			res = parse_spf_a(rec, resolved, addr);
-		}
-		else {
-			msg_notice_spf("spf error for domain %s: bad spf command %s",
-						   rec->sender_domain, begin);
-		}
+	switch (term.kind) {
+	case RSPAMD_SPF_TERM_ALL:
+		res = parse_spf_all(rec, addr);
 		break;
-	case 'i':
-		/*
-		 * include or ip4. `=` in place of `:` is a mistake that records of
-		 * legitimate senders have (`ip4=1.2.3.4`, `include=example.com`), so
-		 * it is read as what was meant, as `redirect:` is below
-		 */
-		if (spf_term_is(begin, SPF_IP4, ":=", FALSE)) {
-			res = parse_spf_ip4(rec, addr);
-		}
-		else if (spf_term_is(begin, SPF_INCLUDE, ":=", FALSE)) {
-			res = parse_spf_include(rec, resolved, addr);
-		}
-		else if (spf_term_is(begin, SPF_IP6, ":=", FALSE)) {
-			res = parse_spf_ip6(rec, addr);
-		}
-		else if (spf_term_is(begin, SPF_IP4_ALT, ":=", FALSE)) {
-			res = parse_spf_ip4(rec, addr);
-		}
-		else if (spf_term_is(begin, SPF_IP6_ALT, ":=", FALSE)) {
-			res = parse_spf_ip6(rec, addr);
-		}
-		else {
-			msg_notice_spf("spf error for domain %s: bad spf command %s",
-						   rec->sender_domain, begin);
-		}
+	case RSPAMD_SPF_TERM_A:
+		res = parse_spf_a(rec, resolved, addr, &term);
 		break;
-	case 'm':
-		/* mx */
-		if (spf_term_is(begin, SPF_MX, ":/", TRUE)) {
-			res = parse_spf_mx(rec, resolved, addr);
-		}
-		else {
-			msg_notice_spf("spf error for domain %s: bad spf command %s",
-						   rec->sender_domain, begin);
-		}
+	case RSPAMD_SPF_TERM_MX:
+		res = parse_spf_mx(rec, resolved, addr, &term);
 		break;
-	case 'p':
-		/* ptr */
-		if (spf_term_is(begin, SPF_PTR, ":", TRUE)) {
-			res = parse_spf_ptr(rec, resolved, addr);
-		}
-		else {
-			msg_notice_spf("spf error for domain %s: bad spf command %s",
-						   rec->sender_domain, begin);
-		}
+	case RSPAMD_SPF_TERM_PTR:
+		res = parse_spf_ptr(rec, resolved, addr, &term);
 		break;
-	case 'e':
-		/* exp or exists */
-		if (spf_term_is(begin, SPF_EXP, "=", FALSE)) {
-			res = parse_spf_exp(rec, addr);
-		}
-		else if (spf_term_is(begin, SPF_EXISTS, ":", FALSE)) {
-			res = parse_spf_exists(rec, resolved, addr);
-		}
-		else {
-			msg_notice_spf("spf error for domain %s: bad spf command %s",
-						   rec->sender_domain, begin);
-		}
+	case RSPAMD_SPF_TERM_IP4:
+	case RSPAMD_SPF_TERM_IP6:
+		res = parse_spf_ip(rec, addr, &term);
 		break;
-	case 'r':
-		/* redirect */
-		if (spf_term_is(begin, SPF_REDIRECT, "=:", FALSE)) {
-			/*
-				 * According to https://tools.ietf.org/html/rfc7208#section-6.1
-				 * There must be no ALL element anywhere in the record,
-				 * redirect must be ignored
-				 */
-			gboolean ignore_redirect = FALSE;
-
-			for (const char **tmp = elts; *tmp != NULL; tmp++) {
-				const char *term = *tmp;
-
-				/* With a qualifier or without one */
-				if (*term == '+' || *term == '-' || *term == '~' || *term == '?') {
-					term++;
-				}
-
-				if (g_ascii_strcasecmp(term, "all") == 0) {
-					ignore_redirect = TRUE;
-					break;
-				}
-			}
-
-			if (!ignore_redirect) {
-				res = parse_spf_redirect(rec, resolved, addr);
-			}
-			else {
-				msg_notice_spf("ignore SPF redirect (%s) for domain %s as there is also all element",
-							   begin, rec->sender_domain);
-
-				/* Pop the current addr as it is ignored */
-				g_ptr_array_remove_index_fast(resolved->elts,
-											  resolved->elts->len - 1);
-
-				return TRUE;
-			}
-		}
-		else {
-			msg_notice_spf("spf error for domain %s: bad spf command %s",
-						   rec->sender_domain, begin);
-		}
+	case RSPAMD_SPF_TERM_EXISTS:
+		res = parse_spf_exists(rec, resolved, addr, &term);
 		break;
-	case 'v':
-		if (g_ascii_strncasecmp(begin, "v=spf",
-								sizeof("v=spf") - 1) == 0) {
-			/* Skip this element till the end of record */
-			while (*begin && !g_ascii_isspace(*begin)) {
-				begin++;
-			}
-		}
+	case RSPAMD_SPF_TERM_INCLUDE:
+		res = parse_spf_include(rec, resolved, addr, &term);
 		break;
-	default:
+	case RSPAMD_SPF_TERM_REDIRECT:
+		res = parse_spf_redirect(rec, resolved, addr, &term);
+		break;
+	case RSPAMD_SPF_TERM_EXP:
+		res = parse_spf_exp(rec, addr);
+		break;
+	case RSPAMD_SPF_TERM_VERSION:
+		/* Skipped */
+		break;
+	case RSPAMD_SPF_TERM_UNKNOWN:
 		msg_notice_spf("spf error for domain %s: bad spf command %s",
-					   rec->sender_domain, begin);
+					   rec->sender_domain, addr->spf_string);
 		break;
 	}
 
@@ -2861,86 +1865,44 @@ spf_process_element(struct spf_record *rec,
 	return res;
 }
 
-static void
-parse_spf_scopes(struct spf_record *rec, char **begin)
-{
-	for (;;) {
-		if (g_ascii_strncasecmp(*begin, SPF_SCOPE_PRA, sizeof(SPF_SCOPE_PRA) - 1) == 0) {
-			*begin += sizeof(SPF_SCOPE_PRA) - 1;
-			/* XXX: Implement actual PRA check */
-			/* extract_pra_info (rec); */
-			continue;
-		}
-		else if (g_ascii_strncasecmp(*begin, SPF_SCOPE_MFROM,
-									 sizeof(SPF_SCOPE_MFROM) - 1) == 0) {
-			/* mfrom is standard spf1 check */
-			*begin += sizeof(SPF_SCOPE_MFROM) - 1;
-			continue;
-		}
-		else if (**begin != ',') {
-			break;
-		}
-		(*begin)++;
-	}
-}
-
 static gboolean
 start_spf_parse(struct spf_record *rec, struct spf_resolved_element *resolved,
 				char *begin)
 {
+	const char *terms;
 	char **elts, **cur_elt;
-	gsize len;
+	gboolean bad_sender_id, has_all = FALSE;
 
 	/* Skip spaces */
 	while (g_ascii_isspace(*begin)) {
 		begin++;
 	}
 
-	len = strlen(begin);
+	terms = rspamd_spf_skip_version(begin, &bad_sender_id);
 
-	if (spf_is_spf1_record(begin)) {
-		/* `v=spf1` in full: `v=spf10` is no version of SPF */
-		begin += sizeof(SPF_VER1_STR) - 1;
-
-		while (g_ascii_isspace(*begin) && *begin) {
-			begin++;
-		}
-	}
-	else if (g_ascii_strncasecmp(begin, SPF_VER2_STR, sizeof(SPF_VER2_STR) - 1) == 0) {
-		/* Skip the validated "spf2." prefix, then the version digit and '/' */
-		begin += sizeof(SPF_VER2_STR) - 1;
-		if (begin[0] == '\0' || begin[1] != '/') {
-			msg_notice_spf("spf error for domain %s: sender id is invalid",
-						   rec->sender_domain);
-		}
-		else {
-			begin += 2;
-			parse_spf_scopes(rec, &begin);
-		}
-		/* Now common spf record */
-	}
-	else {
+	if (terms == NULL) {
 		msg_debug_spf(
-			"spf error for domain %s: bad spf record start: %*s",
+			"spf error for domain %s: bad spf record start: %s",
 			rec->sender_domain,
-			(int) len,
 			begin);
 
 		return FALSE;
 	}
 
-	while (g_ascii_isspace(*begin) && *begin) {
-		begin++;
+	if (bad_sender_id) {
+		msg_notice_spf("spf error for domain %s: sender id is invalid",
+					   rec->sender_domain);
 	}
 
-	elts = g_strsplit_set(begin, " ", 0);
+	elts = g_strsplit_set(terms, " ", 0);
 
 	if (elts) {
-		cur_elt = elts;
+		for (cur_elt = elts; *cur_elt != NULL && !has_all; cur_elt++) {
+			has_all = rspamd_spf_is_all(*cur_elt);
+		}
 
-		while (*cur_elt) {
-			spf_process_element(rec, resolved, *cur_elt, (const char **) elts);
-			cur_elt++;
+		for (cur_elt = elts; *cur_elt != NULL; cur_elt++) {
+			spf_process_element(rec, resolved, *cur_elt, has_all);
 		}
 
 		g_strfreev(elts);
