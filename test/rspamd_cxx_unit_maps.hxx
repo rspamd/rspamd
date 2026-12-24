@@ -159,6 +159,43 @@ TEST_SUITE("rspamd_maps")
 		rspamd_config_free(cfg);
 	}
 
+	TEST_CASE("compression and encryption of a map are found by its name")
+	{
+		struct {
+			const char *name;
+			bool compressed;
+			bool encrypted;
+		} cases[] = {
+			{"/nonexistent/test.map", false, false},
+			{"/nonexistent/test.map.zst", true, false},
+			{"/nonexistent/test.map.zstd", true, false},
+			{"/nonexistent/test.map.enc", false, true},
+			{"/nonexistent/test.map.zst.enc", true, true},
+			{"/nonexistent/test.map.ZSTD.Enc", true, true},
+			{"http://127.0.0.1/test.map.zst.enc", true, true},
+			/* Encryption is always the last step */
+			{"/nonexistent/test.map.enc.zst", true, false},
+			{"/nonexistent/zst.enc", false, true},
+		};
+
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		void *user_data = nullptr;
+
+		for (const auto &c: cases) {
+			CAPTURE(std::string{c.name});
+			auto *map = rspamd_map_add(cfg, c.name, nullptr, nullptr, nullptr, nullptr,
+									   &user_data, nullptr, RSPAMD_MAP_DEFAULT);
+			REQUIRE(map != nullptr);
+			REQUIRE(map->backends->len == 1);
+			const auto *bk = (const struct rspamd_map_backend *) g_ptr_array_index(map->backends, 0);
+			CHECK(bool(bk->is_compressed) == c.compressed);
+			CHECK(bool(bk->is_encrypted) == c.encrypted);
+		}
+
+		rspamd_map_remove_all(cfg);
+		rspamd_config_free(cfg);
+	}
+
 	TEST_CASE("map HTTP failures are classified")
 	{
 		for (int code: {301, 302, 400, 401, 403, 404, 410, 451}) {

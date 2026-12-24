@@ -3703,13 +3703,14 @@ rspamd_map_parse_backend(struct rspamd_config *cfg, const char *map_line)
 		/* Check .enc suffix */
 		if (flen >= 4 && g_ascii_strcasecmp(fname + flen - 4, ".enc") == 0) {
 			bk->is_encrypted = TRUE;
+			/* The rest of the name is not zero terminated */
 			flen -= 4;
 		}
 
-		if (flen >= 5 && g_ascii_strcasecmp(fname + flen - 5, ".zstd") == 0) {
+		if (flen >= 5 && g_ascii_strncasecmp(fname + flen - 5, ".zstd", 5) == 0) {
 			bk->is_compressed = TRUE;
 		}
-		else if (flen >= 4 && g_ascii_strcasecmp(fname + flen - 4, ".zst") == 0) {
+		else if (flen >= 4 && g_ascii_strncasecmp(fname + flen - 4, ".zst", 4) == 0) {
 			bk->is_compressed = TRUE;
 		}
 	}
