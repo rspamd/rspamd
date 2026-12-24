@@ -3413,7 +3413,7 @@ rspamd_http_message_parse_query(struct rspamd_http_message *msg)
 						g_hash_table_replace(res, key_tok, value_tok);
 						state = parse_ampersand;
 					}
-					else if (*p == '=' && p > c) {
+					else if (p > c && *p == '=') {
 						/* We have something like key=value */
 						key = rspamd_fstring_new_init(c, p - c);
 						key_tok = rspamd_ftok_map(key);
@@ -3428,7 +3428,7 @@ rspamd_http_message_parse_query(struct rspamd_http_message *msg)
 					break;
 
 				case parse_eqsign:
-					if (*p != '=') {
+					if (p == end || *p != '=') {
 						c = p;
 						state = parse_value;
 					}
@@ -3446,13 +3446,14 @@ rspamd_http_message_parse_query(struct rspamd_http_message *msg)
 							value_tok->len = rspamd_url_decode(value->str,
 															   value->str,
 															   value->len);
-							/* Detect quotes for value */
-							if (value_tok->begin[0] == '"') {
+							/* Detect quotes for value, it can be empty now */
+							if (value_tok->len > 0 && value_tok->begin[0] == '"') {
 								memmove(value->str, value->str + 1,
 										value_tok->len - 1);
 								value_tok->len--;
 							}
-							if (value_tok->begin[value_tok->len - 1] == '"') {
+							if (value_tok->len > 0 &&
+								value_tok->begin[value_tok->len - 1] == '"') {
 								value_tok->len--;
 							}
 						}
