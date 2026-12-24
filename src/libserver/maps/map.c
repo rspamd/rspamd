@@ -4023,6 +4023,7 @@ rspamd_map_calculate_hash(struct rspamd_map *map)
 static gboolean
 rspamd_map_add_static_string(struct rspamd_config *cfg,
 							 const ucl_object_t *elt,
+							 const struct rspamd_map_backend *bk,
 							 GString *target)
 {
 	gsize sz;
@@ -4044,7 +4045,11 @@ rspamd_map_add_static_string(struct rspamd_config *cfg,
 	}
 
 	g_string_append_len(target, dline, sz);
-	g_string_append_c(target, '\n');
+
+	if (!bk->is_compressed) {
+		/* It would be garbage after a compressed frame */
+		g_string_append_c(target, '\n');
+	}
 
 	return TRUE;
 }
@@ -4320,7 +4325,7 @@ rspamd_map_add_from_ucl(struct rspamd_config *cfg,
 			if (ucl_object_type(elt) == UCL_STRING) {
 				map_data = g_string_sized_new(32);
 
-				if (rspamd_map_add_static_string(cfg, elt, map_data)) {
+				if (rspamd_map_add_static_string(cfg, elt, bk, map_data)) {
 					bk->data.sd->len = map_data->len;
 					bk->data.sd->data = (unsigned char *) g_string_free(map_data, FALSE);
 				}
@@ -4335,7 +4340,7 @@ rspamd_map_add_from_ucl(struct rspamd_config *cfg,
 				it = ucl_object_iterate_new(elt);
 
 				while ((cur = ucl_object_iterate_safe(it, true))) {
-					if (!rspamd_map_add_static_string(cfg, cur, map_data)) {
+					if (!rspamd_map_add_static_string(cfg, cur, bk, map_data)) {
 						g_string_free(map_data, TRUE);
 						msg_err_config("map has static backend with invalid "
 									   "`data` field");

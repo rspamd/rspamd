@@ -308,6 +308,48 @@ TEST_SUITE("rspamd_maps")
 		CHECK_FALSE(rspamd_map_parse_retry_after(nullptr, now, &delay));
 	}
 
+	TEST_CASE("static map with compressed data")
+	{
+		/* A frame of zstd with one block that is stored as is */
+		const std::string frame{"\x28\xb5\x2f\xfd\x20\x04\x21\0\0abc\n", 13};
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		auto *obj = ucl_object_typed_new(UCL_OBJECT);
+		auto *data = ucl_object_fromlstring(frame.data(), frame.size());
+		std::string expected{"abc\n"}, content;
+		void *user_data = &content;
+
+		SUBCASE("one string")
+		{
+		}
+
+		SUBCASE("array of strings")
+		{
+			auto *array = ucl_object_typed_new(UCL_ARRAY);
+			ucl_array_append(array, data);
+			ucl_array_append(array, ucl_object_fromlstring(frame.data(), frame.size()));
+			data = array;
+			expected += expected;
+		}
+
+		ucl_object_insert_key(obj, ucl_object_fromstring("zst+static"), "url", 0, false);
+		ucl_object_insert_key(obj, data, "data", 0, false);
+
+		auto *map = rspamd_map_add_from_ucl(
+			cfg, obj, "test",
+			[](char *chunk, int len, struct map_cb_data *cbd, gboolean) -> char * {
+				static_cast<std::string *>(cbd->prev_data)->append(chunk, len);
+				return nullptr;
+			},
+			[](struct map_cb_data *, void **) {}, nullptr, &user_data, nullptr, RSPAMD_MAP_DEFAULT);
+		REQUIRE(map != nullptr);
+		rspamd_map_preload(cfg);
+		CHECK(content == expected);
+
+		rspamd_map_remove_all(cfg);
+		rspamd_config_free(cfg);
+		ucl_object_unref(obj);
+	}
+
 	TEST_CASE("HTTP map polling uses each backend's expiry")
 	{
 		struct rspamd_map map{};
