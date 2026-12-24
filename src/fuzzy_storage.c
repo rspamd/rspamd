@@ -53,7 +53,6 @@
 /* Update stats on keys each 1 hour */
 #define KEY_STAT_INTERVAL 3600.0
 /* TCP constants */
-#define FUZZY_TCP_BUFFER_LENGTH 8192
 #define DEFAULT_TCP_TIMEOUT 5.0
 /*
  * Commands in flight plus replies not yet written on one TCP connection.
@@ -87,10 +86,7 @@ static const uint64_t rspamd_fuzzy_storage_magic = 0x291a3253eb1b3ea5ULL;
 
 struct rspamd_fuzzy_tcp_frame {
 	uint16_t size_hdr; /* We have to write this as well */
-	union {
-		struct rspamd_fuzzy_encrypted_reply v1;
-		struct rspamd_fuzzy_encrypted_reply_v2 v2;
-	} payload; /* Payload - must be large enough for v2 replies */
+	union rspamd_fuzzy_reply_buf payload;
 };
 
 struct fuzzy_tcp_reply_queue_elt {
@@ -118,16 +114,6 @@ struct fuzzy_tcp_session {
 	struct ev_timer tm;
 
 	/*
-	 * We store the state in the current frame
-	 * 0 0 x x x x x x x x x x x x x x x - initial
-	 * 1 0 x x x x x x x x x x x x x x x - read 1 byte of length
-	 * 1 1 x x x x x x x x x x x x x x x - read 2 bytes of length
-	 * So the length is always cur_frame & 0x3fff
-	 */
-	uint16_t cur_frame_state;
-	uint16_t bytes_unprocessed;
-
-	/*
 	 * Set once by rspamd_fuzzy_tcp_session_close. The connection is gone,
 	 * but the object can outlive it while in-flight commands still hold
 	 * references, so every path that touches the socket or the watchers
@@ -143,7 +129,7 @@ struct fuzzy_tcp_session {
 	ref_entry_t ref;
 
 	struct fuzzy_tcp_reply_queue_elt *replies_queue;
-	unsigned char input_buf[FUZZY_TCP_BUFFER_LENGTH];
+	struct rspamd_fuzzy_frame_reader input;
 };
 
 struct fuzzy_peer_request {
@@ -448,13 +434,20 @@ rspamd_fuzzy_tcp_update_events(struct fuzzy_tcp_session *tcp_session)
 	}
 }
 
+static gboolean
+rspamd_fuzzy_session_is_encrypted(const struct fuzzy_session *session)
+{
+	return session->cmd_type == CMD_ENCRYPTED_NORMAL ||
+		   session->cmd_type == CMD_ENCRYPTED_SHINGLE;
+}
+
 static void
 rspamd_fuzzy_tcp_enqueue_reply(struct fuzzy_session *session)
 {
 	struct fuzzy_tcp_session *tcp_session = session->tcp_session;
 	struct fuzzy_tcp_reply_queue_elt *reply_elt;
+	const unsigned char *data;
 	gsize len;
-	gconstpointer data;
 
 	if (tcp_session == NULL) {
 		msg_err("internal error: tcp_session is NULL in rspamd_fuzzy_tcp_enqueue_reply");
@@ -474,37 +467,8 @@ rspamd_fuzzy_tcp_enqueue_reply(struct fuzzy_session *session)
 		return;
 	}
 
-	/* Determine reply data and length */
-	if (session->cmd_type == CMD_ENCRYPTED_NORMAL ||
-		session->cmd_type == CMD_ENCRYPTED_SHINGLE) {
-		/* Encrypted reply */
-		if (session->epoch >= RSPAMD_FUZZY_EPOCH12) {
-			data = &session->reply.v2;
-			len = sizeof(session->reply.v2);
-		}
-		else if (session->epoch > RSPAMD_FUZZY_EPOCH10) {
-			data = &session->reply.v1;
-			len = sizeof(session->reply.v1);
-		}
-		else {
-			data = &session->reply.v1;
-			len = sizeof(session->reply.v1.hdr) + sizeof(session->reply.v1.rep.v1);
-		}
-	}
-	else {
-		if (session->epoch >= RSPAMD_FUZZY_EPOCH12) {
-			data = &session->reply.v2.rep;
-			len = sizeof(session->reply.v2.rep);
-		}
-		else if (session->epoch > RSPAMD_FUZZY_EPOCH10) {
-			data = &session->reply.v1.rep;
-			len = sizeof(session->reply.v1.rep);
-		}
-		else {
-			data = &session->reply.v1.rep;
-			len = sizeof(session->reply.v1.rep.v1);
-		}
-	}
+	data = rspamd_fuzzy_reply_to_wire(&session->reply, session->epoch,
+									  rspamd_fuzzy_session_is_encrypted(session), &len);
 
 	/* Create reply queue element */
 	reply_elt = g_malloc0(sizeof(*reply_elt));
@@ -526,9 +490,9 @@ rspamd_fuzzy_tcp_enqueue_reply(struct fuzzy_session *session)
 static void
 rspamd_fuzzy_write_reply(struct fuzzy_session *session)
 {
+	const unsigned char *data;
 	gssize r;
 	gsize len;
-	gconstpointer data;
 
 	/* Check if this is a TCP session */
 	if (session->tcp_session != NULL) {
@@ -536,36 +500,8 @@ rspamd_fuzzy_write_reply(struct fuzzy_session *session)
 		return;
 	}
 
-	if (session->cmd_type == CMD_ENCRYPTED_NORMAL ||
-		session->cmd_type == CMD_ENCRYPTED_SHINGLE) {
-		/* Encrypted reply */
-		if (session->epoch >= RSPAMD_FUZZY_EPOCH12) {
-			data = &session->reply.v2;
-			len = sizeof(session->reply.v2);
-		}
-		else if (session->epoch > RSPAMD_FUZZY_EPOCH10) {
-			data = &session->reply.v1;
-			len = sizeof(session->reply.v1);
-		}
-		else {
-			data = &session->reply.v1;
-			len = sizeof(session->reply.v1.hdr) + sizeof(session->reply.v1.rep.v1);
-		}
-	}
-	else {
-		if (session->epoch >= RSPAMD_FUZZY_EPOCH12) {
-			data = &session->reply.v2.rep;
-			len = sizeof(session->reply.v2.rep);
-		}
-		else if (session->epoch > RSPAMD_FUZZY_EPOCH10) {
-			data = &session->reply.v1.rep;
-			len = sizeof(session->reply.v1.rep);
-		}
-		else {
-			data = &session->reply.v1.rep;
-			len = sizeof(session->reply.v1.rep.v1);
-		}
-	}
+	data = rspamd_fuzzy_reply_to_wire(&session->reply, session->epoch,
+									  rspamd_fuzzy_session_is_encrypted(session), &len);
 
 	r = rspamd_inet_address_sendto(session->fd, data, len, 0,
 								   session->addr);
@@ -789,9 +725,10 @@ rspamd_fuzzy_make_reply(struct rspamd_fuzzy_cmd *cmd,
 						struct fuzzy_session *session,
 						int flags)
 {
-	gsize len;
-
 	if (cmd) {
+		/* What is really sent, as statistics have to match it */
+		struct rspamd_fuzzy_reply stats_rep;
+
 		result->v1.tag = cmd->tag;
 
 		if (session->epoch >= RSPAMD_FUZZY_EPOCH12) {
@@ -836,59 +773,10 @@ rspamd_fuzzy_make_reply(struct rspamd_fuzzy_cmd *cmd,
 				rep_v2->reserved[0] |= RSPAMD_FUZZY_REPLY_FLAG_MATCHED_DIGEST;
 			}
 
-			if (flags & RSPAMD_FUZZY_REPLY_ENCRYPTED) {
-
-				/* Use a temporary v1 reply for stats (stats API expects rspamd_fuzzy_reply) */
-				struct rspamd_fuzzy_reply stats_rep;
-				memset(&stats_rep, 0, sizeof(stats_rep));
-				stats_rep.v1 = rep_v2->v1;
-				memcpy(stats_rep.digest, rep_v2->digest, sizeof(stats_rep.digest));
-				stats_rep.ts = rep_v2->ts;
-
-				ottery_rand_bytes(session->reply.v2.hdr.nonce,
-								  sizeof(session->reply.v2.hdr.nonce));
-
-				len = sizeof(session->reply.v2.rep);
-
-				if (cmd->cmd != FUZZY_STAT && cmd->cmd <= FUZZY_CLIENT_MAX) {
-					rspamd_fuzzy_update_stats(session->ctx,
-											  session->epoch,
-											  rep_v2->v1.prob > 0.5f,
-											  flags & RSPAMD_FUZZY_REPLY_SHINGLE,
-											  flags & RSPAMD_FUZZY_REPLY_DELAY,
-											  session->key,
-											  session->ip_stat,
-											  cmd->cmd,
-											  &stats_rep,
-											  session->timestamp);
-				}
-
-				rspamd_cryptobox_encrypt_nm_inplace((unsigned char *) &session->reply.v2.rep,
-													len,
-													session->reply.v2.hdr.nonce,
-													session->nm,
-													session->reply.v2.hdr.mac);
-			}
-			else {
-				struct rspamd_fuzzy_reply stats_rep;
-				memset(&stats_rep, 0, sizeof(stats_rep));
-				stats_rep.v1 = rep_v2->v1;
-				memcpy(stats_rep.digest, rep_v2->digest, sizeof(stats_rep.digest));
-				stats_rep.ts = rep_v2->ts;
-
-				if (cmd->cmd != FUZZY_STAT && cmd->cmd <= FUZZY_CLIENT_MAX) {
-					rspamd_fuzzy_update_stats(session->ctx,
-											  session->epoch,
-											  rep_v2->v1.prob > 0.5f,
-											  flags & RSPAMD_FUZZY_REPLY_SHINGLE,
-											  flags & RSPAMD_FUZZY_REPLY_DELAY,
-											  session->key,
-											  session->ip_stat,
-											  cmd->cmd,
-											  &stats_rep,
-											  session->timestamp);
-				}
-			}
+			memset(&stats_rep, 0, sizeof(stats_rep));
+			stats_rep.v1 = rep_v2->v1;
+			memcpy(stats_rep.digest, rep_v2->digest, sizeof(stats_rep.digest));
+			stats_rep.ts = rep_v2->ts;
 		}
 		else {
 			/* EPOCH10/EPOCH11 path — v1 reply */
@@ -935,35 +823,6 @@ rspamd_fuzzy_make_reply(struct rspamd_fuzzy_cmd *cmd,
 					session->reply.v1.rep.v1.value = 0;
 					session->reply.v1.rep.v1.flag = 0;
 				}
-
-				ottery_rand_bytes(session->reply.v1.hdr.nonce,
-								  sizeof(session->reply.v1.hdr.nonce));
-
-				if (session->epoch > RSPAMD_FUZZY_EPOCH10) {
-					len = sizeof(session->reply.v1.rep);
-				}
-				else {
-					len = sizeof(session->reply.v1.rep.v1);
-				}
-
-				if (cmd->cmd != FUZZY_STAT && cmd->cmd <= FUZZY_CLIENT_MAX) {
-					rspamd_fuzzy_update_stats(session->ctx,
-											  session->epoch,
-											  session->reply.v1.rep.v1.prob > 0.5f,
-											  flags & RSPAMD_FUZZY_REPLY_SHINGLE,
-											  flags & RSPAMD_FUZZY_REPLY_DELAY,
-											  session->key,
-											  session->ip_stat,
-											  cmd->cmd,
-											  &session->reply.v1.rep,
-											  session->timestamp);
-				}
-
-				rspamd_cryptobox_encrypt_nm_inplace((unsigned char *) &session->reply.v1.rep,
-													len,
-													session->reply.v1.hdr.nonce,
-													session->nm,
-													session->reply.v1.hdr.mac);
 			}
 			else if (default_disabled) {
 				session->reply.v1.rep.ts = 0;
@@ -971,20 +830,25 @@ rspamd_fuzzy_make_reply(struct rspamd_fuzzy_cmd *cmd,
 				session->reply.v1.rep.v1.value = 0;
 				session->reply.v1.rep.v1.flag = 0;
 			}
-			if (!(flags & RSPAMD_FUZZY_REPLY_ENCRYPTED)) {
-				if (cmd->cmd != FUZZY_STAT && cmd->cmd <= FUZZY_CLIENT_MAX) {
-					rspamd_fuzzy_update_stats(session->ctx,
-											  session->epoch,
-											  session->reply.v1.rep.v1.prob > 0.5f,
-											  flags & RSPAMD_FUZZY_REPLY_SHINGLE,
-											  flags & RSPAMD_FUZZY_REPLY_DELAY,
-											  session->key,
-											  session->ip_stat,
-											  cmd->cmd,
-											  &session->reply.v1.rep,
-											  session->timestamp);
-				}
-			}
+
+			stats_rep = session->reply.v1.rep;
+		}
+
+		if (cmd->cmd != FUZZY_STAT && cmd->cmd <= FUZZY_CLIENT_MAX) {
+			rspamd_fuzzy_update_stats(session->ctx,
+									  session->epoch,
+									  stats_rep.v1.prob > 0.5f,
+									  flags & RSPAMD_FUZZY_REPLY_SHINGLE,
+									  flags & RSPAMD_FUZZY_REPLY_DELAY,
+									  session->key,
+									  session->ip_stat,
+									  cmd->cmd,
+									  &stats_rep,
+									  session->timestamp);
+		}
+
+		if (flags & RSPAMD_FUZZY_REPLY_ENCRYPTED) {
+			rspamd_fuzzy_reply_encrypt(&session->reply, session->epoch, session->nm);
 		}
 	}
 
@@ -1840,86 +1704,35 @@ rspamd_fuzzy_process_command(struct fuzzy_session *session)
 }
 
 
-static enum rspamd_fuzzy_epoch
-rspamd_fuzzy_command_valid(struct rspamd_fuzzy_cmd *cmd, int r)
-{
-	enum rspamd_fuzzy_epoch ret = RSPAMD_FUZZY_EPOCH_MAX;
-
-	switch (cmd->version & RSPAMD_FUZZY_VERSION_MASK) {
-	case 5:
-		if (cmd->shingles_count > 0) {
-			if (r >= sizeof(struct rspamd_fuzzy_shingle_cmd)) {
-				ret = RSPAMD_FUZZY_EPOCH12;
-			}
-		}
-		else {
-			if (r >= sizeof(*cmd)) {
-				ret = RSPAMD_FUZZY_EPOCH12;
-			}
-		}
-		break;
-	case 4:
-		if (cmd->shingles_count > 0) {
-			if (r >= sizeof(struct rspamd_fuzzy_shingle_cmd)) {
-				ret = (cmd->version & RSPAMD_FUZZY_V2_CAP) ? RSPAMD_FUZZY_EPOCH12 : RSPAMD_FUZZY_EPOCH11;
-			}
-		}
-		else {
-			if (r >= sizeof(*cmd)) {
-				ret = (cmd->version & RSPAMD_FUZZY_V2_CAP) ? RSPAMD_FUZZY_EPOCH12 : RSPAMD_FUZZY_EPOCH11;
-			}
-		}
-		break;
-	case 3:
-		if (cmd->shingles_count > 0) {
-			if (r == sizeof(struct rspamd_fuzzy_shingle_cmd)) {
-				ret = RSPAMD_FUZZY_EPOCH10;
-			}
-		}
-		else {
-			if (r == sizeof(*cmd)) {
-				ret = RSPAMD_FUZZY_EPOCH10;
-			}
-		}
-		break;
-	default:
-		break;
-	}
-
-	return ret;
-}
-
+/*
+ * Find our key for an encrypted command and the shared secret with its sender.
+ *
+ * Errors are logged at the debug level on purpose: they are reachable by any
+ * host that can send us a datagram, before any rate limit applies, so logging
+ * them at error level turns a spoofed-source flood into one log line per
+ * packet. The decrypt_errors counter carries the signal instead.
+ */
 static gboolean
-rspamd_fuzzy_decrypt_command(struct fuzzy_session *s, unsigned char *buf, gsize buflen)
+rspamd_fuzzy_session_set_key(struct fuzzy_session *s,
+							 const struct rspamd_fuzzy_encrypted_req_hdr *hdr)
 {
-	struct rspamd_fuzzy_encrypted_req_hdr hdr;
 	struct rspamd_cryptobox_pubkey *rk;
 	struct fuzzy_key *key = NULL;
 
 	if (s->ctx->default_key == NULL && s->ctx->dynamic_keys == NULL) {
-		/* Anyone can send it, see the note on the debug level below */
 		msg_debug("received encrypted request when encryption is not enabled");
 		return FALSE;
 	}
 
-	if (buflen < sizeof(hdr)) {
-		msg_warn("XXX: should not be reached");
-		return FALSE;
-	}
-
-	memcpy(&hdr, buf, sizeof(hdr));
-	buf += sizeof(hdr);
-	buflen -= sizeof(hdr);
-
 	/* Try to find the desired key */
-	khiter_t k = kh_get(rspamd_fuzzy_keys_hash, s->ctx->keys, hdr.key_id);
+	khiter_t k = kh_get(rspamd_fuzzy_keys_hash, s->ctx->keys, hdr->key_id);
 	if (k == kh_end(s->ctx->keys)) {
 
 		key = s->ctx->default_key;
 
 		/* Check dynamic keys */
 		if (s->ctx->dynamic_keys) {
-			k = kh_get(rspamd_fuzzy_keys_hash, s->ctx->dynamic_keys, hdr.key_id);
+			k = kh_get(rspamd_fuzzy_keys_hash, s->ctx->dynamic_keys, hdr->key_id);
 
 			if (k != kh_end(s->ctx->dynamic_keys)) {
 				key = kh_val(s->ctx->dynamic_keys, k);
@@ -1937,15 +1750,9 @@ rspamd_fuzzy_decrypt_command(struct fuzzy_session *s, unsigned char *buf, gsize 
 	}
 
 	/* Now process the remote pubkey */
-	rk = rspamd_pubkey_from_bin(hdr.pubkey, sizeof(hdr.pubkey), RSPAMD_KEYPAIR_KEX);
+	rk = rspamd_pubkey_from_bin(hdr->pubkey, sizeof(hdr->pubkey), RSPAMD_KEYPAIR_KEX);
 
 	if (rk == NULL) {
-		/*
-		 * Debug level on purpose: this is reachable by any host that can
-		 * send us a datagram, before any rate limit applies, so logging it
-		 * at error level turns a spoofed-source flood into one log line per
-		 * packet. The decrypt_errors counter carries the signal instead.
-		 */
 		s->ctx->stat.decrypt_errors++;
 		msg_debug("bad key; ip=%s",
 				  rspamd_inet_address_to_string(s->addr));
@@ -1954,22 +1761,9 @@ rspamd_fuzzy_decrypt_command(struct fuzzy_session *s, unsigned char *buf, gsize 
 
 	/* Try to get the cached NM, the cache may be disabled */
 	if (!rspamd_keypair_cache_process(s->ctx->keypair_cache, key->key, rk)) {
-		/* Low order key, no shared secret: debug level as above */
+		/* Low order key, no shared secret */
 		s->ctx->stat.decrypt_errors++;
 		msg_debug("bad key: no shared secret; ip=%s",
-				  rspamd_inet_address_to_string(s->addr));
-		rspamd_pubkey_unref(rk);
-
-		return FALSE;
-	}
-
-	/* Now decrypt request */
-	if (!rspamd_cryptobox_decrypt_nm_inplace(buf, buflen, hdr.nonce,
-											 rspamd_pubkey_get_nm(rk, key->key),
-											 hdr.mac)) {
-		/* Debug level for the same reason as the bad key case above */
-		s->ctx->stat.decrypt_errors++;
-		msg_debug("decryption failed; ip=%s",
 				  rspamd_inet_address_to_string(s->addr));
 		rspamd_pubkey_unref(rk);
 
@@ -1985,104 +1779,39 @@ rspamd_fuzzy_decrypt_command(struct fuzzy_session *s, unsigned char *buf, gsize 
 	return TRUE;
 }
 
-
 static gboolean
-rspamd_fuzzy_cmd_from_wire(unsigned char *buf, unsigned int buflen, struct fuzzy_session *s)
+rspamd_fuzzy_session_read_command(struct fuzzy_session *s, unsigned char *buf, gsize buflen)
 {
-	enum rspamd_fuzzy_epoch epoch;
-	gboolean encrypted = FALSE;
+	const struct rspamd_fuzzy_encrypted_req_hdr *hdr = rspamd_fuzzy_cmd_encryption_hdr(buf, buflen);
+	enum rspamd_fuzzy_wire_status status;
 
-	if (buflen < sizeof(struct rspamd_fuzzy_cmd)) {
-		msg_debug("truncated fuzzy command of size %d received", buflen);
+	if (hdr != NULL && !rspamd_fuzzy_session_set_key(s, hdr)) {
 		return FALSE;
 	}
 
-	/* Now check encryption */
+	status = rspamd_fuzzy_cmd_from_wire(buf, buflen, hdr != NULL ? s->nm : NULL,
+										&s->cmd, &s->epoch, &s->extensions);
 
-	if (buflen >= sizeof(struct rspamd_fuzzy_encrypted_cmd)) {
-		if (memcmp(buf, fuzzy_encrypted_magic, sizeof(fuzzy_encrypted_magic)) == 0) {
-			/* Encrypted command */
-			encrypted = TRUE;
+	if (status != RSPAMD_FUZZY_WIRE_OK) {
+		if (status == RSPAMD_FUZZY_WIRE_BAD_MAC) {
+			s->ctx->stat.decrypt_errors++;
 		}
-	}
 
-	if (encrypted) {
-		/* Decrypt first */
-		if (!rspamd_fuzzy_decrypt_command(s, buf, buflen)) {
-			return FALSE;
-		}
-		else {
-			/*
-			 * Advance buffer to skip encrypted header.
-			 * Note that after rspamd_fuzzy_decrypt_command buf is unencrypted
-			 */
-			buf += sizeof(struct rspamd_fuzzy_encrypted_req_hdr);
-			buflen -= sizeof(struct rspamd_fuzzy_encrypted_req_hdr);
-		}
-	}
-
-	/* Fill the normal command */
-	if (buflen < sizeof(s->cmd.basic)) {
-		msg_debug("truncated normal fuzzy command of size %d received", buflen);
+		msg_debug("invalid fuzzy command of size %z: %s; ip=%s",
+				  buflen, rspamd_fuzzy_wire_strerror(status),
+				  rspamd_inet_address_to_string(s->addr));
 		return FALSE;
 	}
-
-	memcpy(&s->cmd.basic, buf, sizeof(s->cmd.basic));
-	epoch = rspamd_fuzzy_command_valid(&s->cmd.basic, buflen);
-
-	if (epoch == RSPAMD_FUZZY_EPOCH_MAX) {
-		msg_debug("invalid fuzzy command of size %d received", buflen);
-		return FALSE;
-	}
-
-	s->epoch = epoch;
-
-	/* Advance buf */
-	buf += sizeof(s->cmd.basic);
-	buflen -= sizeof(s->cmd.basic);
 
 	if (s->cmd.basic.shingles_count > 0) {
-		if (buflen >= sizeof(s->cmd.sgl)) {
-			/* Copy the shingles part */
-			memcpy(&s->cmd.sgl, buf, sizeof(s->cmd.sgl));
-		}
-		else {
-			/* Truncated stuff */
-			msg_debug("truncated fuzzy shingles command of size %d received", buflen);
-			return FALSE;
-		}
-
-		buf += sizeof(s->cmd.sgl);
-		buflen -= sizeof(s->cmd.sgl);
-
-		if (encrypted) {
-			s->cmd_type = CMD_ENCRYPTED_SHINGLE;
-		}
-		else {
-			s->cmd_type = CMD_SHINGLE;
-		}
+		s->cmd_type = hdr != NULL ? CMD_ENCRYPTED_SHINGLE : CMD_SHINGLE;
 	}
 	else {
-		if (encrypted) {
-			s->cmd_type = CMD_ENCRYPTED_NORMAL;
-		}
-		else {
-			s->cmd_type = CMD_NORMAL;
-		}
-	}
-
-	if (buflen > 0) {
-		/* Process possible extensions */
-		if (!rspamd_fuzzy_extensions_from_wire(buf, buflen, &s->extensions)) {
-			msg_debug("malformed extensions in a fuzzy command of size %d received",
-					  buflen);
-			return FALSE;
-		}
+		s->cmd_type = hdr != NULL ? CMD_ENCRYPTED_NORMAL : CMD_NORMAL;
 	}
 
 	return TRUE;
 }
-
 
 static void
 fuzzy_session_destroy(gpointer d)
@@ -2286,15 +2015,13 @@ accept_fuzzy_socket(EV_P_ ev_io *w, int revents)
 				msg_len = msg[i].msg_len;
 #endif
 
-				if (rspamd_fuzzy_cmd_from_wire(iovs[i].iov_base,
-											   msg_len, session)) {
+				if (rspamd_fuzzy_session_read_command(session, iovs[i].iov_base, msg_len)) {
 					/* Check shingles count sanity */
 					rspamd_fuzzy_process_command(session);
 				}
 				else {
 					/* Discard input */
 					session->ctx->stat.invalid_requests++;
-					msg_debug("invalid fuzzy command of size %z received", r);
 
 					/*
 					 * errors_ips is telemetry only: it is reported by
@@ -2442,10 +2169,49 @@ rspamd_fuzzy_tcp_write_reply(struct fuzzy_tcp_session *session,
 	return FUZZY_TCP_WRITE_AGAIN;
 }
 
+/*
+ * Per-frame command session. Owns its own key retain,
+ * extensions buffer, ip_stat retain, and decrypt nm —
+ * fuzzy_session_destroy releases all of that when this
+ * cmd_session is dropped. Do NOT cache any of it on the
+ * long-lived TCP session: that turned the per-frame
+ * allocations into per-frame leaks.
+ */
+static void
+rspamd_fuzzy_tcp_process_frame(struct fuzzy_tcp_session *session,
+							   unsigned char *frame, gsize len)
+{
+	struct fuzzy_session *cmd_session = g_malloc0(sizeof(*cmd_session));
+	REF_INIT_RETAIN(cmd_session, fuzzy_session_destroy);
+
+	cmd_session->worker = session->common.worker;
+	cmd_session->addr = rspamd_inet_address_copy(session->common.addr, NULL);
+	cmd_session->ctx = session->common.ctx;
+	cmd_session->fd = session->common.fd;
+	cmd_session->timestamp = session->common.timestamp;
+
+	/* Replies go to the TCP queue, not the socket directly */
+	cmd_session->tcp_session = session;
+	REF_RETAIN(session); /* released by fuzzy_session_destroy */
+	session->cmds_inflight++;
+
+	if (rspamd_fuzzy_session_read_command(cmd_session, frame, len)) {
+		rspamd_fuzzy_process_command(cmd_session);
+	}
+	else {
+		session->common.ctx->stat.invalid_requests++;
+	}
+
+	REF_RELEASE(cmd_session);
+}
+
 static void
 rspamd_fuzzy_tcp_io(EV_P_ ev_io *w, int revents)
 {
 	struct fuzzy_tcp_session *session = (struct fuzzy_tcp_session *) w->data;
+	enum rspamd_fuzzy_frame_status frame_status;
+	unsigned char *buf;
+	gsize len;
 	gssize r;
 
 	if (session->closed) {
@@ -2455,9 +2221,8 @@ rspamd_fuzzy_tcp_io(EV_P_ ev_io *w, int revents)
 
 	if (revents & EV_READ) {
 		/* Read available data */
-		r = read(session->common.fd,
-				 session->input_buf + session->bytes_unprocessed,
-				 sizeof(session->input_buf) - session->bytes_unprocessed);
+		buf = rspamd_fuzzy_frame_reader_space(&session->input, &len);
+		r = read(session->common.fd, buf, len);
 
 		if (r <= 0) {
 			if (r == -1) {
@@ -2477,127 +2242,23 @@ rspamd_fuzzy_tcp_io(EV_P_ ev_io *w, int revents)
 			return;
 		}
 
-		session->bytes_unprocessed += r;
+		rspamd_fuzzy_frame_reader_add(&session->input, r);
 		session->common.timestamp = ev_now(session->common.ctx->event_loop);
 
 		/* Reset timeout */
 		ev_timer_again(EV_A_ & session->tm);
 
-		/* Process frames */
-		unsigned int processed_offset = 0;
-
-		while (processed_offset < session->bytes_unprocessed) {
-			uint16_t frame_len;
-
-			/* Check frame state */
-			if ((session->cur_frame_state & 0xC000) == 0x0000) {
-				/* Need to read first byte of length */
-				if (processed_offset < session->bytes_unprocessed) {
-					session->cur_frame_state = 0x8000 | session->input_buf[processed_offset];
-					processed_offset++;
-				}
-				else {
-					break;
-				}
-			}
-
-			if ((session->cur_frame_state & 0xC000) == 0x8000) {
-				/* Need to read second byte of length */
-				if (processed_offset < session->bytes_unprocessed) {
-					uint16_t first_byte = session->cur_frame_state & 0xFF;
-					uint16_t second_byte = session->input_buf[processed_offset];
-					/* Reconstruct in little-endian byte order */
-					uint16_t real_len = first_byte | (second_byte << 8);
-					/*
-					 * Length is stored in the low 14 bits of cur_frame_state
-					 * (top two bits are state flags). FUZZY_TCP_BUFFER_LENGTH
-					 * fits in 14 bits, so any value with bit 14 or 15 set is
-					 * invalid and would otherwise be silently masked off,
-					 * creating a protocol-smuggling primitive. Reject here.
-					 */
-					if (real_len == 0 || real_len > FUZZY_TCP_BUFFER_LENGTH) {
-						msg_debug_fuzzy_storage("invalid frame length %d from %s, closing connection",
-												(int) real_len,
-												rspamd_inet_address_to_string(session->common.addr));
-						rspamd_fuzzy_tcp_session_close(session);
-						return;
-					}
-					session->cur_frame_state = 0xC000 | real_len;
-					processed_offset++;
-				}
-				else {
-					break;
-				}
-			}
-
-			/* Now we have full length */
-			frame_len = session->cur_frame_state & 0x3FFF;
-
-			if (frame_len > FUZZY_TCP_BUFFER_LENGTH || frame_len == 0) {
-				msg_err("invalid frame length %d from %s, closing connection",
-						(int) frame_len,
-						rspamd_inet_address_to_string(session->common.addr));
-				rspamd_fuzzy_tcp_session_close(session);
-				return;
-			}
-
-			/* Check if we have complete frame */
-			if (session->bytes_unprocessed - processed_offset >= frame_len) {
-				/*
-				 * Per-frame command session. Owns its own key retain,
-				 * extensions buffer, ip_stat retain, and decrypt nm —
-				 * fuzzy_session_destroy releases all of that when this
-				 * cmd_session is dropped. Do NOT cache any of it on the
-				 * long-lived TCP session: that turned the per-frame
-				 * allocations into per-frame leaks.
-				 */
-				struct fuzzy_session *cmd_session = g_malloc0(sizeof(*cmd_session));
-				REF_INIT_RETAIN(cmd_session, fuzzy_session_destroy);
-
-				cmd_session->worker = session->common.worker;
-				cmd_session->addr = rspamd_inet_address_copy(session->common.addr, NULL);
-				cmd_session->ctx = session->common.ctx;
-				cmd_session->fd = session->common.fd;
-				cmd_session->timestamp = session->common.timestamp;
-
-				/* Replies go to the TCP queue, not the socket directly */
-				cmd_session->tcp_session = session;
-				REF_RETAIN(session); /* released by fuzzy_session_destroy */
-				session->cmds_inflight++;
-
-				if (rspamd_fuzzy_cmd_from_wire(session->input_buf + processed_offset,
-											   frame_len, cmd_session)) {
-					rspamd_fuzzy_process_command(cmd_session);
-				}
-				else {
-					session->common.ctx->stat.invalid_requests++;
-					msg_debug_fuzzy_storage("invalid TCP fuzzy command of size %d received from %s",
-											(int) frame_len,
-											rspamd_inet_address_to_string(session->common.addr));
-				}
-
-				REF_RELEASE(cmd_session);
-
-				processed_offset += frame_len;
-				session->cur_frame_state = 0x0000; /* Reset for next frame */
-			}
-			else {
-				/* Incomplete frame, wait for more data */
-				break;
-			}
+		while ((frame_status = rspamd_fuzzy_frame_reader_next(&session->input, &buf, &len)) ==
+			   RSPAMD_FUZZY_FRAME_READY) {
+			rspamd_fuzzy_tcp_process_frame(session, buf, len);
 		}
 
-		/* Move unprocessed data to the beginning */
-		if (processed_offset > 0) {
-			if (processed_offset < session->bytes_unprocessed) {
-				memmove(session->input_buf,
-						session->input_buf + processed_offset,
-						session->bytes_unprocessed - processed_offset);
-				session->bytes_unprocessed -= processed_offset;
-			}
-			else {
-				session->bytes_unprocessed = 0;
-			}
+		if (frame_status == RSPAMD_FUZZY_FRAME_BAD_LENGTH) {
+			msg_debug_fuzzy_storage("invalid frame length %z from %s, closing connection",
+									len,
+									rspamd_inet_address_to_string(session->common.addr));
+			rspamd_fuzzy_tcp_session_close(session);
+			return;
 		}
 
 		if (session->closed) {
@@ -2689,8 +2350,7 @@ accept_tcp_socket(EV_P_ ev_io *w, int revents)
 	session->common.fd = nfd;
 	session->common.timestamp = ev_now(ctx->event_loop);
 
-	session->cur_frame_state = 0x0000;
-	session->bytes_unprocessed = 0;
+	rspamd_fuzzy_frame_reader_init(&session->input, RSPAMD_FUZZY_TCP_MAX_FRAME);
 	session->replies_queue = NULL;
 
 	worker->nconns++;
