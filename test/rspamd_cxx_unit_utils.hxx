@@ -595,6 +595,24 @@ TEST_SUITE("rspamd_utils")
 		CHECK(to_time(2400, 2, 29, 0) == 13574563200LL);
 	}
 
+	TEST_CASE("rspamd_str_regexp_escape with both the glob and the regexp flag")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{" ****", " .*.*.*.*"},
+			{"****", ".*.*.*.*"},
+			{"--------", "\\-\\-\\-\\-\\-\\-\\-\\-"},
+			{"a.(b)?", "a.(b).?"},
+		};
+
+		for (const auto &c: cases) {
+			gsize len = 0;
+			auto *escaped = rspamd_str_regexp_escape(c.first.data(), c.first.size(), &len,
+													 (enum rspamd_regexp_escape_flags)(RSPAMD_REGEXP_ESCAPE_GLOB | RSPAMD_REGEXP_ESCAPE_RE));
+			CHECK(std::string{escaped, len} == c.second);
+			g_free(escaped);
+		}
+	}
+
 	TEST_CASE("rspamd_gmtime")
 	{
 		struct tm tm;

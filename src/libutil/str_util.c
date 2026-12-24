@@ -3755,7 +3755,8 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 		case '$':
 		case '|':
 		case '#':
-			if (!(flags & RSPAMD_REGEXP_ESCAPE_RE)) {
+			/* In a glob, some of them are changed even if RE is set as well */
+			if (!(flags & RSPAMD_REGEXP_ESCAPE_RE) || (flags & RSPAMD_REGEXP_ESCAPE_GLOB)) {
 				len++;
 			}
 			break;
