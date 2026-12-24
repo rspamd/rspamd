@@ -19,7 +19,7 @@ ${RSPAMD_SCOPE}   Suite
 # Behaviour of the stand-ins, see util/dummy_fuzzy.py. The rules of the config
 # refer to them by their numbers, starting from 0
 @{STORAGES}       silent  silent  0:1  0:1  0:1:0.2  403:0  403:0:0.2
-...               503:0:0.2  closed  200:0  -7:0  401:0  lossy  0:0
+...               503:0:0.2  closed  200:0  -7:0  401:0  lossy  0:0  407:0  429:0
 
 *** Test Cases ***
 All Storages Accept
@@ -73,7 +73,14 @@ Error Of Storage Is Not An HTTP Error
   Learn Should Fail  NEGATIVE_ERROR  500  process fuzzy error
 
 Hash Is Skipped By Storage
-  Learn Should Fail  SKIPPED  401  fuzzy hash is skipped
+  [Documentation]  The storage sends 401 for that, but the client of the
+  ...              controller would take it for a wrong password
+  Learn Should Fail  SKIPPED  403  fuzzy hash is skipped
+  Learn Should Fail  GOOD_AND_SKIPPED  403  1 of 2 fuzzy storages failed: fuzzy hash is skipped
+
+Error Of Storage Is Not About The HTTP Connection
+  Learn Should Fail  PROXY_AUTH  403  process fuzzy error
+  Learn Should Fail  TOO_MANY_REQUESTS  403  process fuzzy error
 
 Lost Command Is Sent Again When Another Storage Has Replied
   Learn Should Succeed  GOOD_AND_LOSSY

@@ -5950,6 +5950,14 @@ fuzzy_learn_request_add_error(struct fuzzy_learn_request *req, int code,
 	req->nfailed++;
 
 	if (req->err.error_message == NULL) {
+		if (code == 401 || code == 407 || code == 429) {
+			/*
+			 * From a storage they tell nothing about the client of the controller,
+			 * who would take 401 for a wrong password
+			 */
+			code = 403;
+		}
+
 		/* The code can come from a storage, so it is not always an HTTP error */
 		req->err.error_code = (code >= 400 && code < 600) ? code : 500;
 		req->err.error_message = message;
