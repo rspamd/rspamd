@@ -208,6 +208,29 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_header_value_fold leaves no empty line")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"a\r\n\r\n b", "a\r\n\tb"},
+			{"a\n\n b", "a\r\n\tb"},
+			{"a\r\r b", "a\r\n\tb"},
+			{"a\n \n\n b", "a\r\n\tb"},
+			{"a\r\n\r\nb", "a\r\n\tb"},
+			{"a\n\f b", "a\r\n\tb"},
+			/* One line break and spaces are a fold */
+			{"a\r\n b", "a\r\n b"},
+			{"a\n \t b", "a\n \t b"},
+			{"a\r\tb", "a\r\tb"},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.first.data(), c.first.size(),
+													0, RSPAMD_TASK_NEWLINES_CRLF, nullptr);
+			CHECK(std::string{folded->str, folded->len} == c.second);
+			g_string_free(folded, TRUE);
+		}
+	}
+
 	TEST_CASE("rspamd_message_header_unfold_inplace")
 	{
 		std::vector<std::pair<std::string, std::string>> cases{

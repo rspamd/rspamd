@@ -1920,14 +1920,17 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 
 						const char *t = p;
 						bool seen_fold = false;
+						unsigned int nbreaks = 0;
 
-						while (t < end) {
-							if (*t == ' ' || *t == '\t') {
-								seen_fold = true;
-								break;
-							}
-							else if (!g_ascii_isspace(*t)) {
-								break;
+						while (t < end && g_ascii_isspace(*t)) {
+							if (*t == '\n' || (*t == '\r' && (t + 1 >= end || t[1] != '\n'))) {
+								/*
+								 * Only one line break with a space right after it
+								 * is a fold, an empty line would end the headers
+								 */
+								nbreaks++;
+								seen_fold = nbreaks == 1 && t + 1 < end &&
+											(t[1] == ' ' || t[1] == '\t');
 							}
 
 							t++;
