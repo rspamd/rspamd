@@ -1908,7 +1908,9 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 					state = read_quoted;
 				}
 				else if (*p == '\r' || *p == '\n') {
-					if (cur_len > fold_max && !first_token) {
+					/* A lone space or nothing at all is not worth a new line */
+					if (cur_len > fold_max && !first_token &&
+						(p - c > 1 || (p > c && !g_ascii_isspace(*c)))) {
 						fold_type = fold_before;
 						state = fold_token;
 						next_state = read_token;
@@ -1968,9 +1970,22 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 						next_state = read_token;
 					}
 					else if (cur_len > fold_max && !first_token) {
-						fold_type = fold_before;
-						state = fold_token;
-						next_state = read_token;
+						const char *t = c;
+
+						while (t < end && g_ascii_isspace(*t) && *t != '\r' && *t != '\n') {
+							t++;
+						}
+
+						if (t < end && (*t == '\r' || *t == '\n')) {
+							/* Only spaces are left on this line, and it ends here anyway */
+							g_string_append_len(res, c, t - c);
+							c = p = t;
+						}
+						else {
+							fold_type = fold_before;
+							state = fold_token;
+							next_state = read_token;
+						}
 					}
 					else {
 						g_string_append_len(res, c, p - c);
@@ -2006,9 +2021,16 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 				g_string_append(res, fold_sequence);
 
 				/* Skip space if needed */
-				if (g_ascii_isspace(*p)) {
-					p++;
+				const char *next = g_ascii_isspace(*p) ? p + 1 : p;
+
+				/* Our fold replaces the line breaks that the value has here */
+				for (const char *t = p; t < end && g_ascii_isspace(*t); t++) {
+					if (*t == '\r' || *t == '\n') {
+						next = t + 1;
+					}
 				}
+
+				p = next;
 
 				/* Move leftover spaces */
 				while (nspaces) {

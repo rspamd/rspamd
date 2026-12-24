@@ -438,6 +438,39 @@ TEST_SUITE("rspamd_utils")
 		CHECK_FALSE(rspamd_xstrtoul(over.data(), over.size(), &ul));
 	}
 
+	TEST_CASE("rspamd_header_value_fold replaces a fold of the value with its own")
+	{
+		const std::string word(65, 'a'), long_word(100, 'a');
+		struct {
+			std::string value;
+			enum rspamd_newlines_type how;
+			std::string expected;
+		} cases[] = {
+			{word + ",\r\n b", RSPAMD_TASK_NEWLINES_CRLF, word + ",\r\n\t b"},
+			{word + ",\r\nb", RSPAMD_TASK_NEWLINES_CRLF, word + ",\r\n\tb"},
+			{word + " \r\n b", RSPAMD_TASK_NEWLINES_CRLF, word + "\r\n\t b"},
+			{word + " \n b", RSPAMD_TASK_NEWLINES_LF, word + "\n\t b"},
+			{word + ",\n b", RSPAMD_TASK_NEWLINES_LF, word + ",\n\t b"},
+			{word + ", b", RSPAMD_TASK_NEWLINES_LF, word + ",\n\tb"},
+			/* These lines are too long already, so the fold of the value is enough */
+			{long_word + ",\r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + ",\r\n b"},
+			{long_word + " \r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + " \r\n b"},
+			{long_word + " bb\r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + "\r\n\tbb\r\n b"},
+			{long_word + "  \r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + "  \r\n b"},
+			/* Several line breaks are replaced by one fold too */
+			{word + ",\r\n\r\n b", RSPAMD_TASK_NEWLINES_CRLF, word + ",\r\n\t b"},
+			{word + ", \n \n b", RSPAMD_TASK_NEWLINES_LF, word + ",\n\t b"},
+			{word + " \n\nb", RSPAMD_TASK_NEWLINES_LF, word + "\n\tb"},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.value.data(), c.value.size(),
+													0, c.how, nullptr);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
+	}
+
 	TEST_CASE("rspamd_tm_to_time")
 	{
 		/* Compared as int64_t, so dates outside 32-bit time_t work everywhere */
