@@ -1501,7 +1501,12 @@ rspamd_task_process(struct rspamd_task *task, unsigned int stages)
 									rspamd_task_stage_name(st), task->classifier);
 					}
 
-					if (stat_error->code >= 400) {
+					/*
+					 * 422 is a message that cannot be learned (too short, refused
+					 * by the learn conditions): autolearning meets such ones all
+					 * the time, they are not errors of the server
+					 */
+					if (stat_error->code >= 400 && stat_error->code != 422) {
 						msg_err_task("learn error: %e", stat_error);
 					}
 					else {
