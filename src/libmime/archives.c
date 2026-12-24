@@ -5879,59 +5879,51 @@ static const unsigned char rspamd_7zip_magic[] = {'7', 'z', 0xBC, 0xAF, 0x27, 0x
  * Makes an archive with one file, whose data is the packed header: libarchive
  * is only asked to unpack that. It does not read all headers as 7-Zip does, and
  * to list a symlink it unpacks all data before it, which may take hours or not
- * end at all, so it does not get the archive itself. `data` is what follows the
- * start header there. Returns NULL if the header is not one packed folder
+ * end at all, so it does not get the archive itself. `data` is LZMA2 chunks
+ * with no mark of their end, which unpack to what `packed` tells
  */
 static GByteArray *
-rspamd_7zip_make_archive(struct rspamd_task *task, const struct rspamd_7zip_packed *packed,
-						 const unsigned char *data, gsize len)
+rspamd_7zip_make_archive(const struct rspamd_7zip_packed *packed, const unsigned char *data, gsize len,
+						 uint64_t size_unpacked)
 {
-	/* 7-Zip takes no more streams in a folder, and a real header is packed by one or two coders */
-	const uint64_t max_streams = 64;
-	const gsize max_folder = 1024;
+	/* 0xFF is before a number of 8 bytes */
+	static const unsigned char before_size[] = {kHeader, kMainStreamsInfo, kPackInfo, 0, 1, kSize, 0xFF},
+							   before_folder[] = {kEnd, kUnPackInfo, kFolder, 1, 0},
+							   after_folder[] = {kCodersUnPackSize},
+							   after_streams[] = {kEnd, kSubStreamsInfo, kEnd, kEnd};
 	/* A file with a name of one letter */
-	static const unsigned char files_info[] = {kFilesInfo, 1, kName, 5, 0, 'x', 0, 0, 0, kEnd};
-	const unsigned char *p = (const unsigned char *) packed->pack_sizes.begin,
-						*end = p + packed->pack_sizes.len;
-	uint64_t total = 0, sz, place[2];
+	static const unsigned char files_info[] = {kFilesInfo, 1, kName, 5, 0, 'x', 0, 0, 0, kEnd, kEnd};
+	const uint64_t size = GUINT64_TO_LE(len + 1);
+	const gsize header = SZ_START_HEADER_LEN + len + 1;
+	uint64_t place[2];
 	uint32_t crc;
+	GByteArray *res = g_byte_array_sized_new(header + 256);
+	/* The dictionary of LZMA2 is the last byte: 0 is 4 KB, 1 is 6 KB, 2 is 8 KB and so on to 40 */
+	const unsigned char told_dict = packed->folder.begin[packed->folder.len - 1];
+	unsigned char dict = 0;
 
-	if (packed->num_folders != 1 || packed->folder.len > max_folder || packed->unpack_sizes.len == 0 ||
-		packed->num_streams > max_streams || packed->pos > len) {
-		return NULL;
+	/* It is allocated, up to 4 GB, but a match cannot be further than the start of the data */
+	while (dict < told_dict && ((uint64_t) (2 | (dict & 1)) << (dict / 2 + 11)) < size_unpacked) {
+		dict++;
 	}
 
-	for (uint64_t i = 0; i < packed->num_streams; i++) {
-		SZ_READ_VINT(sz);
-
-		if (sz > len - packed->pos - total) {
-			return NULL;
-		}
-
-		total += sz;
-	}
-
-	const unsigned char before_sizes[] = {kHeader, kMainStreamsInfo, kPackInfo, 0, packed->num_streams, kSize},
-						before_folder[] = {kEnd, kUnPackInfo, kFolder, 1, 0},
-						after_folder[] = {kCodersUnPackSize},
-						after_streams[] = {kEnd, kSubStreamsInfo, kEnd, kEnd};
-	GByteArray *res = g_byte_array_sized_new(SZ_START_HEADER_LEN + total + 256);
+	/* More than 40 is an error */
+	dict = told_dict > 40 ? told_dict : dict;
 
 	g_byte_array_set_size(res, SZ_START_HEADER_LEN);
-	g_byte_array_append(res, data + packed->pos, total);
-	g_byte_array_append(res, before_sizes, sizeof(before_sizes));
-	g_byte_array_append(res, (const guint8 *) packed->pack_sizes.begin, packed->pack_sizes.len);
+	g_byte_array_append(res, data, len);
+	g_byte_array_append(res, (const guint8 *) "", 1); /* The end of the chunks */
+	g_byte_array_append(res, before_size, sizeof(before_size));
+	g_byte_array_append(res, (const guint8 *) &size, sizeof(size));
 	g_byte_array_append(res, before_folder, sizeof(before_folder));
-	g_byte_array_append(res, (const guint8 *) packed->folder.begin, packed->folder.len);
+	g_byte_array_append(res, (const guint8 *) packed->folder.begin, packed->folder.len - 1);
+	g_byte_array_append(res, &dict, 1);
 	g_byte_array_append(res, after_folder, sizeof(after_folder));
 	g_byte_array_append(res, (const guint8 *) packed->unpack_sizes.begin, packed->unpack_sizes.len);
 	g_byte_array_append(res, after_streams, sizeof(after_streams));
 	g_byte_array_append(res, files_info, sizeof(files_info));
-	g_byte_array_append(res, (const guint8 *) "", 1); /* kEnd */
 
-	const gsize header = SZ_START_HEADER_LEN + total;
-
-	place[0] = GUINT64_TO_LE(total);
+	place[0] = GUINT64_TO_LE(header - SZ_START_HEADER_LEN);
 	place[1] = GUINT64_TO_LE(res->len - header);
 	crc = GUINT32_TO_LE(crc32(0, res->data + header, res->len - header));
 	memcpy(res->data, rspamd_7zip_magic, sizeof(rspamd_7zip_magic));
@@ -5945,52 +5937,187 @@ rspamd_7zip_make_archive(struct rspamd_task *task, const struct rspamd_7zip_pack
 	return res;
 }
 
-/* Takes NULL if it is not known how. Returns NULL if the header cannot be unpacked */
+/* Unpacks the only file of `archive`, and frees both. Returns NULL if `size` bytes cannot be unpacked */
+static GByteArray *
+rspamd_7zip_read_file(struct archive *a, GByteArray *archive, gsize size)
+{
+	GByteArray *res = g_byte_array_sized_new(size);
+	struct archive_entry *ae;
+
+	g_byte_array_set_size(res, size);
+
+	if (archive_read_open_memory(a, archive->data, archive->len) != ARCHIVE_OK ||
+		archive_read_next_header(a, &ae) != ARCHIVE_OK ||
+		archive_read_data(a, res->data, size) != (gssize) size) {
+		g_byte_array_free(res, TRUE);
+		res = NULL;
+	}
+
+	archive_read_free(a);
+	g_byte_array_free(archive, TRUE);
+
+	return res;
+}
+
+/*
+ * Unpacks `size` bytes of LZMA data as a file of the .lzma format: its decoder
+ * stops after that many bytes. If `is_known` is FALSE, the decoder is not told
+ * the size, and 64 KB more may be unpacked
+ */
+static GByteArray *
+rspamd_7zip_unlzma(unsigned char props, const unsigned char *data, gsize len, gsize size, gboolean is_known)
+{
+	struct archive *a = archive_read_new();
+	GByteArray *file = g_byte_array_sized_new(len + 13);
+	const uint64_t told_size = is_known ? GUINT64_TO_LE(size) : G_MAXUINT64;
+	/* A match cannot be further than the start of the data, whatever dictionary was asked for */
+	uint32_t dict = 4096;
+
+	while (dict < size) {
+		dict *= 2;
+	}
+
+	dict = GUINT32_TO_LE(dict);
+	g_byte_array_append(file, &props, 1);
+	g_byte_array_append(file, (const guint8 *) &dict, sizeof(dict));
+	g_byte_array_append(file, (const guint8 *) &told_size, sizeof(told_size));
+	g_byte_array_append(file, data, len);
+	archive_read_support_format_raw(a);
+
+	if (archive_read_support_filter_lzma(a) != ARCHIVE_OK) {
+		/* There is no LZMA in libarchive, and it runs a program for that */
+		archive_read_free(a);
+		g_byte_array_free(file, TRUE);
+
+		return NULL;
+	}
+
+	archive_read_append_filter(a, ARCHIVE_FILTER_LZMA);
+
+	return rspamd_7zip_read_file(a, file, size);
+}
+
+/*
+ * Returns the length of the LZMA2 chunks that unpack to `size` bytes: each one
+ * tells its size. Returns -1 if there are no such chunks
+ */
+static gssize
+rspamd_7zip_lzma2_chunks(const unsigned char *data, gsize len, uint64_t size)
+{
+	const unsigned char *p = data, *end = data + len;
+
+	while (size > 0) {
+		/* The first byte is 1 or 2 if the data of a chunk is not packed */
+		const gboolean is_packed = p < end && *p >= 0x80;
+		const gsize head = is_packed ? (*p >= 0xC0 ? 6 : 5) : 3;
+
+		if ((gsize) (end - p) < head || *p == 0) {
+			return -1;
+		}
+
+		const gsize unpacked = ((is_packed ? *p & 0x1F : 0) << 16) + (p[1] << 8) + p[2] + 1,
+					packed = is_packed ? (p[3] << 8) + p[4] + 1 : unpacked;
+
+		if ((gsize) (end - p) - head < packed || unpacked > size) {
+			return -1;
+		}
+
+		size -= unpacked;
+		p += head + packed;
+	}
+
+	return p - data;
+}
+
+/*
+ * Unpacks a header, and no more than the size that it tells: libarchive goes on
+ * to the end of the packed data of a 7z file, whatever that size is, and gives
+ * nothing till then. `packed` is NULL if it is not known how the header is
+ * packed. Returns NULL if it cannot be unpacked
+ */
 static GByteArray *
 rspamd_7zip_unpack_header(struct rspamd_task *task, const struct rspamd_7zip_packed *packed,
 						  const unsigned char *data, gsize len)
 {
 	/*
+	 * The only coder of the folder, as it is written: programs pack a header with
+	 * LZMA (all of the 7-Zip family) or LZMA2 (py7zr), or copy it, and the id of
+	 * that may have no bytes. With other coders 1 MB may take minutes or gigabytes
+	 */
+	static const unsigned char copy[] = {1, 1, 0}, copy_no_id[] = {1, 0},
+							   lzma[] = {1, 0x23, 3, 1, 1, 5}, lzma2[] = {1, 0x21, 0x21, 1};
+	/*
 	 * 320 bytes for each file that can be listed, and less if the attachment is
 	 * small: a real header has sizes and checksums in it, which do not pack well
 	 */
 	const gsize max_size = MIN((gsize) max_archive_files * 320, 1024 * 1024 + len * 1000);
-	const gsize chunk = 64 * 1024;
-	GByteArray *archive = NULL, *res;
-
-	if (packed != NULL) {
-		archive = rspamd_7zip_make_archive(task, packed, data, len);
-	}
-
-	if (archive == NULL) {
-		msg_info_task("7zip: cannot read the packed header: %s", "it is not one packed folder");
-		return NULL;
-	}
-
-	struct archive *a = archive_read_new();
-	struct archive_entry *ae;
+	uint64_t packed_size, size;
 	const char *error = NULL;
-	gssize r = -1;
+	GByteArray *res = NULL;
 
-	res = g_byte_array_new();
-	archive_read_support_format_7zip(a);
-
-	if (archive_read_open_memory(a, archive->data, archive->len) == ARCHIVE_OK &&
-		archive_read_next_header(a, &ae) == ARCHIVE_OK) {
-		do {
-			const gsize have = res->len;
-
-			g_byte_array_set_size(res, have + chunk);
-			r = archive_read_data(a, res->data + have, chunk);
-			g_byte_array_set_size(res, have + MAX(r, 0));
-		} while (r > 0 && res->len <= max_size);
+	/* A coder takes one stream, which is the first one */
+	if (packed == NULL || packed->num_folders != 1 || packed->num_streams == 0 || packed->pos > len ||
+		rspamd_archive_7zip_read_vint((const unsigned char *) packed->pack_sizes.begin,
+									  packed->pack_sizes.len, &packed_size) == -1 ||
+		rspamd_archive_7zip_read_vint((const unsigned char *) packed->unpack_sizes.begin,
+									  packed->unpack_sizes.len, &size) == -1 ||
+		packed_size > len - packed->pos) {
+		error = "it is not one packed folder";
+		goto end;
 	}
 
-	if (r < 0) {
-		error = archive_error_string(a) ? archive_error_string(a) : "unknown error";
-	}
-	else if (r > 0) {
+	if (size > max_size) {
 		error = "it is too long";
+		goto end;
+	}
+
+	data += packed->pos;
+
+#define SZ_CODER_IS(coder, nprops) (packed->folder.len == sizeof(coder) + (nprops) && \
+									memcmp(packed->folder.begin, (coder), sizeof(coder)) == 0)
+	if (SZ_CODER_IS(copy, 0) || SZ_CODER_IS(copy_no_id, 0)) {
+		if (size > packed_size) {
+			error = "its data has another size";
+			goto end;
+		}
+
+		res = g_byte_array_sized_new(size);
+		g_byte_array_append(res, data, size);
+	}
+	else if (SZ_CODER_IS(lzma, 5)) {
+		const unsigned char props = packed->folder.begin[sizeof(lzma)];
+
+		res = rspamd_7zip_unlzma(props, data, packed_size, size, TRUE);
+
+		if (res == NULL) {
+			/*
+			 * There may be a mark of the end, as libarchive writes it. For liblzma
+			 * before 5.2.6 such data is wrong if the size is known
+			 */
+			res = rspamd_7zip_unlzma(props, data, packed_size, size, FALSE);
+		}
+	}
+	else if (SZ_CODER_IS(lzma2, 1)) {
+		const gssize chunks = rspamd_7zip_lzma2_chunks(data, packed_size, size);
+
+		if (chunks == -1) {
+			error = "its data has another size";
+			goto end;
+		}
+
+		struct archive *a = archive_read_new();
+
+		archive_read_support_format_7zip(a);
+		res = rspamd_7zip_read_file(a, rspamd_7zip_make_archive(packed, data, chunks, size), size);
+	}
+	else {
+		error = "no known program packs it so";
+		goto end;
+	}
+#undef SZ_CODER_IS
+
+	if (res == NULL) {
+		error = "libarchive cannot unpack it";
 	}
 	else if (packed->digest != NULL) {
 		uint32_t crc;
@@ -6002,14 +6129,15 @@ rspamd_7zip_unpack_header(struct rspamd_task *task, const struct rspamd_7zip_pac
 		}
 	}
 
+end:
 	if (error != NULL) {
 		msg_info_task("7zip: cannot read the packed header: %s", error);
-		g_byte_array_free(res, TRUE);
-		res = NULL;
-	}
 
-	archive_read_free(a);
-	g_byte_array_free(archive, TRUE);
+		if (res != NULL) {
+			g_byte_array_free(res, TRUE);
+			res = NULL;
+		}
+	}
 
 	return res;
 }

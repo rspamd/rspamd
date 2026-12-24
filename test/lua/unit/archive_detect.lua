@@ -745,7 +745,7 @@ context("Archive detection", function()
       { packed(header(evil .. sz_names({ '' }))), 'evil.exe', 'unreadable' },
       { packed(header(evil, aes)), 'evil.exe', 'encrypted' },
       { packed(header(evil), aes), '', 'encrypted' },
-      -- Less than it was, not what it was, too much of it, two folders of it, one that is packed again
+      -- Less than it was, not what it was, BZIP2, two folders of it, one that is packed again
       { packed(header(evil), nil, 200), '', 'unreadable' },
       { packed(header(evil), nil, nil, crc('evil')), '', 'unreadable' },
       { packed(bzip2, '\1\0' .. '\1\3\4\2\2', 3000031, '\137\139\134\216'), '', 'unreadable' },
@@ -812,6 +812,69 @@ context("Archive detection", function()
     assert_equal(1, #task:get_text_parts())
     assert_equal(1, #task:get_urls())
     task:destroy()
+  end)
+
+  test("A 7z header is unpacked as programs pack it, and to its size only", function()
+    -- `folder` is the coder of the header, and `size` is what it unpacks to
+    local function packed(data, folder, size)
+      local info = '\23\6\0\1\9\240' .. u32(#data) .. '\0' .. '\7\11\1\0' .. folder .. '\12\240' .. u32(size) .. '\0\0'
+
+      return '7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', #data) ..
+          rspamd_util.pack('<I8', #info) .. '\0\0\0\0' .. data .. info
+    end
+    local function unbase64(str)
+      return tostring(rspamd_util.decode_base64(str))
+    end
+
+    -- LZMA with no mark of the end, as 7-Zip writes it, and with it; LZMA2 has one always
+    local lzma_folder, lzma2_folder, copy_folder = '\1\35\3\1\1\5\93\0\0\1\0', '\1\33\33\1\8', '\1\1\0'
+    local lzma = unbase64('AACBepT4xAcqse2of1pMJeiZJeMZjODlZHFXbBzJdaS05+hkvZ0AAAAA')
+    local lzma_mark = unbase64('AACBepT4xAcqse2of1pMT9nBPiCvORzusjWuuEHUfdZ6NX//6+AAAA==')
+    local lzma2 = unbase64('4AAlACJdAACBepT4xAcqse2of1pMT9nBPiCvORzusjWuuEHUfa4oAAAA')
+    local header = '\1\5\2' .. sz_names(two) .. '\0\0'
+    local deflated = tostring(rspamd_util.gzip_compress(header)):sub(11, -9)
+
+    for _, c in ipairs({
+      { packed(lzma, lzma_folder, #header), 'a.txt|evil.exe' },
+      { packed(lzma_mark, lzma_folder, #header), 'a.txt|evil.exe' },
+      { packed(lzma2, lzma2_folder, #header), 'a.txt|evil.exe' },
+      -- A dictionary of 4 GB, and one that LZMA2 cannot have
+      { packed(lzma2, '\1\33\33\1\40', #header), 'a.txt|evil.exe' },
+      { packed(lzma2, '\1\33\33\1\41', #header), '' },
+      { packed('\1\0' .. string.char(#header - 1) .. header .. '\0', lzma2_folder, #header), 'a.txt|evil.exe' },
+      { packed(header, copy_folder, #header), 'a.txt|evil.exe' },
+      { packed(header, '\1\0', #header), 'a.txt|evil.exe' },
+      -- There is more data than that of the header
+      { packed(unbase64('AACBepT4xAcqse2of1pMT9nBPiCvORzusjWuuEHUfb9AMkyQ4Qih//3vsAA='), lzma_folder, #header), 'a.txt|evil.exe' },
+      { packed(lzma2:sub(1, -2) .. '\1\0\0x\0', lzma2_folder, #header), 'a.txt|evil.exe' },
+      { packed(header .. 'more', copy_folder, #header), 'a.txt|evil.exe' },
+      -- And there is less, or it is cut in a chunk
+      { packed(lzma, lzma_folder, 1000), '' },
+      { packed(lzma2, lzma2_folder, #header + 1), '' },
+      { packed(lzma2, lzma2_folder, #header - 1), '' },
+      { packed(lzma2:sub(1, -4), lzma2_folder, #header), '' },
+      { packed(header, copy_folder, #header + 1), '' },
+      -- Deflate, and a filter after LZMA
+      { packed(deflated, '\1\3\4\1\8', #header), '' },
+      { packed(lzma, '\2' .. lzma_folder:sub(2) .. '\33\3\1\0' .. '\1\0', #header), '' },
+    }) do
+      local res = look(c[1])
+      assert_equal(c[2], sorted(res.names))
+      assert_equal(c[2] == '', res.unreadable)
+    end
+
+    -- Zeros are LZMA data that goes on for as long as there are any
+    local function timed(folder)
+      local blob = packed(string.rep('\0', 2 * 1024 * 1024), folder, 1)
+      local t = os.clock()
+      assert_true(look(blob).unreadable)
+
+      return os.clock() - t
+    end
+
+    local copy_time, lzma_time = timed(copy_folder), timed(lzma_folder)
+    assert_true(lzma_time < copy_time * 4 + 0.5,
+      string.format('%.3f s to read one byte of LZMA data, %.3f s of a copy', lzma_time, copy_time))
   end)
 
   test("Names that share a hash of no secret cost what other names cost", function()
