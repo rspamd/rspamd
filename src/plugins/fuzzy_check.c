@@ -1977,7 +1977,14 @@ fuzzy_parse_rule(struct rspamd_config *cfg, const ucl_object_t *obj,
 	if ((value = ucl_object_lookup(obj, "no_subject")) != NULL) {
 		rule->no_subject = ucl_obj_toboolean(value);
 	}
-	/* TCP configuration */
+	/* TCP configuration: the defaults are used unless an object sets them */
+	rule->tcp_enabled = FALSE;
+	rule->tcp_auto = FALSE;
+	rule->tcp_threshold = 1.0;    /* >1 req/sec */
+	rule->tcp_window = 1.0;       /* 1 second window */
+	rule->tcp_timeout = 5.0;      /* 5 seconds */
+	rule->tcp_retry_delay = 10.0; /* 10 seconds */
+
 	if ((value = ucl_object_lookup(obj, "tcp")) != NULL) {
 		const ucl_object_t *tcp_obj;
 
@@ -2000,42 +2007,20 @@ fuzzy_parse_rule(struct rspamd_config *cfg, const ucl_object_t *obj,
 			if ((tcp_obj = ucl_object_lookup(value, "threshold")) != NULL) {
 				rule->tcp_threshold = ucl_object_todouble(tcp_obj);
 			}
-			else {
-				rule->tcp_threshold = 1.0; /* Default: >1 req/sec */
-			}
 
 			if ((tcp_obj = ucl_object_lookup(value, "window")) != NULL) {
 				rule->tcp_window = ucl_object_todouble(tcp_obj);
-			}
-			else {
-				rule->tcp_window = 1.0; /* Default: 1 second window */
 			}
 
 			if ((tcp_obj = ucl_object_lookup(value, "timeout")) != NULL) {
 				rule->tcp_timeout = ucl_object_todouble(tcp_obj);
 			}
-			else {
-				rule->tcp_timeout = 5.0; /* Default: 5 seconds */
-			}
 
 			if ((tcp_obj = ucl_object_lookup(value, "retry_delay")) != NULL) {
 				rule->tcp_retry_delay = ucl_object_todouble(tcp_obj);
 			}
-			else {
-				rule->tcp_retry_delay = 10.0; /* Default: 10 seconds */
-			}
 		}
 	}
-	else {
-		/* Default values if no TCP configuration */
-		rule->tcp_enabled = FALSE;
-		rule->tcp_auto = FALSE;
-		rule->tcp_threshold = 1.0;
-		rule->tcp_window = 1.0;
-		rule->tcp_timeout = 5.0;
-		rule->tcp_retry_delay = 10.0;
-	}
-
 
 	if (rule->tcp_enabled) {
 		msg_debug_config("rule %s: TCP explicitly enabled (timeout=%.1fs)",
