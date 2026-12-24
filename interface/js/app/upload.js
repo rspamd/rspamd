@@ -95,11 +95,12 @@ define(["app/common", "app/libft"],
                     if (json.action) {
                         common.alertMessage("alert-success", "Data successfully scanned");
 
+                        // Must precede process_history_v2, which escapes the row
+                        if (fileSet.files) json.file = fileSet.files[fileSet.index].name;
+
                         const o = libft.process_history_v2({rows: [json]}, "scan");
                         const {items} = o;
                         common.symbols.scan.push(o.symbols[0]);
-
-                        if (fileSet.files) items[0].file = fileSet.files[fileSet.index].name;
 
                         if (Object.prototype.hasOwnProperty.call(common.tables, "scan")) {
                             common.tables.scan.addData(items);

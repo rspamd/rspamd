@@ -179,11 +179,21 @@ define(["nprogress"],
             return sessionStorage.getItem("Password");
         }
 
+        // Sets the stored password and `headers` on an opened XHR; `headers` win.
+        // Without a stored password the header is left out, because
+        // setRequestHeader() would send null as the string "null".
+        function setRequestHeaders(xhr, headers) {
+            const password = getPassword();
+            const all = {...(password === null ? {} : {Password: password}), ...headers};
+            Object.keys(all).forEach((name) => xhr.setRequestHeader(name, all[name]));
+        }
+
+        // The text can quote a message or a server reply, so it must not be
+        // parsed as HTML.
         function alertMessage(alertClass, alertText) {
-            const a = document.createElement("div");
-            a.className = "alert " + alertClass + " alert-dismissible fade in show";
-            a.innerHTML = "<button type=\"button\" class=\"btn-close\" data-bs-dismiss=\"alert\" title=\"Dismiss\"></button>" +
-                "<strong>" + alertText + "</strong>";
+            const a = ui.el("div", {class: "alert " + alertClass + " alert-dismissible fade in show"},
+                ui.el("button", {type: "button", class: "btn-close", dataset: {bsDismiss: "alert"}, title: "Dismiss"}),
+                ui.el("strong", {text: alertText}));
             document.querySelector(".notification-area").append(a);
 
             // Fade out, then collapse the height so siblings slide up, then remove.
@@ -407,7 +417,7 @@ define(["nprogress"],
             const method = (params.method || o.method || "GET").toUpperCase();
             const timeout = (typeof params.timeout === "number") ? params.timeout : ajaxTimeout;
             const {dataType} = params;
-            const headers = {Password: getPassword(), ...(o.headers || {})};
+            const headers = o.headers || {};
             const url = neighbours_status[ind].url + req_url;
             const rawBody = !isNil(params.data) ? params.data : o.data;
             const isGet = method === "GET" || method === "HEAD";
@@ -427,7 +437,7 @@ define(["nprogress"],
             const started = performance.now();
             xhr.open(method, requestUrl, true);
 
-            Object.keys(headers).forEach((name) => xhr.setRequestHeader(name, headers[name]));
+            setRequestHeaders(xhr, headers);
 
             // jQuery's default Content-Type for non-FormData bodies. FormData is
             // sent untouched so the browser sets the multipart boundary.
@@ -570,8 +580,8 @@ define(["nprogress"],
         // Public functions
 
         ui.alertMessage = alertMessage;
-        ui.getPassword = getPassword;
         ui.logError = logError;
+        ui.setRequestHeaders = setRequestHeaders;
 
         // Get selectors' current state
         ui.getSelector = function (id) {

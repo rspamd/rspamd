@@ -155,6 +155,12 @@ define(["app/common", "app/libft", "app/tab-utils", "tabulator"],
             return func;
         }
 
+        // Join the row lists of the neighbours. An element that is not an object
+        // is no row, and one of them must not break the table for all servers.
+        function mergeRows(lists) {
+            return [].concat.apply([], lists).filter((row) => typeof row === "object" && row !== null);
+        }
+
         ui.getHistory = function () {
             setControlsDisabled(true);
             const histTo = histFrom - 1 + histCount;
@@ -181,13 +187,12 @@ define(["app/common", "app/libft", "app/tab-utils", "tabulator"],
                         let data = {};
                         const [{version}] = neighbours_data;
                         if (version) {
-                            data.rows = [].concat.apply([], neighbours_data
-                                .map((e) => e.rows));
+                            data.rows = mergeRows(neighbours_data.map((e) => e.rows));
                             data.version = version;
                             common.hide("#legacy-history-badge");
                         } else {
                             // Legacy version
-                            data = [].concat.apply([], neighbours_data);
+                            data = mergeRows(neighbours_data);
                             common.show("#legacy-history-badge");
                         }
                         const o = process_history_data(data);
@@ -298,13 +303,8 @@ define(["app/common", "app/libft", "app/tab-utils", "tabulator"],
                     const neighbours_data = data
                         .filter((d) => d.status) // filter out unavailable neighbours
                         .map((d) => d.data);
-                    const rows = [].concat.apply([], neighbours_data);
-                    rows.forEach((item) => {
-                        for (const prop in item) {
-                            if (!{}.hasOwnProperty.call(item, prop)) continue;
-                            if (typeof item[prop] === "string") item[prop] = common.escapeHTML(item[prop]);
-                        }
-                    });
+                    const rows = mergeRows(neighbours_data);
+                    rows.forEach((item) => libft.preprocess_fields(item));
                     if (Object.prototype.hasOwnProperty.call(common.tables, "errors")) {
                         common.tables.errors.setData(rows);
                     } else {

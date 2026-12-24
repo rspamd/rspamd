@@ -136,7 +136,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
             const score = cell.getValue();
             const required = data.required_score;
             const cls = score < required ? "text-success" : "text-danger";
-            return `<span class="${cls}">${score.toFixed(2)} / ${required}</span>`;
+            return `<span class="${cls}">${common.isNil(score) ? "-" : score.toFixed(2)} / ${required}</span>`;
         }
 
         function symOrderTitle(table) {
@@ -193,7 +193,17 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
             // literal "&" or "<" typed in the box still matches. &amp; last to
             // avoid double-decoding entities like &amp;lt;.
             return str.replace(/&lt;/g, "<").replace(/&gt;/g, ">")
-                .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+                .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+                .replace(/&#x2F;/g, "/")
+                .replace(/&#x60;/g, "`")
+                .replace(/&#x3D;/g, "=")
+                .replace(/&amp;/g, "&");
+        }
+
+        // File names often hold escaped characters (Maildir: "…,S=1234:2,S"),
+        // which must still match as typed.
+        function fileFilterFunc(filterVal, cellVal) {
+            return decodeEntities(cellVal || "").toLowerCase().includes(filterVal.toLowerCase());
         }
 
         // The visible To/Cc/Bcc column shows a truncated recipient list
@@ -318,6 +328,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                 title: "File name",
                 field: "file",
                 headerFilter: "input",
+                headerFilterFunc: fileFilterFunc,
                 responsive: 1,
                 minWidth: 260,
                 widthGrow: 4,
@@ -708,38 +719,58 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
             })();
         };
 
+        // Table cells are rendered as HTML, and a row can come from Redis or from
+        // a neighbour with any JSON type in any field. So the name of a field, not
+        // the type of its value, decides: it is a number or it is escaped text.
+        const numericFields = new Set(["metric_score", "pid", "required_score", "scan_time", "score", "size",
+            "time_real", "ts", "unix_time"]);
+
+        function isObject(value) {
+            return typeof value === "object" && value !== null;
+        }
+
+        // Number() and String() throw on objects like {"toString": 1}
+        function toNumber(value) {
+            return isObject(value) ? NaN : Number(value);
+        }
+
+        function toText(value) {
+            return isObject(value) ? JSON.stringify(value) : String(value);
+        }
+
+        function toHTML(value) {
+            return common.escapeHTML(toText(value));
+        }
+
+        function toList(value, convert) {
+            if (common.isNil(value)) return [];
+            return (Array.isArray(value) ? value : [value]).map((elt) => convert(elt));
+        }
+
+        // Missing values stay missing, `skip` lists the fields with a structure
+        ui.preprocess_fields = function (item, skip = []) {
+            Object.keys(item).forEach((prop) => {
+                if (common.isNil(item[prop]) || skip.includes(prop)) return;
+                item[prop] = numericFields.has(prop) ? toNumber(item[prop]) : toHTML(item[prop]);
+            });
+        };
+
         ui.preprocess_item = function (item) {
-            function escape_HTML_array(arr) {
-                arr.forEach((d, i) => { arr[i] = common.escapeHTML(d); });
-            }
+            ui.preprocess_fields(item, ["fuzzy_hashes", "rcpt_mime", "rcpt_smtp", "symbols"]);
 
-            for (const prop in item) {
-                if (!{}.hasOwnProperty.call(item, prop)) continue;
-                switch (prop) {
-                    case "rcpt_mime":
-                    case "rcpt_smtp":
-                        escape_HTML_array(item[prop]);
-                        break;
-                    case "symbols":
-                        Object.keys(item.symbols).forEach((key) => {
-                            const sym = item.symbols[key];
-                            if (!sym.name) {
-                                sym.name = key;
-                            }
-                            sym.name = common.escapeHTML(sym.name);
-                            if (sym.description) {
-                                sym.description = common.escapeHTML(sym.description);
-                            }
+            // Copied and sent as they are, so they are escaped where they are displayed
+            item.fuzzy_hashes = toList(item.fuzzy_hashes, toText);
+            item.rcpt_mime = toList(item.rcpt_mime, toHTML);
+            item.rcpt_smtp = toList(item.rcpt_smtp, toHTML);
 
-                            if (sym.options) {
-                                escape_HTML_array(sym.options);
-                            }
-                        });
-                        break;
-                    default:
-                        if (typeof item[prop] === "string") item[prop] = common.escapeHTML(item[prop]);
-                }
-            }
+            if (!isObject(item.symbols)) item.symbols = {};
+            Object.keys(item.symbols).forEach((key) => {
+                const sym = isObject(item.symbols[key]) ? item.symbols[key] : {};
+                item.symbols[key] = sym;
+                if (!sym.name) sym.name = key;
+                ui.preprocess_fields(sym, ["options"]);
+                if (sym.options) sym.options = toList(sym.options, toHTML);
+            });
         };
 
         ui.unix_time_format = function (tm) {
@@ -863,14 +894,12 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                     ui.preprocess_item(item);
 
                     // Build fuzzy hash index for this item
-                    const fuzzyHashIndex = {};
-                    if (Array.isArray(item.fuzzy_hashes)) {
-                        item.fuzzy_hashes.forEach((fullHash, idx) => {
-                            const shortHash = fullHash.substring(0, 10);
-                            if (!fuzzyHashIndex[shortHash]) fuzzyHashIndex[shortHash] = [];
-                            fuzzyHashIndex[shortHash].push(idx);
-                        });
-                    }
+                    const fuzzyHashIndex = Object.create(null);
+                    item.fuzzy_hashes.forEach((fullHash, idx) => {
+                        const shortHash = fullHash.substring(0, 10);
+                        if (!fuzzyHashIndex[shortHash]) fuzzyHashIndex[shortHash] = [];
+                        fuzzyHashIndex[shortHash].push(idx);
+                    });
 
                     Object.values(item.symbols).forEach((sym) => {
                         sym.str = `
@@ -897,7 +926,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                         item.unix_time = (new Date()).getTime() / 1000;
                     }
                     item.time = item.unix_time;
-                    item.time_real = item.time_real.toFixed(3);
+                    if (!common.isNil(item.time_real)) item.time_real = item.time_real.toFixed(3);
                     item.id = item["message-id"];
 
                     if (table === "history") {
@@ -970,7 +999,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
 
             bindAction("delist", (_btn, fullHashes) => {
                 const url = "https://bl.rspamd.com/removal?type=fuzzy&hash=" + encodeURIComponent(fullHashes.join(","));
-                window.open(url, "_blank");
+                window.open(url, "_blank", "noopener,noreferrer");
             });
         };
 

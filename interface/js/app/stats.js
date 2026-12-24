@@ -269,7 +269,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
             return new Promise((resolve) => {
                 const xhr = new XMLHttpRequest();
                 xhr.open("GET", neighbour.url + endpoint, true);
-                xhr.setRequestHeader("Password", common.getPassword());
+                common.setRequestHeaders(xhr);
                 const timeout = Math.min(common.getAjaxTimeout() || Infinity, 10000);
                 if (timeout > 0) xhr.timeout = timeout;
 
@@ -574,11 +574,12 @@ define(["app/common", "app/libft", "d3pie", "d3"],
 
                 function widget(k, v, cls) {
                     const c = (typeof cls === "undefined") ? "" : cls;
-                    const titleAtt = d3.format(",")(v) + " " + k;
+                    const name = common.escapeHTML(k);
+                    const titleAtt = d3.format(",")(v) + " " + name;
                     return '<div class="card stat-box d-inline-block text-center shadow-sm me-3 px-3">' +
                         '<div class="widget overflow-hidden p-2' + c + '" title="' + titleAtt +
                         '"><strong class="d-block mt-2 mb-1 fw-bold">' +
-                        d3.format(".3~s")(v) + "</strong>" + k + "</div></div>";
+                        d3.format(".3~s")(v) + "</strong>" + name + "</div></div>";
                 }
 
                 // Skip to the next iteration; scan_times is an aggregate
@@ -601,7 +602,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     statWidgets.insertAdjacentHTML("beforeend",
                         '<div class="' + cls + 'float-start px-3"' + title + ">" +
                         '<strong class="d-block mt-2 mb-1 fw-bold">' +
-                        val + "</strong>" + i + "</div>");
+                        common.escapeHTML(val) + "</strong>" + i + "</div>");
                 } else if (i === "actions") {
                     Object.entries(item).forEach(([action, count]) => {
                         stat_w[widgetsOrder.indexOf(action)] = widget(action, count);
@@ -1070,7 +1071,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     fuzzyTbody.insertAdjacentHTML("beforeend", "<tr>" + serverCellAt(i) +
                         "<td" + titleAttr + ">" + common.escapeHTML(storage) + roBadge +
                         downBadge(statusInfo, storage) + "</td>" +
-                        '<td class="text-end">' + hashes + "</td></tr>");
+                        '<td class="text-end">' + common.escapeHTML(hashes) + "</td></tr>");
                 });
                 missing.forEach((storage, i) => {
                     const info = ruleInfo?.[storage];
@@ -1122,7 +1123,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
         function probeNeighbour(neighbour, endpoint, onload) {
             const xhr = new XMLHttpRequest();
             xhr.open("GET", neighbour.url + endpoint, true);
-            xhr.setRequestHeader("Password", common.getPassword());
+            common.setRequestHeaders(xhr);
             const timeout = Math.min(common.getAjaxTimeout() || Infinity, 10000);
             if (timeout > 0) xhr.timeout = timeout;
             xhr.onload = () => onload(xhr);
@@ -1386,7 +1387,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                             promises.push(new Promise((resolve) => {
                                 const xhr = new XMLHttpRequest();
                                 xhr.open("GET", neighbours_status[e].url + "auth", true);
-                                xhr.setRequestHeader("Password", common.getPassword());
+                                common.setRequestHeaders(xhr);
                                 const timeout = common.getAjaxTimeout();
                                 if (timeout > 0) xhr.timeout = timeout;
 
