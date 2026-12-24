@@ -690,6 +690,27 @@ TEST_SUITE("rspamd_utils")
 		INFO("first mismatch at " << first_bad);
 		CHECK(mismatches == 0);
 	}
+
+	TEST_CASE("rspamd_str_regexp_escape stops at the given length")
+	{
+		/* The rest of the buffer is not a part of the pattern */
+		gsize len = 0;
+		auto *escaped = rspamd_str_regexp_escape("abcdef", 3, &len, RSPAMD_REGEXP_ESCAPE_ASCII);
+		CHECK(len == 3);
+		CHECK(std::string{escaped} == "abc");
+		g_free(escaped);
+
+		/* With no terminator, any read past the end is visible to ASan and valgrind */
+		for (const auto *pattern: {"abc", "a-"}) {
+			auto plen = strlen(pattern);
+			auto *raw = (char *) g_malloc(plen);
+			memcpy(raw, pattern, plen);
+			escaped = rspamd_str_regexp_escape(raw, plen, nullptr, RSPAMD_REGEXP_ESCAPE_GLOB);
+			CHECK(std::string{escaped} == (plen == 3 ? "abc" : "a\\-"));
+			g_free(escaped);
+			g_free(raw);
+		}
+	}
 }
 
 #endif

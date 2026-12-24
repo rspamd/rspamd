@@ -3800,7 +3800,7 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 			return tmp_utf;
 		}
 		else {
-			return g_strdup(pattern);
+			return g_strndup(pattern, slen);
 		}
 	}
 
@@ -3845,7 +3845,7 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 				 * and there is `[` symbol somewhere before
 				 */
 				bool seen_brace = false;
-				const char *search = p;
+				const char *search = p - 1;
 
 				while (search > pattern) {
 					if (!g_ascii_isalnum(*search) && *search != '-') {
