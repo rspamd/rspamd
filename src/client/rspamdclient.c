@@ -62,6 +62,7 @@ struct rspamd_client_request {
 	GString *input;
 	rspamd_client_callback cb;
 	gpointer ud;
+	unsigned int flags;
 };
 
 #define RCLIENT_ERROR rspamd_client_error_quark()
@@ -143,7 +144,9 @@ rspamd_client_finish_handler(struct rspamd_http_connection *conn,
 		return 0;
 	}
 	else {
-		if (rspamd_http_message_get_body(msg, NULL) == NULL || msg->code / 100 != 2) {
+		if (rspamd_http_message_get_body(msg, NULL) == NULL ||
+			(msg->code / 100 != 2 &&
+			 !(msg->code == 422 && (req->flags & RSPAMD_CLIENT_COMMAND_LEARN)))) {
 			err = g_error_new(RCLIENT_ERROR, msg->code, "HTTP error: %d, %.*s",
 							  msg->code,
 							  msg->status ? (int) msg->status->len : 0,
@@ -338,6 +341,7 @@ rspamd_client_command(struct rspamd_client_connection *conn,
 					  gpointer ud, gboolean compressed,
 					  const char *comp_dictionary,
 					  const char *filename,
+					  unsigned int flags,
 					  GError **err)
 {
 	struct rspamd_client_request *req;
@@ -357,10 +361,16 @@ rspamd_client_command(struct rspamd_client_connection *conn,
 	req->conn = conn;
 	req->cb = cb;
 	req->ud = ud;
+	req->flags = flags;
 
 	req->msg = rspamd_http_new_message(HTTP_REQUEST);
 	if (conn->key) {
 		req->msg->peer_key = rspamd_pubkey_ref(conn->key);
+	}
+
+	if (flags & RSPAMD_CLIENT_COMMAND_POST) {
+		/* Otherwise the method depends on whether there is a body */
+		req->msg->method = HTTP_POST;
 	}
 
 	if (in != NULL) {
