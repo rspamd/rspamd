@@ -173,6 +173,13 @@ SPF PASS INCLUDE
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO WITH ADJACENT DELIMITERS
+  [Documentation]  A run of delimiters separates two parts and belongs to none of them
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=one--two@delimrun.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF PTRS
   Scan File  /dev/null
   ...  IP=88.99.142.95  From=foo@crazyspf.cacophony.za.org

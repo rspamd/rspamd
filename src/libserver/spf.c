@@ -2117,11 +2117,12 @@ rspamd_spf_split_elt(const char *val, gsize len, int *pos,
 			if (p - val > cur_st) {
 				pos[cur_pos] = cur_st;
 				pos[cur_pos + 1] = p - val;
-				cur_st = p - val + 1;
 				cur_pos += 2;
 				nsub++;
 			}
 
+			/* A part never has a delimiter, even if there are several in a row */
+			cur_st = p - val + 1;
 			p++;
 		}
 		else {
