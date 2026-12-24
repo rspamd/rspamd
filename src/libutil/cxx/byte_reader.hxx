@@ -97,42 +97,37 @@ public:
 
 	constexpr auto u8() noexcept -> std::uint8_t
 	{
-		return le<std::uint8_t>();
+		return static_cast<std::uint8_t>(le(1));
 	}
 
 	constexpr auto le16() noexcept -> std::uint16_t
 	{
-		return le<std::uint16_t>();
+		return static_cast<std::uint16_t>(le(2));
 	}
 
 	constexpr auto le32() noexcept -> std::uint32_t
 	{
-		return le<std::uint32_t>();
+		return static_cast<std::uint32_t>(le(4));
 	}
 
 	constexpr auto le64() noexcept -> std::uint64_t
 	{
-		return le<std::uint64_t>();
+		return le(8);
 	}
 
 private:
-	template<typename T>
-	constexpr auto le() noexcept -> T
+	/* Not a template, as GCC 10 does not find operator[] of `data` in one */
+	constexpr auto le(std::size_t size) noexcept -> std::uint64_t
 	{
-		if (data.size() < sizeof(T)) {
-			fail();
-			return 0;
-		}
-
 		std::uint64_t res = 0;
+		std::size_t shift = 0;
 
-		for (std::size_t i = 0; i < sizeof(T); i++) {
-			res |= std::uint64_t{static_cast<unsigned char>(data[i])} << (i * 8);
+		for (const auto c: bytes(size)) {
+			res |= static_cast<std::uint64_t>(static_cast<unsigned char>(c)) << shift;
+			shift += 8;
 		}
 
-		data.remove_prefix(sizeof(T));
-
-		return static_cast<T>(res);
+		return res;
 	}
 
 	std::string_view data;

@@ -40,8 +40,9 @@ using bytes = std::vector<unsigned char>;
 template<class T>
 static auto append(bytes &out, const T &data) -> void
 {
-	const auto *p = reinterpret_cast<const unsigned char *>(&data);
-	out.insert(out.end(), p, p + sizeof(data));
+	const auto size = out.size();
+	out.resize(size + sizeof(data));
+	memcpy(&out[size], &data, sizeof(data));
 }
 
 /* Both sides calculate the same secret */
@@ -443,9 +444,9 @@ TEST_SUITE("rspamd_fuzzy_codec")
 
 		REQUIRE(wire.size() == sizeof(hdr) + sizeof(v1));
 		memcpy(&hdr, wire.data(), sizeof(hdr));
-		REQUIRE(rspamd_cryptobox_decrypt_nm_inplace(wire.data() + sizeof(hdr), sizeof(v1),
-													hdr.nonce, keys.client_nm, hdr.mac));
-		memcpy(&v1, wire.data() + sizeof(hdr), sizeof(v1));
+		auto *body = &wire[sizeof(hdr)];
+		REQUIRE(rspamd_cryptobox_decrypt_nm_inplace(body, sizeof(v1), hdr.nonce, keys.client_nm, hdr.mac));
+		memcpy(&v1, body, sizeof(v1));
 		CHECK(+v1.tag == 0xcafe);
 	}
 
