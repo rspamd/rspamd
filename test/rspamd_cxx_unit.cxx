@@ -52,6 +52,8 @@
 #include "rspamd_cxx_unit_stat_parts.hxx"
 #include "rspamd_cxx_unit_multipattern.hxx"
 #include "rspamd_cxx_unit_regexp.hxx"
+#include "rspamd_cxx_unit_regexp_escape.hxx"
+#include "rspamd_cxx_unit_header_fold.hxx"
 #include "rspamd_cxx_unit_re_cache.hxx"
 #include "rspamd_cxx_unit_compression.hxx"
 #include "rspamd_cxx_unit_tokenizer.hxx"
