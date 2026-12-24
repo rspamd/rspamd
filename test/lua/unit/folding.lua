@@ -83,6 +83,16 @@ context("Headers folding unit test", function()
               escape_spaces(c[2]), escape_spaces(fv)))
     end)
   end
+
+  -- This takes minutes if all the spaces are moved for each fold in them
+  test("Headers folding: a long run of spaces", function()
+    for _, len in ipairs({200, 4000000}) do
+      local fv = util.fold_header('X', 'a' .. string.rep(' ', len) .. 'b', 'crlf')
+      -- Each 62 spaces after the fold become 64: the length of a line and of one more fold
+      local nspaces = len - 1 + 2 * math.floor((len - 58) / 62)
+      assert_equal(fv, 'a\r\n\t' .. string.rep(' ', nspaces) .. 'b')
+    end
+  end)
 end)
 
 context("Unstructured header folding unit test", function()

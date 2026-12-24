@@ -2028,6 +2028,28 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 					}
 				}
 
+				if (p > c && !fold_on_chars) {
+					/*
+					 * Each next fold in the same run of spaces takes the place of this
+					 * one and turns it into spaces. Count all of them at once, as to
+					 * move all the spaces each time is slow
+					 */
+					const gsize line_len = fold_max * 0.8 + 1;
+					const char *t = p;
+
+					while (t < end && g_ascii_isspace(*t) && *t != '\r' && *t != '\n') {
+						t++;
+					}
+
+					/* Up to a line break of the value, there is only this fold */
+					if (t > p && (t == end || (*t != '\r' && *t != '\n'))) {
+						const gsize nfolds = (t - p - 1) / (line_len + 1);
+
+						p += nfolds * (line_len + 1);
+						nspaces += nfolds * (line_len + strlen(fold_sequence));
+					}
+				}
+
 				g_string_append(res, fold_sequence);
 
 				/* Skip space if needed */
