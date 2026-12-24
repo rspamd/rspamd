@@ -4895,6 +4895,16 @@ rspamd_archive_7zip_read_vint(const unsigned char *start, gsize remain, uint64_t
 		}                                                                        \
 		p += r;                                                                  \
 	} while (0)
+/*
+ * An id is a number like the others, so it may take more than one byte. All
+ * the known ones are small: 0xFF stands for any that does not fit in a byte
+ */
+#define SZ_READ_ID(var)           \
+	do {                          \
+		uint64_t id;              \
+		SZ_READ_VINT(id);         \
+		(var) = MIN(id, 0xFFULL); \
+	} while (0)
 
 #define SZ_READ_UINT64(n)                                                            \
 	do {                                                                             \
@@ -5076,8 +5086,7 @@ rspamd_7zip_read_pack_info(struct rspamd_task *task,
 	SZ_READ_VINT(pack_streams);
 
 	while (p != NULL && p < end) {
-		t = *p;
-		SZ_SKIP_BYTES(1);
+		SZ_READ_ID(t);
 		msg_debug_archive("7zip: read pack info %xd", t);
 
 		switch (t) {
@@ -5251,8 +5260,7 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 		 *   BYTE NID::kEnd
 		 */
 
-		t = *p;
-		SZ_SKIP_BYTES(1);
+		SZ_READ_ID(t);
 		msg_debug_archive("7zip: read coders info %xd", t);
 
 		switch (t) {
@@ -5369,8 +5377,7 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 		 *  []
 
 		 */
-		t = *p;
-		SZ_SKIP_BYTES(1);
+		SZ_READ_ID(t);
 
 		msg_debug_archive("7zip: read substream info %xd", t);
 
@@ -5433,8 +5440,7 @@ rspamd_7zip_read_main_streams_info(struct rspamd_task *task,
 	unsigned int seen_sections = 0;
 
 	while (p != NULL && p < end) {
-		t = *p;
-		SZ_SKIP_BYTES(1);
+		SZ_READ_ID(t);
 		msg_debug_archive("7zip: read main streams info %xd", t);
 
 		if (t == kPackInfo || t == kUnPackInfo || t == kSubStreamsInfo) {
@@ -5503,7 +5509,7 @@ rspamd_7zip_read_archive_props(struct rspamd_task *task,
 	/*
 	 * for (;;)
 	 * {
-	 *   BYTE PropertyType;
+	 *   UINT64 PropertyType;
 	 *   if (aType == 0)
 	 *     break;
 	 *   UINT64 PropertySize;
@@ -5512,8 +5518,7 @@ rspamd_7zip_read_archive_props(struct rspamd_task *task,
 	 */
 
 	if (p != NULL && p < end) {
-		proptype = *p;
-		SZ_SKIP_BYTES(1);
+		SZ_READ_ID(proptype);
 
 		while (proptype != 0) {
 			SZ_READ_VINT(proplen);
@@ -5529,8 +5534,7 @@ rspamd_7zip_read_archive_props(struct rspamd_task *task,
 				return NULL;
 			}
 
-			proptype = *p;
-			SZ_SKIP_BYTES(1);
+			SZ_READ_ID(proptype);
 		}
 	}
 
@@ -5619,8 +5623,7 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 	SZ_READ_VINT(nfiles);
 
 	for (; p != NULL && p < end;) {
-		t = *p;
-		SZ_SKIP_BYTES(1);
+		SZ_READ_ID(t);
 
 		msg_debug_archive("7zip: read file data type %xd", t);
 
@@ -5789,9 +5792,9 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 		return NULL;
 	}
 
-	unsigned char t = *p;
+	unsigned char t;
 
-	SZ_SKIP_BYTES(1);
+	SZ_READ_ID(t);
 
 	msg_debug_archive("7zip: read section %xd", t);
 

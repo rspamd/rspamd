@@ -186,6 +186,37 @@ context("Archive detection", function()
     assert_equal('evil.exe', sorted(res.names))
   end)
 
+  test("The ids in a 7z header are numbers of any length", function()
+    -- 7-Zip shows the last list of names, whatever the length of its id is
+    local evil = sz_names({ 'evil.exe' }):sub(2)
+
+    for _, id in ipairs({ '\17', '\128\17', '\192\17\0', '\255\17' .. string.rep('\0', 7) }) do
+      local res = look(sz(1, sz_names({ 'a.txt' }) .. id .. evil))
+      assert_equal('a.txt|evil.exe', sorted(res.names))
+      assert_false(res.unreadable)
+    end
+
+    -- These numbers only end as the id of the names
+    for _, id in ipairs({ '\129\17', '\255\17\0\0\0\1\0\0\0' }) do
+      assert_equal('a.txt', sorted(look(sz(1, sz_names({ 'a.txt' }) .. id .. evil)).names))
+    end
+
+    -- All ids of a header take two bytes
+    local function id(n)
+      return '\128' .. string.char(n)
+    end
+
+    local streams = id(6) .. '\0\1' .. id(9) .. '\6' .. id(10) .. '\1\222\173\190\239' .. id(0) ..
+        id(7) .. id(11) .. '\1\0' .. '\1\1\0' .. id(12) .. '\6' .. id(10) .. '\1\222\173\190\239' .. id(0) ..
+        id(8) .. id(13) .. '\2' .. id(9) .. '\1' .. id(10) .. '\1\222\173\190\239\222\173\190\239' .. id(0) .. id(0)
+    local header = id(1) .. id(2) .. id(48) .. '\1x' .. id(0) .. id(3) .. streams .. id(4) .. streams ..
+        id(5) .. '\2' .. id(25) .. '\1\0' .. id(17) .. sz_names(two):sub(2) .. id(0) .. id(0)
+    local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+      rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+    assert_equal('a.txt|evil.exe', sorted(res.names))
+    assert_false(res.unreadable)
+  end)
+
   test("A 7z file after other data is listed", function()
     local sz = rspamd_util.decode_base64(table.concat {
       'N3q8ryccAASfon6QDAAAAAAAAACmAAAAAAAAAKbERhcBAAdoZWxsbwp4CgABBAYAAQkMAAcL',
