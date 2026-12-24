@@ -730,6 +730,8 @@ static gboolean fuzzy_check_session_is_completed(struct fuzzy_client_session *se
 
 /* Forward declarations for helper functions */
 static gboolean fuzzy_rule_has_encryption(struct fuzzy_rule *rule);
+static gboolean fuzzy_rule_shares_extensions(struct rspamd_task *task,
+											 struct fuzzy_rule *rule);
 static void fuzzy_insert_result(struct fuzzy_client_session *session,
 								const struct rspamd_fuzzy_reply *rep,
 								struct rspamd_fuzzy_cmd *cmd,
@@ -3862,20 +3864,42 @@ struct rspamd_cached_shingles {
 	unsigned char *additional_data;
 };
 
+/* Types of cached commands: the same part gives different ones */
+#define FUZZY_CMD_CACHE_TEXT(short_text) ((short_text) ? "short" : "text")
+#define FUZZY_CMD_CACHE_HTML(ignore_domains) ((ignore_domains) ? "html_nd" : "html")
+/* Enough for both keys in hex and all the rest */
+#define FUZZY_CMD_CACHE_KEYLEN 256
+
+/*
+ * Commands are shared by all rules within a task, so the name of a cache has
+ * everything in the rule that the digest, the shingles and the extensions
+ * depend on
+ */
+static void
+fuzzy_cmd_cache_key(struct fuzzy_rule *rule,
+					struct rspamd_task *task,
+					const char *type,
+					char *buf, gsize buflen)
+{
+	rspamd_snprintf(buf, buflen, "fuzzy_%s_%s%s%s_%*xs_%*xs",
+					type,
+					rule->algorithm_str,
+					rule->no_subject ? "_nosubject" : "",
+					fuzzy_rule_shares_extensions(task, rule) ? "_ext" : "",
+					(int) rule->shingles_key->len, rule->shingles_key->str,
+					(int) rule->hash_key->len, rule->hash_key->str);
+}
 
 static struct rspamd_cached_shingles *
 fuzzy_cmd_get_cached(struct fuzzy_rule *rule,
 					 struct rspamd_task *task,
-					 struct rspamd_mime_part *mp)
+					 struct rspamd_mime_part *mp,
+					 const char *type)
 {
-	char key[32];
-	int key_part;
+	char key[FUZZY_CMD_CACHE_KEYLEN];
 	struct rspamd_cached_shingles **cached;
 
-	memcpy(&key_part, rule->shingles_key->str, sizeof(key_part));
-	rspamd_snprintf(key, sizeof(key), "%s%d", rule->algorithm_str,
-					key_part);
-
+	fuzzy_cmd_cache_key(rule, task, type, key, sizeof(key));
 	cached = (struct rspamd_cached_shingles **) rspamd_mempool_get_variable(
 		task->task_pool, key);
 
@@ -3890,16 +3914,13 @@ static void
 fuzzy_cmd_set_cached(struct fuzzy_rule *rule,
 					 struct rspamd_task *task,
 					 struct rspamd_mime_part *mp,
+					 const char *type,
 					 struct rspamd_cached_shingles *data)
 {
-	char key[32];
-	int key_part;
+	char key[FUZZY_CMD_CACHE_KEYLEN];
 	struct rspamd_cached_shingles **cached;
 
-	memcpy(&key_part, rule->shingles_key->str, sizeof(key_part));
-	rspamd_snprintf(key, sizeof(key), "%s%d", rule->algorithm_str,
-					key_part);
-
+	fuzzy_cmd_cache_key(rule, task, type, key, sizeof(key));
 	cached = (struct rspamd_cached_shingles **) rspamd_mempool_get_variable(
 		task->task_pool, key);
 
@@ -4324,7 +4345,7 @@ fuzzy_cmd_from_text_part(struct rspamd_task *task,
 	unsigned int additional_length;
 	unsigned char *additional_data;
 
-	cached = fuzzy_cmd_get_cached(rule, task, mp);
+	cached = fuzzy_cmd_get_cached(rule, task, mp, FUZZY_CMD_CACHE_TEXT(short_text));
 
 	/*
 	 * Important note:
@@ -4468,7 +4489,7 @@ fuzzy_cmd_from_text_part(struct rspamd_task *task,
 		 * Since it is copied when obtained from the cache, it is safe to use
 		 * it this way.
 		 */
-		fuzzy_cmd_set_cached(rule, task, mp, cached);
+		fuzzy_cmd_set_cached(rule, task, mp, FUZZY_CMD_CACHE_TEXT(short_text), cached);
 	}
 
 	io = rspamd_mempool_alloc(task->task_pool, sizeof(*io));
@@ -4598,25 +4619,10 @@ fuzzy_cmd_from_html_part(struct rspamd_task *task,
 		return NULL;
 	}
 
-	/*
-	 * HTML fuzzy uses separate cache key to avoid conflicts with text fuzzy.
-	 * Text parts can have both text hash (short text, no shingles) and HTML hash.
-	 */
-	char html_cache_key[64];
-	int key_part;
-	struct rspamd_cached_shingles **html_cached_ptr;
+	/* Text parts can have both text hash (short text, no shingles) and HTML hash */
+	cached = fuzzy_cmd_get_cached(rule, task, mp, FUZZY_CMD_CACHE_HTML(ignore_link_domains));
 
-	memcpy(&key_part, rule->shingles_key->str, sizeof(key_part));
-	rspamd_snprintf(html_cache_key, sizeof(html_cache_key), "%s%d_html%s",
-					rule->algorithm_str, key_part,
-					ignore_link_domains ? "_nd" : "");
-
-	html_cached_ptr = (struct rspamd_cached_shingles **) rspamd_mempool_get_variable(
-		task->task_pool, html_cache_key);
-
-	if (html_cached_ptr && html_cached_ptr[mp->part_number]) {
-		cached = html_cached_ptr[mp->part_number];
-		/* Copy from HTML-specific cache */
+	if (cached) {
 		additional_length = cached->additional_length;
 		additional_data = cached->additional_data;
 
@@ -4672,13 +4678,7 @@ fuzzy_cmd_from_html_part(struct rspamd_task *task,
 			return NULL;
 		}
 
-		/* Save to HTML-specific cache (not standard text cache) */
-		if (!html_cached_ptr) {
-			html_cached_ptr = rspamd_mempool_alloc0(task->task_pool, sizeof(*html_cached_ptr) *
-																		 (MESSAGE_FIELD(task, parts)->len + 1));
-			rspamd_mempool_set_variable(task->task_pool, html_cache_key, html_cached_ptr, NULL);
-		}
-		html_cached_ptr[mp->part_number] = cached;
+		fuzzy_cmd_set_cached(rule, task, mp, FUZZY_CMD_CACHE_HTML(ignore_link_domains), cached);
 	}
 
 	io = rspamd_mempool_alloc(task->task_pool, sizeof(*io));
@@ -7648,6 +7648,7 @@ fuzzy_lua_hex_hashes_handler(lua_State *L)
 			 * get hex hashes
 			 */
 			struct rspamd_mime_part *mp;
+			gboolean check_part = FALSE, fuzzy_check = FALSE;
 			int j, part_idx = 1;
 
 			PTR_ARRAY_FOREACH(MESSAGE_FIELD(task, parts), j, mp)
@@ -7658,7 +7659,14 @@ fuzzy_lua_hex_hashes_handler(lua_State *L)
 					continue;
 				}
 
-				cached = fuzzy_cmd_get_cached(rule, task, mp);
+				/* Only the commands for texts are cached with their digests */
+				if (mp->part_type != RSPAMD_MIME_PART_TEXT || !rule->text_hashes ||
+					!fuzzy_rule_check_mimepart(task, rule, mp, &check_part, &fuzzy_check) ||
+					!check_part) {
+					continue;
+				}
+
+				cached = fuzzy_cmd_get_cached(rule, task, mp, FUZZY_CMD_CACHE_TEXT(!fuzzy_check));
 
 				if (cached) {
 					char hexbuf[rspamd_cryptobox_HASHBYTES * 2 + 1];
