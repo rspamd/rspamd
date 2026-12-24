@@ -233,6 +233,14 @@ SPF PLUSALL
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_PLUSALL
 
+SPF UNFINISHED MACRO
+  [Documentation]  a:%{d}%{o is not a:%{d}, whose address is the one checked
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@macroend.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
 SPF PERMFAIL MULTIPLE RECORDS
   [Documentation]  RFC 7208 4.5: more than one SPF record yields permerror. An
   ...  RRset has no order, so evaluating either of them would tie the verdict to

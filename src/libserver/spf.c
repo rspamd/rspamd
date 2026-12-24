@@ -2330,12 +2330,28 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 				state = 0;
 				need_expand = TRUE;
 			}
+			else if (strchr("0123456789rR.-+,/_=", *p) == NULL) {
+				msg_notice_spf(
+					"spf error for domain %s: unknown or "
+					"unsupported spf macro %c in %s",
+					rec->sender_domain,
+					*p,
+					begin);
+				return begin;
+			}
 			p++;
 			break;
 
 		default:
 			g_assert_not_reached();
 		}
+	}
+
+	if (state != 0) {
+		/* Do not use a term without its tail in place of the malformed one */
+		msg_notice_spf("spf error for domain %s: unfinished spf macro in %s",
+					   rec->sender_domain, begin);
+		return begin;
 	}
 
 	if (!need_expand) {
