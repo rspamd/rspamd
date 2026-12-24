@@ -143,7 +143,7 @@ define(["app/common", "app/libft"],
                         common.alertMessage("alert-danger", "Cannot scan data");
                     }
                 },
-                error: enable_disable_scan_btn,
+                error: () => enable_disable_scan_btn(),
                 errorMessage: "Cannot upload data",
                 statusCode: {
                     404: function () {

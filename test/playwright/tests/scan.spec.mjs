@@ -1,5 +1,6 @@
 import {expect, test} from "@playwright/test";
-import {login} from "../helpers/auth.mjs";
+import {login, openScanTab} from "../helpers/auth.mjs";
+import {mockReplies} from "../helpers/mock.mjs";
 
 test.describe.serial("Scan flow across WebUI tabs", () => {
     let page = null;
@@ -309,4 +310,27 @@ test.describe.serial("Scan flow across WebUI tabs", () => {
             await context.close();
         });
     });
+});
+
+test("The message can be sent again after a refused scan", async ({page}, testInfo) => {
+    let reply = null;
+    const requests = await mockReplies(page, "**/checkv2", () => reply);
+    await openScanTab(page, testInfo);
+    await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
+    const scanBtn = page.locator('#scan button[data-upload="checkv2"]');
+    const disabledBtns = page.locator("#scan button[data-upload]:disabled");
+    await expect(disabledBtns).toHaveCount(0);
+
+    // The click disables the buttons at once, so only the reply can enable them
+    for (const status of [403, 500, 503]) {
+        reply = {json: {error: "refused"}, status};
+        await scanBtn.click();
+        await expect(disabledBtns, `HTTP ${status}`).toHaveCount(0);
+    }
+
+    reply = {json: {"action": "no action", "message-id": "ok@example.com", "required_score": 15, "score": 1, "symbols": {}}};
+    await scanBtn.click();
+    await expect(page.locator("#historyTable_scan .tabulator-row")).toHaveCount(1);
+    await expect(disabledBtns).toHaveCount(0);
+    expect(requests.map((r) => r.status)).toEqual([403, 500, 503, 200]);
 });
