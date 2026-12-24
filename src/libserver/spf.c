@@ -1450,6 +1450,7 @@ parse_spf_domain_mask(struct spf_record *rec, struct spf_addr *addr,
 			if (t == '/') {
 				/* Empty domain, technically an error */
 				state = parse_slash;
+				p++;
 			}
 			else {
 				c = p;

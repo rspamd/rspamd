@@ -505,6 +505,21 @@ SPF PREFIX LENGTH DOES NOT WRAP
   Expect Symbol  R_SPF_FAIL
   Do Not Expect Symbol  R_SPF_ALLOW
 
+SPF PREFIX LENGTH AFTER A COLON IS OF IP4
+  [Documentation]  a:/24 has no domain, and its length is that of IPv4
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=192.0.2.99  From=x@maskcolon.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF PREFIX LENGTH AFTER A COLON IS NOT OF IP6
+  [Documentation]  a:/24 leaves IPv6 exact
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:d00::1  From=x@maskcolon.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
 SPF PREFIX LENGTH WITH GARBAGE
   [Documentation]  A term with a malformed length is not used
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
