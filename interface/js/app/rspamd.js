@@ -306,7 +306,8 @@ define(["app/common", "app/icons", "bootstrap",
     // Show the connect (login) dialog and wire its form submission. `refused` is
     // the XHR that made it necessary. `server` is set when the UI is already open
     // without a password and this server wants one: the rest of the UI may work
-    // without it, so the user can close the dialog.
+    // without it, so the user can close the dialog. It is the status object and not
+    // a name, because a neighbour can be called "local" like the server of the page.
     function showConnectDialog(refused, server) {
         const connectDialog = document.getElementById("connectDialog");
         const connectForm = document.getElementById("connectForm");
@@ -315,7 +316,7 @@ define(["app/common", "app/icons", "bootstrap",
         function explain(xhr) {
             const authHint = document.getElementById("authHint");
             let hint = common.replyField(xhr, "hint") || common.replyField(refused, "hint");
-            if (server) hint = server + " > " + (hint || "A password is required");
+            if (server) hint = server.name + " > " + (hint || "A password is required");
             if (xhr.status === 429) hint = "Too many failed logins. Wait a minute and try again.";
             authHint.textContent = hint;
             authHint.classList.toggle("d-none", !hint);

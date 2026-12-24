@@ -79,8 +79,8 @@ define(["nprogress"],
             ajaxCompleteCallbacks.push(callback);
         };
 
-        // Called with the name of the server and the XHR when a request that was
-        // sent without a password gets 401.
+        // Called with the server (its status object) and the XHR when a request that
+        // was sent without a password gets 401.
         ui.onUnauthorized = function (callback) {
             unauthorizedCallbacks.push(callback);
         };
@@ -573,7 +573,7 @@ define(["nprogress"],
                 // Call custom error handler if provided
                 if (o.error) o.error(neighbours_status[ind], xhr, textStatus, errorThrown);
                 if (xhr.status === 401 && !withPassword) {
-                    unauthorizedCallbacks.forEach((cb) => cb(neighbours_status[ind].name, xhr));
+                    unauthorizedCallbacks.forEach((cb) => cb(neighbours_status[ind], xhr));
                 }
                 finish();
             }
@@ -642,8 +642,10 @@ define(["nprogress"],
          *   Additional HTTP headers.
          * @param {"GET"|"POST"} [options.method]
          *   HTTP method (defaults to "GET").
-         * @param {string} [options.server]
-         *   Name or base-URL of the target server (defaults to the currently selected Rspamd neighbour).
+         * @param {string|Object} [options.server]
+         *   Name of the target server (defaults to the currently selected Rspamd neighbour), or
+         *   the status object of a server that has been queried. "local" is always the server of
+         *   the page, although a neighbour can have the same name.
          * @param {Object} [options.params]
          *   Extra request settings: global, timeout, dataType ("json"|"text"),
          *   statusCode, etc.
@@ -721,7 +723,13 @@ define(["nprogress"],
                     errorMessage: "Cannot receive neighbours data"
                 });
             } else {
-                if (o.server !== "local") {
+                if (typeof o.server === "object") {
+                    neighbours_status = [{
+                        name: o.server.name,
+                        host: o.server.host,
+                        url: o.server.url,
+                    }];
+                } else if (o.server !== "local") {
                     neighbours_status = [{
                         name: o.server,
                         host: ui.neighbours[o.server].host,

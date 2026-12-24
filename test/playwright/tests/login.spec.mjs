@@ -150,6 +150,32 @@ test("Neighbours that want a password open the dialog once", async ({page, baseU
     expect(await dialogs()).toBe(2);
 });
 
+test("The password is sent to the server that has refused, whatever its name is", async ({page, baseURL}) => {
+    // The WebUI itself calls the server of the page "local"
+    const neighbours = {
+        local: {host: "127.0.0.1", url: `${baseURL}/node/`},
+        main: {host: "127.0.0.1", url: `${baseURL}/`},
+    };
+    // The server of the page trusts the address and does not look at the password
+    const requests = await mockReplies(page, isAPI, ({name, password}) => {
+        const [, node, endpoint] = (/^(node\/)?(.*)$/).exec(name);
+        if (node && password !== PASSWORD) return unauthorized(HINT);
+        return success(endpoint, {neighbours});
+    });
+    const dialog = page.locator("#connectDialog");
+
+    await page.goto("/");
+    await expectDialog(page);
+    await expect(page.locator("#authHint")).toHaveText(`local > ${HINT}`);
+    await submit(page, "wrong");
+    await expect(page.locator("#authUnauthorizedFeedback")).toBeVisible();
+    await submit(page, PASSWORD);
+    await expect(dialog).toBeHidden();
+    await expect(page.locator("#clusterTable tbody tr[data-server].success")).toHaveCount(3);
+    expect(requests.filter((r) => r.method === "POST").map((r) => [r.name, r.password]))
+        .toEqual([["node/auth", "wrong"], ["node/auth", PASSWORD]]);
+});
+
 test("A refused change opens the dialog above the map editor", async ({page}) => {
     // As behind a proxy that hides the name of the server: only POST has an Origin
     const saved = [];
