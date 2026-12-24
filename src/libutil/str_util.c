@@ -3717,13 +3717,21 @@ char *
 rspamd_str_regexp_escape(const char *pattern, gsize slen,
 						 gsize *dst_len, enum rspamd_regexp_escape_flags flags)
 {
-	const char *p, *end = pattern + slen;
+	const char *p, *end;
 	char *res, *d, t, *tmp_utf = NULL, *dend;
 	gsize len;
 	static const char hexdigests[] = "0123456789abcdef";
 
+	if ((flags & RSPAMD_REGEXP_ESCAPE_UTF) &&
+		rspamd_fast_utf8_validate(pattern, slen) != 0) {
+		/* From here on, the pattern is its valid copy, that has another length */
+		tmp_utf = rspamd_str_make_utf_valid(pattern, slen, &slen, NULL);
+		pattern = tmp_utf;
+	}
+
 	len = 0;
 	p = pattern;
+	end = pattern + slen;
 
 	/* [-[\]{}()*+?.,\\^$|#\s] need to be escaped */
 	while (p < end) {
@@ -3777,12 +3785,6 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 		len += 6;
 	}
 
-	if (flags & RSPAMD_REGEXP_ESCAPE_UTF) {
-		if (rspamd_fast_utf8_validate(pattern, slen) != 0) {
-			tmp_utf = rspamd_str_make_utf_valid(pattern, slen, NULL, NULL);
-		}
-	}
-
 	if (len == 0) {
 		/* No need to escape anything */
 
@@ -3799,10 +3801,6 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 	}
 
 	/* Escape logic */
-	if (tmp_utf) {
-		pattern = tmp_utf;
-	}
-
 	len = slen + len;
 	res = g_malloc(len + 1);
 	p = pattern;

@@ -41,6 +41,31 @@ extern "C" long rspamd_http_parse_keepalive_timeout(const rspamd_ftok_t *tok);
 TEST_SUITE("rspamd_utils")
 {
 
+	TEST_CASE("rspamd_str_regexp_escape of a pattern with invalid UTF-8")
+	{
+		const int utf_glob = RSPAMD_REGEXP_ESCAPE_UTF | RSPAMD_REGEXP_ESCAPE_GLOB;
+		struct {
+			std::string pattern;
+			int flags;
+			std::string expected;
+		} cases[] = {
+			/* These used to give an empty pattern, which matches everything */
+			{"caf\xe9*.example.com", utf_glob, "caf\\x{fffd}.*\\.example\\.com"},
+			{"caf\xe9*", utf_glob | RSPAMD_REGEXP_ESCAPE_ANCHOR, "^(?:caf\\x{fffd}.*)$"},
+			{"\xff.\xc3", RSPAMD_REGEXP_ESCAPE_UTF | RSPAMD_REGEXP_ESCAPE_RE, "\\x{fffd}.\\x{fffd}"},
+			{"\xe9.", RSPAMD_REGEXP_ESCAPE_UTF, "\xef\xbf\xbd\\."},
+			{"caf\xc3\xa9.", RSPAMD_REGEXP_ESCAPE_UTF, "caf\xc3\xa9\\."},
+		};
+
+		for (const auto &c: cases) {
+			gsize len = 0;
+			auto *escaped = rspamd_str_regexp_escape(c.pattern.data(), c.pattern.size(), &len,
+													 (enum rspamd_regexp_escape_flags) c.flags);
+			CHECK(std::string{escaped, len} == c.expected);
+			g_free(escaped);
+		}
+	}
+
 	TEST_CASE("rspamd_strip_smtp_comments_inplace")
 	{
 		std::vector<std::pair<std::string, std::string>> cases{
