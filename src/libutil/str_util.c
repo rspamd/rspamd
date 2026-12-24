@@ -1806,7 +1806,7 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 	GString *res;
 	const unsigned int default_fold_max = 76;
 	unsigned int cur_len;
-	const char *p, *c, *end, *fold_sequence;
+	const char *p, *c, *end, *text_end, *fold_sequence;
 	unsigned int nspaces = 0;
 	gboolean first_token = TRUE;
 	enum {
@@ -1850,6 +1850,17 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 	/* name:<WSP> */
 	cur_len = name_len + 2;
 
+	/*
+	 * The spaces at the end of the value get no line of their own: a header must
+	 * not have a line of only spaces (RFC 5322 3.2.2)
+	 */
+	text_end = end;
+
+	while (text_end > value && g_ascii_isspace(text_end[-1]) &&
+		   text_end[-1] != '\r' && text_end[-1] != '\n') {
+		text_end--;
+	}
+
 	while (p < end) {
 		switch (state) {
 
@@ -1862,11 +1873,17 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 				}
 
 				p++;
+
+				if (p >= text_end && p < end) {
+					/* Only spaces are left, keep them on this line */
+					state = read_token;
+				}
 			}
 			else {
 				if (*p == ',' || *p == ';') {
 					/* We have something similar to the token's end, so check len */
-					if (cur_len > fold_max * 0.8 && cur_len < fold_max) {
+					if (cur_len > fold_max * 0.8 && cur_len < fold_max &&
+						(p + 1 < text_end || p + 1 == end)) {
 						/* We want fold */
 						fold_type = fold_after;
 						state = fold_token;
@@ -1936,6 +1953,12 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 							c = p;
 						}
 					}
+				}
+				else if (p >= text_end && (first_token || cur_len <= fold_max || c >= text_end)) {
+					/* Only spaces are left, keep them on this line */
+					g_string_append_len(res, c, end - c);
+					c = p = end;
+					first_token = TRUE;
 				}
 				else if (g_ascii_isspace(*p)) {
 					if (cur_len > fold_max * 0.8 && cur_len < fold_max) {
@@ -2081,7 +2104,7 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 			g_string_append_len(res, c, p - c);
 		}
 		else {
-			if (*c != '\r' && *c != '\n') {
+			if (*c != '\r' && *c != '\n' && c < text_end) {
 				/* We need to add folding as well */
 				g_string_append(res, fold_sequence);
 				g_string_append_len(res, c, p - c);

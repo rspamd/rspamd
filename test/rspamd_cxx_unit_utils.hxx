@@ -367,6 +367,35 @@ TEST_SUITE("rspamd_utils")
 		unlink(path.c_str());
 	}
 
+	TEST_CASE("rspamd_header_value_fold makes no line of only spaces at the end")
+	{
+		const std::string word(65, 'a'), long_word(100, 'a');
+		const std::string two_words = "x; " + std::string(43, 'a') + " " + std::string(30, 'c');
+		struct {
+			std::string value;
+			const char *fold_on;
+			std::string expected;
+		} cases[] = {
+			{word + " ", nullptr, word + " "},
+			{word + ", ", nullptr, word + ", "},
+			{long_word + "  ", nullptr, long_word + "  "},
+			{std::string(200, ' '), nullptr, std::string(200, ' ')},
+			{"a,b, ", ",", "a,\n\tb, "},
+			{" ", " ", " "},
+			/* The other folds of such a value stay where they are */
+			{two_words + ", ", nullptr, "x; " + std::string(43, 'a') + "\n\t" + std::string(30, 'c') + ", "},
+			{"a b ", " ", "a\n\t b "},
+			{"b ", " ", "\n\tb "},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.value.data(), c.value.size(),
+													0, RSPAMD_TASK_NEWLINES_LF, c.fold_on);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
+	}
+
 	TEST_CASE("rspamd_strto* reject an empty string, also as (NULL, 0)")
 	{
 		glong l = 42;
