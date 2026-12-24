@@ -449,6 +449,15 @@ TEST_SUITE("rspamd_utils")
 		CHECK(ul == 0x1f);
 	}
 
+	TEST_CASE("rspamd_header_value_fold does not fold on a zero byte")
+	{
+		const std::string value("a\0b,c", 5);
+		auto *folded = rspamd_header_value_fold("X", 1, value.data(), value.size(),
+												0, RSPAMD_TASK_NEWLINES_LF, ",");
+		CHECK(std::string{folded->str, folded->len} == std::string("a\0b,\n\tc", 7));
+		g_string_free(folded, TRUE);
+	}
+
 	TEST_CASE("rspamd_xstrtoul detects an overflow")
 	{
 		/* All the hex digits a gulong holds, then one more */

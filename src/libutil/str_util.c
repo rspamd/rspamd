@@ -1873,7 +1873,7 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 
 		case read_token:
 			if (fold_on_chars) {
-				if (strchr(fold_on_chars, *p) != NULL) {
+				if (*p != '\0' && strchr(fold_on_chars, *p) != NULL) {
 					fold_type = fold_after;
 					state = fold_token;
 					next_state = read_token;
