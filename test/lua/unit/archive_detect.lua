@@ -309,6 +309,37 @@ context("Archive detection", function()
     assert_false(res.unreadable)
   end)
 
+  test("What 7-Zip skips in the streams of a 7z header is skipped", function()
+    local crc = '\222\173\190\239'
+    -- Read as anything but the data of a property, it ends the streams and lists a.txt
+    local decoy = '\0\0' .. '\5\1' .. sz_names({ 'a.txt' }) .. '\0\0'
+
+    for _, c in ipairs({
+      -- Before a list that 7-Zip waits for only that list is read, and only once
+      { '\6\0\1', { 10, 11, 12, 13, 48 }, '\9\6' .. '\0' },
+      { '\6\0\1' .. '\9\6', { 9, 11, 48 }, '\10\1' .. crc .. '\0' },
+      { '\6\0\1' .. '\9\6' .. '\10\1' .. crc, { 9, 48 }, '\0' },
+      { '\7', { 9, 10, 12, 48 }, '\11\1\0\1\1\0' .. '\12\6' .. '\0' },
+      { '\7' .. '\11\1\0\1\1\0', { 10, 11, 48 }, '\12\6' .. '\0' },
+      { '\7' .. '\11\1\0\1\1\0' .. '\12\6', { 11, 12, 48 }, '\10\1' .. crc .. '\0' },
+      { '\7' .. '\11\1\0\1\1\0' .. '\12\6' .. '\10\1' .. crc, { 11, 12, 48 }, '\0' },
+      { '\7' .. '\11\1\0\1\1\0' .. '\12\6' .. '\0' .. '\8', { 11, 12, 48 }, '\13\2' .. '\9\1' .. '\0' },
+      { '\7' .. '\11\1\0\1\1\0' .. '\12\6' .. '\0' .. '\8' .. '\13\2', { 11, 12, 48 }, '\9\1' .. '\0' },
+      { '\7' .. '\11\1\0\1\1\0' .. '\12\6' .. '\0' .. '\8' .. '\13\2' .. '\9\1', { 9, 13, 48 },
+        '\10\1' .. crc .. crc .. '\0' },
+      { '\7' .. '\11\1\0\1\1\0' .. '\12\6' .. '\0' .. '\8' .. '\10\1' .. crc, { 9, 13, 48 }, '\0' },
+    }) do
+      for _, id in ipairs(c[2]) do
+        local header = '\1\4' .. c[1] .. string.char(id, #decoy) .. decoy .. c[3] .. '\0' ..
+            '\5\1' .. sz_names({ 'evil.exe' }) .. '\0\0'
+        local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+          rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+        assert_equal('evil.exe', sorted(res.names), string.format('%d after %q', id, c[1]))
+        assert_false(res.unreadable)
+      end
+    end
+  end)
+
   test("The optional parts of a gzip header are read in their order", function()
     local function gz(flags, optional)
       return '\31\139\8' .. string.char(flags) .. '\0\0\0\0\0\3' .. optional ..

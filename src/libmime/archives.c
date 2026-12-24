@@ -4906,6 +4906,18 @@ rspamd_archive_7zip_read_vint(const unsigned char *start, gsize remain, uint64_t
 		(var) = MIN(id, 0xFFULL); \
 	} while (0)
 
+/*
+ * 7-Zip waits for the lists of a section in their order, and skips by its size
+ * whatever else stands there, one more list of the same kind too. A parser
+ * that reads such a list has other bytes for the rest of the header
+ */
+#define SZ_SKIP_PROPERTY()  \
+	do {                    \
+		uint64_t len;       \
+		SZ_READ_VINT(len);  \
+		SZ_SKIP_BYTES(len); \
+	} while (0)
+
 #define SZ_READ_UINT64(n)                                                            \
 	do {                                                                             \
 		if (end - p < (goffset) sizeof(uint64_t)) {                                  \
@@ -5065,7 +5077,7 @@ rspamd_7zip_read_pack_info(struct rspamd_task *task,
 						   struct rspamd_archive *arch)
 {
 	uint64_t pack_pos = 0, pack_streams = 0, i, cur_sz;
-	unsigned char t;
+	unsigned char t, next = kSize;
 	/*
 	 *  UINT64 PackPos
 	 *  UINT64 NumPackStreams
@@ -5089,12 +5101,18 @@ rspamd_7zip_read_pack_info(struct rspamd_task *task,
 		SZ_READ_ID(t);
 		msg_debug_archive("7zip: read pack info %xd", t);
 
+		if (t != next && t != kEnd) {
+			SZ_SKIP_PROPERTY();
+			continue;
+		}
+
 		switch (t) {
 		case kSize:
 			/* We need to skip pack_streams VINTS */
 			for (i = 0; i < pack_streams; i++) {
 				SZ_READ_VINT(cur_sz);
 			}
+			next = kCRC;
 			break;
 		case kCRC:
 			/* CRCs are more complicated */
@@ -5102,11 +5120,6 @@ rspamd_7zip_read_pack_info(struct rspamd_task *task,
 										NULL);
 			break;
 		case kEnd:
-			goto end;
-			break;
-		default:
-			p = NULL;
-			msg_debug_archive("bad 7zip type: %xd; %s", t, G_STRLOC);
 			goto end;
 			break;
 		}
@@ -5230,12 +5243,8 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 							 struct rspamd_archive *arch,
 							 unsigned int *pnum_folders, unsigned char **pfolder_digests)
 {
-	/*
-	 * Sizes are counted once, not in each list of them: a list may be
-	 * repeated, and an empty one must not cost a look at all folders
-	 */
 	uint64_t num_folders = 0, num_sizes = 0, i, tmp;
-	unsigned char t, *folder_digests = NULL;
+	unsigned char t, next = kFolder, *folder_digests = NULL;
 
 	while (p != NULL && p < end) {
 		/*
@@ -5262,6 +5271,11 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 
 		SZ_READ_ID(t);
 		msg_debug_archive("7zip: read coders info %xd", t);
+
+		if (t != next && t != kEnd) {
+			SZ_SKIP_PROPERTY();
+			continue;
+		}
 
 		switch (t) {
 		case kFolder:
@@ -5290,7 +5304,6 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 			}
 
 			SZ_SKIP_BYTES(1);
-			num_sizes = 0;
 			folder_digests = rspamd_mempool_alloc0(task->task_pool, num_folders);
 
 			for (i = 0; i < num_folders && p != NULL && p < end; i++) {
@@ -5299,12 +5312,14 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 				p = rspamd_7zip_read_folder(task, p, end, arch, &nstreams);
 				num_sizes += nstreams;
 			}
+			next = kCodersUnPackSize;
 			break;
 		case kCodersUnPackSize:
 			for (i = 0; i < num_sizes; i++) {
 				SZ_READ_VINT(tmp); /* Unpacked size */
 				msg_debug_archive("7zip: unpacked size (stream=%L) = %L", i, tmp);
 			}
+			next = kCRC;
 			break;
 		case kCRC:
 			/* One digest per folder; substreams have a list of their own */
@@ -5312,11 +5327,6 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 										folder_digests);
 			break;
 		case kEnd:
-			goto end;
-			break;
-		default:
-			p = NULL;
-			msg_debug_archive("bad 7zip type: %xd; %s", t, G_STRLOC);
 			goto end;
 			break;
 		}
@@ -5343,10 +5353,12 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 {
 	unsigned char t;
 	/*
-	 * Counted once, as in the coders info. Without kNumUnPackStream, every
-	 * folder holds a single stream
+	 * Counted once, as an empty list of digests may be repeated and must not
+	 * cost a look at all folders. Without kNumUnPackStream, every folder holds
+	 * a single stream
 	 */
 	uint64_t num_sizes = 0, num_digests = 0, i, tmp;
+	gboolean digests_only = FALSE;
 
 	if (num_folders > 8192) {
 		/* Gah */
@@ -5381,6 +5393,12 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 
 		msg_debug_archive("7zip: read substream info %xd", t);
 
+		if (t != kCRC && t != kEnd &&
+			(digests_only || (t != kNumUnPackStream && t != kSize))) {
+			SZ_SKIP_PROPERTY();
+			continue;
+		}
+
 		switch (t) {
 		case kNumUnPackStream:
 			num_sizes = num_digests = 0;
@@ -5400,6 +5418,7 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 			break;
 		case kCRC:
 			p = rspamd_7zip_read_digest(task, p, end, arch, num_digests, NULL);
+			digests_only = TRUE;
 			break;
 		case kSize:
 			/*
@@ -5409,13 +5428,9 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 			for (i = 0; i < num_sizes; i++) {
 				SZ_READ_VINT(tmp); /* Who cares indeed */
 			}
+			digests_only = TRUE;
 			break;
 		case kEnd:
-			goto end;
-			break;
-		default:
-			p = NULL;
-			msg_debug_archive("bad 7zip type: %xd; %s", t, G_STRLOC);
 			goto end;
 			break;
 		}
