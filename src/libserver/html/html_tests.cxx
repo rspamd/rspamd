@@ -18,6 +18,7 @@
 #include "html.hxx"
 #include "html_entities.hxx"
 #include "libserver/task.h"
+#include "libmime/images.h"
 
 #include <vector>
 #include "contrib/fmt/include/fmt/core.h"
@@ -1287,6 +1288,81 @@ TEST_SUITE("html")
 		const auto *div = find_tag("<div opacity=\"0.5\" tabindex=\"-3\">x</div>", Tag_DIV);
 		CHECK(div->find_component<html_component_opacity>().value()->get_numeric_value() == doctest::Approx(0.5));
 		CHECK(div->find_component<html_component_tabindex>().value()->get_numeric_value() == -3);
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("html image style dimensions")
+	{
+		rspamd_url_init(NULL);
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(),
+										"html", 0);
+		struct rspamd_task fake_task;
+		memset(&fake_task, 0, sizeof(fake_task));
+		fake_task.task_pool = pool;
+
+		auto image_of = [&](const std::string &input) -> const html_image * {
+			GByteArray *tmp = g_byte_array_sized_new(input.size());
+			g_byte_array_append(tmp, (const uint8_t *) input.data(), input.size());
+			auto *hc = html_process_input(&fake_task, tmp, nullptr, nullptr,
+										  nullptr, true, nullptr);
+			g_byte_array_free(tmp, TRUE);
+			REQUIRE(hc != nullptr);
+			REQUIRE(hc->images.size() == 1);
+			return hc->images[0];
+		};
+
+		/*
+		 * A percent width/height is relative to the containing block
+		 * and has no pixel value, so it must not be reported as one;
+		 * a max-width/max-height bound, percent or pixel, is an
+		 * upper bound and must not set the size either. The decoded
+		 * size of an embedded image fills in instead
+		 */
+		struct rspamd_image decoded{};
+		decoded.width = 179;
+		decoded.height = 80;
+		auto *cid_images = g_hash_table_new(g_str_hash, g_str_equal);
+		g_hash_table_insert(cid_images, (gpointer) "img1", &decoded);
+
+		const std::vector<std::pair<std::string, std::pair<unsigned, unsigned>>> embedded_cases{
+			{"<img src=\"cid:img1\">", {179, 80}},
+			{"<img src=\"cid:img1\" style=\"max-width: 100%; height: auto !important\">", {179, 80}},
+			{"<img src=\"cid:img1\" style=\"max-width: 50%\">", {179, 80}},
+			{"<img src=\"cid:img1\" style=\"max-width: 9%\">", {179, 80}},
+			{"<img src=\"cid:img1\" style=\"width: 100%\">", {179, 80}},
+			{"<img src=\"cid:img1\" style=\"width: 9%; height: 9%\">", {179, 80}},
+			{"<img src=\"cid:img1\" style=\"max-width: 300px\">", {179, 80}},
+			{"<img src=\"cid:img1\" width=\"179\" height=\"80\" style=\"max-width: 100%\">", {179, 80}},
+		};
+
+		for (const auto &c: embedded_cases) {
+			CAPTURE(c.first);
+			GByteArray *tmp = g_byte_array_sized_new(c.first.size());
+			g_byte_array_append(tmp, (const uint8_t *) c.first.data(), c.first.size());
+			auto *hc = html_process_input(&fake_task, tmp, nullptr, nullptr,
+										  nullptr, true, nullptr);
+			g_byte_array_free(tmp, TRUE);
+			REQUIRE(hc != nullptr);
+			REQUIRE(hc->images.size() == 1);
+			rspamd_html_link_embedded_images(hc, cid_images);
+			CHECK(hc->images[0]->width == c.second.first);
+			CHECK(hc->images[0]->height == c.second.second);
+		}
+
+		g_hash_table_destroy(cid_images);
+
+		/* Without a decoded size, a percent size stays unknown */
+		const auto *percent = image_of(
+			"<img src=\"https://example.com/x.png\" style=\"width: 100%; height: 50%\">");
+		CHECK(percent->width == 0);
+		CHECK(percent->height == 0);
+
+		/* An absolute inline size still sets the dimension */
+		const auto *absolute = image_of(
+			"<img src=\"https://example.com/x.png\" style=\"width: 42px; height: 24px\">");
+		CHECK(absolute->width == 42);
+		CHECK(absolute->height == 24);
 
 		rspamd_mempool_delete(pool);
 	}
