@@ -180,6 +180,50 @@ test.describe("Strings from outside are shown as text", () => {
         await expect(await expandRow(good)).toContainText(/TEST_SYMBOL\s+\(6\.5\)\s+\[an option\]/);
     });
 
+    test("fuzzy hashes, which are copied and sent unchanged", async ({page}, testInfo) => {
+        // The header of a scan reply is a list, so there is no comma in the hash
+        const hash = `abcdef0123'>${payload("hash").replace(",", "&#44;")}`;
+        const symbols = {FUZZY_DENIED: {name: "FUZZY_DENIED", options: [`1:${hash.substring(0, 10)}:1.00:txt`], score: 6.5}};
+        await fulfillJSON(page, /\/history\?/, {rows: [historyRow({fuzzy_hashes: [hash], symbols: symbols})], version: 2});
+        await fulfillJSON(page, "**/checkv2", {
+            "action": "add header",
+            "message-id": "row@example.com",
+            "milter": {add_headers: {"X-Rspamd-Fuzzy": {order: 0, value: `0123456789, ${hash}`}}},
+            "required_score": 15,
+            "score": 6.5,
+            "symbols": symbols,
+        });
+        await openScanTab(page, testInfo);
+        // Record the calls: the test must not contact the external host
+        await page.evaluate(() => {
+            window.sent = [];
+            window.open = (url) => window.sent.push(url);
+            Object.defineProperty(navigator, "clipboard", {
+                value: {writeText: (text) => Promise.resolve(window.sent.push(text))}
+            });
+        });
+
+        async function expectUnchanged(details) {
+            await expect(details).toContainText("FUZZY_DENIED");
+            await expectNoScript(page);
+            // The text for a search in the page
+            await expect(details.locator(".visually-hidden")).toHaveText(hash);
+            await details.locator("button.fuzzy-copy").click();
+            await details.locator("button.fuzzy-delist").click();
+            expect(await page.evaluate(() => window.sent.splice(0))).toEqual([
+                hash, `https://bl.rspamd.com/removal?type=fuzzy&hash=${encodeURIComponent(hash)}`
+            ]);
+            await expectNoScript(page);
+        }
+
+        await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
+        await page.locator('#scan button[data-upload="checkv2"]').click();
+        // The table of the scans opens its first row itself
+        await expectUnchanged(page.locator("#historyTable_scan .tabulator-responsive-collapse"));
+        await page.locator("#history_nav").click();
+        await expectUnchanged(await expandRow(rowById(page, "#historyTable_history", "row@example.com")));
+    });
+
     test("history rows that do not fit do not break the table", async ({page}, testInfo) => {
         await fulfillJSON(page, /\/history\?/, {
             rows: [
