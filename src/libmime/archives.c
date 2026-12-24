@@ -5976,7 +5976,12 @@ rspamd_archive_process_7zip(struct rspamd_task *task,
 	}
 
 	if (section_offset == 0 && section_length == 0) {
-		/* An archive with no header is one with no files */
+		/* An archive with no header is one with no files, unless it has data */
+		if (p < end) {
+			msg_debug_archive("7z archive has data and no header");
+			arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
+		}
+
 		goto end;
 	}
 
@@ -5991,9 +5996,9 @@ rspamd_archive_process_7zip(struct rspamd_task *task,
 
 	while ((p = rspamd_7zip_read_next_section(task, p, end, arch, part)) != NULL);
 
-	if (section_length > 0 && arch->files->len == 0 &&
+	if (arch->files->len == 0 &&
 		!(arch->flags & (RSPAMD_ARCHIVE_ENCRYPTED | RSPAMD_ARCHIVE_FILES_TRUNCATED))) {
-		/* It has a header, and no name was read from it */
+		/* It has data, and no name was read from it */
 		arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
 	}
 

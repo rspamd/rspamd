@@ -424,6 +424,21 @@ context("Archive detection", function()
     assert_true(res.is_text)
   end)
 
+  test("A 7z file that has data and no header cannot be read", function()
+    local archive = sz(1, sz_names({ 'evil.exe' }))
+    local before, after = archive:sub(1, 8), 'data' .. archive:sub(33)
+    assert_equal('evil.exe', sorted(look(archive).names))
+
+    -- The header has no place and no size, or it has no size only
+    for _, start in ipairs({ string.rep('\0', 24),
+                             '\0\0\0\0' .. rspamd_util.pack('<I8', 1) .. string.rep('\0', 12) }) do
+      local res = look(before .. start .. after)
+      assert_true(res.is_archive)
+      assert_true(res.unreadable)
+      assert_equal(0, #res.names)
+    end
+  end)
+
   test("An empty 7z file is not one that cannot be read", function()
     local res = look('7z\188\175\39\28\0\4' .. string.rep('\0', 24))
     assert_true(res.is_archive)
