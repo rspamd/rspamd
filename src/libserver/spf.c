@@ -2156,7 +2156,8 @@ rspamd_spf_process_substitution(const char *macro_value,
 	char *d = dest;
 	const char canon_delim = '.';
 	unsigned int vlen, i;
-	int pos[49 * 2], tlen;
+	/* For 127 parts (RFC 7208, 7.3) with a delimiter at the end; what is left becomes one more part */
+	int pos[129 * 2], tlen;
 
 	if (!reversed && ndelim == 0 && delim == canon_delim) {
 		/* Trivial case */
