@@ -770,6 +770,9 @@ http_map_finish(struct rspamd_http_connection *conn,
 	char next_check_date[128];
 	unsigned char *in = NULL;
 	gsize dlen = 0;
+	/* Either `in` or decrypted data that we own */
+	unsigned char *payload = NULL;
+	gsize payload_len = 0;
 	/*
 	 * Validators of the data we have: a new response updates them before it
 	 * is decoded and cached, so they are restored if that fails, otherwise
@@ -947,9 +950,6 @@ http_map_finish(struct rspamd_http_connection *conn,
 
 
 		/* Prepare payload: decrypt (if needed) then optionally decompress */
-		unsigned char *payload = NULL;
-		gsize payload_len = 0;
-
 		if (cbd->bk->is_encrypted) {
 			if (!rspamd_map_secretbox_decrypt_buf(cbd->bk, in, cbd->data_len, &payload, &payload_len)) {
 				msg_err_map("%s(%s): cannot decrypt data", cbd->bk->uri_log,
@@ -979,10 +979,6 @@ http_map_finish(struct rspamd_http_connection *conn,
 							rspamd_inet_address_to_string_pretty(cbd->addr),
 							derr ? derr->message : "unknown error");
 				g_clear_error(&derr);
-				if (cbd->bk->is_encrypted && payload && payload != (unsigned char *) in) {
-					rspamd_explicit_memzero(payload, payload_len);
-					g_free(payload);
-				}
 				MAP_RELEASE(cbd->shmem_data, "shmem_data");
 				goto err;
 			}
@@ -1175,6 +1171,11 @@ http_map_finish(struct rspamd_http_connection *conn,
 	return 0;
 
 err:
+	if (payload != NULL && payload != in) {
+		rspamd_explicit_memzero(payload, payload_len);
+		g_free(payload);
+	}
+
 	if (in != NULL) {
 		/* Failed after the shmem segment has been mapped */
 		munmap(in, dlen);

@@ -23,7 +23,16 @@
 #include "doctest/doctest.h"
 
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#include <sodium.h>
+#include <cerrno>
+#include <csignal>
+#include <list>
 #include <vector>
 #include <utility>
 #include <string>
@@ -32,6 +41,8 @@
 #include "rspamd.h"
 #include "libcryptobox/cryptobox.h"
 #include "libserver/cfg_file.h"
+#include "libserver/http/http_context.h"
+#include "libserver/http/http_message.h"
 #include "libserver/maps/map_helpers.h"
 #include "libserver/maps/map_private.h"
 #include "contrib/libev/ev.h"
@@ -798,6 +809,245 @@ TEST_SUITE("rspamd_maps")
 				CHECK(res[1] == "last => value2");
 			}
 		}
+	}
+
+	/*
+	 * An event loop with a server that gives the same body for each request. The
+	 * client lives in the same loop, so nothing in the server may block.
+	 */
+	struct map_http_server {
+		struct connection {
+			map_http_server &server;
+			std::string request, reply;
+			ev_io ev;
+
+			connection(map_http_server &srv, int conn)
+				: server(srv)
+			{
+				rspamd_socket_nonblocking(conn);
+				ev_io_init(&ev, ready_cb, conn, EV_READ);
+				ev.data = this;
+				ev_io_start(server.loop, &ev);
+			}
+
+			~connection()
+			{
+				ev_io_stop(server.loop, &ev);
+				close(ev.fd);
+			}
+
+			connection(const connection &) = delete;
+			connection &operator=(const connection &) = delete;
+
+			/* Returns false if there is nothing more to do */
+			auto on_ready() -> bool
+			{
+				if (!reply.empty()) {
+					const auto r = write(ev.fd, reply.data(), reply.size());
+					if (r > 0) {
+						reply.erase(0, r);
+					}
+					return r > 0 ? !reply.empty() : errno == EAGAIN;
+				}
+
+				char buf[1024];
+				const auto r = read(ev.fd, buf, sizeof(buf));
+				if (r <= 0) {
+					return r < 0 && errno == EAGAIN;
+				}
+
+				request.append(buf, r);
+				if (request.find("\r\n\r\n") != std::string::npos) {
+					reply = server.make_reply(request.compare(0, 5, "HEAD ") == 0);
+					ev_io_stop(server.loop, &ev);
+					ev_io_set(&ev, ev.fd, EV_WRITE);
+					ev_io_start(server.loop, &ev);
+				}
+				return true;
+			}
+
+			static void ready_cb(struct ev_loop *, ev_io *w, int)
+			{
+				auto *self = static_cast<connection *>(w->data);
+
+				if (!self->on_ready()) {
+					self->server.connections.remove_if([self](const auto &c) { return &c == self; });
+				}
+			}
+		};
+
+		struct ev_loop *loop = ev_loop_new(EVFLAG_AUTO);
+		struct rspamd_http_context *ctx;
+		std::string body;
+		std::list<connection> connections;
+		/* A client can close a connection before it has got the whole reply */
+		void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+		int fd;
+		std::uint16_t port;
+		ev_io ev;
+
+		explicit map_http_server(std::string content)
+			: body(std::move(content))
+		{
+			struct rspamd_http_context_cfg http_cfg;
+			memset(&http_cfg, 0, sizeof(http_cfg));
+			/* The default context of all HTTP connections of the maps */
+			ctx = rspamd_http_context_create_config(&http_cfg, loop, nullptr);
+
+			struct sockaddr_in sin{};
+			socklen_t slen = sizeof(sin);
+			sin.sin_family = AF_INET;
+			sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+			fd = socket(AF_INET, SOCK_STREAM, 0);
+			REQUIRE(fd != -1);
+			REQUIRE(bind(fd, (struct sockaddr *) &sin, sizeof(sin)) == 0);
+			REQUIRE(listen(fd, 8) == 0);
+			REQUIRE(getsockname(fd, (struct sockaddr *) &sin, &slen) == 0);
+			port = ntohs(sin.sin_port);
+			rspamd_socket_nonblocking(fd);
+
+			ev_io_init(&ev, accept_cb, fd, EV_READ);
+			ev.data = this;
+			ev_io_start(loop, &ev);
+		}
+
+		~map_http_server()
+		{
+			connections.clear();
+			ev_io_stop(loop, &ev);
+			close(fd);
+			rspamd_http_context_free(ctx);
+			ev_loop_destroy(loop);
+			signal(SIGPIPE, old_sigpipe);
+		}
+
+		map_http_server(const map_http_server &) = delete;
+		map_http_server &operator=(const map_http_server &) = delete;
+
+		auto make_reply(bool is_head) const -> std::string
+		{
+			char date[128];
+			rspamd_http_date_format(date, sizeof(date), (time_t) rspamd_get_calendar_ticks());
+			const auto head = std::string{"HTTP/1.1 200 OK\r\nConnection: close\r\nDate: "} + date +
+							  "\r\nContent-Length: ";
+
+			return is_head ? head + "0\r\n\r\n" : head + std::to_string(body.size()) + "\r\n\r\n" + body;
+		}
+
+		static void accept_cb(struct ev_loop *, ev_io *w, int)
+		{
+			auto *self = static_cast<map_http_server *>(w->data);
+			const int conn = accept(w->fd, nullptr, nullptr);
+
+			if (conn != -1) {
+				self->connections.emplace_back(*self, conn);
+			}
+		}
+	};
+
+	static auto secretbox_encrypt(const std::string &text, const unsigned char *key) -> std::string
+	{
+		std::string out(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES + text.size(), '\0');
+		auto *nonce = reinterpret_cast<unsigned char *>(out.data());
+		randombytes_buf(nonce, crypto_secretbox_NONCEBYTES);
+		crypto_secretbox_easy(nonce + crypto_secretbox_NONCEBYTES,
+							  reinterpret_cast<const unsigned char *>(text.data()), text.size(),
+							  nonce, key);
+
+		return out;
+	}
+
+	/* Bytes that are allocated now, zero if there is no way to know it */
+	static auto allocated_bytes() -> std::size_t
+	{
+		/* Other systems do not have the second macro at all */
+#ifdef __GLIBC__
+#if __GLIBC_PREREQ(2, 33)
+		const auto info = mallinfo2();
+		return info.uordblks + info.hblkhd;
+#endif
+#endif
+		return 0;
+	}
+
+	TEST_CASE("encrypted HTTP map is released if it cannot be cached")
+	{
+		static unsigned int failed;
+		failed = 0;
+
+		struct rspamd_config cfg{};
+		struct rspamd_map map{};
+		struct rspamd_map_shared_data shared{};
+		struct rspamd_worker worker{};
+		struct rspamd_http_map_cache cache{};
+		struct http_map_data data{};
+		struct rspamd_map_backend backend{};
+		void *user_data = nullptr;
+
+		cfg.maps_cache_dir = (char *) "/nonexistent-maps-cache-dir";
+		map.cfg = &cfg;
+		map.name = (char *) "test";
+		rspamd_strlcpy(map.tag, "test", sizeof(map.tag));
+		map.user_data = &user_data;
+		map.shared = &shared;
+		map.wrk = &worker;
+		map.poll_timeout = 0.01;
+		map.active_http = true;
+		map.read_callback = [](char *, int, struct map_cb_data *, gboolean) -> char * {
+			return nullptr;
+		};
+		map.fin_callback = [](struct map_cb_data *cbd, void **) {
+			failed += cbd->errored;
+		};
+		map.backends = g_ptr_array_new();
+		g_ptr_array_add(map.backends, &backend);
+
+		const std::string text(32 * 1024, 'x');
+		randombytes_buf(backend.secretbox_key, sizeof(backend.secretbox_key));
+		backend.has_secretbox_key = TRUE;
+		backend.is_encrypted = TRUE;
+		backend.protocol = MAP_PROTO_HTTP;
+		backend.uri = backend.uri_log = (char *) "http://127.0.0.1/map.enc";
+		backend.map = &map;
+		backend.data.hd = &data;
+
+		map_http_server server{secretbox_encrypt(text, backend.secretbox_key)};
+		map.event_loop = server.loop;
+		data.cache = &cache;
+		data.host = (char *) "127.0.0.1";
+		data.path = (char *) "/map.enc";
+		data.rest = (char *) "";
+		data.port = server.port;
+
+		/* The first ones also fill all kinds of caches and pools */
+		constexpr unsigned int warmup = 4, checked = 16;
+		std::size_t before = 0;
+
+		rspamd_map_schedule_periodic(&map, RSPAMD_MAP_SCHEDULE_INIT);
+		for (unsigned int i = 0; i < warmup + checked; i++) {
+			REQUIRE(map.scheduled_check != nullptr);
+			ev_invoke(server.loop, &map.scheduled_check->ev, EV_TIMER);
+
+			/* The shared memory of the reply is released by a timer */
+			while (failed == i || data.cur_cache_cbd != nullptr) {
+				ev_run(server.loop, EVRUN_ONCE);
+			}
+			REQUIRE(failed == i + 1);
+
+			if (i + 1 == warmup) {
+				before = allocated_bytes();
+			}
+		}
+
+		/* It used to leak a decrypted copy of the map each time */
+		CHECK(allocated_bytes() < before + checked * text.size() / 2);
+
+		if (map.scheduled_check != nullptr) {
+			ev_timer_stop(server.loop, &map.scheduled_check->ev);
+			g_free(map.scheduled_check);
+		}
+		g_ptr_array_free(map.backends, TRUE);
 	}
 }
 
