@@ -58,13 +58,16 @@ static void
 rspamd_http_entry_free(struct rspamd_http_connection_entry *entry)
 {
 	if (entry != NULL) {
+		/* The connection does not own its socket, and it can be freed here */
+		const int fd = entry->conn->fd;
+
 		rspamd_http_connection_unref(entry->conn);
 		if (entry->rt->finish_handler) {
 			entry->rt->finish_handler(entry);
 		}
 
 		DL_DELETE(entry->rt->conns, entry);
-		close(entry->conn->fd);
+		close(fd);
 		g_free(entry);
 	}
 }
