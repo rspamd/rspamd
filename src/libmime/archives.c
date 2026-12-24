@@ -30,12 +30,6 @@
 
 #include <archive.h>
 #include <archive_entry.h>
-#ifdef HAVE_USELOCALE
-#include <locale.h>
-#ifdef __APPLE__
-#include <xlocale.h>
-#endif
-#endif
 #include <zlib.h>
 #include "ottery.h"
 
@@ -4977,6 +4971,23 @@ enum rspamd_7zip_header_mark {
 								   ((codec_id) == _7Z_CRYPTO_RAR_29) ||   \
 								   ((codec_id) == _7Z_CRYPTO_AES_256_SHA_256))
 
+/*
+ * How a header is packed. The folder and the lists of sizes are kept as they
+ * are written in the archive
+ */
+struct rspamd_7zip_packed {
+	uint64_t pos, num_streams, num_folders;
+	rspamd_ftok_t pack_sizes, folder, unpack_sizes;
+	const unsigned char *digest; /* Of the header, NULL if there is none */
+};
+
+static inline void
+rspamd_7zip_set_token(rspamd_ftok_t *tok, const unsigned char *p, const unsigned char *end)
+{
+	tok->begin = (const char *) p;
+	tok->len = end - p;
+}
+
 static const unsigned char *
 rspamd_7zip_read_bits(struct rspamd_task *task,
 					  const unsigned char *p, const unsigned char *end,
@@ -5075,10 +5086,12 @@ rspamd_7zip_read_digest(struct rspamd_task *task,
 static const unsigned char *
 rspamd_7zip_read_pack_info(struct rspamd_task *task,
 						   const unsigned char *p, const unsigned char *end,
-						   struct rspamd_archive *arch)
+						   struct rspamd_archive *arch,
+						   struct rspamd_7zip_packed *packed)
 {
 	uint64_t pack_pos = 0, pack_streams = 0, i, cur_sz;
 	unsigned char t, next = kSize;
+	const unsigned char *list;
 	/*
 	 *  UINT64 PackPos
 	 *  UINT64 NumPackStreams
@@ -5098,6 +5111,11 @@ rspamd_7zip_read_pack_info(struct rspamd_task *task,
 	SZ_READ_VINT(pack_pos);
 	SZ_READ_VINT(pack_streams);
 
+	if (packed) {
+		packed->pos = pack_pos;
+		packed->num_streams = pack_streams;
+	}
+
 	while (p != NULL && p < end) {
 		SZ_READ_ID(t);
 		msg_debug_archive("7zip: read pack info %xd", t);
@@ -5110,8 +5128,12 @@ rspamd_7zip_read_pack_info(struct rspamd_task *task,
 		switch (t) {
 		case kSize:
 			/* We need to skip pack_streams VINTS */
+			list = p;
 			for (i = 0; i < pack_streams; i++) {
 				SZ_READ_VINT(cur_sz);
+			}
+			if (packed) {
+				rspamd_7zip_set_token(&packed->pack_sizes, list, p);
 			}
 			next = kCRC;
 			break;
@@ -5242,10 +5264,12 @@ static const unsigned char *
 rspamd_7zip_read_coders_info(struct rspamd_task *task,
 							 const unsigned char *p, const unsigned char *end,
 							 struct rspamd_archive *arch,
-							 unsigned int *pnum_folders, unsigned char **pfolder_digests)
+							 unsigned int *pnum_folders, unsigned char **pfolder_digests,
+							 struct rspamd_7zip_packed *packed)
 {
 	uint64_t num_folders = 0, num_sizes = 0, i, tmp;
 	unsigned char t, next = kFolder, *folder_digests = NULL;
+	const unsigned char *list;
 
 	while (p != NULL && p < end) {
 		/*
@@ -5301,6 +5325,7 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 
 			SZ_SKIP_BYTES(1);
 			folder_digests = rspamd_mempool_alloc0(task->task_pool, num_folders);
+			list = p;
 
 			for (i = 0; i < num_folders && p != NULL && p < end; i++) {
 				unsigned int nstreams = 0;
@@ -5308,12 +5333,20 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 				p = rspamd_7zip_read_folder(task, p, end, arch, &nstreams);
 				num_sizes += nstreams;
 			}
+			if (packed && p != NULL) {
+				packed->num_folders = num_folders;
+				rspamd_7zip_set_token(&packed->folder, list, p);
+			}
 			next = kCodersUnPackSize;
 			break;
 		case kCodersUnPackSize:
+			list = p;
 			for (i = 0; i < num_sizes; i++) {
 				SZ_READ_VINT(tmp); /* Unpacked size */
 				msg_debug_archive("7zip: unpacked size (stream=%L) = %L", i, tmp);
+			}
+			if (packed) {
+				rspamd_7zip_set_token(&packed->unpack_sizes, list, p);
 			}
 			next = kCRC;
 			break;
@@ -5321,6 +5354,9 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 			/* One digest per folder; substreams have a list of their own */
 			p = rspamd_7zip_read_digest(task, p, end, arch, num_folders,
 										folder_digests);
+			if (packed && p != NULL && num_folders == 1) {
+				packed->digest = folder_digests[0] ? p - sizeof(uint32_t) : NULL;
+			}
 			break;
 		case kEnd:
 			goto end;
@@ -5434,7 +5470,8 @@ end:
 static const unsigned char *
 rspamd_7zip_read_main_streams_info(struct rspamd_task *task,
 								   const unsigned char *p, const unsigned char *end,
-								   struct rspamd_archive *arch)
+								   struct rspamd_archive *arch,
+								   struct rspamd_7zip_packed *packed)
 {
 	unsigned char t;
 	unsigned int num_folders = 0;
@@ -5478,11 +5515,11 @@ rspamd_7zip_read_main_streams_info(struct rspamd_task *task,
 		 */
 		switch (t) {
 		case kPackInfo:
-			p = rspamd_7zip_read_pack_info(task, p, end, arch);
+			p = rspamd_7zip_read_pack_info(task, p, end, arch, packed);
 			break;
 		case kUnPackInfo:
 			p = rspamd_7zip_read_coders_info(task, p, end, arch, &num_folders,
-											 &folder_digests);
+											 &folder_digests, packed);
 			break;
 		case kSubStreamsInfo:
 			p = rspamd_7zip_read_substreams_info(task, p, end, arch, num_folders,
@@ -5617,16 +5654,68 @@ rspamd_7zip_ucs2_to_utf8(struct rspamd_task *task, const unsigned char *p,
 	return res;
 }
 
+/* Bitmaps: which items have no data, and which of those are empty files, not directories */
+struct rspamd_7zip_empty {
+	rspamd_ftok_t streams, files;
+};
+
+/* The lists may stand after the names, so they are looked for before these are read */
+static void
+rspamd_7zip_find_empty(const unsigned char *p, const unsigned char *end,
+					   struct rspamd_7zip_empty *empty)
+{
+	uint64_t id, sz;
+	int r;
+
+	while ((r = rspamd_archive_7zip_read_vint(p, end - p, &id)) != -1 && id != kEnd) {
+		p += r;
+		r = rspamd_archive_7zip_read_vint(p, end - p, &sz);
+
+		if (r == -1 || sz > (uint64_t) (end - p - r)) {
+			break;
+		}
+
+		p += r;
+
+		if (id == kEmptyStream) {
+			rspamd_7zip_set_token(&empty->streams, p, p + sz);
+			empty->files.len = 0;
+		}
+		else if (id == kEmptyFile) {
+			rspamd_7zip_set_token(&empty->files, p, p + sz);
+		}
+
+		p += sz;
+	}
+}
+
+static inline gboolean
+rspamd_7zip_has_bit(const rspamd_ftok_t *bits, uint64_t i)
+{
+	return i / NBBY < bits->len && (bits->begin[i / NBBY] & (0x80 >> (i % NBBY))) != 0;
+}
+
+/*
+ * In a header that was packed, a slash is added to the names of directories, so
+ * that one named www.site.com is not taken for a program, and an empty name is
+ * told: 7-Zip shows some other name for it. A plain header is listed as it is
+ */
 static const unsigned char *
 rspamd_7zip_read_files_info(struct rspamd_task *task,
 							const unsigned char *p, const unsigned char *end,
-							struct rspamd_archive *arch)
+							struct rspamd_archive *arch, gboolean was_packed)
 {
 	uint64_t nfiles = 0, sz, i;
 	unsigned char t, b;
 	struct rspamd_archive_file *fentry;
+	struct rspamd_7zip_empty empty;
 
 	SZ_READ_VINT(nfiles);
+	memset(&empty, 0, sizeof(empty));
+
+	if (was_packed) {
+		rspamd_7zip_find_empty(p, end, &empty);
+	}
 
 	for (; p != NULL && p < end;) {
 		SZ_READ_ID(t);
@@ -5677,7 +5766,13 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 				arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
 			}
 			else {
+				uint64_t nempty = 0;
+
 				for (i = 0; i < nfiles; i++) {
+					const gboolean no_data = rspamd_7zip_has_bit(&empty.streams, i),
+								   is_dir = no_data && !rspamd_7zip_has_bit(&empty.files, nempty);
+
+					nempty += no_data;
 					/* Zero terminated wchar_t: happy converting... */
 					/* First, find terminator */
 					const unsigned char *fend = NULL, *tp = p;
@@ -5705,6 +5800,7 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 
 					if (fend == p) {
 						/* An empty name, which 7-Zip takes: the names after it are read */
+						arch->flags |= was_packed ? RSPAMD_ARCHIVE_CANNOT_READ : 0;
 						p = fend + 2;
 						continue;
 					}
@@ -5714,6 +5810,10 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 					res = rspamd_7zip_ucs2_to_utf8(task, p, fend, &obfuscated);
 
 					if (res != NULL) {
+						if (is_dir && res->len > 0 && res->str[res->len - 1] != '/') {
+							g_string_append_c(res, '/');
+						}
+
 						fentry = g_malloc0(sizeof(*fentry));
 						fentry->fname = res;
 
@@ -5767,33 +5867,154 @@ end:
 	return p;
 }
 
-#ifdef HAVE_USELOCALE
 /*
- * libarchive converts 7z names (UTF-16LE) to the charset of the current
- * locale, and rspamd runs in the C locale unless LANG is set: there every
- * non-ASCII name fails to convert. The names are converted in a UTF-8 locale
- * instead, created once; (locale_t) 0 if the system has none
+ * The magic (6 bytes), the version (2 bytes), a checksum of the rest, and the
+ * place, the size and the checksum of the header
  */
-static locale_t
-rspamd_archive_utf8_locale(void)
+#define SZ_START_HEADER_LEN 32
+
+static const unsigned char rspamd_7zip_magic[] = {'7', 'z', 0xBC, 0xAF, 0x27, 0x1C};
+
+/*
+ * Makes an archive with one file, whose data is the packed header: libarchive
+ * is only asked to unpack that. It does not read all headers as 7-Zip does, and
+ * to list a symlink it unpacks all data before it, which may take hours or not
+ * end at all, so it does not get the archive itself. `data` is what follows the
+ * start header there. Returns NULL if the header is not one packed folder
+ */
+static GByteArray *
+rspamd_7zip_make_archive(struct rspamd_task *task, const struct rspamd_7zip_packed *packed,
+						 const unsigned char *data, gsize len)
 {
-	static locale_t utf8_locale = (locale_t) 0;
-	static gboolean initialized = FALSE;
+	/* 7-Zip takes no more streams in a folder, and a real header is packed by one or two coders */
+	const uint64_t max_streams = 64;
+	const gsize max_folder = 1024;
+	/* A file with a name of one letter */
+	static const unsigned char files_info[] = {kFilesInfo, 1, kName, 5, 0, 'x', 0, 0, 0, kEnd};
+	const unsigned char *p = (const unsigned char *) packed->pack_sizes.begin,
+						*end = p + packed->pack_sizes.len;
+	uint64_t total = 0, sz, place[2];
+	uint32_t crc;
 
-	if (!initialized) {
-		static const char *names[] = {"C.UTF-8", "en_US.UTF-8", "UTF-8"};
+	if (packed->num_folders != 1 || packed->folder.len > max_folder || packed->unpack_sizes.len == 0 ||
+		packed->num_streams > max_streams || packed->pos > len) {
+		return NULL;
+	}
 
-		initialized = TRUE;
+	for (uint64_t i = 0; i < packed->num_streams; i++) {
+		SZ_READ_VINT(sz);
 
-		for (unsigned int i = 0; i < G_N_ELEMENTS(names) && utf8_locale == (locale_t) 0; i++) {
-			utf8_locale = newlocale(LC_CTYPE_MASK, names[i], (locale_t) 0);
+		if (sz > len - packed->pos - total) {
+			return NULL;
+		}
+
+		total += sz;
+	}
+
+	const unsigned char before_sizes[] = {kHeader, kMainStreamsInfo, kPackInfo, 0, packed->num_streams, kSize},
+						before_folder[] = {kEnd, kUnPackInfo, kFolder, 1, 0},
+						after_folder[] = {kCodersUnPackSize},
+						after_streams[] = {kEnd, kSubStreamsInfo, kEnd, kEnd};
+	GByteArray *res = g_byte_array_sized_new(SZ_START_HEADER_LEN + total + 256);
+
+	g_byte_array_set_size(res, SZ_START_HEADER_LEN);
+	g_byte_array_append(res, data + packed->pos, total);
+	g_byte_array_append(res, before_sizes, sizeof(before_sizes));
+	g_byte_array_append(res, (const guint8 *) packed->pack_sizes.begin, packed->pack_sizes.len);
+	g_byte_array_append(res, before_folder, sizeof(before_folder));
+	g_byte_array_append(res, (const guint8 *) packed->folder.begin, packed->folder.len);
+	g_byte_array_append(res, after_folder, sizeof(after_folder));
+	g_byte_array_append(res, (const guint8 *) packed->unpack_sizes.begin, packed->unpack_sizes.len);
+	g_byte_array_append(res, after_streams, sizeof(after_streams));
+	g_byte_array_append(res, files_info, sizeof(files_info));
+	g_byte_array_append(res, (const guint8 *) "", 1); /* kEnd */
+
+	const gsize header = SZ_START_HEADER_LEN + total;
+
+	place[0] = GUINT64_TO_LE(total);
+	place[1] = GUINT64_TO_LE(res->len - header);
+	crc = GUINT32_TO_LE(crc32(0, res->data + header, res->len - header));
+	memcpy(res->data, rspamd_7zip_magic, sizeof(rspamd_7zip_magic));
+	res->data[6] = 0;
+	res->data[7] = 4;
+	memcpy(res->data + 12, place, sizeof(place));
+	memcpy(res->data + 28, &crc, sizeof(crc));
+	crc = GUINT32_TO_LE(crc32(0, res->data + 12, SZ_START_HEADER_LEN - 12));
+	memcpy(res->data + 8, &crc, sizeof(crc));
+
+	return res;
+}
+
+/* Takes NULL if it is not known how. Returns NULL if the header cannot be unpacked */
+static GByteArray *
+rspamd_7zip_unpack_header(struct rspamd_task *task, const struct rspamd_7zip_packed *packed,
+						  const unsigned char *data, gsize len)
+{
+	/*
+	 * 320 bytes for each file that can be listed, and less if the attachment is
+	 * small: a real header has sizes and checksums in it, which do not pack well
+	 */
+	const gsize max_size = MIN((gsize) max_archive_files * 320, 1024 * 1024 + len * 1000);
+	const gsize chunk = 64 * 1024;
+	GByteArray *archive = NULL, *res;
+
+	if (packed != NULL) {
+		archive = rspamd_7zip_make_archive(task, packed, data, len);
+	}
+
+	if (archive == NULL) {
+		msg_info_task("7zip: cannot read the packed header: %s", "it is not one packed folder");
+		return NULL;
+	}
+
+	struct archive *a = archive_read_new();
+	struct archive_entry *ae;
+	const char *error = NULL;
+	gssize r = -1;
+
+	res = g_byte_array_new();
+	archive_read_support_format_7zip(a);
+
+	if (archive_read_open_memory(a, archive->data, archive->len) == ARCHIVE_OK &&
+		archive_read_next_header(a, &ae) == ARCHIVE_OK) {
+		do {
+			const gsize have = res->len;
+
+			g_byte_array_set_size(res, have + chunk);
+			r = archive_read_data(a, res->data + have, chunk);
+			g_byte_array_set_size(res, have + MAX(r, 0));
+		} while (r > 0 && res->len <= max_size);
+	}
+
+	if (r < 0) {
+		error = archive_error_string(a) ? archive_error_string(a) : "unknown error";
+	}
+	else if (r > 0) {
+		error = "it is too long";
+	}
+	else if (packed->digest != NULL) {
+		uint32_t crc;
+
+		memcpy(&crc, packed->digest, sizeof(crc));
+
+		if (crc32(0, res->data, res->len) != GUINT32_FROM_LE(crc)) {
+			error = "wrong checksum";
 		}
 	}
 
-	return utf8_locale;
-}
-#endif
+	if (error != NULL) {
+		msg_info_task("7zip: cannot read the packed header: %s", error);
+		g_byte_array_free(res, TRUE);
+		res = NULL;
+	}
 
+	archive_read_free(a);
+	g_byte_array_free(archive, TRUE);
+
+	return res;
+}
+
+/* `start` is that of the archive, NULL for a header that was packed */
 static const unsigned char *
 rspamd_7zip_read_next_section(struct rspamd_task *task,
 							  const unsigned char *p, const unsigned char *end,
@@ -5814,124 +6035,49 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 	case kHeader:
 		/* We just skip byte and go further */
 		break;
-	case kEncodedHeader:
-		/*
-		 * In fact, headers are just packed, but we assume it as
-		 * encrypted to distinguish from the normal archives
-		 */
-		{
-			if (arch->files->len > nlisted) {
-				/* This byte follows a plain header, whose names are kept */
-				msg_debug_archive("7zip: encoded header after files; %s", G_STRLOC);
-				return NULL;
-			}
+	case kEncodedHeader: {
+		struct rspamd_7zip_packed packed;
+		GByteArray *header;
 
-			msg_debug_archive("7zip: encoded header, needs to be uncompressed");
-			struct archive *a = archive_read_new();
-			archive_read_support_format_7zip(a);
-			int r = archive_read_open_memory(a, start, end - start);
-			if (r != ARCHIVE_OK) {
-				msg_debug_archive("7zip: cannot open memory archive: %s", archive_error_string(a));
-				archive_read_free(a);
-				arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
-				return NULL;
-			}
-
-			struct archive_entry *ae;
-			/* Whether a name that fails to convert is not valid UTF-16 */
-			gboolean names_utf8 = FALSE;
-#ifdef HAVE_USELOCALE
-			locale_t utf8_locale = rspamd_archive_utf8_locale(), old_locale = (locale_t) 0;
-
-			if (utf8_locale != (locale_t) 0) {
-				old_locale = uselocale(utf8_locale);
-				names_utf8 = TRUE;
-			}
-#endif
-
+		if (arch->files->len > nlisted || start == NULL) {
 			/*
-			 * A name that does not convert gives ARCHIVE_WARN: the entry is
-			 * still read, and the entries after it too
+			 * This byte follows a plain header, whose names are kept, or it is
+			 * in a header that was packed, which 7-Zip does not read
 			 */
-			while ((r = archive_read_next_header(a, &ae)) == ARCHIVE_OK || r == ARCHIVE_WARN) {
-				const char *name = archive_entry_pathname_utf8(ae);
-				struct rspamd_archive_file *f = NULL;
-
-				if (name) {
-					gsize nlen = strlen(name);
-					int32_t off = 0;
-
-					msg_debug_archive("7zip: found file %s", name);
-					f = g_malloc0(sizeof(*f));
-					f->fname = g_string_new_len(name, nlen);
-
-					while (off < (int32_t) nlen) {
-						UChar32 uc;
-
-						U8_NEXT(name, off, (int32_t) nlen, uc);
-
-						if (uc >= 0 && (IS_ZERO_WIDTH_SPACE(uc) || u_iscntrl(uc))) {
-							f->flags |= RSPAMD_ARCHIVE_FILE_OBFUSCATED;
-							arch->flags |= RSPAMD_ARCHIVE_HAS_OBFUSCATED_FILES;
-							break;
-						}
-					}
-				}
-				else if (r == ARCHIVE_WARN) {
-					/*
-					 * libarchive gives nothing of a name it cannot convert: the
-					 * file is kept with U+FFFD for a name, and flagged as a bad
-					 * name in a plain header is
-					 */
-					msg_debug_archive("7zip: found file with a name that cannot be converted");
-					f = g_malloc0(sizeof(*f));
-					f->fname = g_string_new("\xEF\xBF\xBD");
-
-					if (names_utf8) {
-						f->flags |= RSPAMD_ARCHIVE_FILE_OBFUSCATED;
-						arch->flags |= RSPAMD_ARCHIVE_HAS_OBFUSCATED_FILES;
-					}
-				}
-
-				if (f != NULL && !rspamd_archive_file_add(task, arch, f)) {
-					break;
-				}
-
-				archive_read_data_skip(a);
-			}
-
-#ifdef HAVE_USELOCALE
-			if (utf8_locale != (locale_t) 0) {
-				uselocale(old_locale);
-			}
-#endif
-
-			if (archive_read_has_encrypted_entries(a) > 0) {
-				msg_debug_archive("7zip: found encrypted stuff");
-				arch->flags |= RSPAMD_ARCHIVE_ENCRYPTED;
-			}
-			else if (r == ARCHIVE_FATAL || r == ARCHIVE_FAILED) {
-				/* A header packed in a way that is not read here: files may be missing */
-				msg_info_task("7zip: cannot read the packed header: %s",
-							  archive_error_string(a) ? archive_error_string(a) : "unknown error");
-				arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
-			}
-
-			archive_read_free(a);
-			p = NULL; /* Stop internal processor, as we rely on libarchive here */
-			break;
+			msg_debug_archive("7zip: encoded header in a plain one; %s", G_STRLOC);
+			return NULL;
 		}
+
+		msg_debug_archive("7zip: encoded header, needs to be uncompressed");
+		memset(&packed, 0, sizeof(packed));
+		p = rspamd_7zip_read_main_streams_info(task, p, end, arch, &packed);
+
+		if (!(arch->flags & RSPAMD_ARCHIVE_ENCRYPTED)) {
+			start += SZ_START_HEADER_LEN;
+			header = rspamd_7zip_unpack_header(task, p != NULL ? &packed : NULL, start, end - start);
+
+			if (header != NULL) {
+				p = header->data;
+				end = p + header->len;
+				while ((p = rspamd_7zip_read_next_section(task, p, end, arch, NULL, nlisted)) != NULL);
+				g_byte_array_free(header, TRUE);
+			}
+		}
+
+		p = NULL;
+		break;
+	}
 	case kArchiveProperties:
 		p = rspamd_7zip_read_archive_props(task, p, end, arch);
 		break;
 	case kMainStreamsInfo:
-		p = rspamd_7zip_read_main_streams_info(task, p, end, arch);
+		p = rspamd_7zip_read_main_streams_info(task, p, end, arch, NULL);
 		break;
 	case kAdditionalStreamsInfo:
-		p = rspamd_7zip_read_main_streams_info(task, p, end, arch);
+		p = rspamd_7zip_read_main_streams_info(task, p, end, arch, NULL);
 		break;
 	case kFilesInfo:
-		p = rspamd_7zip_read_files_info(task, p, end, arch);
+		p = rspamd_7zip_read_files_info(task, p, end, arch, start == NULL);
 		break;
 	case kEnd:
 		p = NULL;
@@ -5945,14 +6091,6 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 
 	return p;
 }
-
-static const unsigned char rspamd_7zip_magic[] = {'7', 'z', 0xBC, 0xAF, 0x27, 0x1C};
-
-/*
- * The magic (6 bytes), the version (2 bytes), a checksum of the rest, and the
- * place, the size and the checksum of the header
- */
-#define SZ_START_HEADER_LEN 32
 
 /*
  * 7-Zip opens the first archive whose start header has the right checksum,
@@ -5986,8 +6124,8 @@ rspamd_7zip_find_start(const unsigned char *p, const unsigned char *end)
 /*
  * A start header with a version and with zeros after it is that of an archive
  * which was not finished. 7-Zip looks for the header in the last bytes of such
- * a file then. Returns a copy of the archive with the right start header, for
- * libarchive to read it too, or NULL if it is not such an archive
+ * a file then. Returns a copy of the archive with the right start header, or
+ * NULL if it is not such an archive
  */
 static unsigned char *
 rspamd_7zip_recover_start(const unsigned char *start, gsize len)

@@ -696,6 +696,69 @@ context("Archive detection", function()
     assert_false(res.unreadable)
   end)
 
+  test("A packed 7z header is read as 7-Zip reads it", function()
+    local function num(n)
+      return '\240' .. rspamd_util.pack('<I4', n)
+    end
+    local function crc(data)
+      return u32(rspamd_text.fromstring(data):crc32())
+    end
+    -- An archive whose header is `data` unpacked by the coders of `folders`, or a copy of it
+    local function packed(data, folders, size, digest)
+      local info = '\23\6\1\1\9' .. num(#data) .. '\0' .. '\7\11' .. (folders or '\1\0\1\1\0') ..
+          '\12' .. num(size or #data) .. '\10\1' .. (digest or crc(data)) .. '\0\0'
+
+      return '7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 1 + #data) ..
+          rspamd_util.pack('<I8', #info) .. crc(info) .. 'x' .. data .. info
+    end
+    local function header(names, folders)
+      return '\1\4\6\0\1\9\1\0' .. '\7\11' .. (folders or '\1\0\1\1\0') .. '\12\1\0' .. '\8\0\0' ..
+          '\5\1' .. names .. '\0\0'
+    end
+
+    local a, evil = sz_names({ 'a.txt' }), sz_names({ 'evil.exe' })
+    local aes = '\1\0' .. '\1\36\6\241\7\1\2\0\0'
+    -- libarchive reads the data of a property of the archive as a header, and
+    -- the first byte of a long id as all of it. The rest is a dummy property then
+    local real = header(evil):sub(2)
+    local in_property = '\0' .. header(a .. '\25' .. num(#real - 1)):sub(2, -3)
+    local in_long_id = string.rep('\0', 43) .. a .. '\25' .. num(#evil)
+    -- 3 MB of zeros before the names
+    local bzip2 = tostring(rspamd_util.decode_base64(table.concat {
+      'QlpoOTFBWSZTWePU08oAW/DxjeIAKCAAAwIkAUBAAEEAQAAACCAAUKaZGJiYgmqqMhjU9Q9T',
+      'jVIEXGyIEWM84znm9RAi6x2+Z7/vCta1tSBF/F3JFOFCQ49TTyg=' }))
+    -- The second file is a symlink: libarchive waits for more data than there is
+    local symlink = tostring(rspamd_util.decode_base64(table.concat {
+      'N3q8ryccAARW73KHUgAAAAAAAAASAAAAAAAAAJ2z5pR4eHh4eHh4eHh4AQQGAAEJCgAHCwEA',
+      'AQEADGQACA0CCRQAAAUCER0AZgAwAC4AdAB4AHQAAABmADEALgB0AHgAdAAAABUKAQAAgKSB',
+      'AID/oQAAFwYKAQlIAAcLAQABAQAMSAAA' }))
+
+    for _, c in ipairs({
+      { packed(header(evil)), 'evil.exe' },
+      { packed('\1\2\48' .. num(#in_property) .. in_property .. '\0' .. real), 'evil.exe' },
+      { packed(header('\128\48' .. num(#in_long_id) .. in_long_id .. evil)), 'evil.exe' },
+      { symlink, 'f0.txt|f1.txt' },
+      -- A directory, an empty file and a directory: the end of the first name is no extension
+      { packed('\1\5\3' .. '\14\1\224' .. '\15\1\64' .. sz_names({ 'site.com', 'empty.txt', 'b/' }) .. '\0\0'),
+        'b/|empty.txt|site.com/' },
+      -- 7-Zip shows some other name for an empty one
+      { packed(header(evil .. sz_names({ '' }))), 'evil.exe', 'unreadable' },
+      { packed(header(evil, aes)), 'evil.exe', 'encrypted' },
+      { packed(header(evil), aes), '', 'encrypted' },
+      -- Less than it was, not what it was, too much of it, two folders of it, one that is packed again
+      { packed(header(evil), nil, 200), '', 'unreadable' },
+      { packed(header(evil), nil, nil, crc('evil')), '', 'unreadable' },
+      { packed(bzip2, '\1\0' .. '\1\3\4\2\2', 3000031, '\137\139\134\216'), '', 'unreadable' },
+      { packed(header(evil), '\2\0' .. '\1\1\0' .. '\1\1\0'), '', 'unreadable' },
+      { packed(packed(header(evil)):sub(34 + #header(evil))), '', 'unreadable' },
+    }) do
+      local res = look(c[1])
+      assert_equal(c[2], sorted(res.names))
+      assert_equal(c[3] == 'unreadable', res.unreadable)
+      assert_equal(c[3] == 'encrypted', res.encrypted)
+    end
+  end)
+
   test("Names that share a hash of no secret cost what other names cost", function()
     -- "Aa" and "BB" have one hash under h * 31 + c, and so has any row of them
     local function many(colliding)

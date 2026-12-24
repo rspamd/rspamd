@@ -82,7 +82,7 @@ AHQAeAB0AAAAAAA=
 ]]
 
   -- The odd-offset archive with its header packed (kEncodedHeader), the way
-  -- 7-Zip writes it by default: libarchive lists those
+  -- 7-Zip writes it by default
   local packed_header_b64 = [[
 N3q8ryccAASx8LXHVwAAAAAAAAASAAAAAAAAAACkRhloZWxsbyEKeAoBBAYAAgkHAgAHCwIA
 AQEAAQEADAcCAAgKAQLh/38fCOpGAAAFAhkFAAAAAAARHQBhAC4AdAB4AHQAAACsID3YAN4u
@@ -176,7 +176,7 @@ AHQAeAB0AAAAAAAXBgkBCU4ABwsBAAEBAAxOAAA=
     local names, obfuscated = list(packed_lone_lead_b64)
     assert_rspamd_table_eq({
       actual = names,
-      expect = { "\239\191\189", "a.txt" },
+      expect = { "\226\130\172\239\191\189A.txt", "a.txt" },
     })
     assert_true(obfuscated, "the archive is not flagged as obfuscated")
   end)
