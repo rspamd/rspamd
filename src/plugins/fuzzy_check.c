@@ -739,6 +739,15 @@ static void fuzzy_insert_result(struct fuzzy_client_session *session,
 #define FUZZY_TCP_RETAIN(x) REF_RETAIN(x)
 #define FUZZY_TCP_RELEASE(x) REF_RELEASE(x)
 
+static void
+fuzzy_tcp_write_buf_free(gpointer p)
+{
+	struct fuzzy_tcp_write_buf *buf = (struct fuzzy_tcp_write_buf *) p;
+
+	g_free(buf->data);
+	g_free(buf);
+}
+
 /**
  * Free TCP connection resources (called by reference counting)
  */
@@ -752,7 +761,7 @@ fuzzy_tcp_connection_free(struct fuzzy_tcp_connection *conn)
 	}
 
 	if (conn->write_queue) {
-		g_queue_free(conn->write_queue);
+		g_queue_free_full(conn->write_queue, fuzzy_tcp_write_buf_free);
 	}
 
 	msg_debug("fuzzy_tcp: freeing connection to %s for rule %s",
@@ -1322,8 +1331,7 @@ fuzzy_tcp_write_handler(struct fuzzy_tcp_connection *conn)
 		if (buf->bytes_written >= buf->total_len) {
 			/* Buffer fully sent, remove from queue and free */
 			g_queue_pop_head(conn->write_queue);
-			g_free(buf->data);
-			g_free(buf);
+			fuzzy_tcp_write_buf_free(buf);
 		}
 		else {
 			/* Partial write, wait for next event */
