@@ -274,6 +274,17 @@ context("Archive detection", function()
     assert_equal(0, #res.names)
   end)
 
+  test("The number of digests in a 7z file is not cut to 32 bits", function()
+    -- A folder of 2^32 + 1 files and a digest of one
+    local header = '\1\4' .. '\7\11\1\0' .. '\1\1\0' .. '\12\1\0' ..
+        '\8\13' .. '\248\1\0\0\0\1' .. '\10\1\222\173\190\239' .. '\0' .. '\0' ..
+        '\5\1' .. sz_names({ 'evil.exe' }) .. '\0\0'
+    local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+      rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+    assert_equal(0, #res.names)
+    assert_true(res.unreadable)
+  end)
+
   test("Names of a 7z file are read past what is not known", function()
     assert_equal('a.txt|evil.exe', sorted(look(sz(2, sz_names({ 'a.txt', 'evil.exe' }))).names))
     -- A property of another kind before the names, and one that is not known

@@ -4999,8 +4999,7 @@ rspamd_7zip_read_digest(struct rspamd_task *task,
 	}
 
 	unsigned char all_defined = *p;
-	uint64_t i;
-	unsigned int num_defined = 0;
+	uint64_t num_defined = 0;
 	/*
 	 * BYTE AllAreDefined
 	 *  if (AllAreDefined == 0)
@@ -5021,16 +5020,23 @@ rspamd_7zip_read_digest(struct rspamd_task *task,
 			return NULL;
 		}
 
-		p = rspamd_7zip_read_bits(task, p, end, arch, num_streams, &num_defined);
+		unsigned int bits_set = 0;
+
+		p = rspamd_7zip_read_bits(task, p, end, arch, num_streams, &bits_set);
 
 		if (p == NULL) {
 			return NULL;
 		}
+
+		num_defined = bits_set;
 	}
 
-	for (i = 0; i < num_defined; i++) {
-		SZ_SKIP_BYTES(sizeof(uint32_t));
+	if (num_defined > (uint64_t) (end - p) / sizeof(uint32_t)) {
+		msg_debug_archive("7zip archive is invalid (truncated digests)");
+		return NULL;
 	}
+
+	p += num_defined * sizeof(uint32_t);
 
 	if (pdigest_read) {
 		*pdigest_read = num_defined;
