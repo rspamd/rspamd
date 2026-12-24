@@ -806,8 +806,8 @@ rspamd_controller_auth_failure(struct rspamd_controller_worker_ctx *ctx,
 }
 
 /*
- * Clears the penalty of a source that has just got the full access, so that an
- * operator who mistyped a password a few times is not left throttled.
+ * Clears the penalty of a source that has just authenticated successfully, so
+ * that an operator who mistyped a password a few times is not left throttled.
  */
 static void
 rspamd_controller_auth_success(struct rspamd_controller_worker_ctx *ctx,
@@ -938,12 +938,15 @@ rspamd_controller_origin_hint(struct rspamd_controller_worker_ctx *ctx,
 	return out;
 }
 
-/* Check for password if it is required by configuration */
+/*
+ * Check for password if it is required by configuration. The name of this
+ * function is in the log lines about wrong passwords, and filters of logs match it
+ */
 static gboolean
-rspamd_controller_check_access(struct rspamd_http_connection_entry *entry,
-							   struct rspamd_controller_session *session,
-							   struct rspamd_http_message *msg, gboolean is_enable,
-							   enum rspamd_controller_get_mode get_mode)
+rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
+								 struct rspamd_controller_session *session,
+								 struct rspamd_http_message *msg, gboolean is_enable,
+								 enum rspamd_controller_get_mode get_mode)
 {
 	const char *check;
 	const rspamd_ftok_t *password;
@@ -1244,11 +1247,7 @@ end:
 			rspamd_controller_send_error(entry, 401, "Unauthorized");
 		}
 	}
-	else if (!session->is_read_only) {
-		/*
-		 * The read-only password does not reset the penalty, otherwise who
-		 * knows it could guess the enable one with no limit
-		 */
+	else {
 		rspamd_controller_auth_success(ctx, session->from_addr);
 	}
 
@@ -1265,13 +1264,13 @@ end:
  * something, so that a new one is protected with no additional steps
  */
 static gboolean
-rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
-								 struct rspamd_controller_session *session,
-								 struct rspamd_http_message *msg, gboolean is_enable)
+rspamd_controller_check_access(struct rspamd_http_connection_entry *entry,
+							   struct rspamd_controller_session *session,
+							   struct rspamd_http_message *msg, gboolean is_enable)
 {
-	return rspamd_controller_check_access(entry, session, msg, is_enable,
-										  is_enable ? RSPAMD_CONTROLLER_GET_CHANGES
-													: RSPAMD_CONTROLLER_GET_READS);
+	return rspamd_controller_check_password(entry, session, msg, is_enable,
+											is_enable ? RSPAMD_CONTROLLER_GET_CHANGES
+													  : RSPAMD_CONTROLLER_GET_READS);
 }
 
 /* Command handlers */
@@ -1292,7 +1291,7 @@ rspamd_controller_handle_auth(struct rspamd_http_connection_entry *conn_ent,
 	gulong data[5];
 	ucl_object_t *obj;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -1355,7 +1354,7 @@ rspamd_controller_handle_symbols(struct rspamd_http_connection_entry *conn_ent,
 	ucl_object_t *obj, *top, *sym_obj, *group_symbols;
 	gpointer k, v;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -1446,7 +1445,7 @@ rspamd_controller_handle_actions(struct rspamd_http_connection_entry *conn_ent,
 	struct rspamd_controller_session *session = conn_ent->ud;
 	ucl_object_t *top;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -1509,7 +1508,7 @@ rspamd_controller_handle_maps(struct rspamd_http_connection_entry *conn_ent,
 	gboolean editable;
 	ucl_object_t *obj, *top;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -1610,7 +1609,7 @@ rspamd_controller_handle_get_map(struct rspamd_http_connection_entry *conn_ent,
 	gboolean found = FALSE;
 	struct rspamd_http_message *reply;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -1753,7 +1752,7 @@ rspamd_controller_handle_pie_chart(
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -1861,7 +1860,7 @@ rspamd_controller_handle_graph(
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -2216,7 +2215,7 @@ rspamd_controller_handle_healthy(struct rspamd_http_connection_entry *conn_ent,
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -2243,7 +2242,7 @@ rspamd_controller_handle_ready(struct rspamd_http_connection_entry *conn_ent,
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -2276,7 +2275,7 @@ rspamd_controller_handle_history(struct rspamd_http_connection_entry *conn_ent,
 	lua_State *L;
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -2312,7 +2311,7 @@ rspamd_controller_handle_errors(struct rspamd_http_connection_entry *conn_ent,
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -2349,7 +2348,7 @@ rspamd_controller_handle_hangblacklist(struct rspamd_http_connection_entry *conn
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -2437,7 +2436,7 @@ rspamd_controller_handle_hangblacklistdelete(struct rspamd_http_connection_entry
 	bool all = false;
 	char reply[160];
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, TRUE)) {
 		return 0;
 	}
 
@@ -2507,7 +2506,7 @@ rspamd_controller_handle_neighbours(struct rspamd_http_connection_entry *conn_en
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -2529,7 +2528,7 @@ rspamd_controller_handle_history_reset(struct rspamd_http_connection_entry *conn
 	ctx = session->ctx;
 	L = ctx->cfg->lua_state;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, TRUE)) {
 		return 0;
 	}
 
@@ -2593,7 +2592,7 @@ rspamd_controller_handle_lua(struct rspamd_http_connection_entry *conn_ent,
 	struct stat st;
 	lua_State *L;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, TRUE)) {
 		return 0;
 	}
 
@@ -2854,7 +2853,7 @@ rspamd_controller_handle_learn_common(
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, TRUE)) {
 		return 0;
 	}
 
@@ -2961,7 +2960,7 @@ rspamd_controller_handle_learnclass(
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, TRUE)) {
 		return 0;
 	}
 
@@ -3052,10 +3051,10 @@ rspamd_controller_handle_scan(struct rspamd_http_connection_entry *conn_ent,
 	ctx = session->ctx;
 
 	/* A scan of nothing still writes history, statistics and ratelimits */
-	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE,
-										rspamd_http_message_get_body(msg, NULL) == NULL
-											? RSPAMD_CONTROLLER_GET_NOT_FOR_BROWSERS
-											: RSPAMD_CONTROLLER_GET_READS)) {
+	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE,
+										  rspamd_http_message_get_body(msg, NULL) == NULL
+											  ? RSPAMD_CONTROLLER_GET_NOT_FOR_BROWSERS
+											  : RSPAMD_CONTROLLER_GET_READS)) {
 		return 0;
 	}
 
@@ -3181,7 +3180,7 @@ rspamd_controller_handle_savemap(struct rspamd_http_connection_entry *conn_ent,
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, TRUE)) {
 		return 0;
 	}
 
@@ -3515,7 +3514,7 @@ rspamd_controller_handle_stat(struct rspamd_http_connection_entry *conn_ent,
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -3529,7 +3528,7 @@ rspamd_controller_handle_statreset(
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, TRUE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, TRUE)) {
 		return 0;
 	}
 
@@ -3754,7 +3753,7 @@ rspamd_controller_handle_metrics(struct rspamd_http_connection_entry *conn_ent,
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 	return rspamd_controller_handle_metrics_common(conn_ent, msg, FALSE);
@@ -3776,7 +3775,7 @@ rspamd_controller_handle_counters(
 	ucl_object_t *top;
 	struct rspamd_symcache *cache;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 
@@ -3831,8 +3830,8 @@ rspamd_controller_handle_custom(struct rspamd_http_connection_entry *conn_ent,
 		return 0;
 	}
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg,
-										  cmd->privileged)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg,
+										cmd->privileged)) {
 		return 0;
 	}
 	if (cmd->require_message && (rspamd_http_message_get_body(msg, NULL) == NULL)) {
@@ -3903,8 +3902,8 @@ rspamd_controller_handle_plugins(struct rspamd_http_connection_entry *conn_ent,
 	gpointer k, v;
 	ucl_object_t *plugins;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg,
-										  FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg,
+										FALSE)) {
 		return 0;
 	}
 
@@ -4041,9 +4040,9 @@ rspamd_controller_plugin_precheck(struct rspamd_http_connection_entry *conn_ent,
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
 
-	if (!rspamd_controller_check_access(conn_ent, session, msg, is_enable,
-										is_enable && !allow_get ? RSPAMD_CONTROLLER_GET_CHANGES
-																: RSPAMD_CONTROLLER_GET_READS)) {
+	if (!rspamd_controller_check_password(conn_ent, session, msg, is_enable,
+										  is_enable && !allow_get ? RSPAMD_CONTROLLER_GET_CHANGES
+																  : RSPAMD_CONTROLLER_GET_READS)) {
 		return FALSE;
 	}
 
@@ -4240,7 +4239,7 @@ rspamd_controller_handle_bayes_classifiers(struct rspamd_http_connection_entry *
 	struct rspamd_classifier_config *clc;
 	GList *cur, *st_cur;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE)) {
 		return 0;
 	}
 

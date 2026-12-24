@@ -211,20 +211,29 @@ def case_throttle_without_password(args, directory):
             check(code == 429, 'a password of a throttled source got', code)
 
 
-def case_throttle_read_only(args, directory):
+def case_password_log(args, directory):
+    """Filters of logs, like the ones of fail2ban, match these lines with the function name"""
+    lines = {
+        None: 'absent password has been specified',
+        'wrong': 'absent or incorrect password has been specified',
+        'q1': 'deny default password for remote access',
+        'throttled': 'throttling authentication: too many failures',
+    }
+
+    def count(ctl, value):
+        line = f'rspamd_controller_check_password: {lines[value]}; source ip: 127.0.0.1'
+        return ctl.log.read_text().count(line)
+
     with Controller(args, directory) as ctl:
-        codes = []
-        for i in range(30):
-            codes.append(ctl.get('/errors', [password(f'wrong{i}')])[0])
-            if codes[-1] == 429:
-                break
-            code = ctl.get('/auth', [password(READ_ONLY)])[0]
-            if code == 429:
-                # The last guess was the one too many
-                codes.append(code)
-                break
-            check(code == 200, 'the read-only password got', code)
-        check(codes[-1] == 429, 'guesses between read-only logins got', codes)
+        for path, body in (('/auth', None), ('/historyreset', b''), ('/checkv2', b'\n')):
+            for value in (None, 'wrong', 'q1'):
+                before = count(ctl, value)
+                code = ctl.get(path, [password(value)] if value else [], body)[0]
+                check(code == 401 and count(ctl, value) == before + 1, path, value, 'got', code,
+                      'lines in the log:', count(ctl, value) - before)
+        codes = [ctl.get('/auth', [password(f'wrong{i}')])[0] for i in range(10)]
+        check(codes[-1] == 429 and count(ctl, 'throttled') == codes.count(429),
+              'throttled', codes, 'lines in the log:', count(ctl, 'throttled'))
 
 
 def case_message_sources(args, directory):

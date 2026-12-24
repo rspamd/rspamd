@@ -140,7 +140,7 @@ fuzzy_check {{
     # ASan memory-safety errors still fail, regardless of allocation origin.
     def controller_allocation(block):
         return any('in ' + name + ' ' in block for name in (
-            'rspamd_controller_check_access', 'rspamd_controller_handle_custom'))
+            'rspamd_controller_check_password', 'rspamd_controller_handle_custom'))
 
     return leak_reports(directory, process.pid, controller_allocation) if sanitized else []
 

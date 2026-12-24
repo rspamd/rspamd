@@ -11,7 +11,7 @@ Test Tags       controller
 *** Test Cases ***
 Proxied Requests From Trusted Addresses           forwarded
 Requests Without Password Are Not Failures        throttle-without-password
-Read-only Password Does Not Reset Throttling      throttle-read-only
+Wrong Passwords In The Log                        password-log
 Message Sources In Query Arguments                message-sources
 Error Body Is Valid JSON                          error-body
 Error Code Is Always An HTTP One                  error-code

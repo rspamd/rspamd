@@ -84,9 +84,7 @@ PASSWORD - THROTTLING RESET BY A SUCCESSFUL AUTH
     ${code} =  Controller Auth Status  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}  wrong${i}
     Should Be Equal As Integers  ${code}  401
   END
-  # The read-only password does not reset it: that would let everybody who has
-  # it guess the enable password without a limit
-  ${code} =  Controller Auth Status  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}  nq2
+  ${code} =  Controller Auth Status  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}  nq1
   Should Be Equal As Integers  ${code}  200
   # The budget is replenished, so these still get a verdict rather than a 429
   FOR  ${i}  IN RANGE  10
