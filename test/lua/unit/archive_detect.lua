@@ -431,6 +431,33 @@ context("Archive detection", function()
     assert_true(res.unreadable)
   end)
 
+  test("A 7z file may have any number of folders", function()
+    -- As 7-Zip writes with -ms=off: a folder with a digest for each of 10000 files
+    local n = 10000
+    local num = '\192' .. rspamd_util.pack('<I2', n)
+    local crcs = string.rep('\222\173\190\239', n)
+    local bitmap = '\0' .. string.rep('\255', n / 8)
+    local names = '\0' .. string.rep(wide('a.exe') .. '\0\0', n)
+    local pack = '\6\0' .. num .. '\9' .. string.rep('\1', n) .. '\0'
+    local folders = '\7\11' .. num .. '\0' .. string.rep('\1\1\0', n) .. '\12' .. string.rep('\1', n)
+    local files = '\5' .. num .. '\17\224' .. rspamd_util.pack('<I3', #names) .. names .. '\0'
+
+    for _, streams in ipairs({
+      pack .. folders .. '\10\1' .. crcs .. '\0',
+      pack .. folders .. '\0' .. '\8\10\1' .. crcs .. '\0',
+      -- One bit for each digest
+      pack .. folders .. '\10' .. bitmap .. crcs .. '\0',
+      pack .. folders .. '\0' .. '\8\10' .. bitmap .. crcs .. '\0',
+    }) do
+      local header = '\1\4' .. streams .. '\0' .. files .. '\0'
+      local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+        rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+      assert_equal(n, #res.names)
+      assert_equal('a.exe', res.names[n])
+      assert_false(res.unreadable)
+    end
+  end)
+
   test("Names of a 7z file are read past what is not known", function()
     assert_equal('a.txt|evil.exe', sorted(look(sz(2, sz_names({ 'a.txt', 'evil.exe' }))).names))
     -- A property of another kind before the names, and one that is not known

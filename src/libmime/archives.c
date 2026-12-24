@@ -4980,10 +4980,11 @@ enum rspamd_7zip_header_mark {
 static const unsigned char *
 rspamd_7zip_read_bits(struct rspamd_task *task,
 					  const unsigned char *p, const unsigned char *end,
-					  struct rspamd_archive *arch, unsigned int nbits,
+					  struct rspamd_archive *arch, gsize nbits,
 					  unsigned int *pbits_set, unsigned char *bits)
 {
-	unsigned mask = 0, avail = 0, i;
+	unsigned mask = 0, avail = 0;
+	gsize i;
 	gboolean bit_set = 0;
 
 	for (i = 0; i < nbits; i++) {
@@ -5045,8 +5046,8 @@ rspamd_7zip_read_digest(struct rspamd_task *task,
 		}
 	}
 	else {
-		if (num_streams > 8192) {
-			/* Gah */
+		if (num_streams > (uint64_t) (end - p) * NBBY) {
+			msg_debug_archive("7zip archive is invalid (truncated bitmap)");
 			return NULL;
 		}
 
@@ -5282,14 +5283,9 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 			SZ_READ_VINT(num_folders);
 			msg_debug_archive("7zip: nfolders=%L", num_folders);
 
-			if (num_folders > 8192) {
-				/* Gah */
-				msg_debug_archive("7zip: too many folders: %L", num_folders);
-				return NULL;
-			}
-
-			if (p >= end) {
-				msg_debug_archive("7zip archive is invalid (truncated); %s", G_STRLOC);
+			/* Each folder takes a byte at least, and there is one more before them */
+			if (num_folders >= (uint64_t) (end - p)) {
+				msg_debug_archive("7zip archive is invalid (%L folders); %s", num_folders, G_STRLOC);
 				return NULL;
 			}
 
@@ -5359,11 +5355,6 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 	 */
 	uint64_t num_sizes = 0, num_digests = 0, i, tmp;
 	gboolean digests_only = FALSE;
-
-	if (num_folders > 8192) {
-		/* Gah */
-		return NULL;
-	}
 
 	/* The digest of a folder with a single stream is not listed if the folder has it */
 	for (i = 0; i < num_folders; i++) {
