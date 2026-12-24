@@ -208,7 +208,8 @@ struct rspamd_map {
 	struct ev_loop *event_loop;
 	struct rspamd_worker *wrk;
 	char *description;
-	char *name;
+	char *name;     /* a key; often the uri of the first backend with its HTTP userinfo */
+	char *name_log; /* name with HTTP userinfo redacted; safe for logging */
 	uint32_t id;
 	struct map_periodic_cbdata *scheduled_check;
 	rspamd_map_tmp_dtor tmp_dtor;
