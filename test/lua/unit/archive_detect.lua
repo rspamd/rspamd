@@ -202,6 +202,19 @@ context("Archive detection", function()
     assert_equal(sorted(plain.names), sorted(res.names))
   end)
 
+  test("A 7z folder of several packed streams has one digest", function()
+    -- BCJ2 as 7-Zip packs programs: 4 coders, 7 streams in and 4 out, 4 packed
+    local lzma = '\35\3\1\1' .. '\5\93\0\0\1\0'
+    local folder = '\4' .. '\20\3\3\1\27\4\1' .. lzma .. lzma .. lzma ..
+        '\0\1' .. '\1\2' .. '\2\3' .. '\6\5\4\3'
+    local header = '\1\4' .. '\7\11\1\0' .. folder .. '\12\9\9\9\9' .. '\10\1\222\173\190\239' .. '\0' ..
+        '\8\0' .. '\0' .. '\5\1' .. sz_names({ 'evil.exe' }) .. '\0\0'
+    local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+      rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+    assert_equal('evil.exe', sorted(res.names))
+    assert_false(res.unreadable)
+  end)
+
   test("A zip file sent as a text file to save is an archive", function()
     local text = string.rep('Just some words of plain text here. ', 8) .. '\r\n'
     local locals, cd, eocd = zip_pieces(two)

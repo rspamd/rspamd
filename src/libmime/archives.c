@@ -5202,7 +5202,8 @@ rspamd_7zip_read_folder(struct rspamd_task *task,
 	}
 
 	*pnstreams = noutstreams;
-	(*ndigests) += npacked;
+	/* A digest is of the unpacked folder, however many streams it packs */
+	(*ndigests)++;
 
 	return p;
 }
@@ -5300,19 +5301,7 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 			}
 			break;
 		case kCRC:
-			/*
-			 * Here are dragons. Spec tells that here there could be up
-			 * to nfolders digests. However, according to the actual source
-			 * code, in case of multiple out streams there should be digests
-			 * for all out streams.
-			 *
-			 * In the real life (tm) it is even more idiotic: all these digests
-			 * are in another section! But that section needs number of digests
-			 * that are absent here. It is the most stupid thing I've ever seen
-			 * in any file format.
-			 *
-			 * I hope there *WAS* some reason to do such shit...
-			 */
+			/* One digest per folder; substreams have a list of their own */
 			p = rspamd_7zip_read_digest(task, p, end, arch, num_digests,
 										&digests_read);
 			break;
