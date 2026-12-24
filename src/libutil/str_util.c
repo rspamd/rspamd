@@ -3816,9 +3816,14 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 		d += 4;
 	}
 
+	/* Whether a backslash of the regexp stands before the current byte and escapes it */
+	gboolean after_backslash = FALSE, is_backslash = FALSE;
+
 	while (p < end) {
 		g_assert(d < dend);
 		t = *p++;
+		after_backslash = is_backslash;
+		is_backslash = t == '\\' && !after_backslash && (flags & RSPAMD_REGEXP_ESCAPE_RE);
 
 		switch (t) {
 		case '[':
@@ -3886,6 +3891,11 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 				}
 			}
 			else if (t & 0x80 || !g_ascii_isprint(t)) {
+				if (after_backslash) {
+					/* It has no meaning here, but it would escape the one that we add */
+					d--;
+				}
+
 				if (!(flags & RSPAMD_REGEXP_ESCAPE_UTF)) {
 					*d++ = '\\';
 					*d++ = 'x';
