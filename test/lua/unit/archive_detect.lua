@@ -759,6 +759,61 @@ context("Archive detection", function()
     end
   end)
 
+  test("A 7z file after other data that cannot be read is told", function()
+    local front = 'MZ' .. string.rep('\0', 200)
+    -- The place, the size and the checksum of the header, with the right checksum of them or not
+    local function start(place, size, right)
+      local rest = rspamd_util.pack('<I8', place) .. rspamd_util.pack('<I8', size) .. '\0\0\0\0'
+
+      return '7z\188\175\39\28\0\4' .. (right and u32(rspamd_text.fromstring(rest):crc32()) or 'none') .. rest
+    end
+
+    local unknown = '\23' .. string.rep('\255', 40)
+    local unread = start(0, #unknown, true) .. unknown
+
+    for _, c in ipairs({
+      { unread, true },
+      { start(4, #unknown, true) .. 'data' .. unknown, true },
+      { start(0, #unknown) .. unknown .. unread, true },
+      -- As in a program that knows the magic
+      { start(0, #unknown) .. unknown, false },
+      -- An archive with no files
+      { start(0, 0, true) .. unknown, false },
+      { start(0, 0, true), false },
+    }) do
+      local res = look(front .. c[1])
+      assert_equal('exe', res.ext)
+      assert_equal(c[2], res.is_archive)
+      assert_equal('', sorted(res.names))
+
+      if c[2] then
+        assert_equal('7z', res.type)
+        assert_true(res.unreadable)
+      end
+    end
+
+    -- An archive after it is listed all the same
+    local res = look(front .. unread .. unread .. sz(1, sz_names({ 'evil.exe' })))
+    assert_equal('evil.exe', sorted(res.names))
+    assert_true(res.unreadable)
+
+    -- Such bytes in a text that is shown do not make it an archive: its words would not be read
+    local html = 'MZ <html><body>words <a href="http://html.example.com/a">here</a> ' .. unread .. ' more</body></html>'
+    res = look(html, 'text/html')
+    assert_equal('exe', res.ext)
+    assert_false(res.is_archive)
+    assert_true(res.is_text)
+
+    local _, task = rspamd_task.load_from_string(table.concat({
+      "Subject: text", "MIME-Version: 1.0", 'Content-Type: multipart/alternative; boundary="b1"', "",
+      "--b1", "Content-Type: text/html", "Content-Disposition: attachment", "Content-Transfer-Encoding: base64", "",
+      tostring(rspamd_util.encode_base64(html, 76)), "--b1--", "" }, "\r\n"), rspamd_config)
+    task:process_message()
+    assert_equal(1, #task:get_text_parts())
+    assert_equal(1, #task:get_urls())
+    task:destroy()
+  end)
+
   test("Names that share a hash of no secret cost what other names cost", function()
     -- "Aa" and "BB" have one hash under h * 31 + c, and so has any row of them
     local function many(colliding)

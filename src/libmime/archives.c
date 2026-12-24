@@ -6262,6 +6262,14 @@ rspamd_archive_process_7zip(struct rspamd_task *task,
 			arch->flags |= kept;
 		}
 
+		if (opened != NULL) {
+			uint64_t header_len;
+
+			memcpy(&header_len, opened + 20, sizeof(header_len));
+			/* With no header it is an archive with no files, and nothing to tell of */
+			arch->flags |= header_len != 0 ? RSPAMD_ARCHIVE_CHECKED : 0;
+		}
+
 		g_free(recovered);
 	}
 
@@ -6439,6 +6447,28 @@ set:
 	arch->size = part->parsed_data.len;
 }
 
+/* An alternative is shown, whatever its disposition says */
+static gboolean
+rspamd_archive_part_is_alternative(const struct rspamd_mime_part *part)
+{
+	static const rspamd_ftok_t alternative = {.begin = "alternative", .len = sizeof("alternative") - 1};
+
+	return part->parent_part != NULL && part->parent_part->ct != NULL &&
+		   rspamd_ftok_casecmp(&part->parent_part->ct->subtype, &alternative) == 0;
+}
+
+/* A part that a mail client shows as text: declared as text and not a file to save */
+static gboolean
+rspamd_archive_part_is_text(const struct rspamd_mime_part *part)
+{
+	if (part->cd != NULL && part->cd->type == RSPAMD_CT_ATTACHMENT) {
+		return FALSE;
+	}
+
+	return (part->flags & RSPAMD_MIME_PART_TEXT_CONTENT) ||
+		   (part->ct != NULL && (part->ct->flags & RSPAMD_CONTENT_TYPE_TEXT));
+}
+
 /*
  * Whether a part that was not detected as an archive is looked at for one
  * with data in front of it, which the unpackers open: a part of no known
@@ -6449,7 +6479,6 @@ static gboolean
 rspamd_archive_part_may_hide(const struct rspamd_mime_part *part)
 {
 	const char *ext = part->detected_ext;
-	static const rspamd_ftok_t alternative = {.begin = "alternative", .len = sizeof("alternative") - 1};
 
 	if (ext == NULL && part->detected_type == NULL) {
 		return TRUE;
@@ -6476,9 +6505,7 @@ rspamd_archive_part_may_hide(const struct rspamd_mime_part *part)
 					g_ascii_strncasecmp(fn->begin + fn->len - elen, names[i], elen) == 0;
 		}
 
-		/* An alternative is shown, whatever its disposition says */
-		return named && !(part->parent_part != NULL && part->parent_part->ct != NULL &&
-						  rspamd_ftok_casecmp(&part->parent_part->ct->subtype, &alternative) == 0);
+		return named && !rspamd_archive_part_is_alternative(part);
 	}
 
 	return FALSE;
@@ -6499,7 +6526,7 @@ rspamd_archive_process_at(struct rspamd_task *task, struct rspamd_mime_part *par
 	if (part->part_type == RSPAMD_MIME_PART_ARCHIVE) {
 		struct rspamd_archive *arch = part->specific.arch;
 
-		if (arch->files->len == 0 &&
+		if (arch->files->len == 0 && !(arch->flags & RSPAMD_ARCHIVE_CHECKED) &&
 			(!(arch->flags & RSPAMD_ARCHIVE_ENCRYPTED) || (arch->flags & RSPAMD_ARCHIVE_CANNOT_READ))) {
 			/* These bytes in a file do not make it an archive */
 			rspamd_archive_files_reset(task, arch);
@@ -6528,6 +6555,9 @@ rspamd_archive_sniff(struct rspamd_task *task, struct rspamd_mime_part *part)
 	/* How far unrar and 7-Zip look for an archive after a module that unpacks it */
 	const gsize max_front = 1024 * 1024;
 	const unsigned int max_candidates = 4;
+	/* The first archive with nothing that could be read, and the flags that tell that */
+	struct rspamd_archive *unread = NULL;
+	const unsigned int unread_flags = RSPAMD_ARCHIVE_CANNOT_READ;
 
 	/* A zip file is found from its end, wherever it starts */
 	rspamd_archive_process_zip(task, part, TRUE);
@@ -6550,27 +6580,49 @@ rspamd_archive_sniff(struct rspamd_task *task, struct rspamd_mime_part *part)
 			rspamd_archive_process_at(task, part, p - start, formats[i].process);
 
 			if (part->part_type != RSPAMD_MIME_PART_UNDEFINED) {
-				msg_info_task("found %s archive after %z bytes of other data",
-							  rspamd_archive_type_str(part->specific.arch->type),
-							  (gsize) (p - start));
-				break;
+				struct rspamd_archive *arch = part->specific.arch;
+
+				if (arch->files->len > 0 || !(arch->flags & unread_flags)) {
+					msg_info_task("found %s archive after %z bytes of other data",
+								  rspamd_archive_type_str(arch->type),
+								  (gsize) (p - start));
+					break;
+				}
+
+				/* One that can be read may follow it */
+				if (unread == NULL) {
+					unread = arch;
+				}
+
+				unread->flags |= arch->flags & unread_flags;
+				part->part_type = RSPAMD_MIME_PART_UNDEFINED;
+				part->specific.arch = NULL;
 			}
 
 			p++;
 		}
 	}
-}
 
-/* A part that a mail client shows as text: declared as text and not a file to save */
-static gboolean
-rspamd_archive_part_is_text(const struct rspamd_mime_part *part)
-{
-	if (part->cd != NULL && part->cd->type == RSPAMD_CT_ATTACHMENT) {
-		return FALSE;
+	if (unread != NULL) {
+		/*
+		 * It is not told in a text that is shown, as an alternative is whatever
+		 * its disposition says: a few bytes would hide the words and the links
+		 */
+		const gboolean is_shown = rspamd_archive_part_is_text(part) ||
+								  (part->ct != NULL && (part->ct->flags & RSPAMD_CONTENT_TYPE_TEXT) &&
+								   rspamd_archive_part_is_alternative(part));
+
+		msg_info_task("%s archive after other data cannot be read",
+					  rspamd_archive_type_str(unread->type));
+
+		if (part->part_type == RSPAMD_MIME_PART_ARCHIVE) {
+			part->specific.arch->flags |= unread->flags & unread_flags;
+		}
+		else if (!is_shown) {
+			part->part_type = RSPAMD_MIME_PART_ARCHIVE;
+			part->specific.arch = unread;
+		}
 	}
-
-	return (part->flags & RSPAMD_MIME_PART_TEXT_CONTENT) ||
-		   (part->ct != NULL && (part->ct->flags & RSPAMD_CONTENT_TYPE_TEXT));
 }
 
 /*
