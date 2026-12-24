@@ -92,6 +92,7 @@ rspamd_http_router_error_handler(struct rspamd_http_connection *conn,
 		msg->date = time(NULL);
 		msg->code = err->code;
 		rspamd_http_message_set_body(msg, err->message, strlen(err->message));
+		rspamd_http_router_insert_headers(entry->rt, msg);
 		rspamd_http_connection_reset(entry->conn);
 		rspamd_http_connection_write_message(entry->conn,
 											 msg,

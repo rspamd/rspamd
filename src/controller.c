@@ -41,7 +41,7 @@
 #include <math.h>
 
 /* 60 seconds for worker's IO */
-#define DEFAULT_WORKER_IO_TIMEOUT 60000
+#define DEFAULT_WORKER_IO_TIMEOUT 60.0
 
 /*
  * Authentication failures allowed from a single source before it is throttled,
@@ -462,11 +462,70 @@ check_uncached:
 	return ret;
 }
 
+/*
+ * Checks that every address in one line of a header set by proxies is trusted
+ */
+static gboolean
+rspamd_controller_forwarded_is_trusted(struct rspamd_controller_session *session,
+									   struct rspamd_controller_worker_ctx *ctx,
+									   const char *hdr_name,
+									   const rspamd_ftok_t *hdr)
+{
+	const char *p = hdr->begin, *end = hdr->begin + hdr->len, *comma, *elt;
+	rspamd_inet_addr_t *addr;
+	gsize len;
+	gboolean trusted = TRUE;
+
+	while (trusted) {
+		comma = memchr(p, ',', end - p);
+		len = (comma != NULL ? comma : end) - p;
+		elt = rspamd_string_len_strip(p, &len, " \t");
+		addr = NULL;
+
+		/* The parser takes zero length for a null terminated string */
+		if (len == 0 ||
+			!rspamd_parse_inet_address(&addr, elt, len,
+									   RSPAMD_INET_ADDRESS_PARSE_NO_UNIX)) {
+			msg_warn_session("require password for a connection proxied via %s: "
+							 "cannot parse IP '%*s' in %s: %T",
+							 rspamd_inet_address_to_string(session->from_addr),
+							 (int) len, elt, hdr_name, hdr);
+
+			return FALSE;
+		}
+
+		trusted = ctx->secure_map != NULL &&
+				  rspamd_match_radix_map_addr(ctx->secure_map, addr) != NULL;
+
+		if (!trusted) {
+			msg_info_session("require password for a connection proxied via %s: "
+							 "IP %s in %s is not trusted",
+							 rspamd_inet_address_to_string(session->from_addr),
+							 rspamd_inet_address_to_string(addr), hdr_name);
+		}
+
+		rspamd_inet_address_free(addr);
+
+		if (comma == NULL) {
+			break;
+		}
+
+		p = comma + 1;
+	}
+
+	return trusted;
+}
+
 /**
- * Checks for X-Forwarded-For header and update client's address if needed
+ * Checks the headers that proxies add to tell the address of a client
  *
  * This function is intended to be called for a trusted client to ensure that
- * a request is not proxied through it
+ * a request is not proxied through it.
+ *
+ * A client can send these headers as well, and a proxy either appends to the
+ * line of the client, or adds a line of its own, or sets another header and
+ * passes this one as is. So there is no telling which address is the real one,
+ * and all of them must be trusted.
  * @return 0 if no forwarded found, 1 if forwarded found and it is yet trusted
  * and -1 if forwarded is denied
  */
@@ -475,89 +534,54 @@ rspamd_controller_check_forwarded(struct rspamd_controller_session *session,
 								  struct rspamd_http_message *msg,
 								  struct rspamd_controller_worker_ctx *ctx)
 {
-	const rspamd_ftok_t *hdr;
-	const char *comma;
-	const char *hdr_name = "X-Forwarded-For", *alt_hdr_name = "X-Real-IP";
-	char ip_buf[INET6_ADDRSTRLEN + 1];
-	rspamd_inet_addr_t *addr = NULL;
-	int ret = 0;
+	static const char *const hdr_names[] = {"X-Forwarded-For", "X-Real-IP"};
+	const rspamd_ftok_t *hdr, *first = NULL;
+	GPtrArray *lines;
+	unsigned int i, j;
+	gboolean trusted = TRUE;
 
-	hdr = rspamd_http_message_find_header(msg, hdr_name);
+	if (rspamd_http_message_find_header(msg, "Forwarded") != NULL) {
+		/* RFC 7239: there is a proxy for sure, but we do not parse its elements */
+		msg_info_session("require password for a connection proxied via %s: "
+						 "Forwarded header is not supported",
+						 rspamd_inet_address_to_string(session->from_addr));
 
-	if (hdr) {
-		/*
-		 * We need to parse and update the header
-		 * X-Forwarded-For: client, proxy1, proxy2
-		 */
-		comma = rspamd_memrchr(hdr->begin, ',', hdr->len);
-		if (comma != NULL) {
-			while (comma < hdr->begin + hdr->len &&
-				   (*comma == ',' || g_ascii_isspace(*comma))) {
-				comma++;
-			}
-		}
-		else {
-			comma = hdr->begin;
-		}
-		if (rspamd_parse_inet_address(&addr, comma,
-									  (hdr->begin + hdr->len) - comma,
-									  RSPAMD_INET_ADDRESS_PARSE_NO_UNIX)) {
-			/* We have addr now, so check if it is still trusted */
-			if (ctx->secure_map &&
-				rspamd_match_radix_map_addr(ctx->secure_map, addr) != NULL) {
-				/* rspamd_inet_address_to_string is not reentrant */
-				rspamd_strlcpy(ip_buf, rspamd_inet_address_to_string(addr),
-							   sizeof(ip_buf));
-				msg_info_session("allow unauthorized proxied connection "
-								 "from a trusted IP %s via %s",
-								 ip_buf,
-								 rspamd_inet_address_to_string(session->from_addr));
-				ret = 1;
-			}
-			else {
-				ret = -1;
-			}
-
-			rspamd_inet_address_free(addr);
-		}
-		else {
-			msg_warn_session("cannot parse forwarded IP: %T", hdr);
-			ret = -1;
-		}
-	}
-	else {
-		/* Try also X-Real-IP */
-		hdr = rspamd_http_message_find_header(msg, alt_hdr_name);
-
-		if (hdr) {
-			if (rspamd_parse_inet_address(&addr, hdr->begin, hdr->len,
-										  RSPAMD_INET_ADDRESS_PARSE_NO_UNIX)) {
-				/* We have addr now, so check if it is still trusted */
-				if (ctx->secure_map &&
-					rspamd_match_radix_map_addr(ctx->secure_map, addr) != NULL) {
-					/* rspamd_inet_address_to_string is not reentrant */
-					rspamd_strlcpy(ip_buf, rspamd_inet_address_to_string(addr),
-								   sizeof(ip_buf));
-					msg_info_session("allow unauthorized proxied connection "
-									 "from a trusted IP %s via %s",
-									 ip_buf,
-									 rspamd_inet_address_to_string(session->from_addr));
-					ret = 1;
-				}
-				else {
-					ret = -1;
-				}
-
-				rspamd_inet_address_free(addr);
-			}
-			else {
-				msg_warn_session("cannot parse real IP: %T", hdr);
-				ret = -1;
-			}
-		}
+		return -1;
 	}
 
-	return ret;
+	for (i = 0; i < G_N_ELEMENTS(hdr_names) && trusted; i++) {
+		lines = rspamd_http_message_find_header_multiple(msg, hdr_names[i]);
+
+		if (lines == NULL) {
+			continue;
+		}
+
+		for (j = 0; j < lines->len && trusted; j++) {
+			hdr = g_ptr_array_index(lines, j);
+			trusted = rspamd_controller_forwarded_is_trusted(session, ctx,
+															 hdr_names[i], hdr);
+
+			if (first == NULL) {
+				first = hdr;
+			}
+		}
+
+		g_ptr_array_free(lines, TRUE);
+	}
+
+	if (!trusted) {
+		return -1;
+	}
+
+	if (first == NULL) {
+		return 0;
+	}
+
+	msg_info_session("allow unauthorized proxied connection "
+					 "from a trusted IP %T via %s",
+					 first, rspamd_inet_address_to_string(session->from_addr));
+
+	return 1;
 }
 
 /*
@@ -743,8 +767,8 @@ rspamd_controller_auth_failure(struct rspamd_controller_worker_ctx *ctx,
 }
 
 /*
- * Clears the penalty of a source that has just authenticated successfully, so
- * that an operator who mistyped a password a few times is not left throttled.
+ * Clears the penalty of a source that has just got the full access, so that an
+ * operator who mistyped a password a few times is not left throttled.
  */
 static void
 rspamd_controller_auth_success(struct rspamd_controller_worker_ctx *ctx,
@@ -1003,16 +1027,25 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 	}
 
 end:
-	if (query_args != NULL) {
-		g_hash_table_unref(query_args);
-	}
-
 	if (!ret) {
-		rspamd_controller_auth_failure(ctx, session->from_addr);
+		/* Nothing is guessed and no KDF runs when there is no password at all */
+		if (password != NULL) {
+			rspamd_controller_auth_failure(ctx, session->from_addr);
+		}
+
 		rspamd_controller_send_error(entry, 401, "Unauthorized");
 	}
-	else {
+	else if (!session->is_read_only) {
+		/*
+		 * The read-only password does not reset the penalty, otherwise who
+		 * knows it could guess the enable one with no limit
+		 */
 		rspamd_controller_auth_success(ctx, session->from_addr);
+	}
+
+	if (query_args != NULL) {
+		/* It owns the password if that is not a header */
+		g_hash_table_unref(query_args);
 	}
 
 	return ret;
@@ -1276,7 +1309,7 @@ rspamd_controller_handle_maps(struct rspamd_http_connection_entry *conn_ent,
 					ucl_object_insert_key(obj, ucl_object_fromstring(map->description),
 										  "description", 0, false);
 				}
-				ucl_object_insert_key(obj, ucl_object_fromstring(bk->uri),
+				ucl_object_insert_key(obj, ucl_object_fromstring(bk->uri_log),
 									  "uri", 0, false);
 				ucl_object_insert_key(obj, ucl_object_fromstring("file"),
 									  "type", 0, false);
@@ -1296,7 +1329,7 @@ rspamd_controller_handle_maps(struct rspamd_http_connection_entry *conn_ent,
 					ucl_object_insert_key(obj, ucl_object_fromstring(map->description),
 										  "description", 0, false);
 				}
-				ucl_object_insert_key(obj, ucl_object_fromstring(bk->uri),
+				ucl_object_insert_key(obj, ucl_object_fromstring(bk->uri_log),
 									  "uri", 0, false);
 				ucl_object_insert_key(obj, ucl_object_fromstring(rspamd_map_fetch_protocol_name(bk->protocol)),
 									  "type", 0, false);
@@ -3599,6 +3632,27 @@ rspamd_controller_handle_custom(struct rspamd_http_connection_entry *conn_ent,
 		while (g_hash_table_iter_next(&it, &k, &v)) {
 			key = k;
 			value = v;
+
+			if (memchr(key->begin, '\0', key->len) != NULL) {
+				/* The header name would be cut at the NUL byte */
+				continue;
+			}
+
+			if (rspamd_protocol_is_privileged_header(key)) {
+				/* The same rule as for the scan commands, see protocol.c */
+				msg_info_session("deny privileged message source query "
+								 "argument %T from %s: file/shm inputs must be "
+								 "passed as request headers",
+								 key,
+								 rspamd_inet_address_to_string_pretty(session->from_addr));
+				rspamd_controller_send_error(conn_ent, 400,
+											 "file and shm message sources are "
+											 "not allowed as query arguments");
+				g_hash_table_unref(query_args);
+
+				return 0;
+			}
+
 			/* Header construction copies both strings; the table owns the originals. */
 			url_str = rspamd_ftok_cstr(key);
 			rspamd_http_message_add_header_len(msg, url_str,
@@ -4924,6 +4978,12 @@ start_controller_worker(struct rspamd_worker *worker)
 	/* Disable all results caching, see #3330 */
 	rspamd_http_router_add_header(ctx->http,
 								  "Cache-Control", "no-store");
+	/* Replies carry data of messages: they are nothing but what we call them */
+	rspamd_http_router_add_header(ctx->http,
+								  "X-Content-Type-Options", "nosniff");
+	/* The password can be a query argument, so an URL must not leak in Referer */
+	rspamd_http_router_add_header(ctx->http,
+								  "Referrer-Policy", "no-referrer");
 
 	rspamd_http_router_set_unknown_handler(ctx->http,
 										   rspamd_controller_handle_unknown);

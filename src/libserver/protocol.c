@@ -161,8 +161,6 @@ rspamd_protocol_escape_braces(struct rspamd_task *task, rspamd_ftok_t *in)
 /* Methods of the check commands, also the Allow field of a 405 reply */
 #define RSPAMD_PROTOCOL_CHECK_METHODS "GET, POST"
 
-static gboolean rspamd_protocol_is_privileged_header(const rspamd_ftok_t *hn_tok);
-
 static gboolean
 rspamd_protocol_handle_url(struct rspamd_task *task,
 						   struct rspamd_http_message *msg)
@@ -864,14 +862,10 @@ rspamd_protocol_reindex_rcpt_esmtp_args(GPtrArray *args, GArray *bad_rcpts)
 }
 
 /*
- * TRUE if `hn_tok` names one of the privileged message source controls
- * (File/Path/Shm/Shm-Offset/Shm-Length), which make rspamd read the message
- * from a local object named by the client.
- *
  * `Filename` is intentionally not matched here: it is descriptive metadata and
  * it never selects a message source.
  */
-static gboolean
+gboolean
 rspamd_protocol_is_privileged_header(const rspamd_ftok_t *hn_tok)
 {
 	static const rspamd_ftok_t privileged_headers[] = {
