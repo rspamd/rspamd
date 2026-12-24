@@ -5156,11 +5156,15 @@ rspamd_7zip_read_folder(struct rspamd_task *task,
 		SZ_SKIP_BYTES(sz);
 
 		if (t & (1u << 4)) {
-			/* Complex */
+			/*
+			 * Complex. Each stream takes some bytes of the lists below, so a
+			 * number past 32 bits is only cut to keep the sums from a wrap:
+			 * reading the lists fails all the same
+			 */
 			SZ_READ_VINT(tmp); /* InStreams */
-			ninstreams += tmp;
+			ninstreams += MIN(tmp, G_MAXUINT32);
 			SZ_READ_VINT(tmp); /* OutStreams */
-			noutstreams += tmp;
+			noutstreams += MIN(tmp, G_MAXUINT32);
 		}
 		else {
 			/* XXX: is it correct ? */

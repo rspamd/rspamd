@@ -336,6 +336,18 @@ context("Archive detection", function()
     assert_equal(0, #res.names)
   end)
 
+  test("A 7z folder with more streams than it can list is not read", function()
+    -- One coder: 2^63 streams in and one out, so 2^63 packed ones to list
+    local folder = '\1' .. '\17\0' .. '\255' .. string.rep('\0', 7) .. '\128' .. '\1'
+    local header = '\1\4' .. '\7\11\1\0' .. folder .. '\12\1\0' .. '\0' ..
+        '\5\1' .. sz_names({ 'evil.exe' }) .. '\0\0'
+    local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+      rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+    assert_true(res.is_archive)
+    assert_equal(0, #res.names)
+    assert_true(res.unreadable)
+  end)
+
   test("Files listed by local headers are files, not other names of files", function()
     local locals = zip_pieces({ 'setup.exe' })
     local msg = table.concat({
