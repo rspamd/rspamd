@@ -229,6 +229,13 @@ context("Archive detection", function()
     assert_true(res.is_text)
   end)
 
+  test("The names of a plain 7z header stay when a packed one follows", function()
+    local header = '\1\5\1' .. sz_names({ 'evil.exe' }) .. '\0' .. '\23'
+    local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+      rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+    assert_equal('evil.exe', sorted(res.names))
+  end)
+
   test("Files in a directory of a document do not make a document", function()
     assert_equal('zip', look(zip({ 'xl/a', 'xl/b', 'evil.exe' })).ext)
     assert_equal('zip', look(zip({ 'word/a', 'word/b', 'word/c' })).ext)

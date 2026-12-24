@@ -5805,6 +5805,12 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 		 * encrypted to distinguish from the normal archives
 		 */
 		{
+			if (arch->files->len > 0) {
+				/* This byte follows a plain header, whose names are kept */
+				msg_debug_archive("7zip: encoded header after files; %s", G_STRLOC);
+				return NULL;
+			}
+
 			msg_debug_archive("7zip: encoded header, needs to be uncompressed");
 			struct archive *a = archive_read_new();
 			archive_read_support_format_7zip(a);
@@ -5815,9 +5821,6 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 				arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
 				return NULL;
 			}
-
-			/* Clean the existing files if any */
-			rspamd_archive_files_reset(task, arch);
 
 			struct archive_entry *ae;
 			/* Whether a name that fails to convert is not valid UTF-16 */
