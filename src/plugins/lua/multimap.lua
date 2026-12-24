@@ -2388,7 +2388,8 @@ if opts and type(opts) == 'table' then
     end
   end
 
-  for k, m in pairs(opts) do
+  -- Rules can share a map, and its id depends on the description of the first one
+  for k, m in lua_util.spairs(opts) do
     if type(m) == 'table' and m['type'] then
       local rule = add_multimap_rule(k, m)
       if not rule then
