@@ -75,6 +75,15 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 
 		return NULL;
 	}
+	else if (max_out == 0) {
+		/*
+		 * Nothing has checked this number, and an allocation that fails is
+		 * fatal, so it is merely a hint: the buffer grows if it is true
+		 */
+		const gsize max_unchecked = 256 * 1024 * 1024;
+
+		outlen = MIN(outlen, max_unchecked);
+	}
 
 	body = rspamd_fstring_sized_new(outlen);
 	zout.dst = body->str;
