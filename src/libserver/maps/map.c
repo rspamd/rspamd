@@ -722,13 +722,13 @@ rspamd_map_payload_is_zstd(const unsigned char *p, gsize len)
 }
 
 static inline gsize
-rspamd_map_effective_max_size(struct http_callback_data *cbd)
+rspamd_map_effective_max_size(struct rspamd_map *map, struct http_map_data *data)
 {
-	if (cbd->data->max_size > 0) {
-		return cbd->data->max_size;
+	if (data->max_size > 0) {
+		return data->max_size;
 	}
 
-	return cbd->map->cfg ? cbd->map->cfg->max_map_size : 0;
+	return map->cfg ? map->cfg->max_map_size : 0;
 }
 
 static void
@@ -966,7 +966,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 
 		/* If compressed flag is set OR payload looks like zstd, decompress */
 		if (cbd->bk->is_compressed || rspamd_map_payload_is_zstd(payload, payload_len)) {
-			gsize max_size = rspamd_map_effective_max_size(cbd);
+			gsize max_size = rspamd_map_effective_max_size(map, cbd->data);
 			GError *derr = NULL;
 			rspamd_fstring_t *decompressed;
 
@@ -2018,7 +2018,7 @@ rspamd_map_dns_callback(struct rdns_reply *reply, void *arg)
 													  cbd->addr);
 
 		if (cbd->conn != NULL) {
-			gsize max_size = rspamd_map_effective_max_size(cbd);
+			gsize max_size = rspamd_map_effective_max_size(map, cbd->data);
 
 			if (max_size > 0) {
 				rspamd_http_connection_set_max_size(cbd->conn, max_size);
@@ -2166,7 +2166,7 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 			rspamd_fstring_t *decompressed;
 
 			decompressed = rspamd_zstd_decompress_complete(NULL, payload, payload_len,
-														   map->cfg ? map->cfg->max_map_size : 0,
+														   rspamd_map_effective_max_size(map, data),
 														   &derr);
 
 			if (decompressed == NULL) {
@@ -2788,7 +2788,7 @@ check:
 			addr);
 
 		if (cbd->conn != NULL) {
-			gsize max_size = rspamd_map_effective_max_size(cbd);
+			gsize max_size = rspamd_map_effective_max_size(map, cbd->data);
 
 			if (max_size > 0) {
 				rspamd_http_connection_set_max_size(cbd->conn, max_size);

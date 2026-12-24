@@ -46,6 +46,9 @@
 #include "libserver/maps/map_helpers.h"
 #include "libserver/maps/map_private.h"
 #include "contrib/libev/ev.h"
+#include "libserver/dns.h"
+#include "libserver/http/http_private.h"
+#include "libutil/compression.h"
 
 /* Declared non-static in src/libserver/maps/map.c for unit testing */
 extern "C" char *rspamd_map_uri_redacted(const char *uri);
@@ -435,6 +438,106 @@ TEST_SUITE("rspamd_maps")
 		}
 
 		ev_loop_destroy(map.event_loop);
+	}
+
+	TEST_CASE("size limit of an HTTP map is the same in all processes")
+	{
+		/* The process that downloads a map has checked it against this limit */
+		const std::string text(64 * 1024, 'x');
+		gsize map_limit = 0;
+		bool loaded = false;
+
+		SUBCASE("the limit of the map is larger than the common one")
+		{
+			map_limit = text.size();
+			loaded = true;
+		}
+
+		SUBCASE("the limit of the map is less than the data")
+		{
+			map_limit = text.size() - 1;
+		}
+
+		SUBCASE("only the common limit")
+		{
+			map_limit = 0;
+		}
+
+		std::string compressed(ZSTD_compressBound(text.size()), '\0');
+		auto r = ZSTD_compress(compressed.data(), compressed.size(), text.data(), text.size(), 1);
+		REQUIRE(!ZSTD_isError(r));
+
+		/* Shared memory with the reply, as the downloading process leaves it */
+		auto *msg = rspamd_http_new_message(HTTP_RESPONSE);
+		msg->flags |= RSPAMD_HTTP_FLAG_SHMEM;
+		REQUIRE(rspamd_http_message_set_body(msg, compressed.data(), r));
+		auto *shm = rspamd_http_message_shmem_ref(msg);
+		REQUIRE(shm != nullptr);
+
+		struct rspamd_http_map_cache cache{};
+		cache.available = 1;
+		cache.len = r;
+		cache.last_modified = 1;
+		rspamd_strlcpy(cache.shmem_name, shm->shm_name, sizeof(cache.shmem_name));
+
+		struct rspamd_config cfg{};
+		struct rspamd_map map{};
+		struct rspamd_map_shared_data shared{};
+		struct rspamd_worker worker{};
+		struct rspamd_dns_resolver no_resolver{};
+		struct http_map_data data{};
+		struct rspamd_map_backend backend{};
+		void *user_data = nullptr;
+		struct {
+			std::string content;
+			bool finished = false;
+		} result;
+
+		cfg.max_map_size = text.size() / 2;
+		map.cfg = &cfg;
+		map.name = (char *) "test";
+		rspamd_strlcpy(map.tag, "test", sizeof(map.tag));
+		map.user_data = &user_data;
+		map.shared = &shared;
+		map.wrk = &worker;
+		/* The map is downloaded if the shared memory is not good, so do not allow that */
+		map.r = &no_resolver;
+		map.event_loop = ev_loop_new(EVFLAG_AUTO);
+		map.poll_timeout = 60;
+		map.on_load_ud = &result;
+		map.read_callback = [](char *chunk, int len, struct map_cb_data *cbd, gboolean) -> char * {
+			static_cast<decltype(result) *>(cbd->map->on_load_ud)->content.append(chunk, len);
+			return nullptr;
+		};
+		map.fin_callback = [](struct map_cb_data *cbd, void **) {
+			static_cast<decltype(result) *>(cbd->map->on_load_ud)->finished = !cbd->errored;
+		};
+		map.backends = g_ptr_array_new();
+		g_ptr_array_add(map.backends, &backend);
+
+		backend.protocol = MAP_PROTO_HTTP;
+		backend.uri = backend.uri_log = (char *) "http://map.invalid/map.zst";
+		backend.map = &map;
+		backend.data.hd = &data;
+		data.cache = &cache;
+		data.host = (char *) "map.invalid";
+		data.max_size = map_limit;
+
+		rspamd_map_schedule_periodic(&map, RSPAMD_MAP_SCHEDULE_INIT);
+		REQUIRE(map.scheduled_check != nullptr);
+		ev_invoke(map.event_loop, &map.scheduled_check->ev, EV_TIMER);
+		/* Not decomposed, as a failure would print the whole map */
+		CHECK((result.content == (loaded ? text : std::string{})));
+		CHECK(result.finished == loaded);
+
+		if (map.scheduled_check != nullptr) {
+			ev_timer_stop(map.event_loop, &map.scheduled_check->ev);
+			g_free(map.scheduled_check);
+		}
+		g_ptr_array_free(map.backends, TRUE);
+		ev_loop_destroy(map.event_loop);
+		rspamd_http_message_shmem_unref(shm);
+		rspamd_http_message_unref(msg);
 	}
 
 	TEST_CASE("map is reread once all backends are checked, and again after a failure")
