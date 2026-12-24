@@ -64,6 +64,13 @@ SPF MACRO KEEPS RIGHT HAND PARTS
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO REVERSED IN UPPER CASE
+  [Documentation]  RFC 7208 7.1: `r` is a letter of the grammar, so its case does not matter
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@a.b.macrorev.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF NA NA
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
   ...  IP=8.8.8.8  From=x@za

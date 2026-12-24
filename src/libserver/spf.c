@@ -2562,7 +2562,7 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 
 				c += len;
 			}
-			else if (*p == 'r') {
+			else if (*p == 'r' || *p == 'R') {
 				reversed = TRUE;
 			}
 			else if (g_ascii_isdigit(*p)) {
