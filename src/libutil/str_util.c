@@ -3767,8 +3767,11 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 				if (!g_ascii_isprint(t) || (t & 0x80)) {
 
 					if (flags & RSPAMD_REGEXP_ESCAPE_UTF) {
-						/* \x{code}, where code can be up to 5 digits */
-						len += 4;
+						/*
+						 * \x{code}: a control character takes 6 bytes, and
+						 * rspamd_snprintf needs one more for the final zero
+						 */
+						len += 6;
 					}
 					else {
 						/* \\xHH -> 4 symbols */

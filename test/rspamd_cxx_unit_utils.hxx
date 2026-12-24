@@ -102,6 +102,30 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_str_regexp_escape of control characters in UTF mode")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"\x7f", "\\x{7f}"},
+			{"\x01", "\\x{1}"},
+			{"a\x1f", "a\\x{1f}"},
+			{"\x7f\x7f\x7f\x7f\x7f\x7f"
+			 "abc",
+			 "\\x{7f}\\x{7f}\\x{7f}\\x{7f}\\x{7f}\\x{7f}abc"},
+			{"\xc2\x80", "\\x{80}"},
+			{"\xf4\x8f\xbf\xbf", "\\x{10ffff}"},
+		};
+
+		for (auto mode: {RSPAMD_REGEXP_ESCAPE_RE, RSPAMD_REGEXP_ESCAPE_GLOB}) {
+			for (const auto &c: cases) {
+				gsize len = 0;
+				auto *escaped = rspamd_str_regexp_escape(c.first.data(), c.first.size(), &len,
+														 (enum rspamd_regexp_escape_flags)(mode | RSPAMD_REGEXP_ESCAPE_UTF));
+				CHECK(std::string{escaped, len} == c.second);
+				g_free(escaped);
+			}
+		}
+	}
+
 	TEST_CASE("rspamd_http_parse_keepalive_timeout")
 	{
 		std::vector<std::pair<std::string, long>> cases{
