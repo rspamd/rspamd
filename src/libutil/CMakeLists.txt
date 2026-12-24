@@ -10,6 +10,7 @@ SET(LIBRSPAMDUTILSRC
 				${CMAKE_CURRENT_SOURCE_DIR}/mem_pool.c
 				${CMAKE_CURRENT_SOURCE_DIR}/printf.c
 				${CMAKE_CURRENT_SOURCE_DIR}/radix.c
+				${CMAKE_CURRENT_SOURCE_DIR}/radix_iplist.cxx
 				${CMAKE_CURRENT_SOURCE_DIR}/regexp.c
 				${CMAKE_CURRENT_SOURCE_DIR}/rrd.c
 				${CMAKE_CURRENT_SOURCE_DIR}/shingles.c
@@ -19,6 +20,7 @@ SET(LIBRSPAMDUTILSRC
 				${CMAKE_CURRENT_SOURCE_DIR}/upstream.c
 				${CMAKE_CURRENT_SOURCE_DIR}/util.c
 				${CMAKE_CURRENT_SOURCE_DIR}/multipattern.c
+				${CMAKE_CURRENT_SOURCE_DIR}/cxx/ip_prefix.cxx
 				${CMAKE_CURRENT_SOURCE_DIR}/cxx/utf8_util.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/cxx/smtputf8_syntax.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/cxx/rspamd-simdutf.cxx
