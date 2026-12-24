@@ -2594,7 +2594,8 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 				reversed = TRUE;
 			}
 			else if (g_ascii_isdigit(*p)) {
-				ndelim = strtoul(p, &tmp, 10);
+				unsigned long nparts = strtoul(p, &tmp, 10);
+				ndelim = MIN(nparts, G_MAXINT);
 
 				if (tmp == NULL || tmp == p) {
 					p++;

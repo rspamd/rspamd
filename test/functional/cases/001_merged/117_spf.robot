@@ -273,6 +273,13 @@ SPF ALLOW MIXED CASE VERSION
   Expect Symbol  R_SPF_ALLOW
   Do Not Expect Symbol  R_SPF_NA
 
+SPF MACRO WITH A HUGE NUMBER OF PARTS
+  [Documentation]  More parts than there are means all of them, 2^32 + 1 is not 1
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@hugeparts.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF PERMFAIL MULTIPLE RECORDS MIXED CASE
   [Documentation]  A caseless match is what makes the one-record limit hold: a
   ...  duplicate spelled V=SPF1 must not escape permerror by its case
