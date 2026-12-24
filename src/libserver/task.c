@@ -797,6 +797,33 @@ rspamd_task_allow_file_shm_input(struct rspamd_task *task)
 			RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT) != 0;
 }
 
+void rspamd_task_deny_file_shm_input(struct rspamd_task *task, GQuark domain, const char *what)
+{
+	const char *addr = rspamd_inet_address_to_string_pretty(task->client_addr);
+	const char *where;
+
+	if (task->protocol_flags & RSPAMD_TASK_PROTOCOL_FLAG_READ_ONLY) {
+		/* No option of the worker changes this, so do not advise one */
+		msg_info_task("deny %s message source from %s: the client has used the "
+					  "read-only password",
+					  what, addr);
+		where = "with the read-only password";
+	}
+	else {
+		msg_info_task("deny %s message source from %s: this connection is "
+					  "not permitted to use file/shm inputs; set "
+					  "`allow_file_and_shm_inputs = true` for this worker if all "
+					  "of its clients are trusted",
+					  what, addr);
+		where = "on this connection";
+	}
+
+	g_set_error(&task->err, domain, 400,
+				"%s message sources are not allowed %s", what, where);
+	/* This is a client error, so report it as a genuine 400 */
+	task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+}
+
 gboolean
 rspamd_task_has_file_shm_input(struct rspamd_task *task)
 {
@@ -853,16 +880,7 @@ rspamd_task_load_message(struct rspamd_task *task,
 	 */
 	if (rspamd_task_has_file_shm_input(task) &&
 		!rspamd_task_allow_file_shm_input(task)) {
-		msg_info_task("deny file/shm message source from %s: this connection is "
-					  "not permitted to use privileged inputs; set "
-					  "`allow_file_and_shm_inputs = true` for this worker if all "
-					  "of its clients are trusted",
-					  rspamd_inet_address_to_string_pretty(task->client_addr));
-		g_set_error(&task->err, rspamd_task_quark(), 400,
-					"file and shm message sources are not allowed "
-					"on this connection");
-		/* This is a client error, so report it as a genuine 400 */
-		task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+		rspamd_task_deny_file_shm_input(task, rspamd_task_quark(), "file and shm");
 
 		return FALSE;
 	}

@@ -903,16 +903,8 @@ rspamd_protocol_check_privileged_header(struct rspamd_task *task,
 		return TRUE;
 	}
 
-	msg_info_protocol("deny privileged message source header %T from %s: this "
-					  "connection is not permitted to use file/shm inputs; set "
-					  "`allow_file_and_shm_inputs = true` for this worker if all "
-					  "of its clients are trusted",
-					  hn_tok,
-					  rspamd_inet_address_to_string_pretty(task->client_addr));
-	g_set_error(&task->err, rspamd_protocol_quark(), 400,
-				"file and shm message sources are not allowed on this connection");
-	/* This is a client error, so report it as a genuine 400 */
-	task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+	msg_info_protocol("privileged message source header: %T", hn_tok);
+	rspamd_task_deny_file_shm_input(task, rspamd_protocol_quark(), "file and shm");
 
 	return FALSE;
 }
@@ -3163,16 +3155,7 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 			 * looked at, so no shm_open/fstat/mmap happens otherwise.
 			 */
 			if (!rspamd_task_allow_file_shm_input(task)) {
-				msg_info_protocol("deny v3 shm request body from %s: this "
-								  "connection is not permitted to use file/shm "
-								  "inputs; set `allow_file_and_shm_inputs = true` "
-								  "for this worker if all of its clients are trusted",
-								  rspamd_inet_address_to_string_pretty(task->client_addr));
-				g_set_error(&task->err, rspamd_protocol_quark(), 400,
-							"file and shm message sources are not allowed "
-							"on this connection");
-				/* This is a client error, so report it as a genuine 400 */
-				task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+				rspamd_task_deny_file_shm_input(task, rspamd_protocol_quark(), "file and shm");
 
 				return FALSE;
 			}
@@ -3336,16 +3319,7 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 		(file_elt != NULL || shm_elt != NULL ||
 		 ucl_object_lookup(metadata_obj, "shm_offset") != NULL ||
 		 ucl_object_lookup(metadata_obj, "shm_length") != NULL)) {
-		msg_info_protocol("deny v3 metadata file/shm message source from %s: this "
-						  "connection is not permitted to use file/shm inputs; set "
-						  "`allow_file_and_shm_inputs = true` for this worker if all "
-						  "of its clients are trusted",
-						  rspamd_inet_address_to_string_pretty(task->client_addr));
-		g_set_error(&task->err, rspamd_protocol_quark(), 400,
-					"'file' and 'shm' metadata message sources are not allowed "
-					"on this connection");
-		/* This is a client error, so report it as a genuine 400 */
-		task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE;
+		rspamd_task_deny_file_shm_input(task, rspamd_protocol_quark(), "'file' and 'shm' metadata");
 
 		return FALSE;
 	}

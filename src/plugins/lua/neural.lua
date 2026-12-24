@@ -238,6 +238,14 @@ local function get_ann_train_header(task)
     hdr = hdr[1]
   end
   if hdr then
+    if task:has_flag('read_only') then
+      -- /plugins/neural/learn_message needs the enable password, a scan must not be a way around it
+      if not task:cache_get('neural_train_refused') then
+        task:cache_set('neural_train_refused', true)
+        rspamd_logger.infox(task, 'ignore ANN-Train: training is not permitted with the read-only password')
+      end
+      return nil
+    end
     return tostring(hdr):lower()
   end
   return nil

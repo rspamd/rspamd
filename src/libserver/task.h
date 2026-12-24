@@ -323,6 +323,15 @@ gboolean rspamd_task_load_message(struct rspamd_task *task,
 gboolean rspamd_task_allow_file_shm_input(struct rspamd_task *task);
 
 /**
+ * Refuses the request of a task that must not use a privileged message source:
+ * sets task->err to a 400 that is sent verbatim and logs the reason
+ * @param task
+ * @param domain domain of the error
+ * @param what message source for the error text
+ */
+void rspamd_task_deny_file_shm_input(struct rspamd_task *task, GQuark domain, const char *what);
+
+/**
  * Returns TRUE if the task carries any privileged message source control
  * in its request headers. Cheap header presence test, performs no I/O.
  * @param task
