@@ -102,7 +102,7 @@ local function check_fwd_srs(task)
   local srs = '=' .. envrcpts[1].domain:lower() ..
       '=' .. envrcpts[1].user:lower()
   if envfrom[1].user:lower():find('^srs[01]=') and
-      envfrom[1].user:lower():find(srs, 1, false) then
+      envfrom[1].user:lower():find(srs, 1, true) then
     return true, 'srs'
   end
   return false
