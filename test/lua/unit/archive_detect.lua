@@ -877,6 +877,81 @@ context("Archive detection", function()
       string.format('%.3f s to read one byte of LZMA data, %.3f s of a copy', lzma_time, copy_time))
   end)
 
+  test("Headers of all 7z files in a message have one limit", function()
+    -- Loads a message with these attachments, and a text if there is one
+    -- Returns what is known of the archives in it, and how many texts and links there are
+    local function look_all(blobs, html)
+      local msg = { "Subject: archives", "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="b1"', "" }
+
+      for _, blob in ipairs(blobs) do
+        msg[#msg + 1] = "--b1\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n"
+        msg[#msg + 1] = tostring(rspamd_util.encode_base64(blob, 76))
+      end
+
+      if html then
+        msg[#msg + 1] = "--b1\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"
+        msg[#msg + 1] = tostring(rspamd_util.encode_base64(html, 76))
+      end
+
+      msg[#msg + 1] = "--b1--\r\n"
+      local _, task = rspamd_task.load_from_string(table.concat(msg, "\r\n"), rspamd_config)
+      task:process_message()
+      local res = {}
+
+      for _, arch in ipairs(task:get_archives()) do
+        res[#res + 1] = string.format('%s%s%s', table.concat(arch:get_files(), ','),
+          arch:is_unreadable() and ' unreadable' or '', arch:is_truncated() and ' truncated' or '')
+      end
+
+      local ntext, nurls = #task:get_text_parts(), #task:get_urls()
+      task:destroy()
+
+      return table.concat(res, '|'), ntext, nurls
+    end
+
+    -- An archive with a header of 21 MB: zeros, which are zeros in LZMA too
+    local size = 21 * 1024 * 1024
+    local info = '\23\6\0\1\9\240' .. u32(600000) .. '\0' .. '\7\11\1\0' .. '\1\35\3\1\1\5\0\0\0\1\0' ..
+        '\12\240' .. u32(size) .. '\0\0'
+    local place = rspamd_util.pack('<I8', 600000) .. rspamd_util.pack('<I8', #info) .. '\0\0\0\0'
+    local function long(checksum)
+      return '7z\188\175\39\28\0\4' .. checksum .. place .. string.rep('\0', 600000) .. info
+    end
+    local small = sz(1, sz_names({ 'evil.exe' }))
+
+    assert_equal(' unreadable| unreadable truncated|evil.exe', (look_all({ long('none'), long('none'), small })))
+    -- That a header is not read is told if there is other data before it too
+    assert_equal(' unreadable| unreadable truncated',
+      (look_all({ long('none'), 'MZ' .. string.rep('\0', 200) .. long('none') })))
+    -- One header is read once more after a start header with a wrong checksum
+    assert_equal(' unreadable truncated', (look_all({ long('none') .. long(u32(rspamd_text.fromstring(place):crc32())) })))
+
+    -- A text that starts as an archive is read as a text after the limit too, and after that on files
+    local many = 100000
+    local names = '\0' .. string.rep('a\0\0\0', many)
+    local header = '\1\5\240' .. u32(many) .. '\17\240' .. u32(#names) .. names .. '\0\0'
+    local files = '7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+        rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header
+
+    for limit, blobs in pairs({
+      headers = { long('none'), long('none') },
+      files = { files },
+    }) do
+      local archives = look_all(blobs)
+
+      for _, start in ipairs({ '7z\188\175\39\28\0\4', '\31\139\8\0', 'Rar!\26\7\0', 'PK\3\4' }) do
+        for _, front in ipairs({ '', 'MZ ' }) do
+          local what = string.format('%s: %s%s', limit, front, start:sub(1, 2))
+          local res, ntext, nurls = look_all(blobs, front .. start ..
+            ' <html><body>words <a href="http://html.example.com/a">here</a>, and more of them</body></html>')
+          assert_equal(archives, res, what)
+          assert_equal(1, ntext, what)
+          assert_equal(1, nurls, what)
+        end
+      end
+    end
+  end)
+
   test("Names that share a hash of no secret cost what other names cost", function()
     -- "Aa" and "BB" have one hash under h * 31 + c, and so has any row of them
     local function many(colliding)

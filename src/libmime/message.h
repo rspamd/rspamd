@@ -210,6 +210,8 @@ struct rspamd_message {
 	gboolean headers_limit_reached;
 	unsigned int narchive_files; /**< total archive file metadata entries */
 	gboolean archive_files_limit_reached;
+	gsize narchive_headers; /**< bytes of 7z headers that were read, see max_archive_headers */
+	gboolean archive_headers_limit_reached;
 	unsigned int ntext_newlines; /**< total tracked text newline positions */
 	gboolean text_newlines_limit_reached;
 	struct rspamd_tokenize_budget words_budget; /**< message wide words budget */
