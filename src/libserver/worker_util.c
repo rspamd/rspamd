@@ -685,12 +685,41 @@ rspamd_controller_maybe_compress(struct rspamd_http_connection_entry *entry,
 	return buf;
 }
 
+rspamd_fstring_t *
+rspamd_http_error_to_json(const char *text, gsize len)
+{
+	rspamd_fstring_t *reply;
+	ucl_object_t *obj;
+	char *valid;
+
+	if (text == NULL) {
+		text = "";
+		len = 0;
+	}
+
+	/* Libucl passes everything above ASCII as is, but JSON must be valid UTF-8 */
+	valid = rspamd_str_make_utf_valid((const unsigned char *) text, len, &len, NULL);
+	obj = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(obj, ucl_object_fromlstring(valid, len), "error", 0, false);
+	reply = rspamd_fstring_sized_new(len + 16);
+	rspamd_ucl_emit_fstring(obj, UCL_EMIT_JSON_COMPACT, &reply);
+	ucl_object_unref(obj);
+	g_free(valid);
+
+	return reply;
+}
+
 void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
 								  int code, const char *error_msg, ...)
 {
 	struct rspamd_http_message *msg;
 	va_list args;
 	rspamd_fstring_t *reply;
+
+	if (code < 200 || code > 599) {
+		/* Not an HTTP code: it comes from a GError or from Lua as is */
+		code = 500;
+	}
 
 	msg = rspamd_http_new_message(HTTP_RESPONSE);
 
@@ -701,8 +730,7 @@ void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
 
 	msg->date = time(NULL);
 	msg->code = code;
-	reply = rspamd_fstring_sized_new(msg->status->len + 16);
-	rspamd_printf_fstring(&reply, "{\"error\":\"%V\"}", msg->status);
+	reply = rspamd_http_error_to_json(msg->status->str, msg->status->len);
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, reply, msg));
 	rspamd_http_connection_reset(entry->conn);

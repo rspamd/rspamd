@@ -122,9 +122,18 @@ struct rspamd_controller_session {
 };
 
 /**
+ * Build the body of an HTTP error reply: {"error":"<text>"}. The text can come
+ * from a message or from a request, so it is escaped and made valid UTF-8
+ * @param text error text, can be NULL
+ * @param len length of the text
+ * @return new string
+ */
+rspamd_fstring_t *rspamd_http_error_to_json(const char *text, gsize len);
+
+/**
  * Send error using HTTP and JSON output
  * @param entry router entry
- * @param code error code
+ * @param code error code, anything that is not an HTTP one is replaced with 500
  * @param error_msg error message
  */
 void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
