@@ -40,6 +40,8 @@
 #define SPF_INCLUDE "include"
 #define SPF_REDIRECT "redirect"
 #define SPF_EXP "exp"
+/* Of a domain name as text */
+#define SPF_MAX_DOMAIN_LEN 253
 
 struct spf_resolved_element {
 	GPtrArray *elts;
@@ -1583,6 +1585,36 @@ parse_spf_domain_mask(struct spf_record *rec, struct spf_addr *addr,
 	return host;
 }
 
+/*
+ * A name that is too long to be asked for loses labels from the left until it
+ * fits (RFC 7208, 7.3): the sender can make a macro value of any length, and
+ * the mechanism still has to be checked
+ */
+static const char *
+spf_fit_domain(struct spf_record *rec, const char *domain)
+{
+	gsize len = strlen(domain);
+
+	if (len > SPF_MAX_DOMAIN_LEN && domain[len - 1] == '.') {
+		/* The dot at the end is no part of the name, but the resolver counts it */
+		len--;
+		domain = rspamd_mempool_strdup_len(rec->task->task_pool, domain, len);
+	}
+
+	while (len > SPF_MAX_DOMAIN_LEN) {
+		const char *dot = strchr(domain, '.');
+
+		if (dot == NULL) {
+			break;
+		}
+
+		len -= dot + 1 - domain;
+		domain = dot + 1;
+	}
+
+	return domain;
+}
+
 static gboolean
 parse_spf_a(struct spf_record *rec,
 			struct spf_resolved_element *resolved, struct spf_addr *addr)
@@ -1607,6 +1639,7 @@ parse_spf_a(struct spf_record *rec,
 		return FALSE;
 	}
 
+	host = spf_fit_domain(rec, host);
 	rec->dns_requests++;
 	cb = rspamd_mempool_alloc0(task->task_pool, sizeof(struct spf_dns_cb));
 	cb->rec = rec;
@@ -1735,6 +1768,7 @@ parse_spf_mx(struct spf_record *rec,
 		return FALSE;
 	}
 
+	host = spf_fit_domain(rec, host);
 	rec->dns_requests++;
 	cb = rspamd_mempool_alloc0(task->task_pool, sizeof(struct spf_dns_cb));
 	cb->rec = rec;
@@ -1953,7 +1987,7 @@ parse_spf_include(struct spf_record *rec,
 		}
 	}
 
-	domain++;
+	domain = spf_fit_domain(rec, domain + 1);
 
 	rec->dns_requests++;
 
@@ -2015,7 +2049,7 @@ parse_spf_redirect(struct spf_record *rec,
 		}
 	}
 
-	domain++;
+	domain = spf_fit_domain(rec, domain + 1);
 
 	rec->dns_requests++;
 	resolved->redirected = TRUE;
@@ -2076,7 +2110,7 @@ parse_spf_exists(struct spf_record *rec,
 		}
 	}
 
-	host++;
+	host = spf_fit_domain(rec, host + 1);
 
 	rec->dns_requests++;
 

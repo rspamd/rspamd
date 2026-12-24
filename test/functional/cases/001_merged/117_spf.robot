@@ -352,6 +352,20 @@ SPF FAIL UNRESOLVEABLE EXISTS
   Expect Symbol  R_SPF_FAIL
   Do Not Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO GIVES A NAME THAT IS TOO LONG
+  [Documentation]  RFC 7208 7.3: a name of more than 253 characters loses its first labels
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@longname.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF NAME OF THE MAXIMUM LENGTH AND A DOT
+  [Documentation]  The dot at the end does not count, so a name of 253 characters stays whole
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@longdot.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF ALLOW DNS REQUESTS AT LIMIT
   [Documentation]  Exactly max_dns_requests DNS elements (30 by default) are
   ...  evaluated, here the last of them authorises 8.8.8.8
