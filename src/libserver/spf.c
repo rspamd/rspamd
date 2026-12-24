@@ -1816,7 +1816,7 @@ parse_spf_ip4(struct spf_record *rec, struct spf_addr *addr)
 	const char *semicolon, *slash;
 	gsize len;
 	char ipbuf[INET_ADDRSTRLEN + 1];
-	uint32_t mask;
+	unsigned long mask;
 	static const uint32_t min_valid_mask = 8;
 
 	/* The first of them: an IPv6 address has colons of its own after `=` */
@@ -1854,7 +1854,8 @@ parse_spf_ip4(struct spf_record *rec, struct spf_addr *addr)
 		char *end = NULL;
 
 		mask = strtoul(slash + 1, &end, 10);
-		if (mask > 32) {
+		/* strtoul would take blanks and a sign too */
+		if (!g_ascii_isdigit(slash[1]) || mask > 32) {
 			msg_notice_spf("invalid mask for ip4 element for %s: %s", addr->spf_string,
 						   rec->sender_domain);
 			return FALSE;
@@ -1893,7 +1894,7 @@ parse_spf_ip6(struct spf_record *rec, struct spf_addr *addr)
 	const char *semicolon, *slash;
 	gsize len;
 	char ipbuf[INET6_ADDRSTRLEN + 1];
-	uint32_t mask;
+	unsigned long mask;
 	static const uint32_t min_valid_mask = 8;
 
 	/* The first of them: an IPv6 address has colons of its own after `=` */
@@ -1930,7 +1931,8 @@ parse_spf_ip6(struct spf_record *rec, struct spf_addr *addr)
 	if (slash) {
 		char *end = NULL;
 		mask = strtoul(slash + 1, &end, 10);
-		if (mask > 128) {
+		/* strtoul would take blanks and a sign too */
+		if (!g_ascii_isdigit(slash[1]) || mask > 128) {
 			msg_notice_spf("invalid mask for ip6 element for %s: %s", addr->spf_string,
 						   rec->sender_domain);
 			return FALSE;
@@ -1938,7 +1940,7 @@ parse_spf_ip6(struct spf_record *rec, struct spf_addr *addr)
 
 		if (end != NULL && !g_ascii_isspace(*end) && *end != '\0') {
 			/* Invalid mask definition */
-			msg_notice_spf("invalid mask for ip4 element for %s: %s", addr->spf_string,
+			msg_notice_spf("invalid mask for ip6 element for %s: %s", addr->spf_string,
 						   rec->sender_domain);
 			return FALSE;
 		}

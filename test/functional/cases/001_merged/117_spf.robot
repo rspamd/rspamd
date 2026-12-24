@@ -505,6 +505,22 @@ SPF PREFIX LENGTH WITH GARBAGE
   Expect Symbol  R_SPF_FAIL
   Do Not Expect Symbol  R_SPF_ALLOW
 
+SPF PREFIX LENGTH OF IP4 DOES NOT WRAP
+  [Documentation]  ip4:8.8.8.0/4294967320 is not a /24
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@ipwrap.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF PREFIX LENGTH OF IP6 IS DIGITS ONLY
+  [Documentation]  ip6:2001:db8::/-18446744073709551584 is not a /32
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@ipwrap.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
 SPF INCLUDE QUALIFIER IS APPLIED
   [Documentation]  A pass of the included record gives the qualifier of the include
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
