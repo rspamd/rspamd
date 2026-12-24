@@ -5220,9 +5220,13 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 							 struct rspamd_archive *arch,
 							 unsigned int *pnum_folders, unsigned int *pnum_nodigest)
 {
-	uint64_t num_folders = 0, i, tmp;
+	/*
+	 * Sizes are counted once, not in each list of them: a list may be
+	 * repeated, and an empty one must not cost a look at all folders
+	 */
+	uint64_t num_folders = 0, num_sizes = 0, i, tmp;
 	unsigned char t;
-	unsigned int *folder_nstreams = NULL, num_digests = 0, digests_read = 0;
+	unsigned int num_digests = 0, digests_read = 0;
 
 	while (p != NULL && p < end) {
 		/*
@@ -5278,32 +5282,20 @@ rspamd_7zip_read_coders_info(struct rspamd_task *task,
 			}
 
 			SZ_SKIP_BYTES(1);
+			num_sizes = 0;
 
-			if (num_folders > 0) {
-				folder_nstreams = rspamd_mempool_alloc0(task->task_pool,
-														sizeof(*folder_nstreams) * num_folders);
+			for (i = 0; i < num_folders && p != NULL && p < end; i++) {
+				unsigned int nstreams = 0;
 
-				for (i = 0; i < num_folders && p != NULL && p < end; i++) {
-					p = rspamd_7zip_read_folder(task, p, end, arch,
-												&folder_nstreams[i], &num_digests);
-				}
+				p = rspamd_7zip_read_folder(task, p, end, arch,
+											&nstreams, &num_digests);
+				num_sizes += nstreams;
 			}
 			break;
 		case kCodersUnPackSize:
-			if (num_folders > 0 && folder_nstreams == NULL) {
-				msg_debug_archive("7zip: unpacked sizes without a folders "
-								  "definition; %s",
-								  G_STRLOC);
-				return NULL;
-			}
-
-			for (i = 0; i < num_folders; i++) {
-				for (unsigned int j = 0; j < folder_nstreams[i]; j++) {
-					SZ_READ_VINT(tmp); /* Unpacked size */
-					msg_debug_archive("7zip: unpacked size "
-									  "(folder=%d, stream=%d) = %L",
-									  (int) i, j, tmp);
-				}
+			for (i = 0; i < num_sizes; i++) {
+				SZ_READ_VINT(tmp); /* Unpacked size */
+				msg_debug_archive("7zip: unpacked size (stream=%L) = %L", i, tmp);
 			}
 			break;
 		case kCRC:
@@ -5342,20 +5334,15 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 								 unsigned int num_folders, unsigned int num_nodigest)
 {
 	unsigned char t;
-	unsigned int i;
-	uint64_t *folder_nstreams;
+	/*
+	 * Counted once, as in the coders info. Without kNumUnPackStream, every
+	 * folder holds a single stream
+	 */
+	uint64_t num_sizes = 0, num_single = num_folders, num_other = 0, i, tmp;
 
 	if (num_folders > 8192) {
 		/* Gah */
 		return NULL;
-	}
-
-	folder_nstreams = rspamd_mempool_alloc(task->task_pool,
-										   sizeof(uint64_t) * num_folders);
-
-	/* Without kNumUnPackStream, every folder holds a single stream */
-	for (i = 0; i < num_folders; i++) {
-		folder_nstreams[i] = 1;
 	}
 
 	while (p != NULL && p < end) {
@@ -5384,47 +5371,40 @@ rspamd_7zip_read_substreams_info(struct rspamd_task *task,
 
 		switch (t) {
 		case kNumUnPackStream:
-			for (i = 0; i < num_folders; i++) {
-				uint64_t tmp;
+			num_sizes = num_single = num_other = 0;
 
+			for (i = 0; i < num_folders; i++) {
 				SZ_READ_VINT(tmp);
-				folder_nstreams[i] = tmp;
+				/* No data lists that many streams: cut to keep the sums from a wrap */
+				tmp = MIN(tmp, G_MAXUINT32);
+
+				if (tmp == 1) {
+					num_single++;
+				}
+				else if (tmp > 1) {
+					num_other += tmp;
+					num_sizes += tmp - 1;
+				}
 			}
 			break;
-		case kCRC: {
+		case kCRC:
 			/*
 			 * Digests are listed per stream, except for single stream
 			 * folders whose CRC is already known from the folder itself.
 			 * Only the number of folders without a CRC is known here, which
 			 * is exact when either all or none of them have one
 			 */
-			uint64_t num_streams = 0, num_single = 0;
-
-			for (i = 0; i < num_folders; i++) {
-				if (folder_nstreams[i] == 1) {
-					num_single++;
-				}
-				else {
-					num_streams += folder_nstreams[i];
-				}
-			}
-
-			num_streams += MIN(num_single, num_nodigest);
-			p = rspamd_7zip_read_digest(task, p, end, arch, num_streams,
+			p = rspamd_7zip_read_digest(task, p, end, arch,
+										num_other + MIN(num_single, num_nodigest),
 										NULL);
 			break;
-		}
 		case kSize:
 			/*
 			 * Sizes of all streams in a folder but the last one, which
 			 * is implied by the folder unpacked size
 			 */
-			for (i = 0; i < num_folders; i++) {
-				for (uint64_t j = 1; j < folder_nstreams[i]; j++) {
-					uint64_t tmp;
-
-					SZ_READ_VINT(tmp); /* Who cares indeed */
-				}
+			for (i = 0; i < num_sizes; i++) {
+				SZ_READ_VINT(tmp); /* Who cares indeed */
 			}
 			break;
 		case kEnd:

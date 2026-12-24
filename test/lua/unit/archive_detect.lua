@@ -465,6 +465,32 @@ context("Archive detection", function()
     assert_true(coll_time < plain_time * 4 + 0.1,
       string.format('%.3f s for names that collide, %.3f s for others', coll_time, plain_time))
   end)
+
+  test("Empty lists of a 7z file cost the same for one folder and for many", function()
+    -- A folder with no coders has no sizes; here it holds no files either
+    local function timed(nfolders, num, substreams, list)
+      local zeros = string.rep('\0', nfolders)
+      local header = '\1\4' .. '\7\11' .. num .. '\0' .. zeros ..
+          (substreams and ('\0' .. '\8\13' .. zeros) or '') .. list:rep(1024 * 1024 / #list)
+      local blob = '7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+          rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header
+      local t = os.clock()
+      assert_true(look(blob).unreadable)
+
+      return os.clock() - t
+    end
+
+    for _, list in ipairs({
+      { 'unpacked sizes', false, '\12' },
+      { 'sizes of substreams', true, '\9' },
+      { 'digests of substreams', true, '\10\1' },
+    }) do
+      local one_time = timed(1, '\1', list[2], list[3])
+      local many_time = timed(8192, '\160\0', list[2], list[3])
+      assert_true(many_time < one_time * 4 + 0.5,
+        string.format('%s: %.3f s for many folders, %.3f s for one', list[1], many_time, one_time))
+    end
+  end)
 end)
 
 context("File types by fixed places", function()
