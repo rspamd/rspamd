@@ -492,7 +492,26 @@ FORGED_X_MAILER NOT IOS BUILD
   Expect Symbol  FORGED_X_MAILER
   Do Not Expect Symbol  APPLE_IOS_MAILER
 
+HEADER_RCONFIRM_MISMATCH
+  # An address with characters that are special in a Lua pattern is equal to itself
+  FOR  ${confirm}  IN  user+tag@my-domain.example.com  User+Tag@My-Domain.Example.com
+    Scan With Read Confirmation  ${confirm}
+    Do Not Expect Symbol  HEADER_RCONFIRM_MISMATCH
+  END
+  FOR  ${confirm}  IN  tag@my-domain.example.com  .*@my-domain.example.com  user@example.net
+    Scan With Read Confirmation  ${confirm}
+    Expect Symbol  HEADER_RCONFIRM_MISMATCH
+  END
+
 *** Keywords ***
+Scan With Read Confirmation
+  [Arguments]  ${confirm}
+  ${file} =  Set Variable  ${RSPAMD_TMPDIR}/read-confirmation.eml
+  Create File  ${file}
+  ...  From: <user+tag@my-domain.example.com>\r\nX-Confirm-Reading-To: <${confirm}>\r\nSubject: test\r\n\r\nbody\r\n
+  Scan File  ${file}  Settings={symbols_enabled = [HEADER_RCONFIRM_MISMATCH]}
+  Remove File  ${file}
+
 Scan Zone-less Date Ahead
   [Arguments]  ${hours}
   # formatdate gives a locale-independent date in UTC; cutting ' -0000'
