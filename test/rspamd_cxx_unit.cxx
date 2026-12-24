@@ -24,6 +24,7 @@
 #include "rspamd_cxx_unit_utils.hxx"
 #include "rspamd_cxx_unit_symcache_persistence.hxx"
 #include "rspamd_cxx_unit_maps.hxx"
+#include "rspamd_cxx_unit_map_payload.hxx"
 #include "rspamd_cxx_local_ptr.hxx"
 #include "rspamd_cxx_unit_dkim.hxx"
 #include "rspamd_cxx_unit_fuzzy_wire.hxx"

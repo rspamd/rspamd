@@ -21,6 +21,7 @@
 #include "map.h"
 #include "map_private.h"
 #include "map_helpers.h"
+#include "map_payload.h"
 #include "libserver/http/http_connection.h"
 #include "libserver/http/http_private.h"
 #include "rspamd.h"
@@ -33,7 +34,6 @@
 
 #include <worker_util.h>
 
-#include "libutil/compression.h"
 #include "worker_activity.h"
 
 #undef MAP_DEBUG_REFS
@@ -590,154 +590,11 @@ rspamd_http_map_process_next_check(struct rspamd_map *map,
 	return next_check;
 }
 
-static gboolean
-rspamd_map_secretbox_decrypt_buf(struct rspamd_map_backend *bk,
-								 const unsigned char *in,
-								 gsize inlen,
-								 unsigned char **out,
-								 gsize *outlen)
-{
-	/* Logging-aware helper */
-	struct rspamd_map *map = bk ? bk->map : NULL;
-
-	if (!bk->has_secretbox_key) {
-		msg_err_map("%s: secretbox key is not configured", bk->uri_log);
-		return FALSE;
-	}
-
-	if (inlen < crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES) {
-		msg_err_map("%s: too short buffer for secretbox: %z bytes (need >= %d)",
-					bk->uri_log, inlen, (int) (crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES));
-		return FALSE;
-	}
-
-	const unsigned char *nonce = in;
-	const unsigned char *ct = in + crypto_secretbox_NONCEBYTES;
-	gsize clen = inlen - crypto_secretbox_NONCEBYTES;
-
-	if (clen < crypto_secretbox_MACBYTES) {
-		msg_err_map("%s: invalid ciphertext length for secretbox: %z (< MAC %d)",
-					bk->uri_log, clen, (int) crypto_secretbox_MACBYTES);
-		return FALSE;
-	}
-
-	gsize ptlen = clen - crypto_secretbox_MACBYTES;
-	unsigned char *pt = g_malloc(ptlen);
-
-	msg_debug_map("%s: attempting secretbox decrypt; nonce_len=%d ct_len=%z pt_len=%z",
-				  bk->uri, (int) crypto_secretbox_NONCEBYTES, clen, ptlen);
-
-	if (crypto_secretbox_open_easy(pt, ct, clen, nonce, bk->secretbox_key) != 0) {
-		msg_err_map("%s: secretbox authentication failed (nonce_len=%d, ct_len=%z)",
-					bk->uri_log, (int) crypto_secretbox_NONCEBYTES, clen);
-		g_free(pt);
-		return FALSE;
-	}
-
-	*out = pt;
-	*outlen = ptlen;
-	return TRUE;
-}
-
-static gboolean
-rspamd_map_decode_secretbox_key(const char *in, gsize inlen, unsigned char out[32])
-{
-	/* Be compatible with lua_secretbox: derive a 32-byte key via crypto_generichash
-	 * from the provided secret (which can be hex/base64/raw). */
-	if (in == NULL || inlen == 0) {
-		return FALSE;
-	}
-
-	unsigned char *raw = NULL;
-	gsize rawlen = 0;
-	bool allocated = false;
-
-	/* Detect hex (only hex chars, even length) */
-	bool maybe_hex = (inlen % 2 == 0);
-	for (gsize i = 0; i < inlen && maybe_hex; i++) {
-		char c = in[i];
-		if (!g_ascii_isxdigit((int) c)) {
-			maybe_hex = false;
-		}
-	}
-
-	if (maybe_hex) {
-		gsize tmp_len = inlen / 2 + 1;
-		raw = g_malloc(tmp_len);
-		gssize dec = rspamd_decode_hex_buf(in, inlen, raw, tmp_len);
-		if (dec > 0) {
-			rawlen = (gsize) dec;
-			allocated = true;
-		}
-		else {
-			g_free(raw);
-			raw = NULL;
-		}
-	}
-
-	if (raw == NULL && rspamd_cryptobox_base64_is_valid(in, inlen)) {
-		/* Try base64 */
-		/* Worst-case allocate */
-		gsize tmp_len = (inlen / 4 + 1) * 3 + 8;
-		raw = g_malloc(tmp_len);
-		if (rspamd_cryptobox_base64_decode(in, inlen, raw, &rawlen)) {
-			allocated = true;
-		}
-		else {
-			g_free(raw);
-			raw = NULL;
-			rawlen = 0;
-		}
-	}
-
-	if (raw == NULL) {
-		/* Treat as raw string */
-		raw = (unsigned char *) in;
-		rawlen = inlen;
-	}
-
-	/* Derive 32-byte key */
-	crypto_generichash(out, crypto_secretbox_KEYBYTES, raw, rawlen, NULL, 0);
-
-	if (allocated) {
-		rspamd_explicit_memzero(raw, rawlen);
-		g_free(raw);
-	}
-
-	return TRUE;
-}
-
-/* Decompressed data of an encrypted map are secret as well */
-static void
-rspamd_map_free_decompressed(struct rspamd_map_backend *bk,
-							 rspamd_fstring_t *decompressed)
-{
-	if (bk->is_encrypted) {
-		/* The unused rest of the buffer may have some of them from the heap */
-		rspamd_explicit_memzero(decompressed->str, decompressed->allocated);
-	}
-
-	rspamd_fstring_free(decompressed);
-}
-
-static inline gboolean
-rspamd_map_payload_is_zstd(const unsigned char *p, gsize len)
-{
-	/* Zstandard frame magic number: 0x28B52FFD at start of frame */
-	if (len >= 4) {
-		const unsigned char zstd_magic[4] = {0x28u, 0xB5u, 0x2Fu, 0xFDu};
-		if (memcmp(p, zstd_magic, 4) == 0) {
-			return TRUE;
-		}
-	}
-
-	return FALSE;
-}
-
+/* Limit for the decompressed data, `data` is NULL if a backend is not HTTP */
 static inline gsize
 rspamd_map_effective_max_size(struct rspamd_map *map, struct http_map_data *data)
 {
-	if (data->max_size > 0) {
+	if (data && data->max_size > 0) {
 		return data->max_size;
 	}
 
@@ -783,9 +640,8 @@ http_map_finish(struct rspamd_http_connection *conn,
 	char next_check_date[128];
 	unsigned char *in = NULL;
 	gsize dlen = 0;
-	/* Either `in` or decrypted data that we own */
-	unsigned char *payload = NULL;
-	gsize payload_len = 0;
+	struct rspamd_map_payload payload;
+	GError *payload_err = NULL;
 	/*
 	 * Validators of the data we have: a new response updates them before it
 	 * is decoded and cached, so they are restored if that fails, otherwise
@@ -802,6 +658,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 	map = cbd->map;
 	bk = cbd->bk;
 	data = bk->data.hd;
+	memset(&payload, 0, sizeof(payload));
 
 	if (msg->code == 200) {
 
@@ -961,105 +818,58 @@ http_map_finish(struct rspamd_http_connection *conn,
 									rspamd_get_calendar_ticks() + map->poll_timeout);
 		}
 
-
-		/* Prepare payload: decrypt (if needed) then optionally decompress */
-		if (cbd->bk->is_encrypted) {
-			if (!rspamd_map_secretbox_decrypt_buf(cbd->bk, in, cbd->data_len, &payload, &payload_len)) {
-				msg_err_map("%s(%s): cannot decrypt data", cbd->bk->uri_log,
-							rspamd_inet_address_to_string_pretty(cbd->addr));
-				MAP_RELEASE(cbd->shmem_data, "shmem_data");
-				goto err;
-			}
-		}
-		else {
-			/* Use mapped buffer directly, limited to the real body length */
-			payload = (unsigned char *) in;
-			payload_len = cbd->data_len;
+		if (!rspamd_map_payload_decode(bk, in, cbd->data_len,
+									   rspamd_map_effective_max_size(map, cbd->data),
+									   &payload, &payload_err)) {
+			msg_err_map("%s(%s): %s", cbd->bk->uri_log,
+						rspamd_inet_address_to_string_pretty(cbd->addr),
+						payload_err->message);
+			g_error_free(payload_err);
+			MAP_RELEASE(cbd->shmem_data, "shmem_data");
+			goto err;
 		}
 
-		/* If compressed flag is set OR payload looks like zstd, decompress */
-		if (cbd->bk->is_compressed || rspamd_map_payload_is_zstd(payload, payload_len)) {
-			gsize max_size = rspamd_map_effective_max_size(map, cbd->data);
-			GError *derr = NULL;
-			rspamd_fstring_t *decompressed;
-
-			decompressed = rspamd_zstd_decompress_complete(NULL, payload, payload_len,
-														   max_size, &derr);
-
-			if (decompressed == NULL) {
-				msg_err_map("%s(%s): cannot decompress data: %s",
-							cbd->bk->uri_log,
-							rspamd_inet_address_to_string_pretty(cbd->addr),
-							derr ? derr->message : "unknown error");
-				g_clear_error(&derr);
-				MAP_RELEASE(cbd->shmem_data, "shmem_data");
-				goto err;
-			}
-
+		if (payload.decompressed) {
 			msg_info_map("%s(%s): read map data %z bytes compressed, "
 						 "%z uncompressed, next check at %s",
 						 cbd->bk->uri,
 						 rspamd_inet_address_to_string_pretty(cbd->addr),
-						 payload_len, decompressed->len, next_check_date);
-			if (!rspamd_map_save_http_cached_file(map, bk, cbd->data,
-												  (const unsigned char *) decompressed->str,
-												  decompressed->len)) {
-				msg_err_map("%s: failed to save cache file", bk->uri_log);
-				rspamd_map_free_decompressed(bk, decompressed);
-				MAP_RELEASE(cbd->shmem_data, "shmem_data");
-				err_class = RSPAMD_MAP_ERROR_TRANSIENT;
-				goto err;
-			}
-
-			if (map->no_file_read) {
-				/* Pass cache file path; consumer mmaps at page-aligned offset */
-				char cache_path[PATH_MAX];
-				rspamd_map_cache_file_path(bk, map->cfg->maps_cache_dir,
-										   cache_path, sizeof(cache_path));
-				map->no_file_read_offset = RSPAMD_MAP_CACHE_HEADER_SIZE;
-				rspamd_map_call_read(map, cache_path, strlen(cache_path),
-									 &cbd->periodic->cbdata, TRUE);
-			}
-			else {
-				rspamd_map_call_read(map, decompressed->str, decompressed->len,
-									 &cbd->periodic->cbdata, TRUE);
-			}
-			rspamd_map_free_decompressed(bk, decompressed);
+						 payload.compressed_len, payload.len, next_check_date);
 		}
 		else {
 			msg_info_map("%s(%s): read map data %z bytes, next check at %s",
 						 cbd->bk->uri,
 						 rspamd_inet_address_to_string_pretty(cbd->addr),
-						 payload_len, next_check_date);
+						 payload.len, next_check_date);
+		}
 
-			if (!rspamd_map_save_http_cached_file(map, bk, cbd->data, payload, payload_len)) {
-				msg_err_map("%s: failed to save cache file", bk->uri_log);
-				MAP_RELEASE(cbd->shmem_data, "shmem_data");
-				err_class = RSPAMD_MAP_ERROR_TRANSIENT;
-				goto err;
-			}
+		if (!rspamd_map_save_http_cached_file(map, bk, cbd->data,
+											  (const unsigned char *) payload.data,
+											  payload.len)) {
+			msg_err_map("%s: failed to save cache file", bk->uri_log);
+			MAP_RELEASE(cbd->shmem_data, "shmem_data");
+			err_class = RSPAMD_MAP_ERROR_TRANSIENT;
+			goto err;
+		}
 
-			if (map->no_file_read) {
-				/* Pass cache file path; consumer mmaps at page-aligned offset */
-				char cache_path[PATH_MAX];
-				rspamd_map_cache_file_path(bk, map->cfg->maps_cache_dir,
-										   cache_path, sizeof(cache_path));
-				map->no_file_read_offset = RSPAMD_MAP_CACHE_HEADER_SIZE;
-				rspamd_map_call_read(map, cache_path, strlen(cache_path),
-									 &cbd->periodic->cbdata, TRUE);
-			}
-			else {
-				rspamd_map_call_read(map, payload, payload_len, &cbd->periodic->cbdata, TRUE);
-			}
+		if (map->no_file_read) {
+			/* Pass cache file path; consumer mmaps at page-aligned offset */
+			char cache_path[PATH_MAX];
+			rspamd_map_cache_file_path(bk, map->cfg->maps_cache_dir,
+									   cache_path, sizeof(cache_path));
+			map->no_file_read_offset = RSPAMD_MAP_CACHE_HEADER_SIZE;
+			rspamd_map_call_read(map, cache_path, strlen(cache_path),
+								 &cbd->periodic->cbdata, TRUE);
+		}
+		else {
+			rspamd_map_call_read(map, payload.data, payload.len,
+								 &cbd->periodic->cbdata, TRUE);
 		}
 
 		MAP_RELEASE(cbd->shmem_data, "shmem_data");
 
 		cbd->periodic->cur_backend++;
-		if (cbd->bk->is_encrypted && payload && payload != (unsigned char *) in) {
-			rspamd_explicit_memzero(payload, payload_len);
-			g_free(payload);
-		}
+		rspamd_map_payload_free(&payload);
 		munmap(in, dlen);
 
 		/* Announce for other processes */
@@ -1184,10 +994,7 @@ http_map_finish(struct rspamd_http_connection *conn,
 	return 0;
 
 err:
-	if (payload != NULL && payload != in) {
-		rspamd_explicit_memzero(payload, payload_len);
-		g_free(payload);
-	}
+	rspamd_map_payload_free(&payload);
 
 	if (in != NULL) {
 		/* Failed after the shmem segment has been mapped */
@@ -1478,76 +1285,38 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 					return FALSE;
 				}
 
-				unsigned char *payload = (unsigned char *) bytes;
-				gsize payload_len = len;
+				struct rspamd_map_payload payload;
+				GError *err = NULL;
 
-				unsigned char *dec = NULL;
-				gsize declen = 0;
+				if (!rspamd_map_payload_decode(bk, bytes, len,
+											   rspamd_map_effective_max_size(map, NULL),
+											   &payload, &err)) {
+					const char *reason = err->message;
 
-				if (bk->is_encrypted) {
-					if (!rspamd_map_secretbox_decrypt_buf(bk, payload, payload_len, &dec, &declen)) {
-						msg_err_map("%s: cannot decrypt data: secretbox auth failed",
-									data->filename);
-						munmap(bytes, len);
-						return FALSE;
+					if (err->code == RSPAMD_MAP_PAYLOAD_ERROR_DECRYPT) {
+						reason = "cannot decrypt data: secretbox auth failed";
 					}
-					payload = dec;
-					payload_len = declen;
+					msg_err_map("%s: %s", data->filename, reason);
+					g_error_free(err);
+					munmap(bytes, len);
+					return FALSE;
 				}
 
-				/* If compressed flag is set OR payload looks like zstd, decompress */
-				if (bk->is_compressed || rspamd_map_payload_is_zstd((const unsigned char *) payload, payload_len)) {
-					GError *derr = NULL;
-					rspamd_fstring_t *decompressed;
-
-					decompressed = rspamd_zstd_decompress_complete(NULL, payload, payload_len,
-																   map->cfg ? map->cfg->max_map_size : 0,
-																   &derr);
-
-					if (decompressed == NULL) {
-						msg_err_map("%s: cannot decompress data: %s",
-									data->filename,
-									derr ? derr->message : "unknown error");
-						g_clear_error(&derr);
-						if (dec) {
-							rspamd_explicit_memzero(dec, declen);
-							g_free(dec);
-						}
-						munmap(bytes, len);
-						return FALSE;
-					}
-
+				if (payload.decompressed) {
 					msg_info_map("%s: read map data, %z bytes compressed, "
 								 "%z uncompressed)",
 								 data->filename,
-								 payload_len, decompressed->len);
-					rspamd_map_call_read(map, decompressed->str, decompressed->len,
-										 &periodic->cbdata, TRUE);
-					rspamd_map_free_decompressed(bk, decompressed);
-
-					if (dec) {
-						rspamd_explicit_memzero(dec, declen);
-						g_free(dec);
-					}
-					munmap(bytes, len);
-				}
-				else if (bk->is_encrypted) {
-					/* Already decrypted, pass through */
-					msg_info_map("%s: read map data, %z bytes (decrypted)",
-								 data->filename, payload_len);
-					rspamd_map_call_read(map, payload, payload_len, &periodic->cbdata, TRUE);
-					rspamd_explicit_memzero(payload, payload_len);
-					g_free(payload);
-					munmap(bytes, len);
+								 payload.compressed_len, payload.len);
 				}
 				else {
-					/* Should not happen here as we only mmap for compressed or encrypted */
-					munmap(bytes, len);
-					if (!read_map_file_chunks(map, &periodic->cbdata, data->filename,
-											  len, 0)) {
-						return FALSE;
-					}
+					msg_info_map("%s: read map data, %z bytes (decrypted)",
+								 data->filename, payload.len);
 				}
+
+				rspamd_map_call_read(map, payload.data, payload.len,
+									 &periodic->cbdata, TRUE);
+				rspamd_map_payload_free(&payload);
+				munmap(bytes, len);
 			}
 			else {
 				/* Perform buffered read: fail-safe */
@@ -1586,18 +1355,14 @@ read_map_static(struct rspamd_map *map, struct static_map_data *data,
 
 	if (len > 0) {
 		if (bk->is_compressed) {
-			GError *derr = NULL;
-			rspamd_fstring_t *decompressed;
+			struct rspamd_map_payload payload;
+			GError *err = NULL;
 
-			decompressed = rspamd_zstd_decompress_complete(NULL, bytes, len,
-														   map->cfg ? map->cfg->max_map_size : 0,
-														   &derr);
-
-			if (decompressed == NULL) {
-				msg_err_map("%s: cannot decompress data: %s",
-							map->name,
-							derr ? derr->message : "unknown error");
-				g_clear_error(&derr);
+			if (!rspamd_map_payload_decode(bk, bytes, len,
+										   rspamd_map_effective_max_size(map, NULL),
+										   &payload, &err)) {
+				msg_err_map("%s: %s", map->name, err->message);
+				g_error_free(err);
 
 				return FALSE;
 			}
@@ -1605,10 +1370,10 @@ read_map_static(struct rspamd_map *map, struct static_map_data *data,
 			msg_info_map("%s: read map data, %z bytes compressed, "
 						 "%z uncompressed)",
 						 map->name,
-						 len, decompressed->len);
-			rspamd_map_call_read(map, decompressed->str, decompressed->len,
+						 payload.compressed_len, payload.len);
+			rspamd_map_call_read(map, payload.data, payload.len,
 								 &periodic->cbdata, TRUE);
-			rspamd_fstring_free(decompressed);
+			rspamd_map_payload_free(&payload);
 		}
 		else {
 			msg_info_map("%s: read map data, %z bytes",
@@ -2094,6 +1859,8 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 	gsize mmap_len, len;
 	gpointer in;
 	struct http_map_data *data;
+	struct rspamd_map_payload payload;
+	GError *err = NULL;
 
 	data = bk->data.hd;
 
@@ -2156,81 +1923,35 @@ rspamd_map_read_cached(struct rspamd_map *map, struct rspamd_map_backend *bk,
 	 */
 	len = data->cache->len;
 
-	/*
-	 * Detect zstd without the compressed flag too, as the fetching process
-	 * does: otherwise the other workers would parse compressed bytes
-	 */
-	if (bk->is_encrypted || bk->is_compressed ||
-		rspamd_map_payload_is_zstd((const unsigned char *) in, len)) {
-		unsigned char *payload = (unsigned char *) in;
-		gsize payload_len = len;
-		unsigned char *dec = NULL;
-		gsize declen = 0;
-
-		if (bk->is_encrypted) {
-			if (!rspamd_map_secretbox_decrypt_buf(bk, payload, payload_len, &dec, &declen)) {
-				munmap(in, mmap_len);
-				return FALSE;
-			}
-			payload = dec;
-			payload_len = declen;
+	/* The reply is cached as is, so decode it as the fetching process does */
+	if (!rspamd_map_payload_decode(bk, in, len,
+								   rspamd_map_effective_max_size(map, data),
+								   &payload, &err)) {
+		if (err->code != RSPAMD_MAP_PAYLOAD_ERROR_DECRYPT) {
+			msg_err_map("%s: %s", bk->uri_log, err->message);
 		}
-
-		/* If compressed flag is set OR payload looks like zstd, decompress */
-		if (bk->is_compressed || rspamd_map_payload_is_zstd(payload, payload_len)) {
-			GError *derr = NULL;
-			rspamd_fstring_t *decompressed;
-
-			decompressed = rspamd_zstd_decompress_complete(NULL, payload, payload_len,
-														   rspamd_map_effective_max_size(map, data),
-														   &derr);
-
-			if (decompressed == NULL) {
-				msg_err_map("%s: cannot decompress data: %s",
-							bk->uri_log,
-							derr ? derr->message : "unknown error");
-				g_clear_error(&derr);
-				if (dec) {
-					rspamd_explicit_memzero(dec, declen);
-					g_free(dec);
-				}
-				munmap(in, mmap_len);
-				return FALSE;
-			}
-
-			msg_info_map("%s: read map data cached %z bytes compressed, "
-						 "%z uncompressed",
-						 bk->uri,
-						 payload_len, decompressed->len);
-			rspamd_map_call_read(map, decompressed->str, decompressed->len,
-								 &periodic->cbdata, TRUE);
-			rspamd_map_free_decompressed(bk, decompressed);
-			if (dec) {
-				rspamd_explicit_memzero(dec, declen);
-				g_free(dec);
-			}
-		}
-		else {
-			msg_info_map("%s: read map data cached %z bytes%s", bk->uri, payload_len,
-						 bk->is_encrypted ? " (decrypted)" : "");
-			rspamd_map_call_read(map, payload, payload_len, &periodic->cbdata, TRUE);
-			if (dec) {
-				rspamd_explicit_memzero(dec, declen);
-				g_free(dec);
-			}
-		}
-
+		g_error_free(err);
 		munmap(in, mmap_len);
 
-		return TRUE;
+		return FALSE;
+	}
+
+	if (payload.decompressed) {
+		msg_info_map("%s: read map data cached %z bytes compressed, "
+					 "%z uncompressed",
+					 bk->uri,
+					 payload.compressed_len, payload.len);
 	}
 	else {
-		/* Neither encrypted nor compressed: pass cached bytes as-is */
-		msg_info_map("%s: read map data cached %z bytes", bk->uri, len);
-		rspamd_map_call_read(map, in, len, &periodic->cbdata, TRUE);
-		munmap(in, mmap_len);
-		return TRUE;
+		msg_info_map("%s: read map data cached %z bytes%s", bk->uri, payload.len,
+					 bk->is_encrypted ? " (decrypted)" : "");
 	}
+
+	rspamd_map_call_read(map, payload.data, payload.len, &periodic->cbdata, TRUE);
+	rspamd_map_payload_free(&payload);
+	munmap(in, mmap_len);
+
+	return TRUE;
 }
 
 static gboolean
