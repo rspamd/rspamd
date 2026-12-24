@@ -5669,6 +5669,7 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 			/* The external flag and the names must fit the property */
 			if (sz == 0 || sz > (uint64_t) (end - p)) {
 				msg_debug_archive("bad 7zip names size; %s", G_STRLOC);
+				arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
 				p = NULL;
 				goto end;
 			}
@@ -5677,11 +5678,14 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 			b = *p; /* External flag */
 			p++;
 
-			if (!b) {
+			if (b) {
 				/*
-				 * External names (b != 0) are stored in a separate stream
-				 * and are not parsed here
+				 * External names are stored in a separate stream and are not
+				 * parsed here: 7-Zip shows them, whatever other names there are
 				 */
+				arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
+			}
+			else {
 				for (i = 0; i < nfiles; i++) {
 					/* Zero terminated wchar_t: happy converting... */
 					/* First, find terminator */
@@ -5703,6 +5707,8 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 						 * bytes searched here are not to be searched again
 						 */
 						msg_debug_archive("bad 7zip name; %s", G_STRLOC);
+						/* There are more files than names */
+						arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
 						break;
 					}
 
@@ -6255,8 +6261,8 @@ rspamd_archive_process_at(struct rspamd_task *task, struct rspamd_mime_part *par
 	if (part->part_type == RSPAMD_MIME_PART_ARCHIVE) {
 		struct rspamd_archive *arch = part->specific.arch;
 
-		if ((arch->files->len == 0 && !(arch->flags & RSPAMD_ARCHIVE_ENCRYPTED)) ||
-			(arch->flags & RSPAMD_ARCHIVE_CANNOT_READ)) {
+		if (arch->files->len == 0 &&
+			(!(arch->flags & RSPAMD_ARCHIVE_ENCRYPTED) || (arch->flags & RSPAMD_ARCHIVE_CANNOT_READ))) {
 			/* These bytes in a file do not make it an archive */
 			rspamd_archive_files_reset(task, arch);
 			part->part_type = RSPAMD_MIME_PART_UNDEFINED;

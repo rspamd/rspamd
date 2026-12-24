@@ -479,6 +479,35 @@ context("Archive detection", function()
     end
   end)
 
+  test("A 7z file with names that are not read is told", function()
+    local names = sz_names({ 'a.txt' })
+
+    for what, list in pairs({
+      ['in another stream'] = '\17\2\1\0',
+      ['with no end'] = '\17\5\0e\0x\0',
+      ['longer than the data'] = '\17\127\0',
+    }) do
+      local archive = sz(1, names .. list)
+      local res = look(archive)
+      assert_equal('a.txt', sorted(res.names), what)
+      assert_true(res.unreadable, what)
+
+      -- What is listed is not dropped for that when the archive is after other data
+      res = look('MZ' .. string.rep('\0', 3000) .. archive)
+      assert_equal('a.txt', sorted(res.names), what)
+      assert_true(res.unreadable, what)
+    end
+
+    -- Three files and two names
+    local res = look(sz(3, sz_names(two)))
+    assert_equal('a.txt|evil.exe', sorted(res.names))
+    assert_true(res.unreadable)
+    -- More names than files are not shown by 7-Zip either
+    res = look(sz(1, sz_names(two)))
+    assert_equal('a.txt', sorted(res.names))
+    assert_false(res.unreadable)
+  end)
+
   test("A text file with an archive after its text is read as text", function()
     local text = string.rep('Just some words of plain text here. ', 8) .. 'http://example.com/x\r\n'
     local res = look(text .. zip(two), 'text/plain', 'attachment; filename="notes.txt"')
