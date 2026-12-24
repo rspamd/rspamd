@@ -2099,6 +2099,15 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 		}
 	}
 
+	if (state == read_token) {
+		for (gsize i = res->len; i > 0 && g_ascii_isspace(res->str[i - 1]); i--) {
+			if (res->str[i - 1] == '\r' || res->str[i - 1] == '\n') {
+				/* There is a fold right before the last token already */
+				first_token = TRUE;
+			}
+		}
+	}
+
 	/* Last token */
 	switch (state) {
 	case read_token:
