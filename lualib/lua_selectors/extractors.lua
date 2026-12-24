@@ -32,6 +32,21 @@ local HOSTNAME = rspamd_util.get_hostname()
 
 local url_flags_ts = T.array(T.enum(lua_util.keys(rspamd_url.flags))):optional()
 
+-- A pool variable does not know its own type. The other types of `get_variable`
+-- (`bucket`, `gstring`, `fstrings`) and lists of types take lengths and pointers
+-- from the variable, so a wrong one reads foreign memory or crashes the process
+local pool_var_types = { 'string', 'double', 'int', 'int64', 'bool' }
+local pool_var_type_ts = T.transform(T.string(), function(name)
+  name = name:lower()
+  for _, t in ipairs(pool_var_types) do
+    if t == name then
+      return t
+    end
+  end
+  error(string.format('unsupported type "%s", must be one of: %s', name,
+      table.concat(pool_var_types, ', ')), 0)
+end)
+
 local function gen_exclude_flags_filter(exclude_flags)
   return function(u)
     local got_flags = u:get_flags()
@@ -432,8 +447,8 @@ e.g. `get_user`]],
       return task:get_mempool():get_variable(args[1], type), (type)
     end,
     ['description'] = [[Get specific pool var. The first argument must be variable name,
-the second argument is optional and defines the type (string by default)]],
-    ['args_schema'] = { T.string(), T.string():optional() }
+the second argument is optional and defines the type: string (default), double, int, int64 or bool]],
+    ['args_schema'] = { T.string(), pool_var_type_ts:optional() }
   },
   -- Get value of specific key from task cache
   ['task_cache'] = {
