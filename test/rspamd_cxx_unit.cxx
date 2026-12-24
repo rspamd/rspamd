@@ -85,6 +85,7 @@
 #include "rspamd_cxx_unit_rdns_short_reply.hxx"
 #include "rspamd_cxx_unit_radix.hxx"
 #include "rspamd_cxx_unit_ip_prefix.hxx"
+#include "rspamd_cxx_unit_client.hxx"
 
 static gboolean verbose = false;
 static const GOptionEntry entries[] =

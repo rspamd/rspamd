@@ -34,7 +34,9 @@ add_test(
 )
 
 # C++ unit tests
-set(CXX_TEST_SOURCES rspamd_cxx_unit.cxx ${CMAKE_SOURCE_DIR}/src/sanitizer_conf.c)
+set(CXX_TEST_SOURCES rspamd_cxx_unit.cxx
+        ${CMAKE_SOURCE_DIR}/src/client/client_protocol.cxx
+        ${CMAKE_SOURCE_DIR}/src/sanitizer_conf.c)
 
 # C++ test executable
 add_executable(rspamd-test-cxx ${CXX_TEST_SOURCES})
