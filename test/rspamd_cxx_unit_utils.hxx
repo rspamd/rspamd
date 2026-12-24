@@ -102,6 +102,33 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_header_value_fold stops at the end of the value")
+	{
+		const std::string word(100, 'a');
+		/* Only the first `len` bytes are the value */
+		struct {
+			std::string buf;
+			std::size_t len;
+			std::string expected;
+		} cases[] = {
+			{word + ", secret", 101, word + ","},
+			{word + ",", 101, word + ","},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.buf.data(), c.len,
+													0, RSPAMD_TASK_NEWLINES_LF, nullptr);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
+
+		/* The spaces after the value are not a part of its last line */
+		auto *folded = rspamd_header_value_fold("X", 1, "abc\n     def", 5,
+												0, RSPAMD_TASK_NEWLINES_LF, nullptr);
+		CHECK(folded->len <= 5);
+		g_string_free(folded, TRUE);
+	}
+
 	TEST_CASE("rspamd_fstring_gzip tests")
 	{
 		rspamd_fstring_t *fstr;

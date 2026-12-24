@@ -1918,7 +1918,7 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 							/* Reset line length */
 							cur_len = 0;
 
-							while (g_ascii_isspace(*p)) {
+							while (p < end && g_ascii_isspace(*p)) {
 								p++;
 							}
 
@@ -2058,11 +2058,14 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 	switch (state) {
 	case read_token:
 		if (!fold_on_chars && cur_len > fold_max && !first_token) {
-			if (g_ascii_isspace(*c)) {
+			if (p > c && g_ascii_isspace(*c)) {
 				c++;
 			}
-			g_string_append(res, fold_sequence);
-			g_string_append_len(res, c, p - c);
+			/* The value may end here, with nothing to move to a new line */
+			if (p > c) {
+				g_string_append(res, fold_sequence);
+				g_string_append_len(res, c, p - c);
+			}
 		}
 		else {
 			g_string_append_len(res, c, p - c);
