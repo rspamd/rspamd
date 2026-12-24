@@ -688,6 +688,12 @@ rspamd_controller_maybe_compress(struct rspamd_http_connection_entry *entry,
 rspamd_fstring_t *
 rspamd_http_error_to_json(const char *text, gsize len)
 {
+	return rspamd_http_error_hint_to_json(text, len, NULL);
+}
+
+rspamd_fstring_t *
+rspamd_http_error_hint_to_json(const char *text, gsize len, const char *hint)
+{
 	rspamd_fstring_t *reply;
 	ucl_object_t *obj;
 	char *valid;
@@ -701,19 +707,28 @@ rspamd_http_error_to_json(const char *text, gsize len)
 	valid = rspamd_str_make_utf_valid((const unsigned char *) text, len, &len, NULL);
 	obj = ucl_object_typed_new(UCL_OBJECT);
 	ucl_object_insert_key(obj, ucl_object_fromlstring(valid, len), "error", 0, false);
+	g_free(valid);
+
+	if (hint != NULL) {
+		valid = rspamd_str_make_utf_valid((const unsigned char *) hint, strlen(hint), &len, NULL);
+		ucl_object_insert_key(obj, ucl_object_fromlstring(valid, len), "hint", 0, false);
+		g_free(valid);
+	}
+
 	reply = rspamd_fstring_sized_new(len + 16);
 	rspamd_ucl_emit_fstring(obj, UCL_EMIT_JSON_COMPACT, &reply);
 	ucl_object_unref(obj);
-	g_free(valid);
 
 	return reply;
 }
 
-void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
-								  int code, const char *error_msg, ...)
+/* Takes the ownership of the status */
+static void
+rspamd_controller_write_error(struct rspamd_http_connection_entry *entry,
+							  int code, rspamd_fstring_t *status,
+							  const char *hint, const char *allowed_method)
 {
 	struct rspamd_http_message *msg;
-	va_list args;
 	rspamd_fstring_t *reply;
 
 	if (code < 200 || code > 599) {
@@ -722,19 +737,19 @@ void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
 	}
 
 	msg = rspamd_http_new_message(HTTP_RESPONSE);
-
-	va_start(args, error_msg);
-	msg->status = rspamd_fstring_new();
-	rspamd_vprintf_fstring(&msg->status, error_msg, args);
-	va_end(args);
-
+	msg->status = status;
 	msg->date = time(NULL);
 	msg->code = code;
-	reply = rspamd_http_error_to_json(msg->status->str, msg->status->len);
+
+	if (allowed_method != NULL) {
+		rspamd_http_message_add_header(msg, "Allow", allowed_method);
+	}
+
+	reply = rspamd_http_error_hint_to_json(status->str, status->len, hint);
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, reply, msg));
 	rspamd_http_connection_reset(entry->conn);
-	rspamd_http_router_insert_headers(entry->rt, msg);
+	rspamd_http_router_insert_headers(entry, msg);
 	rspamd_http_connection_write_message(entry->conn,
 										 msg,
 										 NULL,
@@ -742,6 +757,37 @@ void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
 										 entry,
 										 entry->rt->timeout);
 	entry->is_reply = TRUE;
+}
+
+void rspamd_controller_send_error(struct rspamd_http_connection_entry *entry,
+								  int code, const char *error_msg, ...)
+{
+	va_list args;
+	rspamd_fstring_t *status;
+
+	va_start(args, error_msg);
+	status = rspamd_fstring_new();
+	rspamd_vprintf_fstring(&status, error_msg, args);
+	va_end(args);
+
+	rspamd_controller_write_error(entry, code, status, NULL, NULL);
+}
+
+void rspamd_controller_send_error_hint(struct rspamd_http_connection_entry *entry,
+									   int code, const char *error_msg,
+									   const char *hint)
+{
+	rspamd_controller_write_error(entry, code,
+								  rspamd_fstring_new_init(error_msg, strlen(error_msg)),
+								  hint, NULL);
+}
+
+void rspamd_controller_send_post_required(struct rspamd_http_connection_entry *entry,
+										  const char *error_msg)
+{
+	rspamd_controller_write_error(entry, 405,
+								  rspamd_fstring_new_init(error_msg, strlen(error_msg)),
+								  NULL, "POST");
 }
 
 void rspamd_controller_send_openmetrics(struct rspamd_http_connection_entry *entry,
@@ -757,7 +803,7 @@ void rspamd_controller_send_openmetrics(struct rspamd_http_connection_entry *ent
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, str, msg));
 	rspamd_http_connection_reset(entry->conn);
-	rspamd_http_router_insert_headers(entry->rt, msg);
+	rspamd_http_router_insert_headers(entry, msg);
 	rspamd_http_connection_write_message(entry->conn,
 										 msg,
 										 NULL,
@@ -788,7 +834,7 @@ void rspamd_controller_send_string(struct rspamd_http_connection_entry *entry,
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, reply, msg));
 	rspamd_http_connection_reset(entry->conn);
-	rspamd_http_router_insert_headers(entry->rt, msg);
+	rspamd_http_router_insert_headers(entry, msg);
 	rspamd_http_connection_write_message(entry->conn,
 										 msg,
 										 NULL,
@@ -813,7 +859,7 @@ void rspamd_controller_send_ucl(struct rspamd_http_connection_entry *entry,
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, reply, msg));
 	rspamd_http_connection_reset(entry->conn);
-	rspamd_http_router_insert_headers(entry->rt, msg);
+	rspamd_http_router_insert_headers(entry, msg);
 	rspamd_http_connection_write_message(entry->conn,
 										 msg,
 										 NULL,
@@ -850,7 +896,7 @@ void rspamd_controller_send_openmetrics_negotiated(
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, str, msg));
 	rspamd_http_connection_reset(entry->conn);
-	rspamd_http_router_insert_headers(entry->rt, msg);
+	rspamd_http_router_insert_headers(entry, msg);
 	rspamd_http_connection_write_message(entry->conn,
 										 msg,
 										 NULL,
@@ -897,7 +943,7 @@ void rspamd_controller_send_ucl_negotiated(
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, reply, msg));
 	rspamd_http_connection_reset(entry->conn);
-	rspamd_http_router_insert_headers(entry->rt, msg);
+	rspamd_http_router_insert_headers(entry, msg);
 	rspamd_http_connection_write_message(entry->conn,
 										 msg,
 										 NULL,

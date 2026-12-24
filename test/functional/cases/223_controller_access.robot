@@ -16,6 +16,8 @@ Message Sources In Query Arguments                message-sources
 Error Body Is Valid JSON                          error-body
 Error Code Is Always An HTTP One                  error-code
 Long Error In Encrypted Reply                     error-encrypted
+Rspamc Reply To Refused Learning                  rspamc-refused-learn
+Rspamc Changes Data With POST                     rspamc-methods
 Security Headers                                  headers
 Credentials In Map URL                            maps
 

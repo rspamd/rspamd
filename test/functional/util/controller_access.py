@@ -3,19 +3,23 @@
 import argparse
 from contextlib import closing
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 READ_ONLY = 'read-only-password'
 ENABLE = 'enable-password'
 PUBKEY = 'm8kneubpcjsb8sbsoj7jy7azj9fdd3xmj63txni86a8ye9ncomny'
 PRIVKEY = 'ekd3x36tfa5gd76t6pa8hqif3ott7n1siuux68exbkk7ukscte9y'
+PASSWORDS = f'password = "{READ_ONLY}"; enable_password = "{ENABLE}";'
 MAP_SECRET = 'map-secret'
 
 # Loopback is the proxy, 192.0.2.0/24 are the other trusted addresses
@@ -31,7 +35,8 @@ def check(condition, *details):
 
 
 class Controller:
-    def __init__(self, args, directory, worker='', extra=''):
+    def __init__(self, args, directory, worker='', extra='', options='', passwords=PASSWORDS):
+        directory.mkdir(exist_ok=True)
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             self.port = listener.getsockname()[1]
@@ -47,6 +52,7 @@ options {{
   maps_cache_dir = "{directory}";
   url_tld = "{args.source}/test/lua/unit/test_tld.dat";
   dns {{ nameserver = "127.0.0.1"; }}
+  {options}
 }}
 logging {{ type = file; filename = "{self.log}";
   level = info; debug_modules = ["map"]; }}
@@ -54,7 +60,7 @@ lang_detection {{ languages = "{args.source}/contrib/languages-data"; }}
 actions {{ reject = 100; }}
 worker "controller" {{
   bind_socket = "127.0.0.1:{self.port}"; count = 1;
-  password = "{READ_ONLY}"; enable_password = "{ENABLE}";
+  {passwords}
   static_dir = "{args.source}/interface";
   keypair {{ pubkey = "{PUBKEY}"; privkey = "{PRIVKEY}"; }}
   {worker}
@@ -116,7 +122,8 @@ fuzzy_check {{
     def get(self, path, headers=(), body=None, method=None):
         """headers is a list of pairs, as the same header can be there twice"""
         with closing(http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)) as conn:
-            conn.putrequest(method or ('GET' if body is None else 'POST'), path)
+            conn.putrequest(method or ('GET' if body is None else 'POST'), path,
+                            skip_host=any(name == 'Host' for name, _ in headers))
             for name, value in headers:
                 conn.putheader(name, value)
             if body is not None:
@@ -327,6 +334,74 @@ def case_error_encrypted(args, directory):
             check(outputs[0] == outputs[1], length, 'encrypted:', outputs[1])
 
 
+class ControllerStub(http.server.BaseHTTPRequestHandler):
+    """Gives a fixed answer to rspamc"""
+
+    def answer(self):
+        self.server.requests.append((self.command, self.path.split('?')[0]))
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        body = self.server.body
+        self.send_response(self.server.code, self.server.reason)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = answer
+
+    def log_message(self, *unused):
+        pass
+
+
+def run_rspamc(args, directory, command, code, reason, body):
+    """Returns exit code, output and what the server has received"""
+    name = directory / 'message.eml'
+    name.write_bytes(message('rspamc'))
+    with http.server.HTTPServer(('127.0.0.1', 0), ControllerStub) as server:
+        server.requests, server.code, server.reason, server.body = [], code, reason, body
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05})
+        thread.start()
+        try:
+            result = subprocess.run(
+                [str(args.rspamc), '-h', f'127.0.0.1:{server.server_port}', *command],
+                capture_output=True, text=True, timeout=20, cwd=directory,
+                stdin=subprocess.DEVNULL)
+        finally:
+            server.shutdown()
+            thread.join()
+        output = re.sub(r'[0-9.]+ seconds', 'N seconds', result.stdout + result.stderr)
+        return result.returncode, re.sub(r'"scan_time":[ 0-9.e-]+', '', output), server.requests
+
+
+def case_rspamc_refused_learn(args, directory):
+    # A message that needs no learning is not a failure of the program
+    reason, name = 'all learn conditions denied learning spam', 'message.eml'
+    body = json.dumps({'error': reason}).encode()
+    for options in ([], ['-j'], ['--compact', '-j']):
+        for command in (['learn_spam'], ['learn_ham'], ['-c', 'BAYES_SPAM', 'learn_class:spam']):
+            code, output, requests = run_rspamc(args, directory, [*options, *command, name],
+                                                422, reason, body)
+            check(len(requests) == 1 and requests[0][0] == 'POST', command, 'sent', requests)
+            check(code == 0 and reason in output and 'HTTP error' not in output,
+                  options, command, 'gives', code, output)
+        code, output, _ = run_rspamc(args, directory, [*options, 'learn_spam', name],
+                                     403, 'Forbidden', b'{"error":"Forbidden"}')
+        check('HTTP error: 403' in output, 'a failure gives', code, output)
+        # The code means something else for other commands
+        code, output, _ = run_rspamc(args, directory, [*options, '-f', '1', 'fuzzy_add', name],
+                                     422, reason, body)
+        check('HTTP error: 422' in output, 'other command gives', code, output)
+
+
+def case_rspamc_methods(args, directory):
+    for command, method, path in (
+            (['stat_reset'], 'POST', '/statreset'),
+            (['-f', '1', 'fuzzy_delhash', 'abcdef'], 'POST', '/fuzzydelhash'),
+            (['stat'], 'GET', '/stat'), (['counters'], 'GET', '/counters')):
+        _, output, requests = run_rspamc(args, directory, command, 200, 'OK', b'{"success":true}')
+        check(requests == [(method, path)], command, 'sent', requests, output)
+
+
 def case_headers(args, directory):
     interface = args.source / 'interface'
     types = {'.css': 'text/css', '.html': 'text/html', '.js': 'application/javascript',
@@ -377,16 +452,20 @@ def case_maps(args, directory):
         check(MAP_SECRET not in line, 'credentials in the log:', line)
 
 
-CASES = {name[len('case_'):].replace('_', '-'): value
-         for name, value in list(globals().items()) if name.startswith('case_')}
+def find_cases(namespace):
+    return {name[len('case_'):].replace('_', '-'): value
+            for name, value in namespace.items() if name.startswith('case_')}
 
 
-def main():
+CASES = find_cases(dict(globals()))
+
+
+def main(cases):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rspamd', type=Path, required=True)
     parser.add_argument('--rspamc', type=Path, required=True)
     parser.add_argument('--source', type=Path, required=True)
-    parser.add_argument('--case', choices=CASES, required=True)
+    parser.add_argument('--case', choices=cases, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
     args.rspamd = args.rspamd.resolve()
@@ -395,9 +474,9 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=args.case + '-', dir=args.output_dir)).resolve()
     print('Logs:', directory)
-    CASES[args.case](args, directory)
+    cases[args.case](args, directory)
     return bool(failures)
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(main(CASES))

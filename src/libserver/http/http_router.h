@@ -35,6 +35,13 @@ typedef void (*rspamd_http_router_error_handler_t)(struct rspamd_http_connection
 
 typedef void (*rspamd_http_router_finish_handler_t)(struct rspamd_http_connection_entry *conn_ent);
 
+/**
+ * Called for each request before anything else.
+ * @return value of `Access-Control-Allow-Origin` for all replies to this request
+ * (the router frees it), or NULL to omit this header
+ */
+typedef char *(*rspamd_http_router_origin_handler_t)(struct rspamd_http_connection_entry *conn_ent,
+													 struct rspamd_http_message *msg);
 
 struct rspamd_http_connection_entry {
 	struct rspamd_http_connection_router *rt;
@@ -43,6 +50,8 @@ struct rspamd_http_connection_entry {
 	gboolean is_reply;
 	gboolean support_gzip;
 	unsigned int compression_flags; /* Bitmask of rspamd_http_compression */
+	/* The request is gone when a reply is written, so this is stored here */
+	char *allowed_origin;
 	struct rspamd_http_connection_entry *prev, *next;
 };
 
@@ -50,12 +59,14 @@ struct rspamd_http_connection_router {
 	struct rspamd_http_connection_entry *conns;
 	GHashTable *paths;
 	GHashTable *response_headers;
+	GHashTable *html_headers;
 	GPtrArray *regexps;
 	ev_tstamp timeout;
 	struct ev_loop *event_loop;
 	struct rspamd_http_context *ctx;
 	char *default_fs_path;
 	rspamd_http_router_handler_t unknown_method_handler;
+	rspamd_http_router_origin_handler_t origin_handler;
 	struct rspamd_cryptobox_keypair *key;
 	rspamd_http_router_error_handler_t error_handler;
 	rspamd_http_router_finish_handler_t finish_handler;
@@ -102,6 +113,15 @@ void rspamd_http_router_add_header(struct rspamd_http_connection_router *router,
 								   const char *name, const char *value);
 
 /**
+ * The same as `rspamd_http_router_add_header` but for static HTML files only
+ * @param router
+ * @param name
+ * @param value
+ */
+void rspamd_http_router_add_html_header(struct rspamd_http_connection_router *router,
+										const char *name, const char *value);
+
+/**
  * Sets method to handle unknown request methods
  * @param router
  * @param handler
@@ -110,11 +130,19 @@ void rspamd_http_router_set_unknown_handler(struct rspamd_http_connection_router
 											rspamd_http_router_handler_t handler);
 
 /**
- * Inserts router headers to the outbound message
+ * Sets method that decides which web pages can read replies
  * @param router
+ * @param handler
+ */
+void rspamd_http_router_set_origin_handler(struct rspamd_http_connection_router *router,
+										   rspamd_http_router_origin_handler_t handler);
+
+/**
+ * Inserts router headers to the reply to a request
+ * @param entry
  * @param msg
  */
-void rspamd_http_router_insert_headers(struct rspamd_http_connection_router *router,
+void rspamd_http_router_insert_headers(struct rspamd_http_connection_entry *entry,
 									   struct rspamd_http_message *msg);
 
 struct rspamd_regexp_s;

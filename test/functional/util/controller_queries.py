@@ -16,13 +16,16 @@ import time
 
 from reload_leaks import compare, leak_reports
 
-CASES = ('read-empty', 'read-values', 'write-empty', 'write-values', 'custom')
+CASES = ('read-empty', 'read-values', 'write-empty', 'write-values', 'refused-values', 'custom')
 
 
 def request(port, case):
     headers = {}
     if case.startswith('read'):
         path = '/auth'
+    elif case.startswith('refused'):
+        path = '/auth'
+        headers['Origin'] = 'https://other-site.example'
     elif case.startswith('write'):
         path = '/saveactions'
     else:
@@ -32,13 +35,19 @@ def request(port, case):
         headers['Password'] = 'query-test-password'
     if case.endswith('values'):
         path += '?unused=value&empty='
+    if case.startswith('refused'):
+        path += '&password=query-test-password'
     with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=2)) as conn:
-        conn.request('GET', path, headers=headers)
+        # Privileged commands need POST if there is no password in a header
+        conn.request('POST' if case.startswith('write') else 'GET', path, headers=headers)
         response = conn.getresponse()
         body = response.read()
         if case.startswith('read'):
             assert response.status == 200, (response.status, body)
             assert json.loads(body)['read_only'] is True, body
+        elif case.startswith('refused'):
+            assert response.status == 401, (response.status, body)
+            assert 'password from the URL is ignored' in json.loads(body)['hint'], body
         elif case.startswith('write'):
             # Authentication succeeded; the endpoint rejects the missing body.
             assert response.status == 400, (response.status, body)
@@ -131,7 +140,7 @@ fuzzy_check {{
     # ASan memory-safety errors still fail, regardless of allocation origin.
     def controller_allocation(block):
         return any('in ' + name + ' ' in block for name in (
-            'rspamd_controller_check_password', 'rspamd_controller_handle_custom'))
+            'rspamd_controller_check_access', 'rspamd_controller_handle_custom'))
 
     return leak_reports(directory, process.pid, controller_allocation) if sanitized else []
 

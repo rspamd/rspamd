@@ -21,6 +21,7 @@
 #include "libserver/maps/map.h"
 #include "libserver/maps/map_helpers.h"
 #include "libserver/maps/map_private.h"
+#include "libserver/http/http_origin.h"
 #include "libserver/http/http_private.h"
 #include "libserver/http/http_router.h"
 #include "libstat/stat_api.h"
@@ -202,6 +203,17 @@ struct rspamd_controller_worker_ctx {
 	const ucl_object_t *secure_ip;
 	struct rspamd_radix_map_helper *secure_map;
 
+	/* Names of this server and sites that may use it, as they are configured */
+	GList *allowed_origins;
+	/* The same with neighbours */
+	struct rspamd_http_origins *origins;
+	/* Whether pages of any site can read our replies */
+	gboolean any_page_can_read;
+	/* Who can show the web interface in a frame */
+	GList *frame_ancestors;
+	/* Replaces the default one, an empty string means none */
+	char *content_security_policy;
+
 	/* Static files dir */
 	char *static_files_dir;
 
@@ -235,8 +247,31 @@ struct rspamd_controller_plugin_cbdata {
 	struct ucl_lua_funcdata *handler;
 	ucl_object_t *obj;
 	gboolean is_enable;
+	gboolean allow_get;
 	gboolean need_task;
 	unsigned int version;
+};
+
+/*
+ * What a GET request to a command does. Any page can make a browser send one,
+ * also with a password in the URL, and over plain HTTP nothing in the request
+ * tells that. So if there is no Password header to prove who has sent it, GET
+ * must have no side effects.
+ */
+enum rspamd_controller_get_mode {
+	/* It reads */
+	RSPAMD_CONTROLLER_GET_READS = 0,
+	/* It has side effects, but programs may rely on it */
+	RSPAMD_CONTROLLER_GET_NOT_FOR_BROWSERS,
+	/* It changes data */
+	RSPAMD_CONTROLLER_GET_CHANGES,
+};
+
+/* Why a request needs the Password header though there is another way to get access */
+enum rspamd_controller_refusal {
+	RSPAMD_CONTROLLER_REFUSED_NOTHING = 0,
+	RSPAMD_CONTROLLER_REFUSED_ORIGIN,
+	RSPAMD_CONTROLLER_REFUSED_METHOD,
 };
 
 static gboolean
@@ -577,8 +612,7 @@ rspamd_controller_check_forwarded(struct rspamd_controller_session *session,
 		return 0;
 	}
 
-	msg_info_session("allow unauthorized proxied connection "
-					 "from a trusted IP %T via %s",
+	msg_info_session("proxied connection from a trusted IP %T via %s",
 					 first, rspamd_inet_address_to_string(session->from_addr));
 
 	return 1;
@@ -625,7 +659,12 @@ static void
 rspamd_controller_task_set_transport(struct rspamd_controller_session *session,
 									 struct rspamd_task *task)
 {
-	if (!rspamd_controller_allow_file_shm(session)) {
+	if (session->is_read_only) {
+		/* A file of the server can be read back in a reply */
+		task->protocol_flags |= RSPAMD_TASK_PROTOCOL_FLAG_READ_ONLY;
+		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT;
+	}
+	else if (!rspamd_controller_allow_file_shm(session)) {
 		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT;
 	}
 
@@ -781,11 +820,129 @@ rspamd_controller_auth_success(struct rspamd_controller_worker_ctx *ctx,
 	rspamd_lru_hash_remove(ctx->auth_failures, from_addr);
 }
 
+static gboolean
+rspamd_controller_has_neighbours(struct rspamd_controller_worker_ctx *ctx)
+{
+	return ctx->cfg->neighbours && ctx->cfg->neighbours->len > 0;
+}
+
+static gboolean
+rspamd_controller_needs_post(struct rspamd_http_message *msg,
+							 enum rspamd_controller_get_mode get_mode,
+							 gboolean is_browser)
+{
+	const rspamd_ftok_t *agent;
+
+	if (msg->method != HTTP_GET || get_mode == RSPAMD_CONTROLLER_GET_READS) {
+		return FALSE;
+	}
+
+	if (is_browser) {
+		return TRUE;
+	}
+
+	if (get_mode == RSPAMD_CONTROLLER_GET_NOT_FOR_BROWSERS) {
+		return FALSE;
+	}
+
+	/* Older versions of rspamc send GET for the commands that have no input */
+	agent = rspamd_http_message_find_header(msg, "User-Agent");
+
+	return agent == NULL || agent->len < sizeof("rspamc") - 1 ||
+		   memcmp(agent->begin, "rspamc", sizeof("rspamc") - 1) != 0;
+}
+
+/*
+ * These are in the configuration and in the documentation, so everybody knows them
+ */
+static gboolean
+rspamd_controller_is_default_password(const rspamd_ftok_t *password)
+{
+	return rspamd_ftok_cstr_equal(password, "q1", FALSE) ||
+		   rspamd_ftok_cstr_equal(password, "q2", FALSE);
+}
+
+/*
+ * Tells the administrator why a request needs a password when others from the
+ * same address do not, and what to do about that
+ */
+static GString *
+rspamd_controller_origin_hint(struct rspamd_controller_worker_ctx *ctx,
+							  const struct rspamd_http_origin_verdict *verdict,
+							  const rspamd_ftok_t *password,
+							  gboolean has_query_password)
+{
+	GString *out = g_string_sized_new(512);
+	rspamd_ftok_t configured;
+	const int len = MIN(verdict->value.len, 128);
+
+	switch (verdict->reason) {
+	case RSPAMD_HTTP_ORIGIN_OK:
+		break;
+	case RSPAMD_HTTP_ORIGIN_OTHER_SITE:
+		rspamd_printf_gstring(out, "A password is needed, as a page of another site "
+								   "has sent this request (%s: %*s).",
+							  verdict->header, len, verdict->value.begin);
+
+		if (verdict->missing[0] != '\0') {
+			rspamd_printf_gstring(out, " If you trust that site, add it to "
+									   "local.d/worker-controller.inc: "
+									   "allowed_origins = [\"%s\"];",
+								  verdict->missing);
+		}
+		break;
+	case RSPAMD_HTTP_ORIGIN_REMOVED:
+		rspamd_printf_gstring(out, "A password is needed, as a web browser has sent this "
+								   "request but it has no Origin header: a proxy must not "
+								   "remove it.");
+		break;
+	case RSPAMD_HTTP_ORIGIN_UNKNOWN_HOST:
+		rspamd_printf_gstring(out, "A password is needed, as a web browser uses a name of "
+								   "this server that is not known (%s: %*s).",
+							  verdict->header, len, verdict->value.begin);
+
+		if (verdict->missing[0] != '\0') {
+			rspamd_printf_gstring(out, " Add it to local.d/worker-controller.inc: "
+									   "allowed_origins = [\"%s\"]; or use the IP address "
+									   "of the server.",
+								  verdict->missing);
+
+			if (rspamd_controller_has_neighbours(ctx)) {
+				/* Once there is a list, other pages cannot read replies of a node */
+				rspamd_printf_gstring(out, " For a cluster add also the address of the web "
+										   "interface (like http://%*s), on all nodes.",
+									  len, verdict->value.begin);
+			}
+		}
+		break;
+	}
+
+	if (has_query_password) {
+		rspamd_printf_gstring(out, " The password from the URL is ignored.");
+	}
+
+	if (ctx->password == NULL && ctx->enable_password == NULL) {
+		rspamd_printf_gstring(out, " No password is configured, set one to log in.");
+	}
+	else {
+		RSPAMD_FTOK_FROM_STR(&configured, ctx->password);
+
+		if (rspamd_controller_is_default_password(&configured) ||
+			(password != NULL && rspamd_controller_is_default_password(password))) {
+			rspamd_printf_gstring(out, " The default password is not accepted, set your own "
+									   "one with `rspamadm pw`.");
+		}
+	}
+
+	return out;
+}
+
 /* Check for password if it is required by configuration */
 static gboolean
-rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
-								 struct rspamd_controller_session *session,
-								 struct rspamd_http_message *msg, gboolean is_enable)
+rspamd_controller_check_access(struct rspamd_http_connection_entry *entry,
+							   struct rspamd_controller_session *session,
+							   struct rspamd_http_message *msg, gboolean is_enable,
+							   enum rspamd_controller_get_mode get_mode)
 {
 	const char *check;
 	const rspamd_ftok_t *password;
@@ -793,7 +950,12 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 	GHashTable *query_args = NULL;
 	struct rspamd_controller_worker_ctx *ctx = session->ctx;
 	gboolean check_normal = FALSE, check_enable = FALSE, ret = TRUE,
-			 use_enable = FALSE;
+			 use_enable = FALSE, needs_post = FALSE, has_query_password = FALSE;
+	const gboolean is_unix = rspamd_inet_address_get_af(session->from_addr) == AF_UNIX;
+	int forwarded;
+	struct rspamd_http_origin_verdict verdict;
+	enum rspamd_controller_refusal refused = RSPAMD_CONTROLLER_REFUSED_NOTHING,
+								   no_password_refused = RSPAMD_CONTROLLER_REFUSED_NOTHING;
 	const struct rspamd_controller_pbkdf *pbkdf = NULL;
 	/*
 	 * Both passwords configured to the very same hash: the enable check would
@@ -806,38 +968,42 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 	/* Fail-safety */
 	session->is_read_only = TRUE;
 
-	/* Access list logic */
-	if (rspamd_inet_address_get_af(session->from_addr) == AF_UNIX) {
-		ret = rspamd_controller_check_forwarded(session, msg, ctx);
+	memset(&verdict, 0, sizeof(verdict));
+	verdict.is_own_page = TRUE;
 
-		if (ret == 1) {
-			session->is_read_only = FALSE;
-
-			return TRUE;
-		}
-		else if (ret == 0) {
-			/* No forwarded found */
-			msg_info_session("allow unauthorized connection from a unix socket");
-			session->is_read_only = FALSE;
-
-			return TRUE;
-		}
+	if (!rspamd_http_connection_is_encrypted(entry->conn)) {
+		/* Browsers have no HTTPCrypt */
+		rspamd_http_origins_check(ctx->origins, msg, &verdict);
+		needs_post = rspamd_controller_needs_post(msg, get_mode, verdict.is_browser);
 	}
-	else if (ctx->secure_map && rspamd_match_radix_map_addr(ctx->secure_map, session->from_addr) != NULL) {
-		ret = rspamd_controller_check_forwarded(session, msg, ctx);
 
-		if (ret == 1) {
-			session->is_read_only = FALSE;
+	if (verdict.reason != RSPAMD_HTTP_ORIGIN_OK) {
+		no_password_refused = RSPAMD_CONTROLLER_REFUSED_ORIGIN;
+	}
+	else if (needs_post) {
+		no_password_refused = RSPAMD_CONTROLLER_REFUSED_METHOD;
+	}
 
-			return TRUE;
-		}
-		else if (ret == 0) {
-			/* No forwarded found */
-			msg_info_session("allow unauthorized connection from a trusted IP %s",
-							 rspamd_inet_address_to_string(session->from_addr));
-			session->is_read_only = FALSE;
+	/* Access list logic */
+	if (is_unix ||
+		(ctx->secure_map && rspamd_match_radix_map_addr(ctx->secure_map, session->from_addr) != NULL)) {
+		forwarded = rspamd_controller_check_forwarded(session, msg, ctx);
 
-			return TRUE;
+		if (forwarded != -1) {
+			if (no_password_refused == RSPAMD_CONTROLLER_REFUSED_NOTHING) {
+				if (forwarded == 0) {
+					msg_info_session("allow unauthorized connection from a %s%s",
+									 is_unix ? "unix socket" : "trusted IP ",
+									 is_unix ? "" : rspamd_inet_address_to_string(session->from_addr));
+				}
+
+				session->is_read_only = FALSE;
+
+				return TRUE;
+			}
+
+			/* The Password header can still be there and be correct */
+			refused = no_password_refused;
 		}
 	}
 
@@ -864,27 +1030,43 @@ rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
 		lookup.len = sizeof("password") - 1;
 
 		password = g_hash_table_lookup(query_args, &lookup);
+
+		if (password != NULL && (!verdict.is_own_page || needs_post)) {
+			/*
+			 * A page of another site must neither guess passwords from the
+			 * address of its visitor nor run commands with a known one
+			 */
+			has_query_password = !verdict.is_own_page;
+			refused = verdict.is_own_page ? RSPAMD_CONTROLLER_REFUSED_METHOD
+										  : RSPAMD_CONTROLLER_REFUSED_ORIGIN;
+			password = NULL;
+		}
 	}
 
 	if (password == NULL) {
-		if (ctx->secure_map == NULL) {
-			if (ctx->password == NULL && !is_enable) {
+		if (ctx->secure_map == NULL && ctx->password == NULL &&
+			(!is_enable || ctx->enable_password == NULL)) {
+			if (no_password_refused == RSPAMD_CONTROLLER_REFUSED_NOTHING) {
+				/* Privileged commands are open as well if there is no password at all */
+				session->is_read_only = ctx->enable_password != NULL;
 				goto end;
 			}
-			else if (is_enable && (ctx->password == NULL &&
-								   ctx->enable_password == NULL)) {
-				session->is_read_only = FALSE;
-				goto end;
-			}
+
+			refused = no_password_refused;
+		}
+
+		ret = FALSE;
+
+		if (refused != RSPAMD_CONTROLLER_REFUSED_NOTHING) {
+			/* The reason is logged with the reply */
+			goto end;
 		}
 
 		msg_info_session("absent password has been specified; source ip: %s",
 						 rspamd_inet_address_to_string_pretty(session->from_addr));
-		ret = FALSE;
 	}
 	else {
-		if (rspamd_ftok_cstr_equal(password, "q1", FALSE) ||
-			rspamd_ftok_cstr_equal(password, "q2", FALSE)) {
+		if (rspamd_controller_is_default_password(password)) {
 			msg_info_session("deny default password for remote access; source ip: %s",
 							 rspamd_inet_address_to_string_pretty(session->from_addr));
 			ret = FALSE;
@@ -1033,7 +1215,33 @@ end:
 			rspamd_controller_auth_failure(ctx, session->from_addr);
 		}
 
-		rspamd_controller_send_error(entry, 401, "Unauthorized");
+		if (refused == RSPAMD_CONTROLLER_REFUSED_METHOD) {
+			const char *text = get_mode == RSPAMD_CONTROLLER_GET_CHANGES
+								   ? "This command changes data, use POST for it, "
+									 "for example: curl -X POST"
+								   : "There is no message to scan, use POST to send it";
+
+			msg_info_session("refuse GET from %s: %s",
+							 rspamd_inet_address_to_string_pretty(session->from_addr), text);
+
+			if (password == NULL) {
+				rspamd_controller_send_post_required(entry, text);
+			}
+			else {
+				rspamd_controller_send_error_hint(entry, 401, "Unauthorized", text);
+			}
+		}
+		else if (refused == RSPAMD_CONTROLLER_REFUSED_ORIGIN) {
+			GString *hint = rspamd_controller_origin_hint(ctx, &verdict, password, has_query_password);
+
+			msg_info_session("refuse a request from %s: %v",
+							 rspamd_inet_address_to_string_pretty(session->from_addr), hint);
+			rspamd_controller_send_error_hint(entry, 401, "Unauthorized", hint->str);
+			g_string_free(hint, TRUE);
+		}
+		else {
+			rspamd_controller_send_error(entry, 401, "Unauthorized");
+		}
 	}
 	else if (!session->is_read_only) {
 		/*
@@ -1049,6 +1257,20 @@ end:
 	}
 
 	return ret;
+}
+
+/*
+ * All commands that need the enable password are taken for the ones that change
+ * something, so that a new one is protected with no additional steps
+ */
+static gboolean
+rspamd_controller_check_password(struct rspamd_http_connection_entry *entry,
+								 struct rspamd_controller_session *session,
+								 struct rspamd_http_message *msg, gboolean is_enable)
+{
+	return rspamd_controller_check_access(entry, session, msg, is_enable,
+										  is_enable ? RSPAMD_CONTROLLER_GET_CHANGES
+													: RSPAMD_CONTROLLER_GET_READS);
 }
 
 /* Command handlers */
@@ -1477,7 +1699,7 @@ rspamd_controller_handle_get_map(struct rspamd_http_connection_entry *conn_ent,
 	}
 
 	rspamd_http_connection_reset(conn_ent->conn);
-	rspamd_http_router_insert_headers(conn_ent->rt, reply);
+	rspamd_http_router_insert_headers(conn_ent, reply);
 	rspamd_http_connection_write_message(conn_ent->conn, reply, NULL,
 										 "text/plain", conn_ent,
 										 conn_ent->rt->timeout);
@@ -2219,7 +2441,7 @@ rspamd_controller_handle_hangblacklistdelete(struct rspamd_http_connection_entry
 	}
 
 	if (msg->method != HTTP_POST) {
-		rspamd_controller_send_error(conn_ent, 405, "POST is required");
+		rspamd_controller_send_post_required(conn_ent, "POST is required");
 		return 0;
 	}
 
@@ -2575,7 +2797,7 @@ rspamd_controller_scan_reply(struct rspamd_task *task)
 	}
 
 	rspamd_http_connection_reset(conn_ent->conn);
-	rspamd_http_router_insert_headers(conn_ent->rt, msg);
+	rspamd_http_router_insert_headers(conn_ent, msg);
 	rspamd_http_connection_write_message(conn_ent->conn, msg, NULL,
 										 ctype, conn_ent, conn_ent->rt->timeout);
 	conn_ent->is_reply = TRUE;
@@ -2828,7 +3050,11 @@ rspamd_controller_handle_scan(struct rspamd_http_connection_entry *conn_ent,
 
 	ctx = session->ctx;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, FALSE)) {
+	/* A scan of nothing still writes history, statistics and ratelimits */
+	if (!rspamd_controller_check_access(conn_ent, session, msg, FALSE,
+										rspamd_http_message_get_body(msg, NULL) == NULL
+											? RSPAMD_CONTROLLER_GET_NOT_FOR_BROWSERS
+											: RSPAMD_CONTROLLER_GET_READS)) {
 		return 0;
 	}
 
@@ -3727,7 +3953,7 @@ rspamd_controller_handle_ping(struct rspamd_http_connection_entry *conn_ent,
 	reply = rspamd_fstring_new_init("pong" CRLF, strlen("pong" CRLF));
 	rspamd_http_message_set_body_from_fstring_steal(rep_msg, reply);
 	rspamd_http_connection_reset(conn_ent->conn);
-	rspamd_http_router_insert_headers(conn_ent->rt, rep_msg);
+	rspamd_http_router_insert_headers(conn_ent, rep_msg);
 	rspamd_http_connection_write_message(conn_ent->conn,
 										 rep_msg,
 										 NULL,
@@ -3747,7 +3973,9 @@ static int
 rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 								 struct rspamd_http_message *msg)
 {
+	struct rspamd_controller_session *session = conn_ent->ud;
 	struct rspamd_http_message *rep;
+	const rspamd_ftok_t *origin;
 
 	if (msg->method == HTTP_OPTIONS) {
 		/* Assume CORS request */
@@ -3756,12 +3984,22 @@ rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 		rep->date = time(NULL);
 		rep->code = 200;
 		rep->status = rspamd_fstring_new_init("OK", 2);
-		rspamd_http_message_add_header(rep, "Access-Control-Allow-Methods",
-									   "POST, GET, OPTIONS");
-		rspamd_http_message_add_header(rep, "Access-Control-Allow-Headers",
-									   "Classifier,Class,Content-Type,Password,Map,Weight,Flag,Hash");
+
+		if (session->ctx->any_page_can_read || conn_ent->allowed_origin != NULL) {
+			rspamd_http_message_add_header(rep, "Access-Control-Allow-Methods",
+										   "POST, GET, OPTIONS");
+			rspamd_http_message_add_header(rep, "Access-Control-Allow-Headers",
+										   "Classifier,Class,Content-Type,Password,Map,Weight,Flag,Hash");
+		}
+		else if ((origin = rspamd_http_message_find_header(msg, "Origin")) != NULL) {
+			/* The browser tells its user nothing but a network error */
+			msg_info_session("refuse cross-origin requests of %T: "
+							 "it is not in allowed_origins of worker-controller.inc",
+							 origin);
+		}
+
 		rspamd_http_connection_reset(conn_ent->conn);
-		rspamd_http_router_insert_headers(conn_ent->rt, rep);
+		rspamd_http_router_insert_headers(conn_ent, rep);
 		rspamd_http_connection_write_message(conn_ent->conn,
 											 rep,
 											 NULL,
@@ -3778,7 +4016,7 @@ rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 											  strlen("Method Not Allowed"));
 		rspamd_http_message_add_header(rep, "Allow", "GET, POST, OPTIONS");
 		rspamd_http_connection_reset(conn_ent->conn);
-		rspamd_http_router_insert_headers(conn_ent->rt, rep);
+		rspamd_http_router_insert_headers(conn_ent, rep);
 		rspamd_http_connection_write_message(conn_ent->conn,
 											 rep,
 											 NULL,
@@ -3798,11 +4036,13 @@ rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 static gboolean
 rspamd_controller_plugin_precheck(struct rspamd_http_connection_entry *conn_ent,
 								  struct rspamd_http_message *msg,
-								  gboolean is_enable, gboolean need_body)
+								  gboolean is_enable, gboolean allow_get, gboolean need_body)
 {
 	struct rspamd_controller_session *session = conn_ent->ud;
 
-	if (!rspamd_controller_check_password(conn_ent, session, msg, is_enable)) {
+	if (!rspamd_controller_check_access(conn_ent, session, msg, is_enable,
+										is_enable && !allow_get ? RSPAMD_CONTROLLER_GET_CHANGES
+																: RSPAMD_CONTROLLER_GET_READS)) {
 		return FALSE;
 	}
 
@@ -3940,7 +4180,8 @@ rspamd_controller_handle_lua_plugin(struct rspamd_http_connection_entry *conn_en
 		return 0;
 	}
 
-	if (!rspamd_controller_plugin_precheck(conn_ent, msg, cbd->is_enable, cbd->need_task)) {
+	if (!rspamd_controller_plugin_precheck(conn_ent, msg, cbd->is_enable,
+										   cbd->allow_get, cbd->need_task)) {
 		return 0;
 	}
 
@@ -3960,7 +4201,7 @@ rspamd_controller_handle_plugin_alias(struct rspamd_http_connection_entry *conn_
 	struct rspamd_controller_plugin_cbdata *cbd;
 	rspamd_ftok_t lookup;
 
-	if (!rspamd_controller_plugin_precheck(conn_ent, msg, TRUE, TRUE)) {
+	if (!rspamd_controller_plugin_precheck(conn_ent, msg, TRUE, FALSE, TRUE)) {
 		return 0;
 	}
 
@@ -4395,6 +4636,39 @@ init_controller_worker(struct rspamd_config *cfg)
 
 	rspamd_rcl_register_worker_option(cfg,
 									  type,
+									  "allowed_origins",
+									  rspamd_rcl_parse_struct_string_list,
+									  ctx,
+									  G_STRUCT_OFFSET(struct rspamd_controller_worker_ctx,
+													  allowed_origins),
+									  0,
+									  "Names of this server for web browsers with password-less "
+									  "access (name), sites that may use this server "
+									  "(https://name:port), or \"*\" to turn the checks off");
+
+	rspamd_rcl_register_worker_option(cfg,
+									  type,
+									  "frame_ancestors",
+									  rspamd_rcl_parse_struct_string_list,
+									  ctx,
+									  G_STRUCT_OFFSET(struct rspamd_controller_worker_ctx,
+													  frame_ancestors),
+									  0,
+									  "Sites that may show the web interface in a frame");
+
+	rspamd_rcl_register_worker_option(cfg,
+									  type,
+									  "content_security_policy",
+									  rspamd_rcl_parse_struct_string,
+									  ctx,
+									  G_STRUCT_OFFSET(struct rspamd_controller_worker_ctx,
+													  content_security_policy),
+									  0,
+									  "Content-Security-Policy of the web interface instead of the "
+									  "default one, an empty string to send none");
+
+	rspamd_rcl_register_worker_option(cfg,
+									  type,
 									  "static_dir",
 									  rspamd_rcl_parse_struct_string,
 									  ctx,
@@ -4651,6 +4925,18 @@ rspamd_controller_register_plugin_path(lua_State *L,
 		cbd->is_enable = TRUE;
 	}
 
+	if (elt == NULL || ucl_object_type(elt) != UCL_BOOLEAN) {
+		msg_warn_ctx("plugin path /plugins/%s/%s has no boolean attribute `enable`: "
+					 "it is open for the read-only password",
+					 plugin_name, path);
+	}
+
+	elt = ucl_object_lookup(webui_data, "allow_get");
+
+	if (elt && ucl_object_toboolean(elt)) {
+		cbd->allow_get = TRUE;
+	}
+
 	elt = ucl_object_lookup(webui_data, "need_task");
 
 	if (elt && !!ucl_object_toboolean(elt)) {
@@ -4741,6 +5027,151 @@ rspamd_controller_health_timer(EV_P_ ev_timer *w, int revents)
 	rspamd_srv_send_command(ctx->worker, ctx->event_loop, &srv_cmd, -1,
 							rspamd_controller_health_rep, ctx);
 	ev_timer_stop(EV_A_ w);
+}
+
+static char *
+rspamd_controller_origin_handler(struct rspamd_http_connection_entry *conn_ent,
+								 struct rspamd_http_message *msg)
+{
+	struct rspamd_controller_session *session = conn_ent->ud;
+	const rspamd_ftok_t *origin;
+
+	origin = rspamd_http_origins_find_listed(session->ctx->origins, msg);
+
+	return origin != NULL ? rspamd_ftokdup(origin) : NULL;
+}
+
+/*
+ * Decides which pages can use this server without a password and read its replies
+ */
+static void
+rspamd_controller_init_origins(struct rspamd_controller_worker_ctx *ctx)
+{
+	const ucl_object_t *cur, *elt, *url;
+	ucl_object_iter_t it = NULL;
+	const char *error;
+	char hostbuf[256];
+	GList *l;
+	gboolean is_open;
+
+	memset(hostbuf, 0, sizeof(hostbuf));
+	ctx->origins = rspamd_http_origins_new(
+		gethostname(hostbuf, sizeof(hostbuf) - 1) == 0 ? hostbuf : NULL);
+
+	for (l = ctx->allowed_origins; l != NULL; l = g_list_next(l)) {
+		error = rspamd_http_origins_add(ctx->origins, l->data);
+
+		if (error != NULL) {
+			msg_warn_ctx("ignore \"%s\" in allowed_origins: %s", (const char *) l->data, error);
+		}
+	}
+
+	if (rspamd_http_origins_is_any(ctx->origins)) {
+		msg_warn_ctx("allowed_origins has \"*\": any page that is open in a browser with "
+					 "a trusted address can use this controller without a password");
+	}
+
+	while ((cur = ucl_object_iterate(ctx->cfg->neighbours, &it, true)) != NULL) {
+		LL_FOREACH(cur, elt)
+		{
+			url = ucl_object_lookup(elt, "url");
+
+			if (url != NULL && !rspamd_http_origins_add_url(ctx->origins, ucl_object_tostring(url))) {
+				msg_warn_ctx("cannot parse the url of the neighbour %s: its pages are "
+							 "not trusted",
+							 ucl_object_key(cur));
+			}
+		}
+	}
+
+	/*
+	 * The cluster view of the web interface calls neighbours by their urls, and
+	 * it can be opened by a name that no neighbour knows. So all pages can read
+	 * replies until the sites are listed: a page of another site still has to
+	 * know the password
+	 */
+	is_open = ctx->allowed_origins == NULL || rspamd_http_origins_is_any(ctx->origins);
+
+	if (is_open) {
+		if (rspamd_controller_has_neighbours(ctx)) {
+			ctx->any_page_can_read = TRUE;
+			rspamd_http_router_add_header(ctx->http,
+										  "Access-Control-Allow-Origin", "*");
+		}
+	}
+	else {
+		rspamd_http_router_add_header(ctx->http, "Vary", "Origin");
+		rspamd_http_router_set_origin_handler(ctx->http, rspamd_controller_origin_handler);
+	}
+}
+
+/*
+ * An option goes to a header, so it must not end it or add a directive
+ */
+static gboolean
+rspamd_controller_is_policy_valid(const char *value, const char *forbidden)
+{
+	for (; *value != '\0'; value++) {
+		if (g_ascii_iscntrl(*value) || strchr(forbidden, *value) != NULL) {
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+/*
+ * The interface shows data from messages, and its page holds the password: its
+ * own files are enough for it, and other sites must not cover it with their own
+ * buttons
+ */
+static void
+rspamd_controller_init_page_policy(struct rspamd_controller_worker_ctx *ctx)
+{
+	gboolean is_framed = FALSE;
+	GString *policy;
+	GList *l;
+
+	if (ctx->content_security_policy != NULL) {
+		if (rspamd_controller_is_policy_valid(ctx->content_security_policy, "")) {
+			if (ctx->content_security_policy[0] != '\0') {
+				rspamd_http_router_add_html_header(ctx->http, "Content-Security-Policy",
+												   ctx->content_security_policy);
+			}
+
+			return;
+		}
+
+		msg_warn_ctx("ignore content_security_policy: it has control characters");
+	}
+
+	policy = g_string_new("default-src 'none'; script-src 'self'; style-src 'self'; "
+						  "img-src 'self' data:; font-src 'self'; base-uri 'none'; "
+						  "form-action 'none'; object-src 'none'; ");
+	/*
+	 * The urls of neighbours are not listed: an IPv6 address and a name with an
+	 * underscore are not valid here
+	 */
+	rspamd_printf_gstring(policy, "connect-src 'self'%s; frame-ancestors 'self'",
+						  rspamd_controller_has_neighbours(ctx) ? " http: https:" : "");
+
+	for (l = ctx->frame_ancestors; l != NULL; l = g_list_next(l)) {
+		if (rspamd_controller_is_policy_valid(l->data, ";")) {
+			rspamd_printf_gstring(policy, " %s", (const char *) l->data);
+			is_framed = TRUE;
+		}
+		else {
+			msg_warn_ctx("ignore an element of frame_ancestors: it has control characters or `;`");
+		}
+	}
+
+	rspamd_http_router_add_html_header(ctx->http, "Content-Security-Policy", policy->str);
+	g_string_free(policy, TRUE);
+
+	if (!is_framed) {
+		/* It cannot hold a list, so it is for browsers that do not know the policy */
+		rspamd_http_router_add_html_header(ctx->http, "X-Frame-Options", "SAMEORIGIN");
+	}
 }
 
 /*
@@ -4970,10 +5401,8 @@ start_controller_worker(struct rspamd_worker *worker)
 									rspamd_controller_handle_custom);
 	}
 
-	if (worker->srv->cfg->neighbours && worker->srv->cfg->neighbours->len > 0) {
-		rspamd_http_router_add_header(ctx->http,
-									  "Access-Control-Allow-Origin", "*");
-	}
+	rspamd_controller_init_origins(ctx);
+	rspamd_controller_init_page_policy(ctx);
 
 	/* Disable all results caching, see #3330 */
 	rspamd_http_router_add_header(ctx->http,
@@ -5020,6 +5449,7 @@ start_controller_worker(struct rspamd_worker *worker)
 
 	rspamd_stat_close();
 	rspamd_http_router_free(ctx->http);
+	rspamd_http_origins_free(ctx->origins);
 
 	if (ctx->cached_password.len > 0) {
 		m = (gpointer) ctx->cached_password.begin;

@@ -163,7 +163,13 @@ enum rspamd_task_stage {
  * Only codes in the valid HTTP range are honoured.
  */
 #define RSPAMD_TASK_PROTOCOL_FLAG_VERBATIM_ERR_CODE (1u << 10u)
-#define RSPAMD_TASK_PROTOCOL_FLAG_MAX_SHIFT (10u)
+/*
+ * The client has authenticated with the read-only password of the controller.
+ * It may scan messages, but it must not get anything that needs the enable
+ * password on the way: read local files, train or sign.
+ */
+#define RSPAMD_TASK_PROTOCOL_FLAG_READ_ONLY (1u << 11u)
+#define RSPAMD_TASK_PROTOCOL_FLAG_MAX_SHIFT (11u)
 
 #define RSPAMD_TASK_IS_SKIPPED(task) (G_UNLIKELY((task)->flags & RSPAMD_TASK_FLAG_SKIP))
 #define RSPAMD_TASK_IS_SPAMC(task) (G_UNLIKELY((task)->cmd == CMD_CHECK_SPAMC))

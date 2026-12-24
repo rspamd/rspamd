@@ -13,6 +13,7 @@ Passwordless Read Without Arguments       read-empty
 Passwordless Read With Arguments          read-values
 Passwordless Privileged Without Arguments  write-empty
 Passwordless Privileged With Arguments     write-values
+Refused Page With Arguments                refused-values
 Custom Command Copies Query Arguments      custom
 
 *** Keywords ***
