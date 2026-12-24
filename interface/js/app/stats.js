@@ -277,8 +277,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     if (xhr.status >= 200 && xhr.status < 300) {
                         resolve({state: "ok"});
                     } else if (xhr.status === 500) {
-                        const data = parseJsonOrEmpty(xhr.responseText);
-                        resolve({state: "degraded", reason: data.error || xhr.statusText});
+                        resolve({state: "degraded", reason: common.replyReason(xhr)});
                     } else {
                         resolve({state: "unknown"});
                     }
@@ -870,7 +869,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     for (let idx = 0; idx < entries.length; idx++) {
                         const [cls, count] = entries[idx];
                         segments.push(`<span class="bayes-balance-segment ${classToBalanceClass[cls] ?? "balance-special"}"` +
-                            ` style="flex-grow:${count}" title="${common.escapeHTML(parts[idx])}"></span>`);
+                            ` data-learns="${count}" title="${common.escapeHTML(parts[idx])}"></span>`);
                     }
                     const label = `Learns balance: ${parts.join("; ")}`;
 
@@ -972,6 +971,11 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                         renderCell(coerceNumber(statfile.revision), `text-end ${cls}`),
                         renderCell(coerceNumber(statfile.users), `text-end ${cls}`),
                     ].join("")}</tr>`);
+                });
+
+                // Content-Security-Policy permits this, but no style attribute
+                bayesTbody.querySelectorAll(".bayes-balance-segment").forEach((segment) => {
+                    segment.style.flexGrow = segment.dataset.learns;
                 });
             }
 
@@ -1391,14 +1395,13 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                                 const timeout = common.getAjaxTimeout();
                                 if (timeout > 0) xhr.timeout = timeout;
 
-                                function onFailure(errorThrown) {
+                                function onFailure(reason) {
                                     if (!(alerted in sessionStorage)) {
                                         sessionStorage.setItem(alerted, true);
                                         common.logError({
                                             server: neighbours_status[e].name,
                                             endpoint: "graph",
-                                            message: "Cannot receive legacy stats data" +
-                                                (errorThrown ? ": " + errorThrown : ""),
+                                            message: "Cannot receive legacy stats data: " + reason,
                                             httpStatus: xhr.status,
                                             errorType: "http_error"
                                         });
@@ -1417,10 +1420,10 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                                         process_node_stat(e);
                                         resolve();
                                     } else {
-                                        onFailure(xhr.statusText);
+                                        onFailure(common.replyReason(xhr));
                                     }
                                 };
-                                xhr.onerror = () => onFailure(xhr.statusText);
+                                xhr.onerror = () => onFailure(common.replyReason(xhr));
                                 xhr.ontimeout = () => onFailure("timeout");
                                 xhr.send();
                             }));

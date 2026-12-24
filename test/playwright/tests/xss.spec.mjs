@@ -1,7 +1,7 @@
 import {expect, test} from "@playwright/test";
+import {fulfillJSON, historyRow, isAPI, mockReplies} from "../helpers/mock.mjs";
+import {loginAndWait, openScanTab} from "../helpers/auth.mjs";
 import {Buffer} from "node:buffer";
-import http from "node:http";
-import {login} from "../helpers/auth.mjs";
 
 // Strings of a message, a file name, Redis or a neighbour must be shown as
 // text. Every payload is an image that fails to load without a request and then
@@ -16,50 +16,6 @@ function payload(name) {
 async function expectNoScript(page) {
     await expect(page.locator(`img[src="${IMG_SRC}"]`)).toHaveCount(0);
     expect(await page.evaluate(() => window.xss ?? null)).toBeNull();
-}
-
-async function fulfillJSON(page, url, reply) {
-    await page.route(url, (route) => route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(reply),
-    }));
-}
-
-async function loginAndWait(page, testInfo) {
-    const {enablePassword} = testInfo.project.use.rspamdPasswords;
-    await login(page, enablePassword);
-    await expect(page.locator("#navBar")).not.toHaveClass(/d-none/, {timeout: 30000});
-    await expect(page.locator("#connectDialog")).toBeHidden({timeout: 10000});
-}
-
-async function openScanTab(page, testInfo) {
-    await loginAndWait(page, testInfo);
-    await page.locator("#scan_nav").click();
-    // The module of the tab disables the button when its handlers are in place
-    await expect(page.locator('#scan button[data-upload="checkv2"]')).toBeDisabled();
-}
-
-// A well-formed row of /history, version 2
-function historyRow(fields) {
-    return {
-        "action": "add header",
-        "ip": "192.0.2.1",
-        "message-id": "row@example.com",
-        "rcpt_mime": ["rcpt@example.com"],
-        "rcpt_smtp": ["rcpt@example.com"],
-        "required_score": 15,
-        "score": 6.5,
-        "sender_mime": "from@example.com",
-        "sender_smtp": "from@example.com",
-        "size": 6100,
-        "subject": "A subject",
-        "symbols": {TEST_SYMBOL: {name: "TEST_SYMBOL", options: ["an option"], score: 6.5}},
-        "time_real": 0.227244,
-        "unix_time": 1700000000,
-        "user": "unknown",
-        ...fields,
-    };
 }
 
 function rowById(page, table, id) {
@@ -80,38 +36,29 @@ async function expandRow(row) {
 }
 
 test.describe("Strings from outside are shown as text", () => {
-    test("reason phrase of a reply in an alert", async ({page}, testInfo) => {
-        // route.fulfill() cannot set the reason phrase, so a local server replies
-        let status = 204;
-        const server = http.createServer((req, res) => {
-            req.resume();
-            res.writeHead(status, payload("reason"));
-            res.end();
-        });
-        await new Promise((resolve) => { server.listen(0, "127.0.0.1", resolve); });
-        await page.route("**/learnspam", (route) => route.continue({url: `http://127.0.0.1:${server.address().port}/`}));
+    test("reason of a reply in an alert", async ({page}, testInfo) => {
+        let reply = {reason: payload("phrase"), status: 204};
+        await mockReplies(page, "**/learnspam", () => reply);
+        await openScanTab(page, testInfo);
+        await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
+        const learnBtn = page.locator('#scan button[data-upload="learnspam"]');
+        await learnBtn.click();
+        const alert = page.locator(".notification-area .alert-info");
+        await expect(alert).toHaveText(payload("phrase"));
+        await expectNoScript(page);
 
-        try {
-            await openScanTab(page, testInfo);
-            await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
-            const learnBtn = page.locator('#scan button[data-upload="learnspam"]');
+        // The rest of the alert is unchanged
+        await expect(alert).toHaveClass("alert alert-info alert-dismissible fade in show");
+        await alert.locator("button.btn-close[title='Dismiss']").click();
+        await expect(alert).toHaveCount(0);
+
+        for (const field of ["phrase", "error"]) {
+            reply = {reason: payload("phrase"), status: 500};
+            if (field === "error") reply.json = {error: payload("error")};
             await learnBtn.click();
-            const alert = page.locator(".notification-area .alert-info");
-            await expect(alert).toHaveText(payload("reason"));
+            await expect(page.locator(".notification-area .alert-danger", {hasText: `HTTP 500: ${payload(field)}`}))
+                .toBeVisible();
             await expectNoScript(page);
-
-            // The rest of the alert is unchanged
-            await expect(alert).toHaveClass("alert alert-info alert-dismissible fade in show");
-            await alert.locator("button.btn-close[title='Dismiss']").click();
-            await expect(alert).toHaveCount(0);
-
-            status = 500;
-            await learnBtn.click();
-            await expect(page.locator(".notification-area .alert-danger").first())
-                .toContainText(`HTTP 500: ${payload("reason")}`);
-            await expectNoScript(page);
-        } finally {
-            server.close();
         }
     });
 
@@ -119,8 +66,7 @@ test.describe("Strings from outside are shown as text", () => {
         await openScanTab(page, testInfo);
 
         // The body is too short to be learned, and the reply says so with the
-        // Message-ID in its status line. The parser would drop spaces and
-        // parentheses.
+        // Message-ID. The parser would drop spaces and parentheses.
         const msgId = `a><img/src='${IMG_SRC}'onerror='window.xss=1'`;
         await page.locator("#scanMsgSource").fill(`Message-ID: <${msgId}>\nSubject: test\n\nshort text\n`);
         const [reply] = await Promise.all([
@@ -129,7 +75,7 @@ test.describe("Strings from outside are shown as text", () => {
         ]);
         test.skip(reply.status() === 404, "Bayes classifier has no Redis server in the configuration");
 
-        await expect(page.locator(".notification-area .alert-info")).toContainText(msgId);
+        await expect(page.locator(".notification-area .alert", {hasText: msgId})).toBeVisible();
         await expectNoScript(page);
     });
 
@@ -453,7 +399,7 @@ test("No Password header is sent without a password", async ({page}) => {
         stat: {config_id: "test", read_only: false, scan_times: [], scanned: 0, uptime: 60},
     };
     const requests = [];
-    await page.route((url) => !(/\.\w+$|\/$/).test(url.pathname), (route) => {
+    await page.route(isAPI, (route) => {
         const name = new URL(route.request().url()).pathname.substring(1);
         requests.push({name: name, password: route.request().headers().password});
         return route.fulfill({

@@ -23,6 +23,7 @@
 	<link rel="stylesheet" type="text/css" href="./css/prism.css"/>
 	<link href="./css/rspamd.css" rel="stylesheet">
 	<link href="./css/icons.css" rel="stylesheet">
+	<noscript><link href="./css/noscript.css" rel="stylesheet"></noscript>
 </head>
 
 <body>
@@ -169,11 +170,10 @@
 </div>
 
 <div id="preloader" class="container-fluid">
-	<div id="loading" class="position-absolute align-items-center my-3 text-primary blinking d-none">
+	<div id="loading" class="position-absolute align-items-center my-3 text-primary blinking">
 		<div class="spinner-border align-middle" role="status" aria-hidden="true"></div>
 		<strong class="ms-3">Loading...</strong>
 	</div>
-	<script>document.getElementById("loading").classList.remove("d-none");</script>
 	<div class="row position-absolute w-100 h-100 align-items-center text-center">
 		<img class="img-fluid w-auto mh-100 mx-auto logo-light" src="./img/rspamd_logo_navbar.png" alt="Rspamd" />
 		<img class="img-fluid w-auto mh-100 mx-auto logo-dark" src="./img/rspamd_logo_navbar_dark.png" alt="Rspamd" />
@@ -601,7 +601,7 @@
 						<span class="icon me-3"><i class="fas fa-eye"></i></span>
 						<span class="h6 fw-bolder my-auto ms-0">Scan results history</span>
 						<div id="scanResult" class="d-flex input-group-sm align-items-center text-nowrap ms-auto me-1">
-								<input type="search" id="filter_scan" class="form-control form-control-sm me-2" style="max-width:14rem" placeholder="Search" autocomplete="off">
+								<input type="search" id="filter_scan" class="form-control form-control-sm me-2" placeholder="Search" autocomplete="off">
 								<label for="selSymOrder_scan">Symbols order:</label>
 								<select id="selSymOrder_scan" class="form-select ms-1">
 									<option value="magnitude" selected>Score magnitude</option>
@@ -723,7 +723,7 @@
 							title="If you'd like to use the modern version of History, please enable History redis module."
 							 id="legacy-history-badge" class="my-2 ms-2 badge text-bg-info d-none">Legacy version</a>
 						<div class="d-flex input-group-sm align-items-center text-nowrap ms-auto me-1">
-							<input type="search" id="filter_history" class="form-control form-control-sm me-2" style="max-width:14rem" placeholder="Search" autocomplete="off">
+							<input type="search" id="filter_history" class="form-control form-control-sm me-2" placeholder="Search" autocomplete="off">
 							<label for="selSymOrder_history">Symbols order:</label>
 							<select id="selSymOrder_history" class="form-select ms-1">
 								<option value="magnitude" selected>Score magnitude</option>
@@ -803,17 +803,19 @@
 		<div class="modal-content shadow">
 			<div class="modal-header text-secondary py-2">
 				<i class="fas fa-key my-auto"></i>
-				<div id="authInvalidCharFeedback" class="invalid-tooltip">Invalid characters</div>
-				<div id="authUnauthorizedFeedback" class="invalid-tooltip">Wrong password</div>
 				<h6 class="modal-title fw-bolder">Login to Rspamd</h6>
+				<button type="button" id="connectClose" class="btn-close d-none" data-bs-dismiss="modal" aria-label="Close"></button>
 			</div>
 			<div class="modal-body" id="connectBody">
+				<p id="authHint" class="small text-break d-none"></p>
 				<form id="connectForm">
 					<!-- In recent browser versions username is required to save credentials in a password manager.
 					    Browser detects passwords by form.elements[n].type == "password" and then detects
 						the username field by searching backwards through form elements for the text field
 						immediately before the password fields. -->
 					<input value="Rspamd controller password" class="d-none"/>
+					<div id="authInvalidCharFeedback" class="invalid-tooltip d-none mb-2">Invalid characters</div>
+					<div id="authUnauthorizedFeedback" class="invalid-tooltip d-none mb-2">Wrong password</div>
 					<div class="input-group">
 						<input class="form-control"
 							   type="password"
@@ -829,7 +831,7 @@
 </div>
 
 <!-- Error Log Badge -->
-<div id="error-log-badge" class="position-fixed bottom-0 end-0 m-3 d-none" style="z-index: 1050;">
+<div id="error-log-badge" class="position-fixed bottom-0 end-0 m-3 d-none">
 	<button class="btn btn-sm btn-danger bg-light bg-opacity-75 text-danger shadow position-relative"
 			data-bs-toggle="modal"
 			data-bs-target="#errorLogModal"
@@ -867,7 +869,7 @@
 						</tbody>
 					</table>
 				</div>
-				<p class="text-muted text-center" id="noErrorsMessage" style="display: none;">
+				<p class="text-muted text-center d-none" id="noErrorsMessage">
 					No errors recorded in this session
 				</p>
 			</div>

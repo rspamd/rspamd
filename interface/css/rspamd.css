@@ -460,9 +460,16 @@ input.action-scores {
     border-color: #bce8f1;
 }
 
+/* The login dialog may have to cover a map editor or the error log */
+#connectDialog {
+    --bs-modal-zindex: 1056;
+}
 #authInvalidCharFeedback,
 #authUnauthorizedFeedback {
+    /* Not a sibling of the input, so Bootstrap leaves it hidden */
+    display: block;
     position: unset;
+    width: fit-content;
     padding-top: 0.1rem;
     padding-bottom: 0.1rem;
 }
@@ -801,6 +808,13 @@ dl.cluster-dl dt {
     width: 6em;
     text-align: center;
 }
+#filter_history,
+#filter_scan {
+    max-width: 14rem;
+}
+.action-badge {
+    font-size: 11px;
+}
 
 .outline-dashed-primary { outline: 2px dashed var(--bs-primary); }
 
@@ -1030,6 +1044,9 @@ dl.cluster-dl dt {
 }
 
 /* Error log badge: enable hover effect on semi-transparent button */
+#error-log-badge {
+    z-index: 1050;
+}
 #error-log-badge .btn:hover {
     background-color: var(--bs-danger) !important;
     color: var(--bs-white) !important;

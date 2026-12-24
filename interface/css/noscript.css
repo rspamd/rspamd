@@ -1,0 +1,4 @@
+/* Loaded only when scripting is disabled: nothing is going to be loaded then */
+#loading {
+    display: none;
+}

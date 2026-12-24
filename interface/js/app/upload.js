@@ -38,8 +38,18 @@ define(["app/common", "app/libft"],
             requestAnimationFrame(step);
         }
 
-        function uploadText(data, url, headers, method = "POST") {
+        function uploadText(data, url, headers) {
             return new Promise((resolve) => {
+                // Servers that accepted the request but have not learned: a
+                // message that is already learned (208), and from an old server
+                // also one that cannot be learned (204)
+                let skipped = 0;
+                const reasons = new Set();
+                function skip(_responseText, _statusText, xhr) {
+                    skipped++;
+                    reasons.add(common.replyReason(xhr));
+                }
+
                 function server() {
                     if (common.getSelector("selSrv") === "All SERVERS" &&
                         common.getSelector("selLearnServers") === "random") {
@@ -53,14 +63,15 @@ define(["app/common", "app/libft"],
 
                 common.query(url, {
                     data: data,
-                    method: method,
+                    method: "POST",
                     headers: headers,
-                    success: function (json, jqXHR) {
-                        common.alertMessage("alert-success", "Data successfully uploaded");
-                        if (jqXHR.status !== 200) {
-                            common.alertMessage("alert-info", jqXHR.statusText);
+                    success: function (servers) {
+                        if (servers.filter((e) => e.status).length > skipped) {
+                            common.alertMessage("alert-success", "Data successfully uploaded");
                         }
+                        reasons.forEach((reason) => common.alertMessage("alert-info", reason));
                     },
+                    statusCode: {204: skip, 208: skip},
                     complete: () => resolve(),
                     server: server()
                 });
@@ -308,7 +319,7 @@ define(["app/common", "app/libft"],
                     flag: document.getElementById("fuzzyFlagText").value,
                     Hash: h
                 };
-                return uploadText(null, "fuzzydelhash", headers, "GET");
+                return uploadText(null, "fuzzydelhash", headers);
             });
 
             Promise.all(promises).finally(() => {

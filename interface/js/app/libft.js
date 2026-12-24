@@ -128,7 +128,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
                 "spam": "danger",
                 "reject": "danger"
             }[action] || "info";
-            return `<div style="font-size:11px" class="badge text-bg-${cls}">${action}</div>`;
+            return `<div class="badge action-badge text-bg-${cls}">${action}</div>`;
         }
 
         function scoreFormatter(cell) {
@@ -142,7 +142,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
         function symOrderTitle(table) {
             return "Symbols" +
                 '<div class="sym-order-toggle">' +
-                    '<br><span style="font-weight:normal;">Sort by:</span><br>' +
+                    '<br><span class="fw-normal">Sort by:</span><br>' +
                     '<div class="btn-group btn-group-xs btn-sym-order-' + table + '">' +
                         '<label type="button" class="btn btn-outline-secondary btn-sym-' + table + '-magnitude">' +
                             '<input type="radio" class="btn-check" value="magnitude">Magnitude</label>' +

@@ -374,7 +374,8 @@ define(["app/common", "app/libft", "app/tab-utils", "tabulator"],
                     ui.getHistory();
                     ui.getErrors();
                 },
-                errorMessage: "Cannot reset history log"
+                errorMessage: "Cannot reset history log",
+                method: "POST"
             });
         });
 

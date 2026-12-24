@@ -128,15 +128,23 @@ define("d3.global", ["d3"], (d3global) => { // eslint-disable-line strict
 requirejs.onError = function (e) {
     "use strict";
     document.getElementById("loading").classList.add("d-none");
-    document.getElementsByClassName("notification-area")[0].innerHTML =
-        "<div class=\"alert alert-danger\">" +
-            "<strong>Module loading error: " + e.requireType + ", module: " + e.requireModules + "</strong>" +
-            "<button type=\"button\" class=\"btn btn-info btn-xs float-end\" " +
-                "onClick=\"window.location.reload(); this.parentNode.parentNode.removeChild(this.parentNode);\" " +
-                "title=\"Reload current page\">" +
-                "Reload" +
-            "</button>" +
-        "</div>";
+
+    const alert = document.createElement("div");
+    alert.className = "alert alert-danger";
+    const text = document.createElement("strong");
+    text.textContent = "Module loading error: " + e.requireType + ", module: " + e.requireModules;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-info btn-xs float-end";
+    button.title = "Reload current page";
+    button.textContent = "Reload";
+    button.addEventListener("click", () => {
+        window.location.reload();
+        alert.remove();
+    });
+    alert.append(text, button);
+    document.querySelector(".notification-area").replaceChildren(alert);
+
     throw e;
 };
 
