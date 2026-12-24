@@ -236,6 +236,28 @@ context("Archive detection", function()
     assert_equal('docx', look(zip({ '[Content_Types].xml', 'word/document.xml' })).ext)
   end)
 
+  test("Some folders of a 7z file may have a digest of their own", function()
+    local folder = '\1\1\0'
+
+    -- Two folders with a digest of the first or of the second one, and four files in them
+    for _, c in ipairs({
+      { '\128', '\1\3', 3 },
+      { '\64', '\3\1', 3 },
+      { '\128', '\3\1', 4 },
+      { '\64', '\1\3', 4 },
+    }) do
+      local digests = '\10\1' .. string.rep('\222\173\190\239', c[3])
+      local header = '\1\4' .. '\7\11\2\0' .. folder .. folder .. '\12\9\9' ..
+          '\10\0' .. c[1] .. '\222\173\190\239' .. '\0' ..
+          '\8\13' .. c[2] .. '\9\1\1' .. digests .. '\0' .. '\0' ..
+          '\5\4' .. sz_names({ 'a', 'b', 'c', 'evil.exe' }) .. '\0\0'
+      local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+        rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+      assert_equal('a|b|c|evil.exe', sorted(res.names))
+      assert_false(res.unreadable)
+    end
+  end)
+
   test("An archive that starts as one and does not read is told", function()
     for _, magic in ipairs({ '7z\188\175\39\28\0\4', 'Rar!\26\7\1\0', 'Rar!\26\7\0',
                              'PK\3\4' }) do
