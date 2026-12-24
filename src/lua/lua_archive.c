@@ -381,7 +381,11 @@ lua_archive_enable_read_format_by_name(struct archive *a, const char *fmt)
 		return ARCHIVE_FATAL;
 	}
 	if (g_ascii_strcasecmp(fmt, "zip") == 0) return archive_read_support_format_zip(a);
-	if (g_ascii_strcasecmp(fmt, "7z") == 0 || g_ascii_strcasecmp(fmt, "7zip") == 0) return archive_read_support_format_7zip(a);
+	/*
+	 * 7z is not here on purpose: to go to a file or to list a symlink libarchive
+	 * unpacks all the data before it, in one call that no limit stops. If that
+	 * data is cut, the call never ends, and 132 bytes are enough for that
+	 */
 	if (g_ascii_strcasecmp(fmt, "tar") == 0 || g_ascii_strcasecmp(fmt, "ustar") == 0 || g_ascii_strcasecmp(fmt, "pax") == 0) return archive_read_support_format_tar(a);
 	if (g_ascii_strcasecmp(fmt, "cpio") == 0) return archive_read_support_format_cpio(a);
 	if (g_ascii_strcasecmp(fmt, "ar") == 0) return archive_read_support_format_ar(a);
@@ -825,6 +829,9 @@ lua_archive_limits_cleanup(struct rspamd_archive_limits *lim)
  * number of inspected archive headers is returned for callers that maintain a
  * budget across multiple passes over the same archive.
  *
+ * 7z archives are not unpacked: the library may take any time for that, whatever
+ * the limits are, and may never end.
+ *
  * @param {string|text} data archive contents
  * @param {string} format optional format name to restrict autodetection (e.g. "zip")
  * @param {string} password optional passphrase for encrypted archives (ZIP: ZipCrypto/AES)
@@ -914,10 +921,30 @@ lua_archive_unpack(lua_State *L)
 	}
 	if (format) {
 		/* Enable a specific format by known name mapping */
-		lua_archive_enable_read_format_by_name(a, format);
+		if (lua_archive_enable_read_format_by_name(a, format) == ARCHIVE_FATAL) {
+			lua_pushfstring(L, "cannot unpack archives of this format: %s", format);
+			archive_read_free(a);
+			lua_archive_limits_cleanup(&lim);
+			return lua_error(L);
+		}
 	}
 	else {
-		archive_read_support_format_all(a);
+		/* All formats but 7z, see lua_archive_enable_read_format_by_name */
+		archive_read_support_format_ar(a);
+		archive_read_support_format_cpio(a);
+		archive_read_support_format_empty(a);
+		archive_read_support_format_lha(a);
+		archive_read_support_format_mtree(a);
+		archive_read_support_format_tar(a);
+		archive_read_support_format_xar(a);
+		archive_read_support_format_warc(a);
+		archive_read_support_format_cab(a);
+		archive_read_support_format_rar(a);
+#if ARCHIVE_VERSION_NUMBER >= 3004000
+		archive_read_support_format_rar5(a);
+#endif
+		archive_read_support_format_iso9660(a);
+		archive_read_support_format_zip(a);
 	}
 
 	if (password && *password) {

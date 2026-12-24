@@ -3,6 +3,7 @@
 context("Lua archive bindings", function()
   local archive = require "archive"
   local rspamd_text = require "rspamd_text"
+  local rspamd_util = require "rspamd_util"
 
   test("pack/unpack zip roundtrip (text payload)", function()
     local files = {
@@ -30,6 +31,46 @@ context("Lua archive bindings", function()
     assert_equal(#out, 1)
     assert_equal(out[1].name, "bin.dat")
     assert_rspamd_eq({ actual = out[1].content, expect = rnd })
+  end)
+
+  test("7z archives are not unpacked", function()
+    local blob = tostring(archive.pack("7zip", {
+      { name = "a.txt", content = "Hello" },
+      { name = "b.txt", content = "World" },
+    }))
+
+    for _, format in ipairs({ "7z", "7zip" }) do
+      assert_false((pcall(archive.unpack, blob, format)))
+    end
+    assert_false((pcall(archive.unpack, blob)))
+
+    for _, name in ipairs(archive.supported_formats().formats.read) do
+      assert_not_equal("7zip", name)
+    end
+
+    -- Two files, the second one is a symlink, and less data than they have: it
+    -- was unpacked for good, whatever limits there were
+    local endless = rspamd_util.decode_base64(table.concat {
+      'N3q8ryccAARW73KHUgAAAAAAAAASAAAAAAAAAJ2z5pR4eHh4eHh4eHh4AQQGAAEJCgAHCwEA',
+      'AQEADGQACA0CCRQAAAUCER0AZgAwAC4AdAB4AHQAAABmADEALgB0AHgAdAAAABUKAQAAgKSB',
+      'AID/oQAAFwYKAQlIAAcLAQABAQAMSAAA' })
+    assert_false((pcall(archive.unpack, endless, { files = { "f1.txt" }, max_output = 1024 })))
+  end)
+
+  test("Archives of other formats are told by their data", function()
+    local files = { { name = "a.txt", content = "Hello" } }
+
+    for _, format in ipairs({ "zip", "tar", "cpio", "ar", "xar", "iso9660", "warc" }) do
+      -- What the library can write may depend on how it is built
+      local packed, blob = pcall(archive.pack, format, files)
+
+      if packed then
+        local ok, out = pcall(archive.unpack, blob)
+        assert_true(ok, format)
+        assert_equal(1, #out, format)
+        assert_equal("Hello", tostring(out[1].content):sub(1, 5), format)
+      end
+    end
   end)
 
   test("zip_encrypt without password == plain zip", function()
