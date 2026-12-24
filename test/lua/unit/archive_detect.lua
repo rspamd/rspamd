@@ -274,6 +274,18 @@ context("Archive detection", function()
     assert_false(res.unreadable)
   end)
 
+  test("Numbers of a 7z file are read in all their lengths", function()
+    local body = '\0' .. wide('a.txt') .. '\0\0' .. wide('evil.exe') .. '\0\0'
+
+    -- The first byte has as many leading ones as there are bytes after it
+    for more, first in ipairs({ 0x80, 0xc0, 0xe0, 0xf0, 0xf8, 0xfc, 0xfe, 0xff }) do
+      local size = string.char(first) .. rspamd_util.pack('<I8', #body):sub(1, more)
+      local res = look(sz(2, '\17' .. size .. body))
+      assert_equal('a.txt|evil.exe', sorted(res.names), string.format('%d more bytes', more))
+      assert_false(res.unreadable)
+    end
+  end)
+
   test("Characters that hide a name are told in a 7z file as in a zip file", function()
     assert_false(look(sz(1, sz_names({ 'evil.exe' }))).obfuscated)
     -- U+202E, U+200B and a control character

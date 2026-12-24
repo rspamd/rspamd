@@ -4850,7 +4850,8 @@ rspamd_archive_7zip_read_vint(const unsigned char *start, gsize remain, uint64_t
 		const unsigned char bmask = 0xFF;
 		uint64_t tgt = 0;
 
-		while (cur_bit > 0) {
+		/* Down to bit 0: 0xFE has 7 more bytes, and no bits of its own */
+		while (cur_bit >= 0) {
 			if (!isset(&t, cur_bit)) {
 				if (remain >= intlen + 1) {
 					memcpy(&tgt, start + 1, intlen);
