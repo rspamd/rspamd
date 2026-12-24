@@ -1758,7 +1758,27 @@ fuzzy_tcp_read_handler(struct fuzzy_tcp_connection *conn)
 				uint16_t first_byte = conn->cur_frame_state & 0xFF;
 				uint16_t second_byte = conn->read_buf[processed_offset];
 				/* Reconstruct in little-endian byte order */
-				conn->cur_frame_state = 0xC000 | (first_byte | (second_byte << 8));
+				uint16_t real_len = first_byte | (second_byte << 8);
+				gsize max_len = conn->encrypted ? sizeof(struct rspamd_fuzzy_encrypted_reply_v2)
+												: sizeof(struct rspamd_fuzzy_reply_v2);
+
+				/*
+				 * Check the length before it is folded into the state: the top
+				 * two bits are flags there, so a longer frame would be
+				 * silently taken for a shorter one
+				 */
+				if (real_len == 0 || real_len > max_len) {
+					char error_buf[128];
+					rspamd_snprintf(error_buf, sizeof(error_buf), "invalid frame length: %d", (int) real_len);
+					msg_err("fuzzy_tcp: invalid frame length %d from %s, closing",
+							(int) real_len,
+							rspamd_upstream_name(conn->server));
+					fuzzy_tcp_connection_close(conn);
+					fuzzy_tcp_connection_cleanup(conn, error_buf);
+					return;
+				}
+
+				conn->cur_frame_state = 0xC000 | real_len;
 				processed_offset++;
 			}
 			else {
@@ -1768,18 +1788,6 @@ fuzzy_tcp_read_handler(struct fuzzy_tcp_connection *conn)
 
 		/* State: 0xC000 - have length, reading data */
 		frame_len = conn->cur_frame_state & 0x3FFF;
-
-		if ((conn->encrypted && frame_len > sizeof(struct rspamd_fuzzy_encrypted_reply_v2)) ||
-			(!conn->encrypted && frame_len > sizeof(struct rspamd_fuzzy_reply_v2))) {
-			char error_buf[128];
-			rspamd_snprintf(error_buf, sizeof(error_buf), "invalid frame length: %d", (int) frame_len);
-			msg_err("fuzzy_tcp: invalid frame length %d from %s, closing",
-					(int) frame_len,
-					rspamd_upstream_name(conn->server));
-			fuzzy_tcp_connection_close(conn);
-			fuzzy_tcp_connection_cleanup(conn, error_buf);
-			return;
-		}
 
 		/* Check if we have complete frame */
 		if (conn->bytes_unprocessed - processed_offset >= frame_len) {
