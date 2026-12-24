@@ -29,6 +29,12 @@ context("Headers folding unit test", function()
     -- {header, value}, "expected result"
   local cases = {
     {{"test", "test"}, "test"},
+    -- Line breaks at the end of a value
+    {{"X", "abc\n"}, "abc"},
+    {{"X", "abc \r\n\r\n "}, "abc "},
+    {{"X", '"abc"\n'}, '"abc"'},
+    {{"X", "a,b\n", ","}, "a,\r\n\tb"},
+    {{"X", string.rep('a', 65) .. ",\n b\r\n"}, string.rep('a', 65) .. ",\r\n\t b"},
     {{"test1", "_abc _def _ghi _fdjhfd _fhdjkfh _dkhkjd _fdjkf _dshfdks _fhdjfdkhfk _dshfds _fdsjk _fdkhfdks _fdsjf _dkf"},
      "_abc _def _ghi _fdjhfd _fhdjkfh _dkhkjd _fdjkf _dshfdks\r\n\t_fhdjfdkhfk _dshfds _fdsjk _fdkhfdks _fdsjf _dkf"
     },

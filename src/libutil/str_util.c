@@ -1824,6 +1824,13 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 	g_assert(name != NULL);
 	g_assert(value != NULL);
 
+	/* The line breaks at the end would give a line with nothing in it */
+	for (gsize i = value_len; i > 0 && g_ascii_isspace(value[i - 1]); i--) {
+		if (value[i - 1] == '\r' || value[i - 1] == '\n') {
+			value_len = i - 1;
+		}
+	}
+
 	/* Filter insane values */
 	if (fold_max < 20) {
 		fold_max = default_fold_max;
