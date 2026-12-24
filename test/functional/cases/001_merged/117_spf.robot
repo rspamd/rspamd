@@ -515,6 +515,13 @@ SPF MACRO VALUE IS NOT A PREFIX LENGTH
   ...  Settings=${SETTINGS_SPF}
   Do Not Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO WITH SEVERAL DELIMITERS
+  [Documentation]  RFC 7208 7.3: the value is split at any of the delimiters given
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=foo-bar+zip+quux@delims.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF VERSION MUST BE EXACT
   [Documentation]  v=spf10 is no SPF record
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml

@@ -2104,7 +2104,7 @@ parse_spf_exists(struct spf_record *rec,
 
 static gsize
 rspamd_spf_split_elt(const char *val, gsize len, int *pos,
-					 gsize poslen, char delim)
+					 gsize poslen, const char *delims)
 {
 	const char *p, *end;
 	unsigned int cur_pos = 0, cur_st = 0, nsub = 0;
@@ -2113,7 +2113,7 @@ rspamd_spf_split_elt(const char *val, gsize len, int *pos,
 	end = val + len;
 
 	while (p < end && cur_pos + 2 < poslen) {
-		if (*p == delim) {
+		if (strchr(delims, *p) != NULL) {
 			if (p - val > cur_st) {
 				pos[cur_pos] = cur_st;
 				pos[cur_pos + 1] = p - val;
@@ -2147,9 +2147,11 @@ rspamd_spf_split_elt(const char *val, gsize len, int *pos,
 
 static gsize
 rspamd_spf_process_substitution(const char *macro_value,
-								gsize macro_len, unsigned int ndelim, char delim, gboolean reversed,
+								gsize macro_len, unsigned int ndelim, const char *delims, gboolean reversed,
 								char *dest)
 {
+	/* Zero if there are several */
+	const char delim = delims[1] == '\0' ? delims[0] : '\0';
 	char *d = dest;
 	const char canon_delim = '.';
 	unsigned int vlen, i;
@@ -2163,7 +2165,7 @@ rspamd_spf_process_substitution(const char *macro_value,
 	}
 
 	vlen = rspamd_spf_split_elt(macro_value, macro_len,
-								pos, G_N_ELEMENTS(pos), delim);
+								pos, G_N_ELEMENTS(pos), delims);
 
 	if (vlen > 0) {
 		/*
@@ -2202,7 +2204,9 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 				 const char *begin, gboolean *macro_unresolved)
 {
 	const char *p, *macro_value = NULL;
-	char *c, *new, *tmp, delim = '.';
+	char *c, *new, *tmp;
+	char delims[sizeof(".-+,/_=")]; /* each of the delimiters at most once */
+	unsigned int ndelims = 0;
 	gsize len = 0, macro_len = 0;
 	int state = 0, ndelim = 0;
 	char ip_buf[64 + 1]; /* cannot use INET6_ADDRSTRLEN as we use ptr lookup */
@@ -2537,7 +2541,7 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 			p++;
 			state = 3;
 			ndelim = 0;
-			delim = '.';
+			ndelims = 0;
 			reversed = FALSE;
 			break;
 
@@ -2545,8 +2549,14 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 			/* Read modifier */
 			if (*p == '}') {
 				state = 0;
+
+				if (ndelims == 0) {
+					delims[ndelims++] = '.';
+				}
+
+				delims[ndelims] = '\0';
 				len = rspamd_spf_process_substitution(macro_value,
-													  macro_len, ndelim, delim, reversed, c);
+													  macro_len, ndelim, delims, reversed, c);
 
 				/*
 				 * The value comes from the sender: the local part, the HELO.
@@ -2580,7 +2590,10 @@ expand_spf_macro(struct spf_record *rec, struct spf_resolved_element *resolved,
 			else if (*p == '+' || *p == '-' ||
 					 *p == '.' || *p == ',' || *p == '/' || *p == '_' ||
 					 *p == '=') {
-				delim = *p;
+				/* A part ends at any of the delimiters given (RFC 7208, 7.3) */
+				if (memchr(delims, *p, ndelims) == NULL) {
+					delims[ndelims++] = *p;
+				}
 			}
 			else {
 				msg_info_spf("spf error for domain %s: unknown or "
