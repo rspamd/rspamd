@@ -376,6 +376,19 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_str_regexp_escape keeps zero bytes in UTF mode")
+	{
+		const std::string pattern("a\0b", 3);
+
+		for (int mode: {0, (int) RSPAMD_REGEXP_ESCAPE_RE, (int) RSPAMD_REGEXP_ESCAPE_GLOB}) {
+			gsize len = 0;
+			auto *escaped = rspamd_str_regexp_escape(pattern.data(), pattern.size(), &len,
+													 (enum rspamd_regexp_escape_flags)(mode | RSPAMD_REGEXP_ESCAPE_UTF));
+			CHECK(std::string{escaped, len} == "a\\x{0}b");
+			g_free(escaped);
+		}
+	}
+
 	TEST_CASE("rspamd_write_all")
 	{
 		const std::string data = "0123456789abcdef";

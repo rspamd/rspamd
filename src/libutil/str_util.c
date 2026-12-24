@@ -3893,12 +3893,13 @@ rspamd_str_regexp_escape(const char *pattern, gsize slen,
 					continue; /* To avoid *d++ = t; */
 				}
 				else {
-					if (flags & (RSPAMD_REGEXP_ESCAPE_RE | RSPAMD_REGEXP_ESCAPE_GLOB)) {
+					/* A bare zero byte would end the result for those who use it as a C string */
+					if (t == '\0' || (flags & (RSPAMD_REGEXP_ESCAPE_RE | RSPAMD_REGEXP_ESCAPE_GLOB))) {
 						UChar32 uc;
 						int32_t off = p - pattern - 1;
 						U8_NEXT(pattern, off, slen, uc);
 
-						if (uc > 0) {
+						if (uc >= 0) {
 							d += rspamd_snprintf(d, dend - d,
 												 "\\x{%xd}", uc);
 							p = pattern + off;
