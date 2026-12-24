@@ -2092,9 +2092,11 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 
 		case after_quote:
 			state = read_token;
-			/* Skip one more character after the quote */
-			p++;
-			cur_len++;
+			/* Skip one more character after the quote, but look at a line break */
+			if (*p != '\r' && *p != '\n') {
+				p++;
+				cur_len++;
+			}
 			g_string_append_len(res, c, p - c);
 			c = p;
 			first_token = TRUE;
