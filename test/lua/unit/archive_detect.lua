@@ -309,6 +309,48 @@ context("Archive detection", function()
     end
   end)
 
+  test("What follows a cut name of a 7z file is not searched again", function()
+    -- A section of one file in the names of the one before it, over and over
+    local function nested(size)
+      local parts, pos = {}, 0
+
+      while pos < size - 80000 do
+        local left = size - pos - 7
+
+        -- Two zero bytes would end a name
+        while left % 256 == 0 or math.floor(left / 256) % 256 == 0 do
+          left = left - 1
+        end
+
+        parts[#parts + 1] = '\5\1\17\224' .. rspamd_util.pack('<I4', left):sub(1, 3) .. '\0'
+        pos = pos + 8
+      end
+
+      return '\1' .. table.concat(parts) .. string.rep('\170', size - pos)
+    end
+
+    local function timed(header)
+      local blob = '7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+          rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header
+      local t = os.clock()
+      local res = look(blob)
+      assert_equal(0, #res.names)
+      assert_true(res.unreadable)
+
+      return os.clock() - t
+    end
+
+    local plain_time = timed(string.rep('\170', 1024 * 1024))
+    local nested_time = timed(nested(1024 * 1024))
+    assert_true(nested_time < plain_time * 4 + 0.5,
+      string.format('%.3f s for nested names, %.3f s for others', nested_time, plain_time))
+
+    -- The names before the cut one stay, and the properties after them are read
+    local cut = '\0' .. wide('a.txt') .. '\0\0' .. wide('b')
+    local res = look(sz(2, '\17' .. string.char(#cut) .. cut .. sz_names({ 'evil.exe' })))
+    assert_equal('a.txt|evil.exe', sorted(res.names))
+  end)
+
   test("Text that starts as an archive stays text", function()
     local function alternative(prefix)
       local msg = table.concat({

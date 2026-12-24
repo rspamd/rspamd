@@ -5697,9 +5697,12 @@ rspamd_7zip_read_files_info(struct rspamd_task *task,
 					}
 
 					if (fend == NULL) {
-						/* Crap instead of fname */
+						/*
+						 * The names end here: go on after the property, as the
+						 * bytes searched here are not to be searched again
+						 */
 						msg_debug_archive("bad 7zip name; %s", G_STRLOC);
-						goto end;
+						break;
 					}
 
 					if (fend == p) {
