@@ -226,6 +226,31 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_header_value_fold with nothing before the first fold")
+	{
+		/*
+		 * The result is still empty when these values are folded, and the bytes
+		 * before it used to be checked: only ASan or valgrind can see that
+		 */
+		struct {
+			std::string value;
+			const char *fold_on;
+			std::string expected;
+		} cases[] = {
+			{" " + std::string(119, 'a') + " b", nullptr, "\n\t" + std::string(119, 'a') + "\n\tb"},
+			{std::string(65, 'a') + ",", nullptr, "\n\t" + std::string(65, 'a') + ","},
+			{"abc,", ",", "\n\tabc,"},
+			{" a", " ", "\n\t a"},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.value.data(), c.value.size(),
+													0, RSPAMD_TASK_NEWLINES_LF, c.fold_on);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
+	}
+
 	TEST_CASE("rspamd_http_message_from_url")
 	{
 		std::vector<std::pair<std::string, std::string>> cases{

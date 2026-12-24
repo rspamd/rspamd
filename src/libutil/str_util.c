@@ -1974,10 +1974,7 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 					 * Check any spaces that are appended to the result
 					 * before folding
 					 */
-					const char *last = &res->str[res->len - 1];
-
-					while (g_ascii_isspace(*last)) {
-						last--;
+					while (res->len > 0 && g_ascii_isspace(res->str[res->len - 1])) {
 						nspaces++;
 						res->len--;
 					}
@@ -1999,21 +1996,15 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 				cur_len = 0;
 			}
 			else {
-				const char *last;
-
 				/* Skip space if needed */
 				if (g_ascii_isspace(*c) && p > c) {
 					c++;
 				}
 
 				/* Avoid double folding */
-				last = &res->str[res->len - 1];
-				last--;
-
-				if (*last != '\r' && *last != '\n') {
-					last++;
-					while (g_ascii_isspace(*last)) {
-						last--;
+				if (res->len < 2 ||
+					(res->str[res->len - 2] != '\r' && res->str[res->len - 2] != '\n')) {
+					while (res->len > 0 && g_ascii_isspace(res->str[res->len - 1])) {
 						nspaces++;
 						res->len--;
 					}
@@ -2083,7 +2074,7 @@ rspamd_header_value_fold(const char *name, gsize name_len,
 		break;
 	case fold_token:
 		/* Here, we have token start at 'c' and token end at 'p' */
-		if (g_ascii_isspace(res->str[res->len - 1])) {
+		if (res->len > 0 && g_ascii_isspace(res->str[res->len - 1])) {
 			g_string_append_len(res, c, p - c);
 		}
 		else {
