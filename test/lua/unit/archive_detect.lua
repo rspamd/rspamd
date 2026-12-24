@@ -139,6 +139,61 @@ context("Archive detection", function()
     assert_equal('exe', res.ext)
   end)
 
+  test("The 7z archive that 7-Zip opens is listed, not only the one at the start", function()
+    -- Sets the right checksum of the start header
+    local function right(archive)
+      local place = archive:sub(13, 32)
+
+      return archive:sub(1, 8) .. u32(rspamd_text.fromstring(place):crc32()) .. place .. archive:sub(33)
+    end
+
+    local wrong, evil = sz(1, sz_names({ 'a.txt' })), right(sz(1, sz_names({ 'evil.exe' })))
+    local broken = '7z\188\175\39\28\0\4' .. string.rep('\255', 100)
+    -- Its header is packed: a.txt, and a name with characters that are not ASCII
+    local packed = tostring(rspamd_util.decode_base64(table.concat {
+      'N3q8ryccAASx8LXHVwAAAAAAAAASAAAAAAAAAACkRhloZWxsbyEKeAoBBAYAAgkHAgAHCwIA',
+      'AQEAAQEADAcCAAgKAQLh/38fCOpGAAAFAhkFAAAAAAARHQBhAC4AdAB4AHQAAACsID3YAN4u',
+      'AHQAeAB0AAAAAAAXBgkBCU4ABwsBAAEBAAxOAAA=' }))
+
+    for _, c in ipairs({
+      { wrong .. evil, 'a.txt|evil.exe', false },
+      { wrong .. 'data' .. wrong .. broken .. evil, 'a.txt|evil.exe', false },
+      { sz(1, sz_names({ 'b' })) .. packed, 'a.txt|b|\226\130\172\240\159\152\128.txt', false },
+      -- The first one is not what 7-Zip reads, so its state is not told
+      { broken .. evil, 'evil.exe', false },
+      { broken .. wrong, '', true },
+      { wrong .. right(broken), 'a.txt', true },
+      -- 7-Zip looks no further than at the first right one
+      { wrong .. evil .. right(sz(1, sz_names({ 'c' }))), 'a.txt|evil.exe', false },
+      { evil .. right(wrong), 'evil.exe', false },
+      -- As before if there is none
+      { wrong .. sz(1, sz_names({ 'evil.exe' })), 'a.txt', false },
+      { wrong .. evil:sub(1, 31), 'a.txt', false },
+    }) do
+      local res = look(c[1])
+      assert_equal(c[2], sorted(res.names))
+      assert_equal(c[3], res.unreadable)
+    end
+
+    -- Encrypted files of the first one do not explain that the other one has no names
+    local header = '\1\4' .. '\7\11\1\0' .. '\1\36\6\241\7\1\2\0\0' .. '\12\9\0\0' ..
+        '\5\1' .. sz_names({ 'a.txt' }) .. '\0\0'
+    local encrypted = '7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+        rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header
+
+    for _, c in ipairs({ { evil, 'a.txt|evil.exe', false }, { right(sz(1, '')), 'a.txt', true } }) do
+      local res = look(encrypted .. c[1])
+      assert_equal(c[2], sorted(res.names))
+      assert_true(res.encrypted)
+      assert_equal(c[3], res.unreadable)
+    end
+
+    -- A program may hold the magic of an archive before the archive itself
+    local res = look('MZ' .. string.rep('\0', 200) .. broken .. evil)
+    assert_equal('evil.exe', sorted(res.names))
+    assert_false(res.unreadable)
+  end)
+
   test("The end of a disk image after a zip file leaves a zip file", function()
     local locals, cd, eocd = zip_pieces(two)
     -- As the comment of the archive

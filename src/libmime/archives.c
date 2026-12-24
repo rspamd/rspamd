@@ -5807,7 +5807,7 @@ static const unsigned char *
 rspamd_7zip_read_next_section(struct rspamd_task *task,
 							  const unsigned char *p, const unsigned char *end,
 							  struct rspamd_archive *arch,
-							  struct rspamd_mime_part *part)
+							  const unsigned char *start, unsigned int nlisted)
 {
 	if (p >= end) {
 		return NULL;
@@ -5829,7 +5829,7 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 		 * encrypted to distinguish from the normal archives
 		 */
 		{
-			if (arch->files->len > 0) {
+			if (arch->files->len > nlisted) {
 				/* This byte follows a plain header, whose names are kept */
 				msg_debug_archive("7zip: encoded header after files; %s", G_STRLOC);
 				return NULL;
@@ -5838,7 +5838,7 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 			msg_debug_archive("7zip: encoded header, needs to be uncompressed");
 			struct archive *a = archive_read_new();
 			archive_read_support_format_7zip(a);
-			int r = archive_read_open_memory(a, part->parsed_data.begin, part->parsed_data.len);
+			int r = archive_read_open_memory(a, start, end - start);
 			if (r != ARCHIVE_OK) {
 				msg_debug_archive("7zip: cannot open memory archive: %s", archive_error_string(a));
 				archive_read_free(a);
@@ -5955,21 +5955,105 @@ rspamd_7zip_read_next_section(struct rspamd_task *task,
 	return p;
 }
 
+static const unsigned char rspamd_7zip_magic[] = {'7', 'z', 0xBC, 0xAF, 0x27, 0x1C};
+
+/*
+ * The magic (6 bytes), the version (2 bytes), a checksum of the rest, and the
+ * place, the size and the checksum of the header
+ */
+#define SZ_START_HEADER_LEN 32
+
+/*
+ * 7-Zip opens the first archive whose start header has the right checksum,
+ * wherever it starts. Returns NULL if there is none
+ */
+static const unsigned char *
+rspamd_7zip_find_start(const unsigned char *p, const unsigned char *end)
+{
+	while (end - p >= SZ_START_HEADER_LEN) {
+		goffset off = rspamd_substring_search((const char *) p, end - p,
+											  (const char *) rspamd_7zip_magic, sizeof(rspamd_7zip_magic));
+		uint32_t crc;
+
+		if (off == -1 || end - p - off < SZ_START_HEADER_LEN) {
+			break;
+		}
+
+		p += off;
+		memcpy(&crc, p + 8, sizeof(crc));
+
+		if (crc32(0, p + 12, SZ_START_HEADER_LEN - 12) == GUINT32_FROM_LE(crc)) {
+			return p;
+		}
+
+		p++;
+	}
+
+	return NULL;
+}
+
+static void
+rspamd_7zip_read_archive(struct rspamd_task *task, struct rspamd_archive *arch,
+						 const unsigned char *start, const unsigned char *end)
+{
+	const unsigned char *p = start;
+	const unsigned int nlisted = arch->files->len;
+	uint64_t section_offset = 0, section_length = 0;
+
+	if (end - p < SZ_START_HEADER_LEN) {
+		msg_debug_archive("7z archive is invalid (truncated start header)");
+		arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
+		return;
+	}
+
+	/* Magic (6 bytes) + version (2 bytes) + crc32 (4 bytes) */
+	p += sizeof(uint64_t) + sizeof(uint32_t);
+
+	SZ_READ_UINT64(section_offset);
+	SZ_READ_UINT64(section_length);
+
+	p += sizeof(uint32_t); /* The checksum of the header */
+
+	if (section_offset == 0 && section_length == 0) {
+		/* An archive with no header is one with no files, unless it has data */
+		if (p < end) {
+			msg_debug_archive("7z archive has data and no header");
+			arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
+		}
+
+		return;
+	}
+
+	if (end - p > section_offset) {
+		p += section_offset;
+	}
+	else {
+		msg_debug_archive("7z archive is invalid (incorrect section offset)");
+		arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
+		return;
+	}
+
+	while ((p = rspamd_7zip_read_next_section(task, p, end, arch, start, nlisted)) != NULL);
+
+	if (arch->files->len == nlisted &&
+		!(arch->flags & (RSPAMD_ARCHIVE_ENCRYPTED | RSPAMD_ARCHIVE_FILES_TRUNCATED))) {
+		/* It has data, and no name was read from it */
+		arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
+	}
+}
+
 static void
 rspamd_archive_process_7zip(struct rspamd_task *task,
 							struct rspamd_mime_part *part)
 {
 	struct rspamd_archive *arch;
-	const unsigned char *start, *p, *end;
-	const unsigned char sz_magic[] = {'7', 'z', 0xBC, 0xAF, 0x27, 0x1C};
-	uint64_t section_offset = 0, section_length = 0;
+	const unsigned char *start, *end;
 
 	start = part->parsed_data.begin;
-	p = start;
-	end = p + part->parsed_data.len;
+	end = start + part->parsed_data.len;
 
-	if (end - p <= sizeof(uint64_t) + sizeof(uint32_t) ||
-		memcmp(p, sz_magic, sizeof(sz_magic)) != 0) {
+	if (end - start <= sizeof(uint64_t) + sizeof(uint32_t) ||
+		memcmp(start, rspamd_7zip_magic, sizeof(rspamd_7zip_magic)) != 0) {
 		msg_debug_archive("7z archive is invalid (no 7z magic)");
 
 		return;
@@ -5980,53 +6064,28 @@ rspamd_archive_process_7zip(struct rspamd_task *task,
 	arch->type = RSPAMD_ARCHIVE_7ZIP;
 	rspamd_mempool_add_destructor(task->task_pool, rspamd_archive_dtor,
 								  arch);
-	if (!rspamd_archive_file_limit_check(task, arch)) {
-		goto end;
-	}
 
-	/* Magic (6 bytes) + version (2 bytes) + crc32 (4 bytes) */
-	p += sizeof(uint64_t) + sizeof(uint32_t);
+	if (rspamd_archive_file_limit_check(task, arch)) {
+		const unsigned char *opened = rspamd_7zip_find_start(start, end);
 
-	SZ_READ_UINT64(section_offset);
-	SZ_READ_UINT64(section_length);
+		rspamd_7zip_read_archive(task, arch, start, end);
 
-	if (end - p >= (glong) sizeof(uint32_t)) {
-		p += sizeof(uint32_t);
-	}
-	else {
-		msg_debug_archive("7z archive is invalid (truncated crc)");
-		arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
-		goto end;
-	}
+		if (opened != NULL && opened != start) {
+			/*
+			 * The names of the first archive stay, as an unpacker may not look
+			 * at the checksum, but what is not read of it is not told
+			 */
+			const unsigned int kept = arch->flags & ~RSPAMD_ARCHIVE_CANNOT_READ;
 
-	if (section_offset == 0 && section_length == 0) {
-		/* An archive with no header is one with no files, unless it has data */
-		if (p < end) {
-			msg_debug_archive("7z archive has data and no header");
-			arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
+			msg_debug_archive("7zip: wrong checksum of the start header, the next archive is at %z",
+							  (gsize) (opened - start));
+			/* That the first one is encrypted is not why the other one has no names */
+			arch->flags = 0;
+			rspamd_7zip_read_archive(task, arch, opened, end);
+			arch->flags |= kept;
 		}
-
-		goto end;
 	}
 
-	if (end - p > section_offset) {
-		p += section_offset;
-	}
-	else {
-		msg_debug_archive("7z archive is invalid (incorrect section offset)");
-		arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
-		goto end;
-	}
-
-	while ((p = rspamd_7zip_read_next_section(task, p, end, arch, part)) != NULL);
-
-	if (arch->files->len == 0 &&
-		!(arch->flags & (RSPAMD_ARCHIVE_ENCRYPTED | RSPAMD_ARCHIVE_FILES_TRUNCATED))) {
-		/* It has data, and no name was read from it */
-		arch->flags |= RSPAMD_ARCHIVE_CANNOT_READ;
-	}
-
-end:
 	part->part_type = RSPAMD_MIME_PART_ARCHIVE;
 	part->specific.arch = arch;
 	if (part->cd != NULL) {
