@@ -2329,7 +2329,7 @@ html_image_apply_inline_style(struct html_image *img,
 		unsigned char *source;
 		bool size_set;
 		bool size_important;
-		float real, real_raw;
+		float real;
 		unsigned char min_mask, max_mask;
 		bool min_important, max_important;
 		float min_value, max_value;
@@ -2339,7 +2339,7 @@ html_image_apply_inline_style(struct html_image *img,
 	const axis axes[2] = {
 		{&img->height, &img->height_exact, &img->height_source,
 		 style.height_real_mask != 0, style.height_important,
-		 style.height_real, style.height_real_raw,
+		 style.height_real,
 		 (unsigned char) style.min_height_mask,
 		 (unsigned char) style.height_max_mask,
 		 style.min_height_important, style.max_height_important,
@@ -2347,7 +2347,7 @@ html_image_apply_inline_style(struct html_image *img,
 		 &img->min_height, &img->max_height},
 		{&img->width, &img->width_exact, &img->width_source,
 		 style.width_real_mask != 0, style.width_important,
-		 style.width_real, style.width_real_raw,
+		 style.width_real,
 		 (unsigned char) style.min_width_mask,
 		 (unsigned char) style.width_max_mask,
 		 style.min_width_important, style.max_width_important,
@@ -2375,13 +2375,13 @@ html_image_apply_inline_style(struct html_image *img,
 				*a.exact = a.real;
 				*a.source = dim_src_inline;
 			}
-			else if (*a.size == 0 && a.real_raw > 0) {
-				/* A percent size cannot be resolved, but its number is
-				 * still the size reported to Lua when the image has no
-				 * attribute one */
-				*a.size = html_dim_to_unsigned(ceilf(a.real_raw));
-				*a.exact = ceilf(a.real_raw);
-			}
+			/*
+			 * A percent or otherwise unresolvable size has no pixel
+			 * value: it must not be reported as one, nor block the
+			 * decoded size of an embedded image from filling in
+			 * below, so the dimension stays unknown (and unset when
+			 * there is no attribute one either)
+			 */
 		}
 
 		/* A mask of 2 is a valid but unresolvable value: `none`, `auto`,
