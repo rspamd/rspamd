@@ -1439,7 +1439,10 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 		}
 	}
 
-	ev_stat_stat(map->event_loop, &data->st_ev);
+	if (data->st_ev.path != NULL) {
+		/* A map that is preloaded is not watched yet */
+		ev_stat_stat(map->event_loop, &data->st_ev);
+	}
 	len = st.st_size;
 
 	if (bk->is_signed) {
