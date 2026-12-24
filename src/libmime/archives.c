@@ -5992,6 +5992,45 @@ rspamd_7zip_find_start(const unsigned char *p, const unsigned char *end)
 	return NULL;
 }
 
+/*
+ * A start header with a version and with zeros after it is that of an archive
+ * which was not finished. 7-Zip looks for the header in the last bytes of such
+ * a file then. Returns a copy of the archive with the right start header, for
+ * libarchive to read it too, or NULL if it is not such an archive
+ */
+static unsigned char *
+rspamd_7zip_recover_start(const unsigned char *start, gsize len)
+{
+	static const unsigned char zeros[SZ_START_HEADER_LEN - 8];
+	const gsize max_look = 512;
+
+	if (len < SZ_START_HEADER_LEN + 3 || (start[6] == 0 && start[7] == 0) ||
+		memcmp(start + 8, zeros, sizeof(zeros)) != 0 || start[len - 1] != kEnd) {
+		return NULL;
+	}
+
+	const gsize first = MAX(SZ_START_HEADER_LEN, len - MIN(len, max_look));
+
+	for (gsize pos = len - 2; pos >= first; pos--) {
+		if ((start[pos] == kEncodedHeader && start[pos + 1] == kPackInfo) ||
+			(start[pos] == kHeader && start[pos + 1] == kMainStreamsInfo)) {
+			unsigned char *res = g_malloc(len);
+			uint64_t place[2] = {GUINT64_TO_LE(pos - SZ_START_HEADER_LEN), GUINT64_TO_LE(len - pos)};
+			uint32_t crc = GUINT32_TO_LE(crc32(0, start + pos, len - pos));
+
+			memcpy(res, start, len);
+			memcpy(res + 12, place, sizeof(place));
+			memcpy(res + 28, &crc, sizeof(crc));
+			crc = GUINT32_TO_LE(crc32(0, res + 12, SZ_START_HEADER_LEN - 12));
+			memcpy(res + 8, &crc, sizeof(crc));
+
+			return res;
+		}
+	}
+
+	return NULL;
+}
+
 static void
 rspamd_7zip_read_archive(struct rspamd_task *task, struct rspamd_archive *arch,
 						 const unsigned char *start, const unsigned char *end)
@@ -6067,15 +6106,24 @@ rspamd_archive_process_7zip(struct rspamd_task *task,
 
 	if (rspamd_archive_file_limit_check(task, arch)) {
 		const unsigned char *opened = rspamd_7zip_find_start(start, end);
+		unsigned char *recovered = rspamd_7zip_recover_start(start, end - start);
 
-		rspamd_7zip_read_archive(task, arch, start, end);
+		if (recovered != NULL) {
+			msg_debug_archive("7zip: empty start header, the header is found by its first bytes");
+			rspamd_7zip_read_archive(task, arch, recovered, recovered + (end - start));
+		}
+		else {
+			rspamd_7zip_read_archive(task, arch, start, end);
+		}
 
 		if (opened != NULL && opened != start) {
 			/*
 			 * The names of the first archive stay, as an unpacker may not look
-			 * at the checksum, but what is not read of it is not told
+			 * at the checksum, but what is not read of it is not told. It is
+			 * told if the start header is empty, as 7-Zip opens the first
+			 * archive then, unless there is other data before it
 			 */
-			const unsigned int kept = arch->flags & ~RSPAMD_ARCHIVE_CANNOT_READ;
+			const unsigned int kept = recovered != NULL ? arch->flags : arch->flags & ~RSPAMD_ARCHIVE_CANNOT_READ;
 
 			msg_debug_archive("7zip: wrong checksum of the start header, the next archive is at %z",
 							  (gsize) (opened - start));
@@ -6084,6 +6132,8 @@ rspamd_archive_process_7zip(struct rspamd_task *task,
 			rspamd_7zip_read_archive(task, arch, opened, end);
 			arch->flags |= kept;
 		}
+
+		g_free(recovered);
 	}
 
 	part->part_type = RSPAMD_MIME_PART_ARCHIVE;

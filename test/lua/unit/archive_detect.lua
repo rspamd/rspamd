@@ -619,6 +619,56 @@ context("Archive detection", function()
     assert_false(files[1].alias)
   end)
 
+  test("The header of a 7z file with an empty start header is found from the end", function()
+    -- A version, and no place of the header
+    local start = '7z\188\175\39\28\0\4' .. string.rep('\0', 24)
+
+    local function header(names, padding)
+      return '\1\4\0' .. '\5\1' .. '\14\1\128' .. names .. (padding or '') .. '\0\0'
+    end
+
+    -- 7-Zip looks at the last 512 bytes, and at the last header in them
+    local a, evil = sz_names({ 'a.txt' }), sz_names({ 'evil.exe' })
+    local left = 512 - #header(evil) - 3
+    local whole = header(evil, '\25\129' .. string.char(left - 256) .. string.rep('\1', left))
+    assert_equal(512, #whole)
+
+    -- One with the right checksum
+    local place = rspamd_util.pack('<I8', 0) .. rspamd_util.pack('<I8', 1) .. '\0\0\0\0'
+    local later = start:sub(1, 8) .. u32(rspamd_text.fromstring(place):crc32()) .. place ..
+        '\1\5\1' .. evil .. '\0\0'
+    -- The header is packed: a.txt, and a name with characters that are not ASCII
+    local packed = tostring(rspamd_util.decode_base64(table.concat {
+      'N3q8ryccAASx8LXHVwAAAAAAAAASAAAAAAAAAACkRhloZWxsbyEKeAoBBAYAAgkHAgAHCwIA',
+      'AQEAAQEADAcCAAgKAQLh/38fCOpGAAAFAhkFAAAAAAARHQBhAC4AdAB4AHQAAACsID3YAN4u',
+      'AHQAeAB0AAAAAAAXBgkBCU4ABwsBAAEBAAxOAAA=' }))
+
+    for _, c in ipairs({
+      { start .. header(evil), 'evil.exe', false },
+      { start .. 'data' .. header(evil), 'evil.exe', false },
+      { start .. 'data' .. header(a) .. header(evil), 'evil.exe', false },
+      { start .. 'data' .. whole, 'evil.exe', false },
+      { start .. packed:sub(33), 'a.txt|\226\130\172\240\159\152\128.txt', false },
+      -- Further in a file 7-Zip takes no empty start header, but the next right one
+      { start .. 'data' .. later .. header(a), 'a.txt|evil.exe', false },
+      { start .. header('\17\2\1\0') .. later, 'evil.exe', true },
+      -- Not found
+      { start .. whole:sub(1, 2) .. '\0' .. whole:sub(3), '', true },
+      { start .. header(evil) .. '\1', '', true },
+      { start:sub(1, 6) .. '\0\0' .. start:sub(9) .. header(evil), '', true },
+      { start .. string.rep('\0', 600), '', true },
+      { start .. '\1\4', '', true },
+    }) do
+      local res = look(c[1])
+      assert_equal(c[2], sorted(res.names))
+      assert_equal(c[3], res.unreadable)
+    end
+
+    local res = look('MZ' .. string.rep('\0', 200) .. start .. 'data' .. later .. header(a))
+    assert_equal('a.txt|evil.exe', sorted(res.names))
+    assert_false(res.unreadable)
+  end)
+
   test("Names that share a hash of no secret cost what other names cost", function()
     -- "Aa" and "BB" have one hash under h * 31 + c, and so has any row of them
     local function many(colliding)
