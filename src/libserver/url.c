@@ -1156,6 +1156,32 @@ rspamd_url_userinfo_goes_on(const char *p, const char *last,
 	return *last_at != NULL && p < *last_at;
 }
 
+/*
+ * Reads a port as strtoul does (0 if there is no number, G_MAXULONG if it is
+ * too large), but the text is not NUL-terminated and it ends at `last`
+ */
+static gulong
+rspamd_url_read_port(const char *p, const char *last)
+{
+	gulong port = 0;
+
+	while (p < last && g_ascii_isspace(*p)) {
+		p++;
+	}
+
+	for (; p < last && g_ascii_isdigit(*p); p++) {
+		gulong digit = *p - '0';
+
+		if (port > (G_MAXULONG - digit) / 10) {
+			return G_MAXULONG;
+		}
+
+		port = port * 10 + digit;
+	}
+
+	return port;
+}
+
 static int
 rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				 char const **end,
@@ -1797,7 +1823,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			break;
 		case parse_port:
 			if (t == '/' || t == '\\') {
-				pt = strtoul(c, NULL, 10);
+				pt = rspamd_url_read_port(c, last);
 				if (pt == 0 || pt > 65535) {
 					goto out;
 				}
@@ -1808,7 +1834,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				st = parse_suffix_slash;
 			}
 			else if (t == '?') {
-				pt = strtoul(c, NULL, 10);
+				pt = rspamd_url_read_port(c, last);
 				if (pt == 0 || pt > 65535) {
 					goto out;
 				}
@@ -1821,7 +1847,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				st = parse_query;
 			}
 			else if (t == '#') {
-				pt = strtoul(c, NULL, 10);
+				pt = rspamd_url_read_port(c, last);
 				if (pt == 0 || pt > 65535) {
 					goto out;
 				}
@@ -1945,7 +1971,7 @@ set:
 
 		break;
 	case parse_port:
-		pt = strtoul(c, NULL, 10);
+		pt = rspamd_url_read_port(c, last);
 		if (pt == 0 || pt > 65535) {
 			goto out;
 		}

@@ -126,6 +126,26 @@ TEST_SUITE("url_find")
 
 		rspamd_mempool_delete(pool);
 	}
+
+	TEST_CASE("port at the end of the text")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "url_find", 0);
+		url_find_ensure_scanner(pool);
+
+		for (const std::string text: {"http://example.com:8080", "http://user@example.com:8080", "http://[::1]:8080"}) {
+			CAPTURE(text);
+			/* The digits past the scanned length are not a part of the port */
+			const std::string storage = text + "8080";
+			std::vector<url_find_hit> hits;
+
+			rspamd_url_find_multiple(pool, storage.data(), text.size(), RSPAMD_URL_FIND_ALL,
+									 nullptr, url_find_collect_cb, &hits, nullptr);
+			REQUIRE(hits.size() == 1);
+			CHECK(hits[0].url == text);
+		}
+
+		rspamd_mempool_delete(pool);
+	}
 }
 
 #endif
