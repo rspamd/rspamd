@@ -124,16 +124,25 @@ local function process_addr(addr)
   return 'unknown'
 end
 
+-- Size of a string in JSON with the quotes and a comma, or a bit more than that
+local function json_size(str)
+  local _, escaped = str:gsub('["\\]', '')
+  local _, control = str:gsub('%c', '')
+
+  return #str + escaped + control * 5 + 3
+end
+
 local function process_rcpts(rcpts)
-  local res, len = {}, 0
+  local mark = '... (%d more)'
+  -- WebUI looks for this mark to tell how many recipients there are
+  local res, len = {}, json_size(string.format(mark, #(rcpts or E)))
 
   for i, rcpt in ipairs(rcpts or E) do
     local addr = process_addr(rcpt)
-    -- Quotes and a comma: there can be a lot of empty addresses
-    len = len + #addr + 3
+    len = len + json_size(addr)
 
     if len > max_rcpts_len then
-      res[i] = string.format('... (%d more)', #rcpts - i + 1)
+      res[i] = string.format(mark, #rcpts - i + 1)
       break
     end
 

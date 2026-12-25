@@ -64,7 +64,8 @@ Characters are not split
   END
 
 Lists of recipients are cut
-  ${to} =  Evaluate  [f'user{i:03}@' + 'd' * 50 + '.example.net' for i in range(1000)]
+  # 64 bytes with the quotes and a comma, so 512 of them would fit without the mark
+  ${to} =  Evaluate  [f'user{i:03}@' + 'd' * 41 + '.example.net' for i in range(1000)]
   ${message} =  Unique Message  to=${{ ', '.join('<' + i + '>' for i in $to) }}
   ${headers} =  Create Dictionary  Rcpt=${{ ', '.join('<' + i + '>' for i in $to) }}
   ${row} =  Row Of Message  ${message}  ${headers}
@@ -73,8 +74,22 @@ Lists of recipients are cut
     ${left} =  Evaluate  1000 - (len($rcpts) - 1)
     Should Be Equal  ${rcpts}[-1]  ... (${left} more)
     Should Be Equal  ${{ $rcpts[:-1] }}  ${{ $to[:len($rcpts) - 1] }}
-    ${size} =  Evaluate  len(','.join(json.dumps(i) for i in $rcpts[:-1]))  modules=json
+    ${size} =  Evaluate  len(','.join(json.dumps(i) for i in $rcpts))  modules=json
     Should Be True  32768 - 100 < ${size} <= 32768  ${name} has ${size} bytes
+  END
+
+Escaped characters count for the limit of a list
+  # Each one takes 2 bytes in JSON or 6
+  FOR  ${char}  ${step}  IN  \\"  700  \x01  2000
+    Reset History
+    ${to} =  Evaluate  ['"' + $char * 30 + f'{i:03}"@example.net' for i in range(1000)]
+    ${message} =  Unique Message  to=${{ ', '.join('<' + i + '>' for i in $to) }}
+    ${row} =  Row Of Message  ${message}
+    ${rcpts} =  Set Variable  ${row}[rcpt_mime]
+    ${left} =  Evaluate  1000 - (len($rcpts) - 1)
+    Should Be Equal  ${rcpts}[-1]  ... (${left} more)
+    ${size} =  Evaluate  len(','.join(json.dumps(i) for i in $rcpts))  modules=json
+    Should Be True  32768 - ${step} < ${size} <= 32768  ${size} bytes
   END
 
 Hash of a hidden subject is made of the whole subject
