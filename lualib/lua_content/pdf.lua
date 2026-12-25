@@ -138,6 +138,7 @@ local processors = {}
 local pdf_outer_grammar
 local pdf_first_grammar
 local pdf_text_grammar
+local pdf_broken_text_grammar
 
 -- Used to match objects
 local object_re = rspamd_regexp.create_cached([=[/(\d+)\s+(\d+)\s+obj\s*/]=])
@@ -492,6 +493,231 @@ for c in ('0123456789abcdefABCDEF'):gmatch('.') do
   hex_bytes[c:byte()] = true
 end
 
+-- The brackets of a content stream where some of them are never closed.
+--
+-- A bracket that is not closed says nothing about what is after it, so it is
+-- skipped as one byte that means nothing. That it is not closed is known at the
+-- end of the stream only, and the way to the end is not taken again for each
+-- bracket: one pass finds all the strings, and what ends the reading of an array
+-- ends it for all the arrays and dictionaries around that place. What is taken as
+-- closed, and where it ends, is the same as in the grammar of the content.
+local function open_brackets(input)
+  local byte = string.byte
+  local data = tostring(input)
+  local len = #data
+  -- Where the strings after the first one that is not closed start and end. The
+  -- strings inside of them are not listed
+  local first_open
+  local starts, ends, nstrings, last = {}, {}, 0, 0
+  -- Arrays and dictionaries that are not closed, by their positions
+  local not_closed = {}
+  -- The data of an image can have brackets and comments that a walk over an array
+  -- takes for its own, so one walk does not always tell about the arrays after the
+  -- image. If too much is walked over again, only an array without other containers
+  -- inside is taken as a whole, as it is where text is
+  local work, max_work = 0, 8 * len + 65536
+  local res = {}
+
+  local function find_strings(pos)
+    local open, nopen = {}, 0
+
+    first_open, nstrings, last = pos, 0, 0
+    work = work + len - pos
+
+    local i = pos + 1
+
+    while i <= len do
+      local c = byte(data, i)
+
+      if c == 92 then
+        i = i + 1
+      elseif c == 40 then
+        nopen = nopen + 1
+        open[nopen] = i
+      elseif c == 41 and nopen > 0 then
+        local start = open[nopen]
+        nopen = nopen - 1
+
+        while nstrings > 0 and starts[nstrings] > start do
+          nstrings = nstrings - 1
+        end
+
+        nstrings = nstrings + 1
+        starts[nstrings], ends[nstrings] = start, i
+      end
+
+      i = i + 1
+    end
+  end
+
+  -- Gives the position after the string that starts at `pos`, if it is closed
+  local function string_end(pos)
+    if first_open and pos >= first_open then
+      -- The places that are asked for are close to each other
+      while last < nstrings and starts[last + 1] <= pos do
+        last = last + 1
+      end
+
+      while last > 0 and starts[last] > pos do
+        last = last - 1
+      end
+
+      if last == 0 or ends[last] < pos then
+        return nil
+      elseif starts[last] == pos then
+        return ends[last] + 1
+      end
+      -- It starts inside of another string, and ends there too
+    end
+
+    local depth = 0
+    local i = pos
+
+    while i <= len do
+      local c = byte(data, i)
+
+      if c == 92 then
+        i = i + 1
+      elseif c == 40 then
+        depth = depth + 1
+      elseif c == 41 then
+        depth = depth - 1
+
+        if depth == 0 then
+          return i + 1
+        end
+      end
+
+      i = i + 1
+    end
+
+    find_strings(pos)
+
+    return nil
+  end
+
+  -- The same for an array or a dictionary. `open` has the ones that it is walked
+  -- through at the moment
+  local open = {}
+
+  local function container_end(pos)
+    local nopen = 0
+    local i = pos
+
+    res.simple_only = work > max_work
+
+    while i <= len do
+      local c = byte(data, i)
+
+      if not bracket_bytes[c] then
+        if res.simple_only and not ws_bytes[c] and (c < 43 or c > 57 or c == 47) then
+          -- Not a number
+          break
+        end
+
+        i = i + 1
+      elseif c == 40 then
+        local after = string_end(i)
+
+        if not after then
+          break
+        end
+
+        i = after
+      elseif c == 37 then
+        repeat
+          i = i + 1
+          c = byte(data, i)
+        until not c or c == 10 or c == 13 or c == 12
+      elseif c == 91 or (c == 60 and byte(data, i + 1) == 60) then
+        if res.simple_only and (nopen > 0 or c == 60) then
+          break
+        end
+
+        nopen = nopen + 1
+        open[nopen] = i
+        i = i + (c == 91 and 1 or 2)
+      elseif c == 60 then
+        local after = i + 1
+
+        while hex_bytes[byte(data, after)] or ws_bytes[byte(data, after)] do
+          after = after + 1
+        end
+
+        if byte(data, after) ~= 62 then
+          break
+        end
+
+        i = after + 1
+      elseif (c == 93 and byte(data, open[nopen]) == 91) or
+          (c == 62 and byte(data, i + 1) == 62 and byte(data, open[nopen]) == 60) then
+        nopen = nopen - 1
+        i = i + (c == 93 and 1 or 2)
+
+        if nopen == 0 then
+          return i
+        end
+      else
+        break
+      end
+    end
+
+    -- All that is open here is not closed
+    for n = 1, nopen do
+      not_closed[open[n]] = true
+    end
+
+    work = work + i - pos
+
+    return nil
+  end
+
+  -- Gives the position after the brackets that are not closed, from `pos` on, and
+  -- after the strings between them that no operator shows. If there is nothing to
+  -- skip, the bracket at `pos` is closed
+  function res.skip(pos)
+    local i = pos
+
+    while i ~= res.closed_pos do
+      local c = byte(data, i)
+      local after
+
+      if c == 40 then
+        after = string_end(i)
+
+        if after then
+          while ws_bytes[byte(data, after)] do
+            after = after + 1
+          end
+
+          local op = byte(data, after)
+
+          -- `Tj`, `'` or `"` can be there, or a comment before it
+          if not op or op == 84 or op == 39 or op == 34 or op == 37 then
+            res.closed_pos = i
+            break
+          end
+        end
+      elseif c == 91 or (c == 60 and byte(data, i + 1) == 60) then
+        after = not not_closed[i] and container_end(i)
+
+        if after then
+          res.closed_pos, res.closed_end = i, after
+          break
+        end
+      elseif not ws_bytes[c] then
+        break
+      end
+
+      i = after or i + 1
+    end
+
+    return i > pos and i
+  end
+
+  return res
+end
+
 -- Marks the start of a text object in the instructions of a content stream
 local text_object_start = { '%bt%' }
 
@@ -504,11 +730,14 @@ local text_object_start = { '%bt%' }
 -- of that may stop the reading, as the text after it is as visible as the
 -- text before it.
 --
--- The match ends early only at a string, an array, a dictionary or an inline
--- image that is never closed, which is where a reader loses the rest of the
--- stream too.
--- The position where it ends is the last value returned.
-local function gen_text_grammar()
+-- One match reads up to a few thousand operators, so that there is a place to
+-- look at the clock, and the position where it ends is the last value returned.
+-- It ends early only at a string, an array, a dictionary or an inline image that
+-- is never closed, which is where a reader loses the rest of the stream too.
+--
+-- The rest of such a stream is read by another grammar, the one for `broken`
+-- streams. It takes the brackets of the stream as an extra argument, see above.
+local function gen_text_grammar(broken)
   local V = lpeg.V
   local P = lpeg.P
   local R = lpeg.R
@@ -523,23 +752,49 @@ local function gen_text_grammar()
   local sp1 = (gen.ws + gen.comment) ^ 1
   local op_end = -regular
 
+  -- What is known about a broken stream
+  local Cmt = lpeg.Cmt
+  local state = lpeg.Carg(1)
+
   -- Tokens that are walked over without a capture
   local num = S '+-' ^ -1 * (R '09' ^ 1 * (P '.' * R '09' ^ 0) ^ -1 + P '.' * R '09' ^ 1) * op_end
   local name = P '/' * regular ^ 0
   local hexstring = P '<' * (R '09' + R 'af' + R 'AF' + gen.ws) ^ 0 * P '>'
   local keyword = regular ^ 1
-  local operand = P {
-    'ARG';
-    ARG = num + gen.literal + V 'DICT' + hexstring + name + V 'ARRAY',
-    ELT = V 'ARG' + keyword,
-    ARRAY = '[' * sp * (V 'ELT' * sp) ^ 0 * ']',
-    -- Keys and values alike: there is no need to pair them to walk over
-    DICT = '<<' * sp * (V 'ELT' * sp) ^ 0 * '>>',
-  }
+  local operand
+
+  if broken then
+    -- An array or a dictionary: it is known that it is closed, and where
+    operand = num + gen.literal + hexstring + name + #S '[<' * Cmt(state, function(_, pos, st)
+      return pos == st.closed_pos and st.closed_end
+    end)
+  else
+    operand = P {
+      'ARG';
+      ARG = num + gen.literal + V 'DICT' + hexstring + name + V 'ARRAY',
+      ELT = V 'ARG' + keyword,
+      ARRAY = '[' * sp * (V 'ELT' * sp) ^ 0 * ']',
+      -- Keys and values alike: there is no need to pair them to walk over
+      DICT = '<<' * sp * (V 'ELT' * sp) ^ 0 * '>>',
+    }
+  end
+
   -- The data of an inline image is binary and ends at `EI` between white space
   local image_start = P 'BI' * op_end
   local inline_image = image_start *
       (1 - (gen.ws * P 'EI' * (gen.ws + -P(1)))) ^ 0 * gen.ws * P 'EI'
+
+  if broken then
+    -- If there is no end after one image, there is none after the next ones
+    inline_image = #image_start * (Cmt(state, function(_, _, st)
+      return not st.no_image_end
+    end) * inline_image + Cmt(state, function(_, _, st)
+      st.no_image_end = true
+
+      return false
+    end))
+  end
+
   local operator = (R 'az' + R 'AZ' + S '*\'"') ^ 1 - image_start
 
   -- Text operators cannot be decoded here: the meaning of a character code
@@ -608,9 +863,8 @@ local function gen_text_grammar()
       number_op_handler
   local numbers = (num * sp) ^ 1
   -- Anything that starts no token. A bracket that is not closed ends the
-  -- match, and so does an image without an end: looking for the end of each
-  -- of a run of those would read the rest of the stream every time
-  local junk = 1 - S '([<' - image_start
+  -- match, and so does an image without an end
+  local junk = broken and P(1) or 1 - S '([<' - image_start
   -- Digits that are not a number, as in `12ab`. No token starts in the middle
   -- of them, so they are skipped together
   local digits = R '09' ^ 1
@@ -621,7 +875,21 @@ local function gen_text_grammar()
       P 'T*' * op_end * Cc '\n' +
       inline_image + operand + operator + digits + junk
 
-  return sp * Ct((command * sp) ^ 0) * lpeg.Cp()
+  if broken then
+    command = #S '([<' * Cmt(state, function(_, pos, st)
+      return st.skip(pos)
+    end) + command
+  end
+
+  -- 64 times 64 operators at most. Where the reading stops at something that is
+  -- not closed must not be tried by each of the groups, so a group that ends in
+  -- front of a bracket is the last one
+  return P {
+    'MANY';
+    MANY = sp * Ct(V 'SOME' * (-(S '([<' + image_start) * V 'SOME') ^ -63 + -P(1)) * lpeg.Cp(),
+    SOME = V 'COMMAND' * V 'COMMAND' ^ -63,
+    COMMAND = command * sp,
+  }
 end
 
 
@@ -638,6 +906,7 @@ compile_tries()
 config_module()
 pdf_outer_grammar, pdf_first_grammar = gen_outer_grammar()
 pdf_text_grammar = gen_text_grammar()
+pdf_broken_text_grammar = gen_text_grammar(true)
 
 local function extract_text_data(specific)
   local res = {}
@@ -2451,47 +2720,46 @@ local function content_stream_ops(task, pdf, tobj)
   local len = #uncompressed
 
   local ops = {}
+  local nops = 0
   local pos = 1
-  -- The grammar stops at a bracket that is never closed. The byte is skipped
-  -- and the reading goes on. Every attempt may walk to the end of the stream
-  -- to learn that the bracket is not closed, so the attempts are bounded by
-  -- what they may read in total, a few times the stream, and not by their
-  -- number: a few brackets at the start must not hide the text after them
-  local work, max_work = 0, 8 * len + 65536
-  local complete = false
+  local grammar = pdf_text_grammar
+  local state
 
-  while work <= max_work do
-    work = work + (len - pos + 1) + 64
+  while pos <= len do
+    if pdf_deadline_exceeded(pdf) then
+      return nil
+    end
 
-    local ok, chunk, stopped = pcall(pdf_text_grammar.match, pdf_text_grammar, uncompressed, pos)
+    local ok, chunk, stopped = pcall(grammar.match, grammar, uncompressed, pos, state)
 
-    if not ok or type(chunk) ~= 'table' then
-      -- Brackets nested deeper than the matcher goes
+    if ok and type(chunk) == 'table' then
+      if nops == 0 then
+        ops = chunk
+        nops = #chunk
+      else
+        for _, op in ipairs(chunk) do
+          nops = nops + 1
+          ops[nops] = op
+        end
+      end
+
+      pos = stopped
+    elseif not state then
+      -- There is a bracket that is never closed, or an image without an end, or
+      -- more brackets in brackets than the matcher can follow
+      grammar = pdf_broken_text_grammar
+      state = open_brackets(uncompressed)
+    else
       pdf.flags.object_errors = (pdf.flags.object_errors or 0) + 1
+      pdf.flags.text_truncated = true
       lua_util.debugm(N, task, 'content of %s:%s cannot be parsed: %s',
           tobj.major, tobj.minor, chunk)
       break
     end
-
-    if #ops == 0 then
-      ops = chunk
-    else
-      local n = #ops
-      for i, op in ipairs(chunk) do
-        ops[n + i] = op
-      end
-    end
-
-    if type(stopped) ~= 'number' or stopped > len then
-      complete = true
-      break
-    end
-
-    pos = stopped + 1
   end
 
-  if not complete then
-    -- Some of the stream is not read
+  if state and state.simple_only then
+    -- Some of the arrays and dictionaries are not taken as a whole
     pdf.flags.text_truncated = true
   end
 
