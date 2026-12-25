@@ -89,12 +89,58 @@ redis_history {
   return
 end
 
+-- A message decides how long these values are, and /history sends all rows at once
+local max_text_len = 1024
+local max_addr_len = 320
+local max_rcpts_len = 32 * 1024
+
+-- Returns at most `max_len` bytes, with a mark at the end if the string is cut
+local function cut_string(str, max_len)
+  if #str <= max_len then
+    return str
+  end
+
+  local mark = '...'
+  local len = max_len - #mark
+
+  -- A UTF-8 sequence has at most 3 bytes after the first one, do not split it
+  for i = len, len - 3, -1 do
+    local next_byte = str:byte(i + 1)
+
+    if next_byte < 0x80 or next_byte >= 0xc0 then
+      len = i
+      break
+    end
+  end
+
+  return str:sub(1, len) .. mark
+end
+
 local function process_addr(addr)
   if addr then
-    return addr.addr
+    return cut_string(addr.addr, max_addr_len)
   end
 
   return 'unknown'
+end
+
+local function process_rcpts(rcpts)
+  local res, len = {}, 0
+
+  for i, rcpt in ipairs(rcpts or E) do
+    local addr = process_addr(rcpt)
+    -- Quotes and a comma: there can be a lot of empty addresses
+    len = len + #addr + 3
+
+    if len > max_rcpts_len then
+      res[i] = string.format('... (%d more)', #rcpts - i + 1)
+      break
+    end
+
+    res[i] = addr
+  end
+
+  return res
 end
 
 local function normalise_results(tbl, task)
@@ -122,8 +168,8 @@ local function normalise_results(tbl, task)
   -- Now, add recipients and senders
   tbl.sender_smtp = process_addr((task:get_from('smtp') or E)[1])
   tbl.sender_mime = process_addr((task:get_from('mime') or E)[1])
-  tbl.rcpt_smtp = fun.totable(fun.map(process_addr, task:get_recipients('smtp') or {}))
-  tbl.rcpt_mime = fun.totable(fun.map(process_addr, task:get_recipients('mime') or {}))
+  tbl.rcpt_smtp = process_rcpts(task:get_recipients('smtp'))
+  tbl.rcpt_mime = process_rcpts(task:get_recipients('mime'))
   tbl.user = task:get_user() or 'unknown'
   tbl.rmilter = nil
   tbl.messages = nil
@@ -134,7 +180,10 @@ local function normalise_results(tbl, task)
   tbl.unix_time = seconds
 
   local subject = task:get_header('subject') or 'unknown'
-  tbl.subject = lua_util.maybe_obfuscate_string(subject, settings, 'subject')
+  tbl.subject = cut_string(lua_util.maybe_obfuscate_string(subject, settings, 'subject'), max_text_len)
+  if tbl['message-id'] then
+    tbl['message-id'] = cut_string(tbl['message-id'], max_text_len)
+  end
   tbl.size = task:get_size()
   local ip = task:get_from_ip()
   if ip and ip:is_valid() then
