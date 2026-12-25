@@ -17,6 +17,7 @@
 #include "libutil/util.h"
 #include "libserver/maps/map.h"
 #include "libutil/upstream.h"
+#include "libutil/rspamd_simdutf.h"
 #include "libserver/http/http_connection.h"
 #include "libserver/http/http_private.h"
 #include "libserver/protocol.h"
@@ -269,9 +270,16 @@ struct rspamd_proxy_session {
 	GHashTable *mail_esmtp_args;
 	GPtrArray *rcpt_esmtp_args;
 
-	/* Use proxy_session_queue_id() to read it */
+	/* Queue-ID of the client request, NULL if absent */
 	const rspamd_ftok_t *queue_id;
-	gboolean queue_id_resolved;
+	/* The client has set a log tag, it is the tag of the session as well */
+	gboolean has_client_log_tag;
+	/*
+	 * v3 requests with log_tag in the metadata, one for each log tag type in
+	 * use. They live as long as the session: a backend may open their shared
+	 * segment by name
+	 */
+	struct rspamd_http_message *tagged_messages[RSPAMD_PROXY_LOG_TAG_NONE];
 };
 
 static gboolean proxy_send_master_message(struct rspamd_proxy_session *session);
@@ -445,32 +453,77 @@ proxy_v3_parse_metadata(struct rspamd_proxy_session *session,
 	return metadata;
 }
 
-static const rspamd_ftok_t *
-proxy_v3_queue_id(struct rspamd_proxy_session *session)
+/*
+ * Takes over the log tag of the client, so that the logs of the proxy and of
+ * the backends have the same one. An invalid tag is ignored by the backend too
+ */
+static void
+proxy_session_set_client_log_tag(struct rspamd_proxy_session *session,
+								 const char *tag, gsize len)
 {
-	rspamd_ftok_t part, *res = NULL;
+	if (len == 0 ||
+		rspamd_fast_utf8_validate((const unsigned char *) tag, len) != 0) {
+		return;
+	}
+
+	len = MIN(len, sizeof(session->pool->tag.uid) - 1);
+	memcpy(session->pool->tag.uid, tag, len);
+	session->pool->tag.uid[len] = '\0';
+	session->has_client_log_tag = TRUE;
+}
+
+/*
+ * Reads the queue id and the log tag of the client request. A v3 request
+ * carries them in the metadata only, the headers are not a part of the protocol
+ */
+static void
+proxy_session_read_client_ids(struct rspamd_proxy_session *session)
+{
+	const rspamd_ftok_t *log_tag;
+	rspamd_ftok_t part, *queue_id;
 	gboolean is_msgpack;
 	ucl_object_t *metadata;
 	const ucl_object_t *elt;
+
+	if (!proxy_message_is_v3(session->client_message)) {
+		session->queue_id = rspamd_http_message_find_header(
+			session->client_message, QUEUE_ID_HEADER);
+		log_tag = rspamd_http_message_find_header(session->client_message,
+												  LOG_TAG_HEADER);
+
+		if (log_tag) {
+			proxy_session_set_client_log_tag(session, log_tag->begin,
+											 log_tag->len);
+		}
+
+		return;
+	}
 
 	metadata = proxy_v3_parse_metadata(session, session->client_message,
 									   &part, &is_msgpack);
 
 	if (metadata == NULL) {
-		return NULL;
+		return;
 	}
 
 	elt = ucl_object_lookup(metadata, "queue_id");
 
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		res = rspamd_mempool_alloc(session->pool, sizeof(*res));
-		res->begin = rspamd_mempool_strdup(session->pool, ucl_object_tostring(elt));
-		res->len = strlen(res->begin);
+		queue_id = rspamd_mempool_alloc(session->pool, sizeof(*queue_id));
+		queue_id->begin = rspamd_mempool_strdup(session->pool,
+												ucl_object_tostring(elt));
+		queue_id->len = strlen(queue_id->begin);
+		session->queue_id = queue_id;
+	}
+
+	elt = ucl_object_lookup(metadata, "log_tag");
+
+	if (elt && ucl_object_type(elt) == UCL_STRING) {
+		proxy_session_set_client_log_tag(session, ucl_object_tostring(elt),
+										 strlen(ucl_object_tostring(elt)));
 	}
 
 	ucl_object_unref(metadata);
-
-	return res;
 }
 
 /* A malformed request is left as is, the backend refuses it */
@@ -511,61 +564,90 @@ proxy_v3_set_log_tag(struct rspamd_proxy_session *session,
 									 body_len - prefix_len - part.len);
 	rspamd_fstring_free(emitted);
 
-	rspamd_http_message_set_body_from_fstring_steal(msg, new_body);
+	/* Stay in shared memory if the request is there, copies are free then */
+	if ((rspamd_http_message_get_flags(msg) & RSPAMD_HTTP_FLAG_SHMEM) &&
+		rspamd_http_message_set_body(msg, new_body->str, new_body->len)) {
+		rspamd_fstring_free(new_body);
+	}
+	else {
+		rspamd_http_message_set_body_from_fstring_steal(msg, new_body);
+		msg->flags |= RSPAMD_HTTP_FLAG_HAS_BODY;
+	}
+}
+
+static void
+proxy_session_log_tag(struct rspamd_proxy_session *session,
+					  enum rspamd_proxy_log_tag_type log_tag_type,
+					  rspamd_ftok_t *tag)
+{
+	/* If no Queue-ID found, fall back to session tag */
+	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_QUEUE_ID && session->queue_id) {
+		*tag = *session->queue_id;
+	}
+	else {
+		tag->begin = session->pool->tag.uid;
+		tag->len = strnlen(tag->begin, sizeof(session->pool->tag.uid));
+	}
 }
 
 /*
- * Queue-ID of the client request, NULL if absent. A v3 request carries it in
- * the metadata only, its Queue-Id header is not a part of the protocol
+ * A tag set by the client is kept. A v3 backend gets the tag in the metadata,
+ * see proxy_copy_client_message()
  */
-static const rspamd_ftok_t *
-proxy_session_queue_id(struct rspamd_proxy_session *session)
-{
-	if (!session->queue_id_resolved && session->client_message) {
-		if (proxy_message_is_v3(session->client_message)) {
-			session->queue_id = proxy_v3_queue_id(session);
-		}
-		else {
-			session->queue_id = rspamd_http_message_find_header(
-				session->client_message, QUEUE_ID_HEADER);
-		}
-
-		session->queue_id_resolved = TRUE;
-	}
-
-	return session->queue_id;
-}
-
-/* A v2 backend gets the tag in the Log-Tag header, a v3 one in the metadata */
 static void
 rspamd_proxy_add_log_tag(struct rspamd_http_message *msg,
 						 struct rspamd_proxy_session *session,
 						 enum rspamd_proxy_log_tag_type log_tag_type)
 {
-	const rspamd_ftok_t *queue_id;
-	const char *tag = session->pool->tag.uid;
-	gsize tag_len = strnlen(tag, sizeof(session->pool->tag.uid));
+	rspamd_ftok_t tag;
 
-	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_NONE) {
+	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_NONE ||
+		session->has_client_log_tag || proxy_message_is_v3(msg)) {
 		return;
 	}
 
-	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_QUEUE_ID) {
-		queue_id = proxy_session_queue_id(session);
+	proxy_session_log_tag(session, log_tag_type, &tag);
+	rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER, tag.begin, tag.len);
+}
 
-		/* If no Queue-ID found, fall back to session tag */
-		if (queue_id) {
-			tag = queue_id->begin;
-			tag_len = queue_id->len;
+/*
+ * Copy of the client request for a backend. The body of a v3 request is built
+ * once for all backends with the same log tag type
+ */
+static struct rspamd_http_message *
+proxy_copy_client_message(struct rspamd_proxy_session *session,
+						  enum rspamd_proxy_log_tag_type log_tag_type,
+						  GError **err)
+{
+	struct rspamd_http_message *tagged;
+	rspamd_ftok_t tag;
+
+	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_NONE ||
+		session->has_client_log_tag ||
+		!proxy_message_is_v3(session->client_message)) {
+		return rspamd_http_connection_copy_msg(session->client_message, err);
+	}
+
+	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_QUEUE_ID &&
+		session->queue_id == NULL) {
+		log_tag_type = RSPAMD_PROXY_LOG_TAG_SESSION;
+	}
+
+	tagged = session->tagged_messages[log_tag_type];
+
+	if (tagged == NULL) {
+		tagged = rspamd_http_connection_copy_msg(session->client_message, err);
+
+		if (tagged == NULL) {
+			return NULL;
 		}
+
+		proxy_session_log_tag(session, log_tag_type, &tag);
+		proxy_v3_set_log_tag(session, tagged, tag.begin, tag.len);
+		session->tagged_messages[log_tag_type] = tagged;
 	}
 
-	if (proxy_message_is_v3(msg)) {
-		proxy_v3_set_log_tag(session, msg, tag, tag_len);
-	}
-	else {
-		rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER, tag, tag_len);
-	}
+	return rspamd_http_connection_copy_msg(tagged, err);
 }
 
 static gboolean
@@ -1727,10 +1809,8 @@ proxy_call_cmp_script(struct rspamd_proxy_session *session, int cbref)
 											session->pool->tag.uid, log_tag);
 	lua_pushlstring(L, log_tag, log_tag_len);
 
-	const rspamd_ftok_t *queue_id = proxy_session_queue_id(session);
-
-	if (queue_id) {
-		lua_pushlstring(L, queue_id->begin, queue_id->len);
+	if (session->queue_id) {
+		lua_pushlstring(L, session->queue_id->begin, session->queue_id->len);
 	}
 	else {
 		lua_pushnil(L);
@@ -1879,6 +1959,12 @@ proxy_session_dtor(struct rspamd_proxy_session *session)
 	g_ptr_array_free(session->mirror_conns, TRUE);
 	rspamd_http_message_shmem_unref(session->shmem_ref);
 	rspamd_http_message_unref(session->client_message);
+
+	for (i = 0; i < G_N_ELEMENTS(session->tagged_messages); i++) {
+		if (session->tagged_messages[i]) {
+			rspamd_http_message_unref(session->tagged_messages[i]);
+		}
+	}
 
 	if (session->client_addr) {
 		rspamd_inet_address_free(session->client_addr);
@@ -2629,7 +2715,7 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 						bk_conn->backend_conn = conn;
 						bk_conn->backend_sock = conn->fd;
 
-						msg = rspamd_http_connection_copy_msg(session->client_message, &err);
+						msg = proxy_copy_client_message(session, m->log_tag_type, &err);
 
 						if (msg == NULL) {
 							msg_err_session("cannot copy message to send to a mirror %s: %e",
@@ -2796,7 +2882,7 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			continue;
 		}
 
-		msg = rspamd_http_connection_copy_msg(session->client_message, &err);
+		msg = proxy_copy_client_message(session, m->log_tag_type, &err);
 
 		if (msg == NULL) {
 			msg_err_session("cannot copy message to send to a mirror %s: %e",
@@ -3635,7 +3721,7 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 			goto retry;
 		}
 
-		msg = rspamd_http_connection_copy_msg(session->client_message, &err);
+		msg = proxy_copy_client_message(session, backend->log_tag_type, &err);
 		if (msg == NULL) {
 			msg_err_session("cannot copy message to send it to the upstream: %e",
 							err);
@@ -3655,8 +3741,10 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 		const char *up_name = rspamd_upstream_name(session->master_conn->up);
 
 		if (up_name) {
+			rspamd_http_message_remove_header(msg, "Host");
 			rspamd_http_message_add_header(msg, "Host", up_name);
 		}
+		rspamd_http_message_remove_header(msg, "Connection");
 		rspamd_http_message_add_header(msg, "Connection",
 									   backend->keepalive ? "keep-alive" : "close");
 
@@ -3902,6 +3990,7 @@ proxy_client_finish_handler(struct rspamd_http_connection *conn,
 		rspamd_http_message_remove_header(msg, "Trailer");
 		rspamd_http_message_remove_header(msg, "Key");
 
+		proxy_session_read_client_ids(session);
 		proxy_open_mirror_connections(session);
 		rspamd_http_connection_reset(session->client_conn);
 
@@ -3979,6 +4068,7 @@ proxy_milter_finish_handler(int fd,
 									  session->rcpt_esmtp_args);
 	}
 
+	proxy_session_read_client_ids(session);
 	proxy_open_mirror_connections(session);
 	proxy_send_master_message(session);
 }

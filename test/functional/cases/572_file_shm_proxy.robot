@@ -225,7 +225,25 @@ Client Shm headers cannot override a permissive proxy's own triplet
   Should Not Contain  ${seen}  Shm-Offset=4096
   Should Not Contain  ${seen}  Shm-Length=16
 
+Checkv3 body is shared by the upstreams with the same log tag type
+  [Documentation]  The proxy puts the log tag into the metadata of a v3 request,
+  ...              so it has to build a new body. The master and one mirror have
+  ...              the same log_tag_type and must get the same shared segment,
+  ...              the mirror with no log tag gets the one of the client.
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  Scan File V3  ${MESSAGE}
+  Expect Symbol  SIMPLE_TEST
+  Wait Until Keyword Succeeds  10x  0.2s  Checkv3 Shared Segments Are  2  1
+
 *** Keywords ***
+Checkv3 Shared Segments Are
+  [Arguments]  @{expected}
+  ${log} =  Get File  ${SLAVE_TMPDIR}/rspamd.log
+  ${uses} =  Evaluate
+  ...  sorted(__import__('collections').Counter(re.findall(r'loaded body from shm (\\S+)', $log)).values(), reverse=True)  modules=re
+  ${expected} =  Evaluate  [int(x) for x in $expected]
+  Should Be Equal  ${uses}  ${expected}
+
 File Shm Proxy Setup
   # Run the upstream scanner & copy variables. It is deliberately permissive,
   # so a smuggled File/Shm control would really be honoured there.
