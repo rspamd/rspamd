@@ -260,18 +260,41 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 	if (url->ext == nullptr) {
 		url->ext = rspamd_mempool_alloc0_type(pool, rspamd_url_ext);
 	}
-	url->ext->visible_part = rspamd_mempool_alloc_buffer(pool, visible_part.size() + 1);
-	rspamd_strlcpy(url->ext->visible_part,
-				   visible_part.data(),
-				   visible_part.size() + 1);
+
+	/*
+	 * A link that is found many times has one buffer for its text, and an url that is
+	 * not tracked (there are too many of them) does not keep the text
+	 */
+	char untracked_buf[max_visible_part_len + 1];
+	auto *visible = url->ext->visible_part;
+	auto *buf = untracked_buf;
+
+	if (url_set == nullptr ||
+		rspamd_url_set_get(static_cast<khash_t(rspamd_url_hash) *>(url_set), url) == url) {
+		const auto needed = visible_part.size() + 1;
+
+		if (visible == nullptr || visible->buf_len < needed) {
+			/* The next text of this link can be longer once more */
+			const auto buf_len = visible == nullptr ? needed : std::max(needed, std::min(visible->buf_len * 2, sizeof(untracked_buf)));
+
+			visible = static_cast<struct rspamd_url_visible_part *>(
+				rspamd_mempool_alloc(pool, sizeof(*visible) + buf_len));
+			visible->buf_len = buf_len;
+		}
+
+		buf = reinterpret_cast<char *>(visible + 1);
+	}
+	else {
+		visible = nullptr;
+	}
+
+	std::copy(visible_part.begin(), visible_part.end(), buf);
+	buf[visible_part.size()] = '\0';
 	dlen = visible_part.size();
 
 	/* Strip unicode spaces from the start and the end */
-	url->ext->visible_part = const_cast<char *>(
-		rspamd_string_unicode_trim_inplace(url->ext->visible_part,
-										   &dlen));
-	auto maybe_url = html_url_is_phished(pool, url,
-										 {url->ext->visible_part, dlen}, L);
+	buf = const_cast<char *>(rspamd_string_unicode_trim_inplace(buf, &dlen));
+	auto maybe_url = html_url_is_phished(pool, url, {buf, dlen}, L);
 
 	if (maybe_url) {
 		url->flags |= saved_flags;
@@ -320,12 +343,19 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 		}
 	}
 
-	if (rspamd_normalise_unicode_inplace(url->ext->visible_part, &dlen) & RSPAMD_UNICODE_NORM_LONG_MARKS) {
+	if (rspamd_unicode_has_long_marks(buf, dlen)) {
 		/* The marks stay in the visible part, so the link is told from the others */
 		url->flags |= RSPAMD_URL_FLAG_OBSCURED | RSPAMD_URL_FLAG_UNNORMALISED;
 	}
-	/* Trimming and normalisation can only shrink the visible part */
-	url->ext->visible_part[dlen] = '\0';
+
+	if (visible != nullptr) {
+		buf[dlen] = '\0';
+		visible->begin = buf;
+		visible->len = dlen;
+		visible->is_normalised = FALSE;
+	}
+
+	url->ext->visible_part = visible;
 }
 
 auto html_process_url(rspamd_mempool_t *pool, std::string_view &input, lua_State *L)

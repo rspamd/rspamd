@@ -1292,6 +1292,102 @@ TEST_SUITE("html")
 		rspamd_mempool_delete(pool);
 	}
 
+	TEST_CASE("html links that show the same text")
+	{
+		rspamd_url_init(NULL);
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(),
+										"html", 0);
+		auto *url_set = kh_init(rspamd_url_hash);
+		struct rspamd_task fake_task;
+		memset(&fake_task, 0, sizeof(fake_task));
+		fake_task.task_pool = pool;
+
+		auto process = [&](const std::string &input) -> html_content * {
+			GByteArray *tmp = g_byte_array_sized_new(input.size());
+			g_byte_array_append(tmp, (const uint8_t *) input.data(), input.size());
+			auto *hc = html_process_input(&fake_task, tmp, nullptr, url_set, nullptr, true, nullptr);
+			g_byte_array_free(tmp, TRUE);
+			REQUIRE(hc != nullptr);
+
+			return hc;
+		};
+
+		constexpr const auto nlinks = 2000;
+		/* U+FF21 is a letter `A` in the normal form, U+200B is not in it */
+		std::string text, normal;
+
+		for (auto i = 0; i < 500; i++) {
+			text += "\uFF21\u200Bb ";
+			normal += "Ab ";
+		}
+
+		normal.pop_back();
+
+		std::string input = "<html><body>";
+
+		for (auto i = 0; i < nlinks; i++) {
+			input += "<a href=http://1.2.3.4/><object>";
+		}
+
+		const auto used = rspamd_mempool_get_used_size(pool);
+		auto *hc = process(input + text);
+		CHECK(rspamd_mempool_get_used_size(pool) - used < nlinks * 1000);
+		REQUIRE(kh_size(url_set) == 1);
+
+		auto visible_of = [](const html_content *content) -> std::string {
+			std::string res;
+			content->traverse_all_tags([&](const html_tag *t) -> bool {
+				if (t->id == Tag_A) {
+					const auto *url = std::get<rspamd_url *>(t->extra);
+					const auto *visible = rspamd_url_get_visible_part(url);
+					res = visible ? visible : "";
+					/* It is the same the next time */
+					CHECK(res == (visible ? rspamd_url_get_visible_part(url) : ""));
+				}
+
+				return true;
+			});
+
+			return res;
+		};
+
+		CHECK(visible_of(hc) == normal);
+
+		/* The next text of the same url, a shorter and a longer one */
+		hc = process("<a href=http://1.2.3.4/> \uFF22 </a>");
+		CHECK(visible_of(hc) == "B");
+		hc = process("<a href=http://1.2.3.4/>" + text + "</a>");
+		CHECK(visible_of(hc) == normal);
+
+		/* A long row of marks is told of without a look at the text */
+		auto flags_of = [&](const std::string &shown) -> unsigned int {
+			static auto n = 0;
+			hc = process("<a href=http://1.2.3.5/" + std::to_string(n++) + ">" + shown + "</a>");
+			unsigned int flags = 0;
+			hc->traverse_all_tags([&](const html_tag *t) -> bool {
+				if (t->id == Tag_A) {
+					flags = std::get<rspamd_url *>(t->extra)->flags;
+				}
+
+				return true;
+			});
+
+			return flags;
+		};
+		std::string marks;
+
+		for (auto i = 0; i < 15; i++) {
+			marks += "\u0345\u0316";
+		}
+
+		CHECK((flags_of(text + marks) & RSPAMD_URL_FLAG_UNNORMALISED) == 0);
+		CHECK((flags_of(text + marks + "\u0316") & RSPAMD_URL_FLAG_UNNORMALISED) != 0);
+		CHECK((flags_of(text + marks + "a\u0316") & RSPAMD_URL_FLAG_UNNORMALISED) == 0);
+
+		kh_destroy(rspamd_url_hash, url_set);
+		rspamd_mempool_delete(pool);
+	}
+
 	TEST_CASE("html tables with names from messages use a random seed")
 	{
 		/* The places of names are not those that a hash with a constant seed gives */

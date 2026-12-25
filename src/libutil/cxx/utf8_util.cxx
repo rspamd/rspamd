@@ -285,6 +285,32 @@ rspamd_utf16_has_long_marks(const gunichar2 *s, gsize len)
 	return find_long_marks(reinterpret_cast<const char16_t *>(s), ulen, 0).first < ulen;
 }
 
+gboolean
+rspamd_unicode_has_long_marks(const char *start, gsize len)
+{
+	/* Each of the marks has two bytes at least */
+	if (len <= max_marks_in_row * 2 ||
+		!rspamd_str_has_8bit(reinterpret_cast<const unsigned char *>(start), len)) {
+		return FALSE;
+	}
+
+	auto uc_string = icu::UnicodeString::fromUTF8(icu::StringPiece(start, len));
+
+	if (find_long_marks(uc_string.getBuffer(), uc_string.length(), 0).first == uc_string.length()) {
+		return FALSE;
+	}
+
+	/* A row that is normal already is not told of */
+	UErrorCode uc_err = U_ZERO_ERROR;
+	const auto *nfkc_norm = icu::Normalizer2::getNFKCInstance(uc_err);
+
+	g_assert(U_SUCCESS(uc_err));
+
+	auto is_normal = nfkc_norm->quickCheck(uc_string, uc_err);
+
+	return U_SUCCESS(uc_err) && is_normal != UNORM_YES;
+}
+
 /*
  * Normalises `in` to NFKC and drops zero width spaces. The result is written
  * to `out` as far as `out_cap` allows, `*out_len` is the number of bytes

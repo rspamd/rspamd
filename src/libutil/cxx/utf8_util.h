@@ -55,6 +55,15 @@ enum rspamd_utf8_normalise_result {
 enum rspamd_utf8_normalise_result rspamd_normalise_unicode_inplace(char *start, gsize *len);
 
 /**
+ * Returns TRUE if the result of normalisation of a text has the flag
+ * RSPAMD_UNICODE_NORM_LONG_MARKS, this is much faster than to normalise it
+ * @param start
+ * @param len
+ * @return
+ */
+gboolean rspamd_unicode_has_long_marks(const char *start, gsize len);
+
+/**
  * Normalises a string like rspamd_normalise_unicode_inplace but writes the
  * result to another buffer, so that it may be longer than the input.
  * @param in input string

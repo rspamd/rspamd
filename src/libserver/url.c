@@ -5882,6 +5882,25 @@ bool rspamd_url_set_add_or_increase(khash_t(rspamd_url_hash) * set,
 	return true;
 }
 
+const char *
+rspamd_url_get_visible_part(const struct rspamd_url *url)
+{
+	struct rspamd_url_visible_part *visible = url->ext ? url->ext->visible_part : NULL;
+
+	if (visible == NULL) {
+		return NULL;
+	}
+
+	if (!visible->is_normalised) {
+		rspamd_normalise_unicode_inplace(visible->begin, &visible->len);
+		/* Normalisation can only shrink the text */
+		visible->begin[visible->len] = '\0';
+		visible->is_normalised = TRUE;
+	}
+
+	return visible->begin;
+}
+
 struct rspamd_url *
 rspamd_url_set_get(khash_t(rspamd_url_hash) * set, struct rspamd_url *u)
 {

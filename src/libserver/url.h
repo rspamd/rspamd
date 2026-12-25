@@ -120,10 +120,21 @@ struct rspamd_url {
 };
 
 /**
+ * The text that a link shows. It is normalised when it is asked for: links can be
+ * inside of each other, and then each of them shows the same long text
+ */
+struct rspamd_url_visible_part {
+	char *begin; /* Zero terminated, it is somewhere in the buffer */
+	gsize len;
+	gsize buf_len; /* The buffer after this structure, 0 if it has another owner */
+	gboolean is_normalised;
+};
+
+/**
  * Rarely used url fields
  */
 struct rspamd_url_ext {
-	char *visible_part;
+	struct rspamd_url_visible_part *visible_part;
 	struct rspamd_url *linked_url;
 
 	uint16_t port;
@@ -444,6 +455,13 @@ bool rspamd_url_set_add_or_increase(khash_t(rspamd_url_hash) * set,
 									struct rspamd_url *u,
 									bool enforce_replace,
 									unsigned int max_urls);
+
+/**
+ * Returns the normalised text that a link shows
+ * @param url
+ * @return zero terminated string or NULL if there is no such text
+ */
+const char *rspamd_url_get_visible_part(const struct rspamd_url *url);
 
 /**
  * Same as rspamd_url_set_add_or_increase but returns the existing url if found
