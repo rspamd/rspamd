@@ -424,7 +424,10 @@ def case_cors(args, directory):
                     methods = headers.get_all('Access-Control-Allow-Methods')
                     names = headers.get_all('Access-Control-Allow-Headers')
                     if name == 'preflight' and (is_open or site in readers):
-                        check(methods == ['POST, GET, OPTIONS'] and 'Password' in names[0],
+                        # The last ones are the options of a scan
+                        used = {'Password', 'Map', 'Classifier', 'Flag', 'Weight', 'Hash', 'IP',
+                                'User', 'From', 'Rcpt', 'Helo', 'Hostname', 'Pass'}
+                        check(methods == ['POST, GET, OPTIONS'] and used <= set(names[0].split(',')),
                               mode, site, methods, names)
                     else:
                         check(methods is None and names is None, mode, name, site, methods, names)

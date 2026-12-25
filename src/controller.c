@@ -3989,7 +3989,8 @@ rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 			rspamd_http_message_add_header(rep, "Access-Control-Allow-Methods",
 										   "POST, GET, OPTIONS");
 			rspamd_http_message_add_header(rep, "Access-Control-Allow-Headers",
-										   "Classifier,Class,Content-Type,Password,Map,Weight,Flag,Hash");
+										   "Classifier,Class,Content-Type,Password,Map,Weight,Flag,Hash,"
+										   "IP,User,From,Rcpt,Helo,Hostname,Pass");
 		}
 		else if ((origin = rspamd_http_message_find_header(msg, "Origin")) != NULL) {
 			/* The browser tells its user nothing but a network error */
