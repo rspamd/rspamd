@@ -42,6 +42,7 @@ export function isAPI(url) {
 // that route.continue() sends to another address, so the page has to be opened
 // from the server that makes the replies.
 async function startMockServer(upstream) {
+    const {hostname, port} = new URL(upstream);
     const mocks = [];
     const server = http.createServer(async (req, res) => {
         const url = new URL(req.url, upstream);
@@ -49,7 +50,8 @@ async function startMockServer(upstream) {
         const mock = mocks.findLast(({matches}) => matches(url));
         if (!mock) {
             const {headers, method} = req;
-            const proxied = http.request(url, {headers, method}, (reply) => {
+            const options = {headers, hostname, method, path: req.url, port};
+            const proxied = http.request(options, (reply) => {
                 res.writeHead(reply.statusCode, reply.statusMessage, reply.headers);
                 reply.pipe(res);
             });

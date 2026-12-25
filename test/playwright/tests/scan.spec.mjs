@@ -1,5 +1,6 @@
 import {expect, test} from "@playwright/test";
 import {login, openScanTab} from "../helpers/auth.mjs";
+import {clickWhileScrolling} from "../helpers/click.mjs";
 import {mockTest} from "../helpers/mock.mjs";
 
 test.describe.serial("Scan flow across WebUI tabs", () => {
@@ -138,7 +139,7 @@ test.describe.serial("Scan flow across WebUI tabs", () => {
                 await page.locator("#scanMsgSource").fill(
                     `Message-Id: ${msgId}\nFrom: test@example.com\nSubject: ${subject}\n\nTest body`
                 );
-                await scanMessageBtn.click();
+                await clickWhileScrolling(scanMessageBtn);
 
                 await expectAlertSuccess("Data successfully scanned");
                 await expect(
@@ -379,13 +380,13 @@ mockTest("Only the hashes of the X-Rspamd-Fuzzy header are copied and sent", asy
     await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
 
     for (id of Object.keys(headers)) {
-        await page.locator('#scan button[data-upload="checkv2"]').click();
+        await clickWhileScrolling(page.locator('#scan button[data-upload="checkv2"]'));
         const details = page.locator("#historyTable_scan .tabulator-row", {hasText: id})
             .locator(".tabulator-responsive-collapse");
         // The text for a search in the page
         await expect(details.locator(".visually-hidden")).toHaveText(hashes.join(" "));
-        await details.locator("button.fuzzy-copy").click();
-        await details.locator("button.fuzzy-delist").click();
+        await clickWhileScrolling(details.locator("button.fuzzy-copy"));
+        await clickWhileScrolling(details.locator("button.fuzzy-delist"));
         expect(await page.evaluate(() => window.sent.splice(0)), id).toEqual([
             hashes.join("\n"),
             `https://bl.rspamd.com/removal?type=fuzzy&hash=${encodeURIComponent(hashes.join(","))}`
