@@ -1121,7 +1121,7 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 										  (rspamd_mempool_destruct_t) rspamd_fstring_free, parsed);
 		}
 		else {
-			msg_err_task("invalid quoted-printable encoded part, assume 8bit");
+			msg_info_task("invalid quoted-printable encoded part, assume 8bit");
 			if (part->ct) {
 				part->ct->flags |= RSPAMD_CONTENT_TYPE_BROKEN;
 			}
@@ -1158,7 +1158,7 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 			parsed->len = r;
 		}
 		else {
-			msg_err_task("invalid uuencoding in encoded part, assume 8bit");
+			msg_info_task("invalid uuencoding in encoded part, assume 8bit");
 			if (part->ct) {
 				part->ct->flags |= RSPAMD_CONTENT_TYPE_BROKEN;
 			}
