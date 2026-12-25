@@ -4,8 +4,9 @@ import {login, loginAndWait} from "../helpers/auth.mjs";
 
 // The WebUI must work with the Content-Security-Policy of the controller, which
 // permits no inline script, no inline event handler and no style attribute.
-const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; " +
-    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'";
+const POLICY = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; " +
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'; " +
+    "child-src 'none'";
 
 test.beforeEach(async ({page, request}) => {
     // Apply the policy here if the server under test does not send one
@@ -76,10 +77,11 @@ test("The WebUI does not violate the policy", async ({page}, testInfo) => {
 
     await test.step("status", async () => {
         // The bar of the learns balance keeps its proportions
-        const widths = await page.locator("#bayesTable .bayes-balance-segment")
-            .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width));
-        expect(widths).toHaveLength(2);
-        expect(widths[1] / widths[0]).toBeCloseTo(3, 0);
+        await expect.poll(async () => {
+            const widths = await page.locator("#bayesTable .bayes-balance-segment")
+                .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width));
+            return widths.length === 2 ? widths[1] / widths[0] : null;
+        }).toBeCloseTo(3, 0);
         await page.locator('#clusterTable tr[data-server="All SERVERS"] td').nth(2).click();
         await expect(page.locator("#clusterTable tr.cluster-details").first()).toBeVisible();
     });

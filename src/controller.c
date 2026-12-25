@@ -5146,9 +5146,13 @@ rspamd_controller_init_page_policy(struct rspamd_controller_worker_ctx *ctx)
 		msg_warn_ctx("ignore content_security_policy: it has control characters");
 	}
 
-	policy = g_string_new("default-src 'none'; script-src 'self'; style-src 'self'; "
+	/*
+	 * Older versions of Firefox apply default-src and not img-src to the file with
+	 * the icons, as it is used by <use> in SVG: no icons are displayed with 'none'
+	 */
+	policy = g_string_new("default-src 'self'; script-src 'self'; style-src 'self'; "
 						  "img-src 'self' data:; font-src 'self'; base-uri 'none'; "
-						  "form-action 'none'; object-src 'none'; ");
+						  "form-action 'none'; object-src 'none'; child-src 'none'; ");
 	/*
 	 * The urls of neighbours are not listed: an IPv6 address and a name with an
 	 * underscore are not valid here

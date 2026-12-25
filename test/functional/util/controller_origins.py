@@ -494,9 +494,9 @@ def case_plugin_attributes(args, directory):
         check(not others, 'own plugins have no attribute', others)
 
 
-POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+POLICY = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
           "font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; "
-          "connect-src 'self'; frame-ancestors 'self'")
+          "child-src 'none'; connect-src 'self'; frame-ancestors 'self'")
 
 
 def case_page_policy(args, directory):
