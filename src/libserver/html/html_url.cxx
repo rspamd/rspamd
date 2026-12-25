@@ -141,26 +141,16 @@ auto html_url_is_phished(rspamd_mempool_t *pool,
 {
 	struct rspamd_url *text_url;
 	std::string_view disp_tok, href_tok;
-	goffset url_pos;
 	char *url_str = NULL;
 
 	auto sz = text_data.size();
 	const auto *trimmed = rspamd_string_unicode_trim_inplace(text_data.data(), &sz);
 	text_data = std::string_view(trimmed, sz);
 
+	/* An url at some offset is not what the whole text shows */
 	if (text_data.size() > 4 &&
-		rspamd_url_find(pool, text_data.data(), text_data.size(), &url_str,
-						RSPAMD_URL_FIND_ALL,
-						&url_pos, NULL) &&
+		rspamd_url_find_at_start(pool, text_data.data(), text_data.size(), &url_str) &&
 		url_str != nullptr) {
-
-		if (url_pos > 0) {
-			/*
-			 * We have some url at some offset, so we need to check what is
-			 * at the start of the text
-			 */
-			return std::nullopt;
-		}
 
 		text_url = rspamd_mempool_alloc0_type(pool, struct rspamd_url);
 		auto rc = rspamd_url_parse(text_url, url_str, strlen(url_str), pool,

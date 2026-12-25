@@ -30,7 +30,9 @@
 #include <ctime>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -146,6 +148,60 @@ TEST_SUITE("url_find")
 			REQUIRE(hits.size() == 1);
 			CHECK(hits[0].url == text);
 		}
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("url at the start of a text")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "url_find", 0);
+		url_find_ensure_scanner(pool);
+
+		/* Both functions give the same url, or nothing if the first url is not at the start */
+		auto same = [&](const std::string &text, bool &found) {
+			char *first = nullptr, *at_start = nullptr;
+			goffset pos = -1;
+
+			found = rspamd_url_find(pool, text.data(), text.size(), &first,
+									RSPAMD_URL_FIND_ALL, &pos, nullptr) &&
+					pos == 0;
+
+			return rspamd_url_find_at_start(pool, text.data(), text.size(), &at_start) == found &&
+				   (!found || std::string_view{first} == at_start);
+		};
+
+		const std::vector<std::string> pieces{
+			"http://", "http:", "https://", "www.", "ftp.", "tel:1", "mailto:", "file:///", "@", "@b.com",
+			"a@b.com", "a.com", "b.co.uk/x", "com", "://", ":", "/", "?", ".", "a", "1", "-", "'", "\"",
+			"(", ">", " ", "\n", "\xc3\xa9", "\xc2\xa0"};
+		std::mt19937 rnd{42};
+		auto random = [&](std::size_t n) { return static_cast<std::size_t>(rnd() % n); };
+		std::size_t nfound = 0, nlong = 0;
+
+		for (auto i = 0; i < 2000; i++) {
+			std::string text;
+
+			for (auto n = random(8) + 1; n > 0; n--) {
+				const auto &piece = pieces[random(pieces.size())];
+				/* Some pieces are repeated, around the lengths that matter to the search */
+				auto len = random(3) > 0 ? 1 : (random(2) > 0 ? 230 + random(320) : random(1500));
+
+				do {
+					text += piece;
+					len -= std::min(len, piece.size());
+				} while (len > 0);
+			}
+
+			auto found = false;
+			CAPTURE(text);
+			REQUIRE(same(text, found));
+			nfound += found;
+			nlong += found && text.find('@') != std::string::npos && text.find('@') > 600;
+		}
+
+		/* The texts are not only the ones without an url */
+		CHECK(nfound > 100);
+		CHECK(nlong > 5);
 
 		rspamd_mempool_delete(pool);
 	}

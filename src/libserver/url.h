@@ -230,6 +230,15 @@ gboolean rspamd_url_find(rspamd_mempool_t *pool,
 						 gboolean *prefix_added);
 
 /*
+ * Tells whether the first url of a text starts at its very beginning, and extracts it.
+ * The same as rspamd_url_find with RSPAMD_URL_FIND_ALL that gives the position 0, but
+ * the text is not searched for other urls
+ */
+gboolean rspamd_url_find_at_start(rspamd_mempool_t *pool,
+								  const char *begin, gsize len,
+								  char **url_str);
+
+/*
  * Return text representation of url parsing error
  */
 const char *rspamd_url_strerror(int err);

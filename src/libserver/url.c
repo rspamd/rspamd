@@ -3678,6 +3678,9 @@ url_file_end(struct url_callback_data *cb,
 	return TRUE;
 }
 
+/* The start of an url is not looked for farther than this before its TLD */
+static const unsigned int max_tld_shift = 253 + sizeof("https://");
+
 static gboolean
 url_tld_start(struct url_callback_data *cb,
 			  const char *pos,
@@ -3685,7 +3688,6 @@ url_tld_start(struct url_callback_data *cb,
 {
 	const char *p = pos;
 	unsigned int processed = 0;
-	static const unsigned int max_shift = 253 + sizeof("https://");
 
 	/* Try to find the start of the url by finding any non-urlsafe character or whitespace/punctuation */
 	while (p >= cb->begin) {
@@ -3737,7 +3739,7 @@ url_tld_start(struct url_callback_data *cb,
 		p--;
 		processed++;
 
-		if (processed > max_shift) {
+		if (processed > max_tld_shift) {
 			/* Too long */
 			return FALSE;
 		}
@@ -4507,8 +4509,12 @@ rspamd_url_two_pass_emit_tld(struct rspamd_url_two_pass_state *st,
 	return st->ret == 0;
 }
 
+/*
+ * Only the matches in the first `scan_len` bytes are given to the callback, the
+ * urls that start there can go on up to the end of the text
+ */
 static int
-rspamd_url_scan_text_full(const char *in, gsize inlen,
+rspamd_url_scan_text_full(const char *in, gsize inlen, gsize scan_len,
 						  rspamd_multipattern_cb_t func,
 						  struct url_callback_data *cb)
 {
@@ -4521,14 +4527,14 @@ rspamd_url_scan_text_full(const char *in, gsize inlen,
 	st.inlen = inlen;
 
 	/* First pass: collect the (few) static matcher candidates */
-	rspamd_multipattern_lookup(url_scanner->search_trie_strict, in, inlen,
+	rspamd_multipattern_lookup(url_scanner->search_trie_strict, in, scan_len,
 							   rspamd_url_static_collect_cb, &st.matches, NULL);
 
 	/* Second pass: stream TLD anchors, merging static candidates in */
 	if (url_scanner->tld_lookup != NULL) {
-		const char *p = in, *end = in + inlen;
+		const char *p = in, *end = in + inlen, *scan_end = in + scan_len;
 
-		while (p < end && (p = memchr(p, '.', end - p)) != NULL) {
+		while (p < scan_end && (p = memchr(p, '.', scan_end - p)) != NULL) {
 			const char *lstart = p + 1;
 			const char *q = lstart;
 			gboolean capped = FALSE;
@@ -4606,7 +4612,7 @@ rspamd_url_find(rspamd_mempool_t *pool,
 	cb.pool = pool;
 
 	if (how == RSPAMD_URL_FIND_ALL) {
-		ret = rspamd_url_scan_text_full(begin, len, rspamd_url_trie_callback, &cb);
+		ret = rspamd_url_scan_text_full(begin, len, len, rspamd_url_trie_callback, &cb);
 	}
 	else {
 		cb.matchers = url_scanner->matchers_strict;
@@ -4627,6 +4633,50 @@ rspamd_url_find(rspamd_mempool_t *pool,
 		if (prefix_added) {
 			*prefix_added = cb.prefix_added;
 		}
+
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+gboolean
+rspamd_url_find_at_start(rspamd_mempool_t *pool,
+						 const char *begin, gsize len,
+						 char **url_str)
+{
+	struct url_callback_data cb;
+	/*
+	 * An url that starts at `begin` has its scheme, prefix or TLD near to it,
+	 * so a match that ends farther is of some other url
+	 */
+	const gsize near_len = 2 * max_tld_shift;
+	gsize scan_len = MIN(len, near_len);
+
+	if (len > near_len) {
+		const char *p = begin + 1, *at = memchr(p, '@', len - 1);
+
+		/* But an address is found by its `@`, with everything before it that can be a user name */
+		if (at != NULL && at - begin >= near_len) {
+			while (p < at && is_mailsafe(*p)) {
+				p++;
+			}
+
+			if (p == at) {
+				scan_len = at + 1 - begin;
+			}
+		}
+	}
+
+	memset(&cb, 0, sizeof(cb));
+	cb.begin = begin;
+	cb.end = begin + len;
+	cb.how = RSPAMD_URL_FIND_ALL;
+	cb.pool = pool;
+
+	if (rspamd_url_scan_text_full(begin, len, scan_len, rspamd_url_trie_callback, &cb) &&
+		cb.start == begin) {
+		*url_str = cb.url_str;
 
 		return TRUE;
 	}
@@ -5011,7 +5061,7 @@ void rspamd_url_find_multiple(rspamd_mempool_t *pool,
 	cb.newlines = nlines;
 
 	if (how == RSPAMD_URL_FIND_ALL) {
-		rspamd_url_scan_text_full(in, inlen,
+		rspamd_url_scan_text_full(in, inlen, inlen,
 								  rspamd_url_trie_generic_callback_multiple, &cb);
 	}
 	else {
@@ -5215,7 +5265,7 @@ void rspamd_url_find_single(rspamd_mempool_t *pool,
 	cb.func = func;
 
 	if (how == RSPAMD_URL_FIND_ALL) {
-		rspamd_url_scan_text_full(in, inlen,
+		rspamd_url_scan_text_full(in, inlen, inlen,
 								  rspamd_url_trie_generic_callback_single, &cb);
 	}
 	else {
