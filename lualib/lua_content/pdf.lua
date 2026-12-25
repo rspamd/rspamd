@@ -2555,6 +2555,57 @@ local function sanitize_pdf_text(s)
   return s, false
 end
 
+-- Gives the encoding with the name `base` and with the changes of `diffs`, which
+-- is a table or nil. Fonts of one document share a /Differences array as well as
+-- a /ToUnicode stream, so an encoding is made once for each pair, and it is never
+-- changed after that
+local function encoding_of(base, diffs, pdf, task)
+  local known = pdf.encodings[false]
+
+  if base then
+    -- A name with a slash is the same one, and a zero byte ends it
+    base = base:gsub('^/', '')
+    base = base:sub(1, (base:find('\0', 1, true) or 0) - 1)
+  end
+
+  if base and known[base] == nil then
+    known[base] = rspamd_pdf_text.encoding(base) or false
+
+    if not known[base] then
+      lua_util.debugm(N, task, 'unsupported font encoding: %s', base)
+    end
+  end
+
+  if not diffs then
+    return base and known[base] or nil
+  end
+
+  -- Differences still need a base encoding to override, and it is the same one
+  -- for all the names that are not known
+  if not base or not known[base] then
+    base = 'StandardEncoding'
+  end
+
+  local by_base = pdf.encodings[diffs]
+
+  if not by_base then
+    by_base = {}
+    pdf.encodings[diffs] = by_base
+  end
+
+  local enc = by_base[base]
+
+  if not enc then
+    enc = rspamd_pdf_text.encoding(base)
+
+    local napplied = enc:apply_differences(diffs)
+    lua_util.debugm(N, task, 'applied %s differences to font encoding', napplied)
+    by_base[base] = enc
+  end
+
+  return enc
+end
+
 -- Resolves a font into a decoder for its character codes.
 --
 -- A composite font addresses glyphs by index, so only its /ToUnicode CMap can
@@ -2653,23 +2704,8 @@ local function font_decoder_of(font, pdf, task)
       diffs = dict_of(diffs)
     end
 
-    if type(base) == 'string' then
-      enc = rspamd_pdf_text.encoding(base)
-
-      if not enc then
-        lua_util.debugm(N, task, 'unsupported font encoding: %s', base)
-      end
-    end
-
-    if type(diffs) == 'table' then
-      -- Differences still need a base encoding to override
-      enc = enc or rspamd_pdf_text.encoding('StandardEncoding')
-
-      if enc then
-        local napplied = enc:apply_differences(diffs)
-        lua_util.debugm(N, task, 'applied %s differences to font encoding', napplied)
-      end
-    end
+    enc = encoding_of(type(base) == 'string' and base or nil,
+        type(diffs) == 'table' and diffs or nil, pdf, task)
   end
 
   if enc or cmap then
@@ -2933,6 +2969,9 @@ local function search_text(task, pdf, mpart)
   -- from the file, so a key in it is what the file can supply as well
   pdf.font_decoders = {}
   pdf.tounicode_cmaps = {}
+  -- Encodings by the table of their differences, or false for the ones without
+  -- it, and by the name of their base
+  pdf.encodings = { [false] = {} }
   pdf.stream_ops = {}
   -- Bytes of content read out of streams so far, each stream counted once
   pdf.text_size = 0
