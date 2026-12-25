@@ -561,6 +561,9 @@ rspamd_url_normalise_keep_length(rspamd_mempool_t *pool, char *input,
 	if (norm_res & RSPAMD_UNICODE_NORM_ZERO_SPACES) {
 		*url_flags |= RSPAMD_URL_FLAG_ZW_SPACES;
 	}
+	if (norm_res & RSPAMD_UNICODE_NORM_LONG_MARKS) {
+		*url_flags |= RSPAMD_URL_FLAG_OBSCURED;
+	}
 	if (norm_res & RSPAMD_UNICODE_NORM_ERROR) {
 		*url_flags |= RSPAMD_URL_FLAG_OBSCURED;
 	}

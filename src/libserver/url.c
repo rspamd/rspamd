@@ -2743,6 +2743,10 @@ rspamd_url_normalise_field(rspamd_mempool_t *pool, struct rspamd_url *uri,
 	if (flag_zw && (res & RSPAMD_UNICODE_NORM_ZERO_SPACES)) {
 		uri->flags |= RSPAMD_URL_FLAG_ZW_SPACES;
 	}
+	if (res & RSPAMD_UNICODE_NORM_LONG_MARKS) {
+		/* The rest of the part is normalised, the marks are not */
+		uri->flags |= RSPAMD_URL_FLAG_OBSCURED;
+	}
 	if (res & RSPAMD_UNICODE_NORM_ERROR) {
 		uri->flags |= RSPAMD_URL_FLAG_OBSCURED;
 		return;

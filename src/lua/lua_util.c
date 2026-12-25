@@ -309,7 +309,8 @@ LUA_FUNCTION_DEF(util, lower_utf8);
  * RSPAMD_UNICODE_NORM_UNNORMAL = (1 << 0),
  * RSPAMD_UNICODE_NORM_ZERO_SPACES = (1 << 1),
  * RSPAMD_UNICODE_NORM_ERROR = (1 << 2),
- * RSPAMD_UNICODE_NORM_OVERFLOW = (1 << 3)
+ * RSPAMD_UNICODE_NORM_OVERFLOW = (1 << 3),
+ * RSPAMD_UNICODE_NORM_LONG_MARKS = (1 << 4) (a row of more than 30 combining marks is kept as it is)
  */
 LUA_FUNCTION_DEF(util, normalize_utf8);
 

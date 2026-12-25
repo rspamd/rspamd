@@ -171,6 +171,119 @@ rspamd_string_unicode_trim_inplace(const char *str, size_t *len)
 }
 
 /*
+ * A row of more combining marks than this is not sorted, as the stream-safe
+ * text format has no more in a row
+ */
+static constexpr const auto max_marks_in_row = 30;
+
+/*
+ * Finds the first row of more than max_marks_in_row combining marks in UTF-16
+ * text, starting from `pos`. Returns its first position and the position after
+ * it, or {len, len} if there is no such row.
+ */
+static auto
+find_long_marks(const char16_t *s, int32_t len, int32_t pos) -> std::pair<int32_t, int32_t>
+{
+	UErrorCode uc_err = U_ZERO_ERROR;
+	const auto *nfkd_norm = icu::Normalizer2::getNFKDInstance(uc_err);
+
+	g_assert(U_SUCCESS(uc_err));
+
+	/*
+	 * A character that decomposes to marks counts as one of them, also by its
+	 * compatibility form: the halfwidth U+FF9E is U+3099, a mark, in NFKC
+	 */
+	auto is_mark = [nfkd_norm](UChar32 uc) { return !nfkd_norm->hasBoundaryBefore(uc); };
+
+	/*
+	 * A long row that starts at `pos` or later has a mark at this distance from
+	 * `pos`, or it starts after that place. So most of a usual text is not looked at
+	 */
+	while (len - pos > max_marks_in_row) {
+		UChar32 uc;
+		auto row_start = pos + max_marks_in_row;
+
+		U16_SET_CP_START(s, pos, row_start);
+
+		auto row_end = row_start;
+		U16_NEXT(s, row_end, len, uc);
+
+		if (!is_mark(uc)) {
+			pos = row_end;
+			continue;
+		}
+
+		auto marks = 1;
+
+		for (auto prev = row_start; prev > pos; row_start = prev) {
+			U16_PREV(s, pos, prev, uc);
+
+			if (!is_mark(uc)) {
+				break;
+			}
+
+			marks++;
+		}
+
+		for (auto next = row_end; next < len; row_end = next) {
+			U16_NEXT(s, next, len, uc);
+
+			if (!is_mark(uc)) {
+				break;
+			}
+
+			marks++;
+		}
+
+		if (marks > max_marks_in_row) {
+			return {row_start, row_end};
+		}
+
+		pos = row_end;
+	}
+
+	return {len, len};
+}
+
+/*
+ * Normalises text to NFKC. Long rows of combining marks are copied as they are
+ * and the pieces of the text around them are normalised.
+ */
+static auto
+normalise_around_long_marks(const icu::Normalizer2 *norm, const icu::UnicodeString &in,
+							bool &has_long_marks, UErrorCode &uc_err) -> icu::UnicodeString
+{
+	const auto len = in.length();
+	auto [row_start, row_end] = find_long_marks(in.getBuffer(), len, 0);
+
+	if (row_start == len) {
+		return norm->normalize(in, uc_err);
+	}
+
+	icu::UnicodeString out;
+	int32_t pos = 0;
+
+	has_long_marks = true;
+
+	while (pos < len) {
+		out.append(norm->normalize(in.tempSubStringBetween(pos, row_start), uc_err));
+		out.append(in, row_start, row_end - row_start);
+		pos = row_end;
+		std::tie(row_start, row_end) = find_long_marks(in.getBuffer(), len, pos);
+	}
+
+	return out;
+}
+
+gboolean
+rspamd_utf16_has_long_marks(const gunichar2 *s, gsize len)
+{
+	const auto ulen = static_cast<int32_t>(len);
+
+	return find_long_marks(reinterpret_cast<const char16_t *>(s), ulen, 0).first < ulen;
+}
+
+/*
  * Normalises `in` to NFKC and drops zero width spaces. The result is written
  * to `out` as far as `out_cap` allows, `*out_len` is the number of bytes
  * written and `*needed` is the size of the complete result.
@@ -263,10 +376,15 @@ normalise_unicode_impl(const char *in, size_t in_len,
 		/* Need to normalise */
 		ret |= RSPAMD_UNICODE_NORM_UNNORMAL;
 
-		auto normalised = nfkc_norm->normalize(uc_string, uc_err);
+		auto has_long_marks = false;
+		auto normalised = normalise_around_long_marks(nfkc_norm, uc_string, has_long_marks, uc_err);
 
 		if (!U_SUCCESS(uc_err)) {
 			return RSPAMD_UNICODE_NORM_ERROR;
+		}
+
+		if (has_long_marks) {
+			ret |= RSPAMD_UNICODE_NORM_LONG_MARKS;
 		}
 
 		filter_zw_spaces_and_push_back(normalised);
@@ -511,6 +629,63 @@ TEST_SUITE("utf8 utils")
 		CHECK((res & RSPAMD_UNICODE_NORM_ZERO_SPACES) != 0);
 		CHECK(std::string(out.data(), out_len) == "ab");
 		CHECK(needed == 2);
+	}
+
+	TEST_CASE("utf8 normalise rows of combining marks")
+	{
+		auto repeat = [](std::string_view what, int times) {
+			std::string res;
+
+			for (auto i = 0; i < times; i++) {
+				res += what;
+			}
+
+			return res;
+		};
+		auto normalise = [](std::string in) {
+			auto len = in.size();
+			auto res = rspamd_normalise_unicode_inplace(in.data(), &len);
+			in.resize(len);
+
+			return std::make_pair(in, static_cast<int>(res));
+		};
+
+		/* U+0345 goes after U+0316 in the normal form */
+		const auto sorted = repeat("\xCC\x96", 15) + repeat("\xCD\x85", 15);
+		const auto unsorted = repeat("\xCD\x85", 15) + repeat("\xCC\x96", 15);
+
+		/* 30 marks in a row are sorted */
+		auto [text, res] = normalise("a" + unsorted + "b");
+		CHECK(text == "a" + sorted + "b");
+		CHECK(res == RSPAMD_UNICODE_NORM_UNNORMAL);
+
+		/* As are two rows of 30 marks */
+		std::tie(text, res) = normalise("a" + unsorted + "b" + unsorted);
+		CHECK(text == "a" + sorted + "b" + sorted);
+		CHECK(res == RSPAMD_UNICODE_NORM_UNNORMAL);
+
+		/* 31 marks are kept, the text around them is normalised (U+FB01 is fi) */
+		std::tie(text, res) = normalise("\uFB01" + unsorted + "\xCC\x96" + "\uFB01\u200Bsh");
+		CHECK(text == "fi" + unsorted + "\xCC\x96" + "fish");
+		CHECK(res == (RSPAMD_UNICODE_NORM_UNNORMAL | RSPAMD_UNICODE_NORM_LONG_MARKS | RSPAMD_UNICODE_NORM_ZERO_SPACES));
+
+		/* The halfwidth voiced marks U+FF9E and U+FF9F are the marks U+3099 and U+309A in NFKC */
+		std::tie(text, res) = normalise("a" + repeat("\xCD\x85\uFF9E\uFF9F", 10) + "b");
+		CHECK(text == "a" + repeat("\u3099\u309A", 10) + repeat("\xCD\x85", 10) + "b");
+		CHECK(res == RSPAMD_UNICODE_NORM_UNNORMAL);
+
+		for (const auto *what: {"\xCD\x85\uFF9E", "\xCD\x85\uFF9F"}) {
+			const auto row = repeat(what, 16);
+
+			std::tie(text, res) = normalise("\uFB01" + row + "\uFB01");
+			CHECK(text == "fi" + row + "fi");
+			CHECK(res == (RSPAMD_UNICODE_NORM_UNNORMAL | RSPAMD_UNICODE_NORM_LONG_MARKS));
+		}
+
+		/* Long and short rows in one text, marks at both its ends */
+		std::tie(text, res) = normalise(unsorted + unsorted + "a" + unsorted + "\uFB01" + unsorted + unsorted);
+		CHECK(text == unsorted + unsorted + "a" + sorted + "fi" + unsorted + unsorted);
+		CHECK(res == (RSPAMD_UNICODE_NORM_UNNORMAL | RSPAMD_UNICODE_NORM_LONG_MARKS));
 	}
 
 	TEST_CASE("utf8 trim")

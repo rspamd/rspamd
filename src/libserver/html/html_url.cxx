@@ -330,7 +330,10 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 		}
 	}
 
-	rspamd_normalise_unicode_inplace(url->ext->visible_part, &dlen);
+	if (rspamd_normalise_unicode_inplace(url->ext->visible_part, &dlen) & RSPAMD_UNICODE_NORM_LONG_MARKS) {
+		/* The marks stay in the visible part, so the link is told from the others */
+		url->flags |= RSPAMD_URL_FLAG_OBSCURED | RSPAMD_URL_FLAG_UNNORMALISED;
+	}
 	/* Trimming and normalisation can only shrink the visible part */
 	url->ext->visible_part[dlen] = '\0';
 }
