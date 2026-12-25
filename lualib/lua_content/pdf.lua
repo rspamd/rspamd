@@ -275,8 +275,55 @@ local function generic_grammar_elts()
   local float = D ^ 1 * P '.' * D ^ 0 + P '.' * D ^ 1
   grammar_elts.number = C(sign * (float + decimal)) / tonumber
 
-  -- String
-  grammar_elts.str = P { "(" * C(((1 - S "()\\") + (P '\\' * 1) + V(1)) ^ 0) / pdf_string_unescape * ")" }
+  -- String. Balanced brackets are a part of it, to any depth. Where it ends is
+  -- found first, and what is inside is taken as a whole: the strings that it
+  -- seems to have inside are not strings
+  local plain = ((1 - S '()\\') ^ 1 + P '\\' * 1) ^ 0
+  local balanced = P { '(' * ((1 - S '()\\') ^ 1 + P '\\' * 1 + V(1)) ^ 0 * ')' }
+  local inside = plain * (balanced * plain) ^ 0 * lpeg.Cp()
+
+  -- Gives the position of the bracket that closes the string, from the first
+  -- bracket inside of it
+  local function skip_brackets(s, pos)
+    local ok, last = pcall(inside.match, inside, s, pos)
+
+    if ok then
+      return last
+    end
+
+    -- More levels than the matcher can follow: count them
+    local rest = type(s) == 'string' and s:sub(pos) or tostring(s:span(pos))
+    local depth = 0
+    local i = 1
+
+    while i <= #rest do
+      local c = rest:byte(i)
+
+      if c == 92 then
+        -- A backslash and the byte after it
+        i = i + 1
+      elseif c == 40 then
+        depth = depth + 1
+      elseif c == 41 then
+        if depth == 0 then
+          return pos + i - 1
+        end
+
+        depth = depth - 1
+      end
+
+      i = i + 1
+    end
+
+    return nil
+  end
+
+  local content = plain * (#P '(' * P(skip_brackets)) ^ -1
+  -- Most of the strings have neither brackets nor escapes inside
+  grammar_elts.str = '(' * C((1 - S '()\\') ^ 0) * ')' + '(' * C(content) / pdf_string_unescape * ')'
+  -- The same without a value
+  grammar_elts.literal = '(' * content * ')'
+
   grammar_elts.hexstr = P { "<" * C((hex + grammar_elts.ws) ^ 0) / pdf_hexstring_unescape * ">" }
 
   -- Identifier
@@ -420,12 +467,11 @@ local function gen_text_grammar()
   -- Tokens that are walked over without a capture
   local num = S '+-' ^ -1 * (R '09' ^ 1 * (P '.' * R '09' ^ 0) ^ -1 + P '.' * R '09' ^ 1) * op_end
   local name = P '/' * regular ^ 0
-  local literal = P { '(' * ((1 - S '()\\') + P '\\' * 1 + V(1)) ^ 0 * ')' }
   local hexstring = P '<' * (R '09' + R 'af' + R 'AF' + gen.ws) ^ 0 * P '>'
   local keyword = regular ^ 1
   local operand = P {
     'ARG';
-    ARG = num + literal + V 'DICT' + hexstring + name + V 'ARRAY',
+    ARG = num + gen.literal + V 'DICT' + hexstring + name + V 'ARRAY',
     ELT = V 'ARG' + keyword,
     ARRAY = '[' * sp * (V 'ELT' * sp) ^ 0 * ']',
     -- Keys and values alike: there is no need to pair them to walk over
