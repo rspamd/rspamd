@@ -123,7 +123,14 @@ local config = {
   max_pdf_trailer = 10 * 1024 * 1024, -- Maximum trailer size (to avoid abuse)
   max_pdf_trailer_lines = 100, -- Maximum number of lines in pdf trailer
   max_pdf_trailer_line = 16 * 1024, -- Maximum bytes examined in a single trailer line
-  pdf_process_timeout = 2.0, -- Timeout in seconds for processing
+  pdf_process_timeout = 2.0, -- Timeout in seconds for processing of one file
+  -- Time in seconds for all the files of a message, two times the one for a file
+  -- if it is not set. If they need more together, each file has an equal part of
+  -- it, and what a file does not need is for the others
+  pdf_message_timeout = nil,
+  -- The memory for what is parsed of all the files of a message. If they need more, the
+  -- files that have the most in the memory end first
+  max_message_memory = 256 * 1024 * 1024,
   text_quality_threshold = 0.4, -- Minimum confidence to accept extracted text
   text_quality_min_length = 10, -- Minimum text length to apply quality filtering
   text_quality_enabled = true, -- Enable text quality filtering
@@ -1012,13 +1019,62 @@ local function pdf_work_done(pdf, size)
   return true
 end
 
--- Returns true if the deadline of this pdf has passed and remembers that
-local function pdf_deadline_exceeded(pdf)
+-- The time in seconds that is enough to read a byte of an object or of a content
+-- stream, whatever it is
+local max_byte_time = 2e-7
+
+-- Forgets the data of the streams that are decoded. It is decoded once more if there
+-- is a need
+local function drop_decoded_streams(pdf)
+  local decoded = pdf.decoded
+
+  for i = #decoded, 1, -1 do
+    local obj = decoded[i]
+    pdf.decoded_size = pdf.decoded_size - obj.decoded_size
+    obj.uncompressed = nil
+    decoded[i] = nil
+  end
+end
+
+-- Returns true if the deadline of this pdf has passed and remembers that. `size` is
+-- the number of bytes that are read before the next look at the clock, if there
+-- are many of them.
+--
+-- When there are other files in the message, a file whose time has ended waits
+-- here while the others are parsed, and goes on if there is more time for it
+local function pdf_deadline_exceeded(pdf, size)
   if not pdf.end_timestamp then
     return false
   end
 
   local now = rspamd_util.get_ticks()
+
+  if pdf.wait_for_time then
+    local needed = (size or 0) * max_byte_time
+
+    if now + needed < pdf.end_timestamp then
+      return false
+    end
+
+    drop_decoded_streams(pdf)
+
+    local time = pdf.wait_for_time(needed, pdf.kept_size)
+    local waited = rspamd_util.get_ticks() - now
+
+    -- The time of the other files is not the time of this one
+    now = now + waited
+    pdf.start_timestamp = pdf.start_timestamp + waited
+
+    if time then
+      pdf.end_timestamp = now + time
+
+      return false
+    end
+
+    -- There is no time left, and what is known has to do
+    pdf.wait_for_time = nil
+    pdf.end_timestamp = now
+  end
 
   if now >= pdf.end_timestamp then
     pdf.timeout_processing = now - pdf.start_timestamp
@@ -1221,10 +1277,19 @@ local function maybe_extract_object_stream(obj, pdf, task)
       return nil
     end
 
+    local decoded_before = pdf.decoded_size
     local uncompressed, filter_err = maybe_apply_filter(dict, real_stream, pdf, task)
 
     if uncompressed then
       obj.uncompressed = uncompressed
+      obj.decoded_size = pdf.decoded_size - decoded_before
+      pdf.decoded[#pdf.decoded + 1] = obj
+
+      if obj.decoded_size >= 65536 then
+        -- The collector does not know how much memory a text has
+        collectgarbage('step', math.floor(obj.decoded_size / 1024))
+      end
+
       lua_util.debugm(N, task, 'extracted object %s:%s: (%s -> %s)',
           obj.major, obj.minor, len, #uncompressed)
       return obj.uncompressed
@@ -1365,6 +1430,9 @@ local function process_javascript(task, pdf, js, obj)
     pdf.script_sources[source] = pdf.scripts[bin_hash]
     return pdf.scripts[bin_hash]
   end
+
+  -- The text, and the stream that it is from
+  pdf.kept_size = pdf.kept_size + 2 * #js
 
   local njs = {
     data = js,
@@ -1854,7 +1922,7 @@ local max_shared_memory = 256 * 1024
 -- are, come first, and the limits for them are the time of the file and the memory. The
 -- others have a limit for the size as well. Strings are the last ones of both
 local function read_cut_members(uncompressed, pdf, starts, members, next_starts)
-  if #starts == 0 or pdf_deadline_exceeded(pdf) then
+  if #starts == 0 or pdf_deadline_exceeded(pdf, #uncompressed) then
     return
   end
 
@@ -1902,7 +1970,7 @@ local function read_cut_members(uncompressed, pdf, starts, members, next_starts)
     local len = (key % 2 ^ 46 - i) / 2 ^ 20
 
     if n % 100 == 0 or work > 32768 then
-      if pdf_deadline_exceeded(pdf) then
+      if pdf_deadline_exceeded(pdf, 32768) then
         break
       end
 
@@ -2029,7 +2097,7 @@ local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nob
         -- An ObjStm is the cheapest way to manufacture objects: a small
         -- compressed stream expands into as many members as it likes, so both the
         -- global ceiling and the deadline have to be honoured while unpacking
-        if (i % 100 == 0 or span_len > 32768) and pdf_deadline_exceeded(pdf) then
+        if (i % 100 == 0 or span_len > 32768) and pdf_deadline_exceeded(pdf, span_len) then
           lua_util.debugm(N, task, 'pdf: timeout unpacking a compound object after spending %s seconds, ' ..
               '%s elements processed',
               pdf.timeout_processing, i)
@@ -2102,6 +2170,8 @@ local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nob
         }
 
         parse_object_grammar(obj, task, pdf, members[start])
+        -- It has the data of the whole stream behind it
+        obj.data = nil
         known[start] = false
 
         if obj.dict then
@@ -2149,7 +2219,10 @@ local function extract_pdf_compound_objects(task, pdf)
 
           if type(uncompressed) == 'userdata' then
             -- An error in one object must not hide the objects after it
+            local kept_size = pdf.kept_size
+            pdf.kept_size = kept_size + #uncompressed
             local ok, err = pcall(pdf_compound_object_unpack, obj, uncompressed, pdf, task, first, nobjs)
+            pdf.kept_size = kept_size
             if not ok then
               pdf.flags.object_errors = (pdf.flags.object_errors or 0) + 1
               lua_util.debugm(N, task, 'pdf: cannot unpack ObjStm %s:%s: %s',
@@ -2288,15 +2361,11 @@ local function extract_outer_objects(task, input, pdf)
 
   while start_pos <= total_start and end_pos <= total_end do
     -- Timeout check every 500 iterations
-    if start_pos % 500 == 0 then
-      local now = rspamd_util.get_ticks()
-      if now >= pdf.end_timestamp then
-        pdf.timeout_processing = now - pdf.start_timestamp
-        lua_util.debugm(N, task, 'pdf: timeout extracting objects after %s seconds, ' ..
-            '%s stored, %s/%s positions',
-            pdf.timeout_processing, stored, start_pos, total_start)
-        break
-      end
+    if start_pos % 500 == 0 and pdf_deadline_exceeded(pdf) then
+      lua_util.debugm(N, task, 'pdf: timeout extracting objects after %s seconds, ' ..
+          '%s stored, %s/%s positions',
+          pdf.timeout_processing, stored, start_pos, total_start)
+      break
     end
 
     local first = pdf.start_objects[start_pos]
@@ -2399,14 +2468,10 @@ local function attach_pdf_streams(task, input, pdf)
       while start_pos <= total_start and end_pos <= total_end do
         -- Timeout check every 500 iterations
         iter_count = iter_count + 1
-        if iter_count % 500 == 0 then
-          local now = rspamd_util.get_ticks()
-          if now >= pdf.end_timestamp then
-            pdf.timeout_processing = now - pdf.start_timestamp
-            lua_util.debugm(N, task, 'pdf: timeout attaching streams after %s seconds',
-                pdf.timeout_processing)
-            return
-          end
+        if iter_count % 500 == 0 and pdf_deadline_exceeded(pdf) then
+          lua_util.debugm(N, task, 'pdf: timeout attaching streams after %s seconds',
+              pdf.timeout_processing)
+          return
         end
 
         local first = pdf.start_streams[start_pos]
@@ -2476,16 +2541,12 @@ local function postprocess_pdf_objects(task, input, pdf)
   -- Parse grammar for outer objects
   for i, obj in ipairs(pdf.objects) do
     -- The clock is looked at once in a while, and before every large object
-    if i > 0 and (i % 100 == 0 or obj.len > 32768) then
-      local now = rspamd_util.get_ticks()
-
-      if now >= pdf.end_timestamp then
-        pdf.timeout_processing = now - pdf.start_timestamp
-        lua_util.debugm(N, task, 'pdf: timeout processing grammars after spending %s seconds, ' ..
-            '%s elements processed',
-            pdf.timeout_processing, i)
-        break
-      end
+    if (i % 100 == 0 or obj.len > 32768) and
+        pdf_deadline_exceeded(pdf, obj.stream and obj.stream.start - obj.start or obj.len) then
+      lua_util.debugm(N, task, 'pdf: timeout processing grammars after spending %s seconds, ' ..
+          '%s elements processed',
+          pdf.timeout_processing, i)
+      break
     end
     if obj.ref then
       parse_object_grammar(obj, task, pdf)
@@ -2514,17 +2575,11 @@ local function postprocess_pdf_objects(task, input, pdf)
   for i, obj in ipairs(pdf.objects) do
     if obj.dict then
       -- Types processing
-      if i > 0 and i % 100 == 0 then
-        local now = rspamd_util.get_ticks()
-
-        if now >= pdf.end_timestamp then
-          pdf.timeout_processing = now - pdf.start_timestamp
-
-          lua_util.debugm(N, task, 'pdf: timeout processing dicts after spending %s seconds, ' ..
-              '%s elements processed',
-              pdf.timeout_processing, i)
-          break
-        end
+      if i % 100 == 0 and pdf_deadline_exceeded(pdf) then
+        lua_util.debugm(N, task, 'pdf: timeout processing dicts after spending %s seconds, ' ..
+            '%s elements processed',
+            pdf.timeout_processing, i)
+        break
       end
       -- An error in one object must not hide the objects after it
       local ok, err = pcall(process_dict, task, pdf, obj, obj.dict)
@@ -2748,10 +2803,20 @@ local function font_decoder_of(font, pdf, task)
         pdf.flags.decode_limit = true
         lua_util.debugm(N, task, 'ignoring ToUnicode cmap of %s bytes: %s bytes are already parsed',
             #tounicode.uncompressed, pdf.cmap_size)
+      elseif pdf_deadline_exceeded(pdf, #tounicode.uncompressed) then
+        return nil, nil
       else
         local err
-        pdf.cmap_size = pdf.cmap_size + #tounicode.uncompressed
-        cmap, err = rspamd_pdf_text.cmap(tounicode.uncompressed)
+        -- It is decoded again if the file had to wait
+        local program = maybe_extract_object_stream(tounicode, pdf, task)
+
+        if not program then
+          return nil, nil
+        end
+
+        pdf.cmap_size = pdf.cmap_size + #program
+        pdf.kept_size = pdf.kept_size + #program * 4
+        cmap, err = rspamd_pdf_text.cmap(program)
 
         if cmap then
           lua_util.debugm(N, task, 'parsed ToUnicode cmap with %s codes', cmap:size())
@@ -2836,6 +2901,19 @@ local function content_stream_ops(task, pdf, tobj)
 
   local len = #uncompressed
 
+  -- The data is not kept while the file waits, but decoded again
+  uncompressed = nil
+
+  if pdf_deadline_exceeded(pdf, len) then
+    return nil
+  end
+
+  uncompressed = maybe_extract_object_stream(tobj, pdf, task)
+
+  if not uncompressed then
+    return nil
+  end
+
   local ops = {}
   local nops = 0
   local pos = 1
@@ -2843,7 +2921,7 @@ local function content_stream_ops(task, pdf, tobj)
   local state
 
   while pos <= len do
-    if pdf_deadline_exceeded(pdf) then
+    if pos > 1 and pdf_deadline_exceeded(pdf, len - pos) then
       return nil
     end
 
@@ -3081,7 +3159,7 @@ local function readable_text(res, task, obj)
   return table.concat(kept, '\n')
 end
 
-local function search_text(task, pdf, mpart)
+local function search_text(task, pdf)
   -- What is worked out once per font, cmap or stream is kept here and not in
   -- the tables of the document: a dictionary that is written inline is parsed
   -- from the file, so a key in it is what the file can supply as well
@@ -3348,6 +3426,14 @@ local function search_text(task, pdf, mpart)
       end
     end
 
+    if pdf.timeout_processing then
+      -- There was no time for a font
+      timed_out = true
+    elseif pdf.wait_for_time then
+      -- The check of the text below takes some time as well
+      timed_out = pdf_deadline_exceeded(pdf, builder:len())
+    end
+
     -- A page whose content ran out of time is dropped: half of the
     -- instructions decode into text that was never on the page
     if timed_out then
@@ -3391,23 +3477,16 @@ local function search_text(task, pdf, mpart)
     -- Bytes of the strings drawn in the invisible mode
     pdf.flags.invisible_text = invisible
   end
-
-  if task.inject_part and #text_pages > 0 then
-    task:inject_part('text', text_pages, mpart)
-  end
 end
 
--- The part of the time of a file that the search for URLs has in any case. To make an
--- URL takes less than to parse the object that has it
-local url_time_share = 0.5
-
 -- Makes URLs of the values that the parsed objects have for the key `/URI`
-local function search_urls(task, pdf, mpart)
+local function search_urls(task, pdf)
+  local urls = {}
+  pdf.urls = urls
   -- The objects that are parsed are worth a look when the time of the file has
   -- ended as well, and a look costs much less than the parsing did
-  local extra_time = rspamd_util.get_ticks() +
-      (pdf.end_timestamp - pdf.start_timestamp) * url_time_share
-  local work, nurls = 0, 0
+  local extra_time = rspamd_util.get_ticks() + pdf.url_time
+  local work = 0
   -- Strings that are too long for a usual link take the most of the time, and they are
   -- read after all the others
   local long_ones = {}
@@ -3423,7 +3502,7 @@ local function search_urls(task, pdf, mpart)
       if rspamd_util.get_ticks() >= extra_time and
           (pdf.timeout_processing or pdf_deadline_exceeded(pdf)) then
         lua_util.debugm(N, task, 'pdf: timeout searching for urls after spending %s seconds, %s urls found',
-            pdf.timeout_processing, nurls)
+            pdf.timeout_processing, #urls)
 
         return false
       end
@@ -3435,8 +3514,7 @@ local function search_urls(task, pdf, mpart)
     if url_ok and url then
       lua_util.debugm(N, task, 'found url %s in object %s:%s',
           v, obj.major, obj.minor)
-      nurls = nurls + 1
-      task:inject_url(url, mpart)
+      urls[#urls + 1] = url
     end
 
     return true
@@ -3463,12 +3541,12 @@ local function search_urls(task, pdf, mpart)
   end
 end
 
-local function process_pdf(input, mpart, task)
-  if not config.enabled then
-    -- Skip processing
-    return {}
-  end
-
+-- Parses one file, which has `time` seconds for that, and `url_time` more for the
+-- search for URLs. `wait_for_time` is called when more time is needed, if there can
+-- be more; it gets the time that the next step needs and the size of the data that the
+-- file keeps, and returns the time for the file from now on, or nil. Gives the output
+-- object and the URLs, or nothing if it does not look like a file of this type
+local function parse_pdf(input, task, time, url_time, wait_for_time)
   -- Matching and collecting the occurrences is where the time goes on a file
   -- built to waste it, so the deadline starts before that work, not after
   local start_ts = rspamd_util.get_ticks()
@@ -3480,7 +3558,7 @@ local function process_pdf(input, mpart, task)
       tag = 'pdf',
       extract_text = extract_text_data,
       start_timestamp = start_ts,
-      end_timestamp = start_ts + config.pdf_process_timeout,
+      end_timestamp = start_ts + time,
       -- Bytes that the stream filters have produced, and those of them that
       -- went into the cmaps
       decoded_size = 0,
@@ -3490,6 +3568,14 @@ local function process_pdf(input, mpart, task)
     }
     -- Output object that excludes all internal stuff
     local pdf_output = lua_util.shallowcopy(pdf_object)
+
+    pdf_object.url_time = url_time
+    pdf_object.wait_for_time = wait_for_time
+    -- Objects whose streams are decoded, and the size of what is kept of the streams
+    -- in any case
+    pdf_object.decoded = {}
+    pdf_object.kept_size = 0
+
     local grouped_processors = {}
     for npat, matched_positions in pairs(matches) do
       if type(matched_positions) ~= 'table' then
@@ -3527,10 +3613,7 @@ local function process_pdf(input, mpart, task)
     end
 
     for name, processor in pairs(grouped_processors) do
-      local now = rspamd_util.get_ticks()
-
-      if now >= pdf_object.end_timestamp then
-        pdf_object.timeout_processing = now - pdf_object.start_timestamp
+      if pdf_deadline_exceeded(pdf_object) then
         lua_util.debugm(N, task, "pdf: timeout before processing group %s after spending %s seconds",
             name, pdf_object.timeout_processing)
         break
@@ -3564,14 +3647,14 @@ local function process_pdf(input, mpart, task)
       -- Skip text extraction if timeout occurred - partial results would be incorrect
       if config.text_extraction and not pdf_object.timeout_processing then
         -- Wrap in pcall for safety
-        local st_ok, st_err = pcall(search_text, task, pdf_object, mpart)
+        local st_ok, st_err = pcall(search_text, task, pdf_object)
         if not st_ok then
           lua_util.debugm(N, task, "pdf: search_text failed: %s", st_err)
         end
       end
       if config.url_extraction then
         -- Wrap in pcall for safety
-        local su_ok, su_err = pcall(search_urls, task, pdf_object, mpart, pdf_output)
+        local su_ok, su_err = pcall(search_urls, task, pdf_object)
         if not su_ok then
           lua_util.debugm(N, task, "pdf: search_urls failed: %s", su_err)
         end
@@ -3610,7 +3693,7 @@ local function process_pdf(input, mpart, task)
 
         end
       end
-    else
+    elseif not pdf_object.timeout_processing then
       pdf_output.flags.no_objects = true
     end
 
@@ -3636,8 +3719,264 @@ local function process_pdf(input, mpart, task)
       pdf_output.timeout_processing = pdf_object.timeout_processing
     end
 
-    return pdf_output
+    return pdf_output, pdf_object.urls
   end
+end
+
+-- The name of what is kept in the task for all the files of a message
+local message_cache_key = 'lua_content_pdf'
+-- The part of the time of a file that the search for URLs has in any case. To make an
+-- URL takes less than to parse the object that has it
+local url_time_share = 0.5
+
+-- A file can wait in the middle of its work if the calls that are protected from
+-- errors can be left and entered again, which is not so in the oldest Lua
+local can_wait = coroutine.wrap(function()
+  return pcall(coroutine.yield, true)
+end)() == true
+
+-- Parses a file, or goes on with it, for `time` seconds; without `time` it has to end
+-- with what is known. Returns true if there is nothing more to do for the file
+local function run_file(file, task, time)
+  local function parse(first_time)
+    file.output, file.urls = parse_pdf(file.part:get_content(), task, first_time or 0, file.url_time,
+        first_time and file.can_wait and coroutine.yield or nil)
+  end
+
+  local memory = collectgarbage('count')
+  local ok, needed, kept_size
+
+  if file.can_wait then
+    file.thread = file.thread or coroutine.create(parse)
+    ok, needed, kept_size = coroutine.resume(file.thread, time)
+
+    if ok and coroutine.status(file.thread) == 'suspended' then
+      file.needed = needed
+      file.memory = file.memory + math.max(0, collectgarbage('count') - memory)
+      file.kept = kept_size / 1024
+
+      return false
+    end
+
+    file.thread = nil
+  else
+    ok, needed = pcall(parse, time)
+  end
+
+  if not ok then
+    file.err = needed
+  end
+
+  return true
+end
+
+-- Parses the files of a message.
+--
+-- Each of them has the time of `pdf_process_timeout`, and there is a limit for all
+-- of them. As long as they need less than that together, all are read to their end.
+-- If not, each file has an equal part of the time in any case, whatever the others
+-- are, and what a file does not need is for the others. To have it so, a file waits
+-- when its part has ended, and goes on when all the others had theirs. A step
+-- that needs more than there is left of the part waits as well, and the files that
+-- need the least go on first
+local function parse_files(files, task)
+  local nfiles = #files
+  local time_limit = config.pdf_message_timeout or config.pdf_process_timeout * 2
+  local time_left = time_limit
+  local share = math.min(time_limit / nfiles, config.pdf_process_timeout)
+  local max_memory = config.max_message_memory / 1024
+  local memory_limit = collectgarbage('count') + max_memory
+  local next_check = memory_limit
+  local first_turn = true
+  local done, waiting = {}, {}
+
+  local function run(file, time)
+    local start_ts = rspamd_util.get_ticks()
+    local is_done = run_file(file, task, time)
+    local spent = rspamd_util.get_ticks() - start_ts
+
+    file.spent = file.spent + spent
+    time_left = time_left - spent
+
+    if is_done then
+      done[#done + 1] = file
+    else
+      waiting[#waiting + 1] = file
+    end
+  end
+
+  -- What is parsed stays in the memory for the files that wait, and for the rules. If it
+  -- is too much, the rules have to do without the objects, and then some files do not
+  -- wait any longer: first the ones that had their part of the time, and of them the
+  -- ones that have the most. What the files that are done have found is not a reason for
+  -- that: a half of the limit is for the files that wait in any case
+  local function check_memory()
+    local kept, held = 0, 0
+
+    for _, file in ipairs(waiting) do
+      kept = kept + file.kept
+      held = held + file.kept + file.memory
+    end
+
+    if collectgarbage('count') + kept <= next_check then
+      return
+    end
+
+    local start_ts = rspamd_util.get_ticks()
+
+    for _, file in ipairs(done) do
+      if file.output then
+        file.output.objects = nil
+      end
+    end
+
+    collectgarbage()
+    time_left = time_left - (rspamd_util.get_ticks() - start_ts)
+
+    local used = collectgarbage('count') + kept
+    local excess = math.min(used - memory_limit, held - max_memory / 2)
+    -- To collect takes time, so it is not done again before there is much more
+    next_check = math.max(memory_limit, used + max_memory / 4)
+
+    if excess <= 0 then
+      return
+    end
+
+    local files_left = waiting
+    waiting = {}
+    sort_list(files_left, function(f1, f2)
+      local had_part1, had_part2 = f1.spent >= share, f2.spent >= share
+
+      if had_part1 ~= had_part2 then
+        return had_part1
+      end
+
+      return f1.memory + f1.kept > f2.memory + f2.kept
+    end)
+
+    for _, file in ipairs(files_left) do
+      if excess > 0 then
+        excess = excess - file.memory - file.kept
+        run(file)
+
+        if file.output then
+          file.output.objects = nil
+        end
+      else
+        waiting[#waiting + 1] = file
+      end
+    end
+  end
+
+  for _, file in ipairs(files) do
+    file.spent, file.needed = 0, 0
+    file.memory, file.kept = 0, 0
+    file.url_time = share * url_time_share
+    file.can_wait = can_wait and nfiles > 1
+  end
+
+  while #files > 0 do
+    sort_list(files, function(f1, f2)
+      if f1.needed ~= f2.needed then
+        return f1.needed < f2.needed
+      elseif f1.len ~= f2.len then
+        return f1.len < f2.len
+      end
+
+      return f1.id < f2.id
+    end)
+
+    for i, file in ipairs(files) do
+      local time = math.min(config.pdf_process_timeout - file.spent,
+          math.max(time_left / (#files - i + 1), first_turn and share or file.needed))
+
+      if time_left <= 0 and not first_turn then
+        -- A file that waits for a long step can have most of its part left. It has to
+        -- have the step then, as long as all these steps take no more than a half of the
+        -- limit
+        time = time_left > -time_limit / 2 and share - file.spent or 0
+      end
+
+      run(file, time > 0 and time or nil)
+      check_memory()
+    end
+
+    files, waiting, first_turn = waiting, {}, false
+  end
+end
+
+-- Gives the file of a part. All the files of the message are parsed for the first of
+-- them, so that the time is shared
+local function parse_in_message(mpart, task)
+  local by_id = task:cache_get(message_cache_key)
+
+  if type(by_id) ~= 'table' then
+    -- This module is loaded by that one
+    local lua_content = require "lua_content"
+    local files = {}
+
+    by_id = {}
+
+    for _, part in ipairs(task:get_parts() or {}) do
+      if part:get_length() > 0 and lua_content.get_module_name(part) == 'pdf' then
+        local file = { id = part:get_id(), part = part, len = part:get_length() }
+
+        files[#files + 1] = file
+        by_id[file.id] = file
+      end
+    end
+
+    task:cache_set(message_cache_key, by_id)
+    parse_files(files, task)
+  end
+
+  local id = mpart:get_id()
+  local file = by_id[id]
+
+  if not file then
+    -- It is not known as a file of this type by its part, or it is parsed once more
+    file = { id = id, part = mpart, len = mpart:get_length() }
+    parse_files({ file }, task)
+  end
+
+  by_id[id] = nil
+
+  return file
+end
+
+local function process_pdf(input, mpart, task)
+  if not config.enabled then
+    -- Skip processing
+    return {}
+  end
+
+  local output, urls
+
+  if mpart and mpart.get_id and task.cache_get and task.get_parts then
+    local file = parse_in_message(mpart, task)
+
+    if file.err then
+      error(file.err, 0)
+    end
+
+    output, urls = file.output, file.urls
+  else
+    output, urls = parse_pdf(input, task, config.pdf_process_timeout, config.pdf_process_timeout * url_time_share)
+  end
+
+  if output then
+    if task.inject_part and output.text_pages and #output.text_pages > 0 then
+      task:inject_part('text', output.text_pages, mpart)
+    end
+
+    if task.inject_url then
+      for _, url in ipairs(urls or {}) do
+        task:inject_url(url, mpart)
+      end
+    end
+  end
+
+  return output
 end
 
 -- Processes the PDF trailer
