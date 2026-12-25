@@ -268,6 +268,26 @@ struct rspamd_url_lookahead {
 	const char *at_last;
 	const char *at_end;
 	gboolean at_end_is_stop;
+	/*
+	 * The end of a user name: there is no `:` in [user_from, user_end), and
+	 * user_end is the first `:` or the last `@` of the authority, user_at
+	 */
+	const char *user_from;
+	const char *user_end;
+	const char *user_at;
+	/*
+	 * What follows the last `@` of an authority does not depend on what is
+	 * before it: an input that ends at `host_last` was read from `host_from` up
+	 * to `host_end` with the result `host_ret`
+	 */
+	const char *host_from;
+	const char *host_last;
+	const char *host_end;
+	int host_ret;
+	/* There is nothing in [path_from, path_end) that ends a path, a query or a fragment */
+	const char *path_from;
+	const char *path_end;
+	gboolean path_end_is_stop;
 };
 
 struct url_callback_data {
@@ -1182,6 +1202,63 @@ rspamd_url_read_port(const char *p, const char *last)
 	return port;
 }
 
+/*
+ * Returns the place where the user name of an authority ends, looking from `p`
+ * inside of it: the first `:`, or its last `@` if there is none before that
+ */
+static const char *
+rspamd_url_find_user_end(const char *p, const char *last_at,
+						 struct rspamd_url_lookahead *la)
+{
+	if (la->user_from == NULL || la->user_at != last_at ||
+		p < la->user_from || p > la->user_end) {
+		const char *colon = memchr(p, ':', last_at - p);
+
+		la->user_from = p;
+		la->user_end = colon != NULL ? colon : last_at;
+		la->user_at = last_at;
+	}
+
+	return la->user_end;
+}
+
+/*
+ * Returns the place where a text ends the path of an url. A query and
+ * a fragment end at the same characters
+ */
+static const char *
+rspamd_url_find_path_end(const char *p, const char *last,
+						 struct rspamd_url_lookahead *la)
+{
+	const char *tp = p;
+
+	if (la->path_from != NULL && la->path_from <= p && p <= la->path_end) {
+		if (la->path_end_is_stop || last <= la->path_end) {
+			return MIN(la->path_end, last);
+		}
+
+		/* Nothing to find before path_end, go on from there */
+		tp = la->path_end;
+	}
+	else {
+		la->path_from = p;
+	}
+
+	while (tp < last && !is_url_end(*tp) && !is_lwsp(*tp)) {
+		tp++;
+	}
+
+	la->path_end = tp;
+	la->path_end_is_stop = tp < last;
+
+	return tp;
+}
+
+/*
+ * If `la` is given, then only the result and the end of the url are wanted, so
+ * the parser does not look again at the bytes that `la` knows. The flags are
+ * not complete then.
+ */
 static int
 rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				 char const **end,
@@ -1191,7 +1268,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				 struct rspamd_url_lookahead *la)
 {
 	const char *p = str, *c = str, *last = str + len, *slash = NULL,
-			   *password_start = NULL, *user_start = NULL;
+			   *password_start = NULL, *user_start = NULL, *host_from = NULL;
 	char t = 0;
 	UChar32 uc;
 	glong pt, invisible_len = 0;
@@ -1456,6 +1533,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 												 &authority_at_known)) {
 				/* Not the last `@` of the authority: it is a part of the userinfo */
 				*flags |= RSPAMD_URL_FLAG_OBSCURED;
+
+				if (la != NULL) {
+					p = rspamd_url_find_user_end(p, authority_last_at, la);
+					break;
+				}
 			}
 			else if (t == '@') {
 				/* No password */
@@ -1607,6 +1689,17 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			break;
 		case parse_at:
 			c = p;
+
+			if (la != NULL && host_from == NULL) {
+				if (la->host_from == p && la->host_last == last) {
+					/* This host and all that follows it have been read */
+					p = la->host_end;
+					ret = la->host_ret;
+					goto out;
+				}
+
+				host_from = p;
+			}
 
 			if (t == '@') {
 				*flags |= RSPAMD_URL_FLAG_OBSCURED;
@@ -1884,6 +1977,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			}
 			break;
 		case parse_path:
+			if (la != NULL) {
+				p = rspamd_url_find_path_end(p, last, la);
+				goto set;
+			}
+
 			if (t == '?') {
 				if (p - c != 0) {
 					SET_U(u, UF_PATH);
@@ -1916,6 +2014,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			p++;
 			break;
 		case parse_query:
+			if (la != NULL) {
+				p = rspamd_url_find_path_end(p, last, la);
+				goto set;
+			}
+
 			if (t == '#') {
 				if (p - c != 0) {
 					SET_U(u, UF_QUERY);
@@ -1940,6 +2043,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			p++;
 			break;
 		case parse_part:
+			if (la != NULL) {
+				p = rspamd_url_find_path_end(p, last, la);
+				goto set;
+			}
+
 			if (!(parse_flags & (RSPAMD_URL_PARSE_HREF | RSPAMD_URL_PARSE_UPSTREAM)) && is_url_end(t)) {
 				goto set;
 			}
@@ -2018,6 +2126,13 @@ set:
 		break;
 	}
 out:
+	if (host_from != NULL) {
+		la->host_from = host_from;
+		la->host_last = last;
+		la->host_end = p;
+		la->host_ret = ret;
+	}
+
 	if (end != NULL) {
 		*end = p;
 	}

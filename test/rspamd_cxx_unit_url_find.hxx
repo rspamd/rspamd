@@ -25,7 +25,10 @@
 #include "libserver/url.h"
 #include "libutil/mem_pool.h"
 
+#include <algorithm>
 #include <cstring>
+#include <ctime>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -143,6 +146,54 @@ TEST_SUITE("url_find")
 			REQUIRE(hits.size() == 1);
 			CHECK(hits[0].url == text);
 		}
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("many urls in one token")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "url_find", 0);
+		url_find_ensure_scanner(pool);
+
+		auto find = [&](const std::string &text) {
+			std::vector<url_find_hit> hits;
+			std::vector<std::string> res;
+
+			rspamd_url_find_multiple(pool, text.data(), text.size(), RSPAMD_URL_FIND_ALL,
+									 nullptr, url_find_collect_cb, &hits, nullptr);
+			std::transform(hits.begin(), hits.end(), std::back_inserter(res),
+						   [](const auto &h) { return h.url; });
+
+			return res;
+		};
+		using urls = std::vector<std::string>;
+
+		/* What one candidate has read is used for the next ones: each of them has the right end */
+		CHECK(find("http://a.com/http://b.com/x y") == urls{"http://a.com/http:/b.com/x"});
+		CHECK(find("http:///http://b.com/x#1?2 y") == urls{"http://b.com/x#1?2"});
+		CHECK(find("http://a.com:0/http://b.com:0/http://c.com/x\"") == urls{"http://c.com/x"});
+		CHECK(find("http://a.com:x@b.com:0/\xc3\xa9www.c@d.com:80/p?q") == urls{"mailto:x@b.com", "http://www.c@d.com:80/p?q"});
+		CHECK(find("\xc3\xa9www.a@\xc3\xa9www.b@c.com//x)") == urls{"http://www.a@\xc3\xa9www.b@c.com/x"});
+		CHECK(find("\xc3\xa9www.a@\xc3\xa9www.b:p@c.com:80") == urls{"http://www.a@\xc3\xa9www.b:p@c.com:80"});
+
+		/* Tokens with a very large number of candidates, that are all read in one pass */
+		auto repeat = [](std::string what, std::size_t len) {
+			while (what.size() < len) {
+				what += what;
+			}
+
+			return what;
+		};
+		constexpr const std::size_t len = 1024 * 1024;
+		const auto links = repeat("http://a/", len) + "> http://example.com/x";
+		const auto users = repeat("\xc3\xa9www.k@", len) + "a> http://example.com/x";
+		const auto users_path = repeat("\xc3\xa9www.k@", len) + "a" + repeat("/", len) + "> http://example.com/x";
+		auto start = std::clock();
+
+		CHECK(find(links) == urls{"http://example.com/x"});
+		CHECK(find(users) == urls{"mailto:www.k@a", "http://example.com/x"});
+		CHECK(find(users_path) == urls{"mailto:www.k@a", "http://example.com/x"});
+		CHECK((std::clock() - start) / CLOCKS_PER_SEC < 30);
 
 		rspamd_mempool_delete(pool);
 	}
