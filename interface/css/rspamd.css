@@ -274,11 +274,16 @@ textarea {
     }
 }
 
+/* The height is limited, because a message with a very long subject, address or
+   Message-ID would push all other rows out of sight. A dozen of recipients must
+   still fit without a scrollbar. */
 .tabulator-row .tabulator-cell {
     padding: 4px;
     border-right: none;
     white-space: normal;
     overflow-wrap: break-word;
+    max-height: 40em;
+    overflow-y: auto;
 }
 /* Horizontal separators between rows; no vertical dividers.
    Only between adjacent rows, so no double line at header/footer edges. */
