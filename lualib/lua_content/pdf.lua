@@ -282,7 +282,9 @@ local function generic_grammar_elts()
   local sign = S '+-' ^ -1
   local decimal = D ^ 1
   local float = D ^ 1 * P '.' * D ^ 0 + P '.' * D ^ 1
-  grammar_elts.number = C(sign * (float + decimal)) / tonumber
+  -- The same without a value
+  grammar_elts.numeral = sign * (float + decimal)
+  grammar_elts.number = C(grammar_elts.numeral) / tonumber
 
   -- String. Balanced brackets are a part of it, to any depth. Where it ends is
   -- found first, and what is inside is taken as a whole: the strings that it
@@ -888,16 +890,30 @@ local function gen_text_grammar(broken)
     end
   end
 
-  local text_arg = Ct(gen.str + gen.hexstr) +
+  local text_op = sp * C(P 'Tj' + P 'TJ' + S '\'"') * op_end
+  -- The values are taken only if the operator is there: any array can start in
+  -- the same way, and it can have any number of elements
+  local text_array = #('[' * sp * ((gen.numeral + gen.literal + hexstring) * sp) ^ 0 * ']' * text_op) *
       '[' * sp * Ct(((gen.number + gen.str + gen.hexstr) * sp) ^ 0) * ']'
-  local text = (text_arg * sp * C(P 'Tj' + P 'TJ' + S '\'"') * op_end) / text_op_handler
+  local text = ((Ct(gen.str + gen.hexstr) + text_array) * text_op) / text_op_handler
   -- The font name is kept: it selects the encoding for the text that follows,
   -- and the size is the measure of the moves between the pieces of text
   local font = Ct(Cc '%font%' * gen.id * sp1 * gen.number) * sp1 * P 'Tf' * op_end
   local form = Ct(Cc '%do%' * gen.id) * sp1 * P 'Do' * op_end
-  local number_op = Ct((gen.number * sp1) ^ 1 * C(P 'Td' + P 'TD' + P 'Tm' + P 'Tr') * op_end) /
-      number_op_handler
+  -- Six operands at most, and the numbers before them are skipped. There can be
+  -- any number of them, so the values are taken only if the operator is there
+  local operand_number = gen.numeral * sp1
+  local six_numbers = operand_number * operand_number * operand_number *
+      operand_number * operand_number * operand_number
+  local number_op_name = C(P 'Td' + P 'TD' + P 'Tm' + P 'Tr') * op_end
+  local last_numbers = Ct(gen.number * sp1 * (gen.number * sp1) ^ -5 * number_op_name) / number_op_handler
+  local number_op = last_numbers +
+      #(six_numbers * operand_number ^ 1 * number_op_name) *
+          (six_numbers * #six_numbers) ^ 0 * (operand_number * #six_numbers) ^ 0 * last_numbers
   local numbers = (num * sp) ^ 1
+  -- Most of the numbers are for the operators that draw lines, and all the names
+  -- above start with the same letter
+  local other_numbers = numbers * -P 'T'
   -- Anything that starts no token. A bracket that is not closed ends the
   -- match, and so does an image without an end
   local junk = broken and P(1) or 1 - S '([<' - image_start
@@ -905,7 +921,7 @@ local function gen_text_grammar(broken)
   -- of them, so they are skipped together
   local digits = R '09' ^ 1
 
-  local command = text + font + form + number_op + numbers +
+  local command = other_numbers + text + font + form + number_op + numbers +
       P 'BT' * op_end * Cc(text_object_start) +
       P 'ET' * op_end * Cc '\n' +
       P 'T*' * op_end * Cc '\n' +
