@@ -454,12 +454,12 @@ local function check_image_part(task, part, rule, image)
   return check_length(task, part, rule), false
 end
 
--- Marks of the parts from the options of MIME_TRACE, `part id -> mark`. The
--- table is made once for a task, as each attachment and each rule needs it
-local function get_mime_marks(task)
-  local marks = task:cache_get('lua_fuzzy_mime_marks')
-  if marks then
-    return marks
+-- Parts that MIME_TRACE marks as bad, `part id -> true`. The table is made once
+-- for a task, as each attachment and each rule needs it
+local function get_bad_parts(task)
+  local bad_parts = task:cache_get('lua_fuzzy_bad_parts')
+  if bad_parts then
+    return bad_parts
   end
 
   local mime_trace = (task:get_symbol('MIME_TRACE') or {})[1]
@@ -468,13 +468,18 @@ local function get_mime_marks(task)
     return {}
   end
 
-  marks = fun.tomap(fun.map(function(opt)
-    local elts = lua_util.str_split(opt, ':')
-    return elts[1], elts[2]
-  end, mime_trace.options or {}))
-  task:cache_set('lua_fuzzy_mime_marks', marks)
+  bad_parts = {}
+  for _, opt in ipairs(mime_trace.options or {}) do
+    -- The name and the type of a part are marked apart, so a part with a bad
+    -- name has the options `2:-` and `2:~`
+    local id = opt:match('^(%d+):%-$')
+    if id then
+      bad_parts[tonumber(id)] = true
+    end
+  end
+  task:cache_set('lua_fuzzy_bad_parts', bad_parts)
 
-  return marks
+  return bad_parts
 end
 
 local function mime_types_check(task, part, rule)
@@ -498,7 +503,7 @@ local function mime_types_check(task, part, rule)
   lua_util.debugm(N, task, 'check binary part %s: %s', id, ct)
 
   -- For bad mime parts we implicitly enable fuzzy check
-  if get_mime_marks(task)[id] == '-' then
+  if get_bad_parts(task)[id] then
     lua_util.debugm(N, task, 'explicitly check binary part %s: bad mime type %s', id, ct)
     return check_length(task, part, rule), false
   end

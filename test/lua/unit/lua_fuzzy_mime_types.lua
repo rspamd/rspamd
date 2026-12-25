@@ -57,6 +57,17 @@ context('Lua fuzzy: attachments', function()
     assert_true(check(task, attachment(3, 'audio/wav', 'application/zip'), { 'application/*' }))
   end)
 
+  test('a rule for some types checks the parts that are marked as bad', function()
+    local task = make_task({ '0:+', '1:~', '2:-', '2:~', '3:+', '3:-', '4:~', '12:-', '...' })
+    assert_false(check(task, attachment(1, 'audio/wav'), { 'application/*' }))
+    assert_true(check(task, attachment(2, 'audio/wav'), { 'application/*' }))
+    assert_true(check(task, attachment(3, 'audio/wav'), { 'application/*' }))
+    assert_false(check(task, attachment(4, 'audio/wav'), { 'application/*' }))
+    assert_true(check(task, attachment(12, 'audio/wav'), { 'application/*' }))
+    -- The size is checked for these parts as for any other
+    assert_false(check(task, attachment(2, 'audio/wav', nil, 999), { 'application/*' }))
+  end)
+
   test('no MIME_TRACE', function()
     local task = make_task(nil)
     assert_true(check(task, attachment(1, 'application/pdf'), { 'application/*' }))
