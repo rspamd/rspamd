@@ -1,4 +1,5 @@
 import http from "node:http";
+import {test} from "@playwright/test";
 
 // Answer matching requests with a constant JSON reply.
 export async function fulfillJSON(page, url, reply) {
@@ -36,38 +37,71 @@ export function isAPI(url) {
     return !(/\.\w+$|\/$/).test(url.pathname);
 }
 
-/**
- * Answer matching requests from a local server, because route.fulfill() cannot
- * set the reason phrase. By default there is none, as in HTTP/2.
- *
- * @param {Object} page - Playwright page
- * @param {string|RegExp|Function} url - Requests to answer, as in page.route()
- * @param {Function} reply - Receives {body, method, name, password} and returns
- *   {status, reason, json}; `name` is the path without the leading slash
- * @returns {Array} the requests received so far, with the status of the reply
- */
-export async function mockReplies(page, url, reply) {
-    const requests = [];
+// A server between the browser and the server under test. route.fulfill() cannot
+// set the reason phrase, and WebKit applies the policy of the page to a request
+// that route.continue() sends to another address, so the page has to be opened
+// from the server that makes the replies.
+async function startMockServer(upstream) {
+    const mocks = [];
     const server = http.createServer(async (req, res) => {
+        const url = new URL(req.url, upstream);
+        // The last one wins, as with page.route()
+        const mock = mocks.findLast(({matches}) => matches(url));
+        if (!mock) {
+            const {headers, method} = req;
+            const proxied = http.request(url, {headers, method}, (reply) => {
+                res.writeHead(reply.statusCode, reply.statusMessage, reply.headers);
+                reply.pipe(res);
+            });
+            proxied.on("error", () => res.destroy());
+            req.pipe(proxied);
+            return;
+        }
+
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
         const request = {
             body: chunks.join(""),
             method: req.method,
-            name: new URL(req.url, "http://localhost").pathname.substring(1),
+            name: url.pathname.substring(1),
             password: req.headers.password,
         };
-        const {status = 200, reason = "", json} = reply(request);
-        requests.push({...request, status});
+        const {status = 200, reason = "", json} = mock.reply(request);
+        mock.requests.push({...request, status});
         res.writeHead(status, reason, {"Content-Type": "application/json"});
         res.end(typeof json === "undefined" ? "" : JSON.stringify(json));
     });
     await new Promise((resolve) => { server.listen(0, "127.0.0.1", resolve); });
-    page.once("close", () => server.close());
-
-    await page.route(url, (route) => {
-        const {pathname, search} = new URL(route.request().url());
-        return route.continue({url: `http://127.0.0.1:${server.address().port}${pathname}${search}`});
-    });
-    return requests;
+    return {mocks, server};
 }
+
+/**
+ * A test with the fixture `mockReplies`, a function that answers matching
+ * requests of the page. All other requests go to the server under test.
+ *
+ * @param {RegExp|Function} url - Path to answer, or a predicate that takes a URL
+ * @param {Function} reply - Receives {body, method, name, password} and returns
+ *   {status, reason, json}; `name` is the path without the leading slash. By
+ *   default there is no reason phrase, as in HTTP/2
+ * @returns {Array} the requests received so far, with the status of the reply
+ */
+export const mockTest = test.extend({
+    baseURL: async ({mockServer}, use) => {
+        await use(`http://127.0.0.1:${mockServer.server.address().port}`);
+    },
+    mockReplies: async ({mockServer}, use) => {
+        await use((url, reply) => {
+            const requests = [];
+            const matches = typeof url === "function" ? url : ({pathname}) => url.test(pathname);
+            mockServer.mocks.push({matches, reply, requests});
+            return requests;
+        });
+    },
+    // eslint-disable-next-line no-empty-pattern
+    mockServer: async ({}, use, testInfo) => {
+        const mockServer = await startMockServer(testInfo.project.use.baseURL);
+        await use(mockServer);
+        mockServer.server.close();
+        mockServer.server.closeAllConnections();
+    },
+});

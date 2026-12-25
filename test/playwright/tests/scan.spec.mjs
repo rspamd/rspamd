@@ -1,6 +1,6 @@
 import {expect, test} from "@playwright/test";
 import {login, openScanTab} from "../helpers/auth.mjs";
-import {mockReplies} from "../helpers/mock.mjs";
+import {mockTest} from "../helpers/mock.mjs";
 
 test.describe.serial("Scan flow across WebUI tabs", () => {
     let page = null;
@@ -312,9 +312,9 @@ test.describe.serial("Scan flow across WebUI tabs", () => {
     });
 });
 
-test("The message can be sent again after a refused scan", async ({page}, testInfo) => {
+mockTest("The message can be sent again after a refused scan", async ({page, mockReplies}, testInfo) => {
     let reply = null;
-    const requests = await mockReplies(page, "**/checkv2", () => reply);
+    const requests = mockReplies(/\/checkv2$/, () => reply);
     await openScanTab(page, testInfo);
     await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
     const scanBtn = page.locator('#scan button[data-upload="checkv2"]');
@@ -335,7 +335,7 @@ test("The message can be sent again after a refused scan", async ({page}, testIn
     expect(requests.map((r) => r.status)).toEqual([403, 500, 503, 200]);
 });
 
-test("Only the hashes of the X-Rspamd-Fuzzy header are copied and sent", async ({page}, testInfo) => {
+mockTest("Only the hashes of the X-Rspamd-Fuzzy header are copied and sent", async ({page, mockReplies}, testInfo) => {
     const hashes = ["0a", "1b"].map((byte) => byte.repeat(64));
     // Folded as in a real reply. The name of the second rule is "löcal, b (c":
     // the header encodes its first word together with the bracket before it.
@@ -351,7 +351,7 @@ test("Only the hashes of the X-Rspamd-Fuzzy header are copied and sent", async (
     };
 
     let id = null;
-    await mockReplies(page, "**/checkv2", () => ({
+    mockReplies(/\/checkv2$/, () => ({
         json: {
             "action": "add header",
             "message-id": id,

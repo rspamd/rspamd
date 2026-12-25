@@ -1,5 +1,5 @@
 import {expect, test} from "@playwright/test";
-import {fulfillJSON, historyRow, isAPI, mockReplies} from "../helpers/mock.mjs";
+import {fulfillJSON, historyRow, isAPI, mockTest} from "../helpers/mock.mjs";
 import {loginAndWait, openScanTab} from "../helpers/auth.mjs";
 import {Buffer} from "node:buffer";
 
@@ -35,33 +35,46 @@ async function expandRow(row) {
     return details;
 }
 
-test.describe("Strings from outside are shown as text", () => {
-    test("reason of a reply in an alert", async ({page}, testInfo) => {
-        let reply = {reason: payload("phrase"), status: 204};
-        await mockReplies(page, "**/learnspam", () => reply);
-        await openScanTab(page, testInfo);
-        await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
-        const learnBtn = page.locator('#scan button[data-upload="learnspam"]');
+// The table moves the cell to the detail row some time after the resize, and
+// that closes the row again. A table that has just been made can miss a resize,
+// and only another width is a new one.
+async function shrinkPage(page, wideCell) {
+    let width = 630;
+    await expect(wideCell).toBeVisible();
+    await expect(async () => {
+        width -= 10;
+        await page.setViewportSize({width: width, height: 900});
+        await expect(wideCell).toBeHidden({timeout: 1000});
+    }).toPass({timeout: 10000});
+}
+
+mockTest("The reason of a reply is shown as text in an alert", async ({page, mockReplies}, testInfo) => {
+    let reply = {reason: payload("phrase"), status: 204};
+    mockReplies(/\/learnspam$/, () => reply);
+    await openScanTab(page, testInfo);
+    await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
+    const learnBtn = page.locator('#scan button[data-upload="learnspam"]');
+    await learnBtn.click();
+    const alert = page.locator(".notification-area .alert-info");
+    await expect(alert).toHaveText(payload("phrase"));
+    await expectNoScript(page);
+
+    // The rest of the alert is unchanged
+    await expect(alert).toHaveClass("alert alert-info alert-dismissible fade in show");
+    await alert.locator("button.btn-close[title='Dismiss']").click();
+    await expect(alert).toHaveCount(0);
+
+    for (const field of ["phrase", "error"]) {
+        reply = {reason: payload("phrase"), status: 500};
+        if (field === "error") reply.json = {error: payload("error")};
         await learnBtn.click();
-        const alert = page.locator(".notification-area .alert-info");
-        await expect(alert).toHaveText(payload("phrase"));
+        await expect(page.locator(".notification-area .alert-danger", {hasText: `HTTP 500: ${payload(field)}`}))
+            .toBeVisible();
         await expectNoScript(page);
+    }
+});
 
-        // The rest of the alert is unchanged
-        await expect(alert).toHaveClass("alert alert-info alert-dismissible fade in show");
-        await alert.locator("button.btn-close[title='Dismiss']").click();
-        await expect(alert).toHaveCount(0);
-
-        for (const field of ["phrase", "error"]) {
-            reply = {reason: payload("phrase"), status: 500};
-            if (field === "error") reply.json = {error: payload("error")};
-            await learnBtn.click();
-            await expect(page.locator(".notification-area .alert-danger", {hasText: `HTTP 500: ${payload(field)}`}))
-                .toBeVisible();
-            await expectNoScript(page);
-        }
-    });
-
+test.describe("Strings from outside are shown as text", () => {
     test("Message-ID of a learned message in an alert", async ({page}, testInfo) => {
         await openScanTab(page, testInfo);
 
@@ -166,7 +179,7 @@ test.describe("Strings from outside are shown as text", () => {
 
         // A narrow window moves more columns to the detail row, which Tabulator
         // renders in another way
-        await page.setViewportSize({width: 620, height: 900});
+        await shrinkPage(page, cell(bad, "subject"));
         await expect(await expandRow(bad)).toContainText(payload("subject"));
         await expectNoScript(page);
 
@@ -311,8 +324,8 @@ test.describe("Strings from outside are shown as text", () => {
         const table = "#historyTable_history";
         await expect(page.locator(`${table} .tabulator-row`)).toHaveCount(2);
 
-        await page.setViewportSize({width: 620, height: 900});
         const bad = rowById(page, table, "bad@example.com");
+        await shrinkPage(page, cell(bad, "ip"));
         const details = await expandRow(bad);
         await expectNoScript(page);
         await expect(details).toContainText(`["${payload("ip")}"]`);
@@ -346,8 +359,8 @@ test.describe("Strings from outside are shown as text", () => {
         await page.locator("#history_nav").click();
         await expect(page.locator("#errorsLog .tabulator-row")).toHaveCount(2);
 
-        await page.setViewportSize({width: 620, height: 900});
         const bad = rowById(page, "#errorsLog", "bad");
+        await shrinkPage(page, cell(bad, "module"));
         const details = await expandRow(bad);
         await expectNoScript(page);
         await expect(details).toContainText(`["${payload("module")}"]`);

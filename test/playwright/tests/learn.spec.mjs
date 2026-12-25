@@ -1,6 +1,6 @@
-import {expect, test} from "@playwright/test";
-import {fulfillJSON, mockReplies} from "../helpers/mock.mjs";
+import {fulfillJSON, mockTest as test} from "../helpers/mock.mjs";
 import {loginAndWait, openScanTab} from "../helpers/auth.mjs";
+import {expect} from "@playwright/test";
 
 const REASON = "<id@example.com> contains less tokens than required for bayes classifier: 3 < 11";
 
@@ -20,9 +20,9 @@ async function learn(page) {
     ]));
 }
 
-test("Every reply to learning is told as it is", async ({page}, testInfo) => {
+test("Every reply to learning is told as it is", async ({page, mockReplies}, testInfo) => {
     let reply = null;
-    await mockReplies(page, "**/learnspam", () => reply);
+    mockReplies(/\/learnspam$/, () => reply);
     await openScanTab(page, testInfo);
 
     const cases = [
@@ -43,15 +43,15 @@ test("Every reply to learning is told as it is", async ({page}, testInfo) => {
     }
 });
 
-test("Learning on several servers tells about each result", async ({page, baseURL}, testInfo) => {
+test("Learning on several servers tells about each result", async ({page, baseURL, mockReplies}, testInfo) => {
     await fulfillJSON(page, "**/neighbours", Object.fromEntries(["n1", "n2", "n3", "n4"].map((name) => [name, {
         host: "127.0.0.1",
         url: `${baseURL}/${name}/`,
     }])));
-    await fulfillJSON(page, /\/n\d\/\w+$/, {auth: "ok"});
+    await fulfillJSON(page, /\/n\d\/(?!learnspam$)\w+$/, {auth: "ok"});
     const known = {json: {error: "already learned"}, status: 208};
     const replies = {n1: known, n2: {json: {success: true}, status: 200}, n3: {json: {error: REASON}, status: 422}, n4: known};
-    await mockReplies(page, /\/n\d\/learnspam$/, ({name}) => replies[name.substring(0, 2)]);
+    mockReplies(/\/n\d\/learnspam$/, ({name}) => replies[name.substring(0, 2)]);
     await openScanTab(page, testInfo);
     await page.locator("#selLearnServers").selectOption("all");
     await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
@@ -64,10 +64,10 @@ test("Learning on several servers tells about each result", async ({page, baseUR
     await expect(alerts.and(page.locator(".alert-info"))).toHaveText("already learned");
 });
 
-test("Requests that change something are sent with POST", async ({page}, testInfo) => {
+test("Requests that change something are sent with POST", async ({page, mockReplies}, testInfo) => {
     // The card is disabled without a writable storage
     await fulfillJSON(page, "**/plugins/fuzzy/storages", {storages: {local: {flags: {LOCAL: 1}, read_only: false}}});
-    const requests = await mockReplies(page, /\/(historyreset|fuzzydelhash)$/, () => ({json: {success: true}}));
+    const requests = mockReplies(/\/(historyreset|fuzzydelhash)$/, () => ({json: {success: true}}));
     await openScanTab(page, testInfo);
     await page.locator("#fuzzyDelList").fill("abcdef 012345");
     await page.locator("#deleteHashesBtn").click();
@@ -81,8 +81,8 @@ test("Requests that change something are sent with POST", async ({page}, testInf
         .toEqual(["POST fuzzydelhash", "POST fuzzydelhash", "POST historyreset"]);
 });
 
-test("The reason of an error is recognized without a reason phrase", async ({page}, testInfo) => {
-    await mockReplies(page, "**/plugins/fuzzy/storages", () => ({json: {error: "fuzzy_check is not enabled"}, status: 404}));
+test("The reason of an error is recognized without a reason phrase", async ({page, mockReplies}, testInfo) => {
+    mockReplies(/\/plugins\/fuzzy\/storages$/, () => ({json: {error: "fuzzy_check is not enabled"}, status: 404}));
     await loginAndWait(page, testInfo);
     await page.locator("#scan_nav").click();
     await expect(page.locator("#fuzzyFlagText-picker option")).toHaveText("fuzzy_check disabled");

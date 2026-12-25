@@ -1,5 +1,5 @@
-import {expect, test} from "@playwright/test";
-import {isAPI, mockReplies} from "../helpers/mock.mjs";
+import {isAPI, mockTest as test} from "../helpers/mock.mjs";
+import {expect} from "@playwright/test";
 import {login} from "../helpers/auth.mjs";
 
 // Every reply of the controller is mocked: a failed login would count for the
@@ -51,9 +51,9 @@ async function submit(page, password) {
     await page.locator("#connectButton").click();
 }
 
-test("The login dialog explains why a password is needed or refused", async ({page}) => {
+test("The login dialog explains why a password is needed or refused", async ({page, mockReplies}) => {
     let throttled = false;
-    const requests = await mockReplies(page, isAPI, ({name, password}) => {
+    const requests = mockReplies(isAPI, ({name, password}) => {
         if (throttled) return {json: {error: "Too many authentication failures"}, status: 429};
         if (password === PASSWORD) return success(name);
         return unauthorized(name === "stat" ? HINT : "");
@@ -91,19 +91,19 @@ test("The login dialog explains why a password is needed or refused", async ({pa
     expect(requests.filter((r) => r.name === "auth" && r.method !== "GET")).toEqual([]);
 });
 
-test("The login dialog tells about throttling at once", async ({page}) => {
-    await mockReplies(page, isAPI, () => ({status: 429}));
+test("The login dialog tells about throttling at once", async ({page, mockReplies}) => {
+    mockReplies(isAPI, () => ({status: 429}));
     await page.goto("/");
     await expect(page.locator("#authHint")).toHaveText("Too many failed logins. Wait a minute and try again.");
 });
 
-test("Neighbours that want a password open the dialog once", async ({page, baseURL}) => {
+test("Neighbours that want a password open the dialog once", async ({page, baseURL, mockReplies}) => {
     const neighbours = Object.fromEntries(["main", "node1", "node2"].map((name) => [name, {
         host: "127.0.0.1",
         url: `${baseURL}/${name}/`,
     }]));
     // The main server trusts the address and does not look at the password
-    const requests = await mockReplies(page, isAPI, ({name, password}) => {
+    const requests = mockReplies(isAPI, ({name, password}) => {
         const [, node, endpoint] = (/^(?:(\w+?\d?)\/(?=\w+$))?(.*)$/).exec(name);
         if (node?.startsWith("node") && password !== PASSWORD) return unauthorized(HINT);
         return success(endpoint, {neighbours});
@@ -150,14 +150,14 @@ test("Neighbours that want a password open the dialog once", async ({page, baseU
     expect(await dialogs()).toBe(2);
 });
 
-test("The password is sent to the server that has refused, whatever its name is", async ({page, baseURL}) => {
+test("The password is sent to the server that has refused, whatever its name is", async ({page, baseURL, mockReplies}) => {
     // The WebUI itself calls the server of the page "local"
     const neighbours = {
         local: {host: "127.0.0.1", url: `${baseURL}/node/`},
         main: {host: "127.0.0.1", url: `${baseURL}/`},
     };
     // The server of the page trusts the address and does not look at the password
-    const requests = await mockReplies(page, isAPI, ({name, password}) => {
+    const requests = mockReplies(isAPI, ({name, password}) => {
         const [, node, endpoint] = (/^(node\/)?(.*)$/).exec(name);
         if (node && password !== PASSWORD) return unauthorized(HINT);
         return success(endpoint, {neighbours});
@@ -176,10 +176,10 @@ test("The password is sent to the server that has refused, whatever its name is"
         .toEqual([["node/auth", "wrong"], ["node/auth", PASSWORD]]);
 });
 
-test("A refused change opens the dialog above the map editor", async ({page}) => {
+test("A refused change opens the dialog above the map editor", async ({page, mockReplies}) => {
     // As behind a proxy that hides the name of the server: only POST has an Origin
     const saved = [];
-    await mockReplies(page, isAPI, ({body, method, name, password}) => {
+    mockReplies(isAPI, ({body, method, name, password}) => {
         if (method === "POST" && password !== PASSWORD) return unauthorized(HINT);
         if (name === "savemap") saved.push(body);
         return success(name);
@@ -211,11 +211,11 @@ test("A refused change opens the dialog above the map editor", async ({page}) =>
     expect(await dialogs()).toBe(1);
 });
 
-test("A session with a password is not interrupted", async ({page}, testInfo) => {
+test("A session with a password is not interrupted", async ({page, mockReplies}, testInfo) => {
     // The read-only password cannot save, and the password may have been changed
     const {readOnlyPassword} = testInfo.project.use.rspamdPasswords;
     let changed = false;
-    const requests = await mockReplies(page, isAPI, ({name, password}) => {
+    const requests = mockReplies(isAPI, ({name, password}) => {
         if (changed || password !== readOnlyPassword || name === "savemap") return unauthorized(HINT);
         return success(name, {auth: {auth: "ok", read_only: true}});
     });
