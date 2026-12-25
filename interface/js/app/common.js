@@ -543,7 +543,8 @@ define(["nprogress"],
                 if (textStatus === "timeout") {
                     errorType = "timeout";
                     detailedMessage = "Request timeout";
-                } else if (xhr.status === 401 || xhr.status === 403) {
+                } else if (xhr.status === 401) {
+                    // Not 403: the password is right, and the reply tells what is wrong
                     errorType = "auth";
                     detailedMessage = "Authentication failed";
                 } else if (xhr.status >= 400 && xhr.status < 600) {
