@@ -181,14 +181,16 @@ test.describe("Strings from outside are shown as text", () => {
     });
 
     test("fuzzy hashes, which are copied and sent unchanged", async ({page}, testInfo) => {
-        // The header of a scan reply is a list, so there is no comma in the hash
-        const hash = `abcdef0123'>${payload("hash").replace(",", "&#44;")}`;
+        // The header of a scan reply is a list, and details can follow a hash, so
+        // there is neither a comma nor a space in the hash
+        const src = `'${IMG_SRC.replace(",", "&#44;")}'`;
+        const hash = `abcdef0123'><img/src=${src}onerror='window.xss="hash"'>`;
         const symbols = {FUZZY_DENIED: {name: "FUZZY_DENIED", options: [`1:${hash.substring(0, 10)}:1.00:txt`], score: 6.5}};
         await fulfillJSON(page, /\/history\?/, {rows: [historyRow({fuzzy_hashes: [hash], symbols: symbols})], version: 2});
         await fulfillJSON(page, "**/checkv2", {
             "action": "add header",
             "message-id": "row@example.com",
-            "milter": {add_headers: {"X-Rspamd-Fuzzy": {order: 0, value: `0123456789, ${hash}`}}},
+            "milter": {add_headers: {"X-Rspamd-Fuzzy": {order: 0, value: `0123456789, ${hash} (rule=${payload("rule")})`}}},
             "required_score": 15,
             "score": 6.5,
             "symbols": symbols,
@@ -326,6 +328,8 @@ test.describe("Strings from outside are shown as text", () => {
     });
 
     test("rows of the errors table", async ({page}, testInfo) => {
+        // A long history above keeps the wide layout of the table after the resize
+        await fulfillJSON(page, /\/history\?/, {rows: [], version: 2});
         await fulfillJSON(page, "**/errors", [
             {id: "good", message: "a <b> message", module: "map", pid: 42, ts: 1700000009.5, type: "main"},
             {

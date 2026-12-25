@@ -334,3 +334,66 @@ test("The message can be sent again after a refused scan", async ({page}, testIn
     await expect(disabledBtns).toHaveCount(0);
     expect(requests.map((r) => r.status)).toEqual([403, 500, 503, 200]);
 });
+
+test("Only the hashes of the X-Rspamd-Fuzzy header are copied and sent", async ({page}, testInfo) => {
+    const hashes = ["0a", "1b"].map((byte) => byte.repeat(64));
+    // Folded as in a real reply. The name of the second rule is "löcal, b (c":
+    // the header encodes its first word together with the bracket before it.
+    const values = [
+        `${hashes[0]}\r\n\t(rule=local; flag=11; prob=1.00; added=2026-12-24 10:00:00)`,
+        `${hashes[1]}\r\n\t=?UTF-8?Q?=28rule=3Dl=C3=B6cal=2C?= b (c; flag=11; prob=0.97;\r\n\t` +
+            `queried=${"2c".repeat(64)};\r\n\tadded=2026-12-24 10:00:00)`,
+    ];
+    const headers = {
+        "header-for-each@example.com": values.map((value) => ({order: -1, value: value})),
+        "one-header@example.com": {order: -1, value: values.join(",\r\n\t")},
+        "without-details@example.com": {order: -1, value: hashes.join(",")},
+    };
+
+    let id = null;
+    await mockReplies(page, "**/checkv2", () => ({
+        json: {
+            "action": "add header",
+            "message-id": id,
+            "milter": {add_headers: {"X-Rspamd-Fuzzy": headers[id]}},
+            "required_score": 15,
+            "score": 6.5,
+            "symbols": {
+                FUZZY_DENIED: {
+                    name: "FUZZY_DENIED",
+                    options: ["11:0a0a0a0a0a:1.00:txt", "11:1b1b1b1b1b:0.97:txt:2c2c2c2c2c"],
+                    score: 6.5
+                }
+            },
+        }
+    }));
+    await openScanTab(page, testInfo);
+    // Record the calls: the test must not contact the external host
+    await page.evaluate(() => {
+        window.sent = [];
+        window.open = (url) => window.sent.push(url);
+        Object.defineProperty(navigator, "clipboard", {
+            value: {writeText: (text) => Promise.resolve(window.sent.push(text))}
+        });
+    });
+    await page.locator("#scanMsgSource").fill("Subject: test\n\ntext\n");
+
+    for (id of Object.keys(headers)) {
+        await page.locator('#scan button[data-upload="checkv2"]').click();
+        const details = page.locator("#historyTable_scan .tabulator-row", {hasText: id})
+            .locator(".tabulator-responsive-collapse");
+        // The text for a search in the page
+        await expect(details.locator(".visually-hidden")).toHaveText(hashes.join(" "));
+        await details.locator("button.fuzzy-copy").click();
+        await details.locator("button.fuzzy-delist").click();
+        expect(await page.evaluate(() => window.sent.splice(0)), id).toEqual([
+            hashes.join("\n"),
+            `https://bl.rspamd.com/removal?type=fuzzy&hash=${encodeURIComponent(hashes.join(","))}`
+        ]);
+    }
+
+    // The buttons of the results do not depend on the message in the form
+    await page.locator("#scanClean").click();
+    await expect(page.locator('#scan button[data-upload="checkv2"]')).toBeDisabled();
+    await expect(page.locator("#historyTable_scan button.fuzzy-copy:disabled")).toHaveCount(0);
+});
