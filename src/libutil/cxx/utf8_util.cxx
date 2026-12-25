@@ -23,7 +23,9 @@
 #include <unicode/coll.h>
 #include <unicode/translit.h>
 #include <unicode/uspoof.h>
+#include <algorithm>
 #include <array>
+#include <cstring>
 #include <utility>
 #include <tuple>
 #include <string>
@@ -293,6 +295,18 @@ normalise_unicode_impl(const char *in, size_t in_len,
 					   char *out, size_t out_cap,
 					   size_t *out_len, size_t *needed)
 {
+	if (!rspamd_str_has_8bit(reinterpret_cast<const unsigned char *>(in), in_len)) {
+		/* ASCII is normal and has no zero width spaces */
+		*out_len = std::min(in_len, out_cap);
+		*needed = in_len;
+
+		if (out != in && *out_len > 0) {
+			memmove(out, in, *out_len);
+		}
+
+		return RSPAMD_UNICODE_NORM_NORMAL;
+	}
+
 	UErrorCode uc_err = U_ZERO_ERROR;
 	const auto *nfkc_norm = icu::Normalizer2::getNFKCInstance(uc_err);
 	static icu::UnicodeSet zw_spaces{};
@@ -629,6 +643,23 @@ TEST_SUITE("utf8 utils")
 		CHECK((res & RSPAMD_UNICODE_NORM_ZERO_SPACES) != 0);
 		CHECK(std::string(out.data(), out_len) == "ab");
 		CHECK(needed == 2);
+
+		/* ASCII is copied as far as it fits, NUL is a character like the others */
+		using namespace std::literals;
+		const auto ascii = "ab\0cd"sv;
+
+		for (size_t cap = 0; cap <= ascii.size() + 1; cap++) {
+			const auto expected_len = std::min(cap, ascii.size());
+
+			out.assign(ascii.size() + 1, 'x');
+			res = rspamd_normalise_unicode_to(ascii.data(), ascii.size(), cap > 0 ? out.data() : nullptr, cap,
+											  &out_len, &needed);
+			CHECK(res == RSPAMD_UNICODE_NORM_NORMAL);
+			CHECK(out_len == expected_len);
+			CHECK(needed == ascii.size());
+			CHECK(std::string_view{out}.substr(0, expected_len) == ascii.substr(0, expected_len));
+			CHECK(out[expected_len] == 'x');
+		}
 	}
 
 	TEST_CASE("utf8 normalise rows of combining marks")
