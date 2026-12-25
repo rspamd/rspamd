@@ -347,6 +347,25 @@ local function generic_grammar_elts()
 end
 
 
+-- The dictionaries with the key `URI` in the first value that an outer grammar reads:
+-- the search for URLs needs no walk over all the values then
+local uri_dicts = {}
+local is_first_value = true
+
+local function set_dict_value(dict, key, value)
+  if key == 'URI' and dict.URI == nil and is_first_value then
+    uri_dicts[#uri_dicts + 1] = dict
+  end
+
+  dict[key] = value
+
+  return dict
+end
+
+local function first_value_done()
+  is_first_value = false
+end
+
 -- The values with brackets around them that are read already, for a grammar whose input
 -- is a part of a stream. `ends` has the positions after them by their first positions, or
 -- false for what cannot be read, `base` is where the input starts, and `skipped` is the
@@ -376,6 +395,16 @@ local function get_known_value(pos)
   return known_values.values[known_values.base + pos]
 end
 
+-- Runs one of the outer grammars. Gives what `pcall` gives, and the dictionaries before
+-- that, if there are any
+local function match_outer_grammar(grammar, input)
+  uri_dicts, is_first_value = {}, true
+
+  local ok, value, after = pcall(grammar.match, grammar, input)
+
+  return ok and #uri_dicts > 0 and uri_dicts or nil, ok, value, after
+end
+
 -- Generates the grammars to parse outer elements (external objects in PDF
 -- notation): all the elements of the input, and only the first one, with the
 -- position after it. The second one takes the values that are read already
@@ -387,12 +416,12 @@ local function gen_outer_grammar()
   local sp = (gen.ws + gen.comment) ^ 0
 
   local rules = {
-    EXPR = gen.ws ^ 0 * V("ELT") ^ 0 * gen.ws ^ 0,
+    EXPR = sp * (V("ELT") * (lpeg.P(true) / first_value_done) * V("ELT") ^ 0) ^ -1 * gen.ws ^ 0,
     FIRST = sp * V("ELT") * lpeg.Cp(),
     ELT = V("ARRAY") + V("DICT") + V("ATOM"),
     ATOM = gen.ws ^ 0 * (gen.comment + gen.boolean + gen.ref +
         gen.number * -gen.regular + V("STRING") + gen.id + gen.keyword) * gen.ws ^ 0,
-    DICT = "<<" * sp * lpeg.Cf(lpeg.Ct("") * V("KV_PAIR") ^ 0, rawset) * sp * ">>",
+    DICT = "<<" * sp * lpeg.Cf(lpeg.Ct("") * V("KV_PAIR") ^ 0, set_dict_value) * sp * ">>",
     KV_PAIR = lpeg.Cg(gen.id * sp * V("ELT") * sp),
     ARRAY = "[" * gen.ws ^ 0 * lpeg.Ct(V("ELT") ^ 0) * gen.ws ^ 0 * "]",
     STRING = lpeg.P { gen.str + gen.hexstr },
@@ -1215,8 +1244,9 @@ local function parse_object_grammar(obj, task, pdf, parsed)
 
     if parsed then
       ret, obj_or_err = parsed.ok, parsed.value
+      obj.uri_dicts = parsed.uri_dicts
     else
-      ret, obj_or_err = pcall(pdf_outer_grammar.match, pdf_outer_grammar, obj_dict_span)
+      obj.uri_dicts, ret, obj_or_err = match_outer_grammar(pdf_outer_grammar, obj_dict_span)
     end
 
     if ret then
@@ -1878,8 +1908,7 @@ local function read_cut_members(uncompressed, pdf, starts, members, next_starts)
     known.base, known.skipped = first[i] - 1, 0
     known_values = known
 
-    local ok, value, after = pcall(pdf_first_grammar.match, pdf_first_grammar,
-        uncompressed:span(first[i], len))
+    local dicts, ok, value, after = match_outer_grammar(pdf_first_grammar, uncompressed:span(first[i], len))
     local is_read = ok and after
 
     local nread = math.max(0, len - known.skipped)
@@ -1888,6 +1917,7 @@ local function read_cut_members(uncompressed, pdf, starts, members, next_starts)
 
     if is_read then
       members[starts[i]].value = value
+      members[starts[i]].uri_dicts = dicts
     end
 
     if is_bracketed(uncompressed, first[i]) then
@@ -1993,9 +2023,9 @@ local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nob
         end
 
         local span = uncompressed:span(start + 1, span_len)
-        local ok, value = pcall(pdf_outer_grammar.match, pdf_outer_grammar, span)
+        local dicts, ok, value = match_outer_grammar(pdf_outer_grammar, span)
 
-        members[start] = { ok = ok, value = value }
+        members[start] = { ok = ok, value = value, uri_dicts = dicts }
 
         if ok and type(value) ~= 'table' and start + span_len < total then
           -- The next offset can lead inside of this member. Then nothing is there but
@@ -3297,69 +3327,68 @@ local function search_text(task, pdf, mpart)
   end
 end
 
--- This function searches objects for `/URI` key and parses it's content
+-- The part of the time of a file that the search for URLs has in any case. To make an
+-- URL takes less than to parse the object that has it
+local url_time_share = 0.5
+
+-- Makes URLs of the values that the parsed objects have for the key `/URI`
 local function search_urls(task, pdf, mpart)
-  local function recursive_object_traverse(obj, dict, rec, seen)
-    if rec > 10 then
-      lua_util.debugm(N, task, 'object %s:%s recurses too much',
-          obj.major, obj.minor)
-      return
+  -- The objects that are parsed are worth a look when the time of the file has
+  -- ended as well, and a look costs much less than the parsing did
+  local extra_time = rspamd_util.get_ticks() +
+      (pdf.end_timestamp - pdf.start_timestamp) * url_time_share
+  local work, nurls = 0, 0
+  -- Strings that are too long for a usual link take the most of the time, and they are
+  -- read after all the others
+  local long_ones = {}
+
+  -- Returns false if the time has ended
+  local function add_url(v, obj)
+    -- What an URL takes besides of its length is as much as for some bytes
+    work = work + #v + 64
+
+    if work >= 65536 then
+      work = 0
+
+      if rspamd_util.get_ticks() >= extra_time and
+          (pdf.timeout_processing or pdf_deadline_exceeded(pdf)) then
+        lua_util.debugm(N, task, 'pdf: timeout searching for urls after spending %s seconds, %s urls found',
+            pdf.timeout_processing, nurls)
+
+        return false
+      end
     end
-    -- Defensive: ensure dict is actually a table we can iterate
-    if type(dict) ~= 'table' then
-      return
+
+    -- Wrap URL creation in pcall to handle malformed URLs
+    local url_ok, url = pcall(rspamd_url.create, task:get_mempool(), v, { 'content' })
+
+    if url_ok and url then
+      lua_util.debugm(N, task, 'found url %s in object %s:%s',
+          v, obj.major, obj.minor)
+      nurls = nurls + 1
+      task:inject_url(url, mpart)
     end
 
-    -- A table reached by two paths is not walked again, or shared tables
-    -- would make the walk exponential in the depth. It is walked again only
-    -- when it is reached closer to the top than before: what was beyond the
-    -- depth limit the first time can be within it now
-    local seen_at = seen[dict]
+    return true
+  end
 
-    if seen_at and seen_at <= rec then
-      return
-    end
+  for _, obj in ipairs(pdf.objects) do
+    for _, dict in ipairs(obj.uri_dicts or {}) do
+      local v = dict.URI
 
-    seen[dict] = rec
-
-    for k, v in pairs(dict) do
-      if type(v) == 'table' then
-        recursive_object_traverse(obj, v, rec + 1, seen)
-      elseif k == 'URI' then
-        v = maybe_dereference_object(v, pdf, task)
-        if type(v) == 'string' then
-          -- Wrap URL creation in pcall to handle malformed URLs
-          local url_ok, url = pcall(rspamd_url.create, task:get_mempool(), v, { 'content' })
-
-          if url_ok and url then
-            lua_util.debugm(N, task, 'found url %s in object %s:%s',
-                v, obj.major, obj.minor)
-            task:inject_url(url, mpart)
-          end
-        elseif type(v) == 'userdata' then
-          -- Handle rspamd_text objects
-          local str_ok, str_v = pcall(tostring, v)
-          if str_ok and str_v then
-            local url_ok, url = pcall(rspamd_url.create, task:get_mempool(), str_v, { 'content' })
-            if url_ok and url then
-              lua_util.debugm(N, task, 'found url %s in object %s:%s',
-                  str_v, obj.major, obj.minor)
-              task:inject_url(url, mpart)
-            end
-          end
+      if type(v) == 'string' then
+        if #v > 4096 then
+          long_ones[#long_ones + 1] = { v, obj }
+        elseif not add_url(v, obj) then
+          return
         end
       end
     end
   end
 
-  for _, obj in ipairs(pdf.objects) do
-    if obj.dict and type(obj.dict) == 'table' then
-      -- Wrap the traversal in pcall to handle any unexpected errors
-      local ok, err = pcall(recursive_object_traverse, obj, obj.dict, 0, {})
-      if not ok then
-        lua_util.debugm(N, task, 'error traversing object %s:%s for URLs: %s',
-            obj.major, obj.minor, err)
-      end
+  for _, long in ipairs(long_ones) do
+    if not add_url(long[1], long[2]) then
+      return
     end
   end
 end
