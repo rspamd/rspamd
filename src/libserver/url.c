@@ -307,6 +307,9 @@ struct url_callback_data {
 	const char *rejected_end;
 	/* Bytes of rejected candidates that were looked at again */
 	gsize rescan_spent;
+	/* Candidates are read in this pool when many of them were rejected */
+	rspamd_mempool_t *candidates_pool;
+	unsigned int nrejected;
 	const char *end;
 	const char *last_at;
 	struct rspamd_url_lookahead lookahead;
@@ -4269,6 +4272,8 @@ rspamd_url_candidate_rejected(struct url_callback_data *cb, const url_match_t *m
 	const char *cand_end = m->m_begin + m->m_len;
 	gsize limit = 65536 + 4 * (gsize) (cb->end - cb->begin);
 
+	cb->nrejected++;
+
 	if (cb->last_at != NULL && cb->last_at >= m->m_begin && cb->last_at <= cand_end) {
 		/* The address of a rejected mailto: is left for the `@` matcher */
 		cb->last_at = NULL;
@@ -4684,6 +4689,69 @@ rspamd_url_find_at_start(rspamd_mempool_t *pool,
 	return FALSE;
 }
 
+/*
+ * Returns the pool to read the next candidate in. A rejected candidate is not used
+ * after that, but what it takes in `cb->pool` stays there. That is fine for a few of
+ * them, as they are in a usual text, and the others have a pool of their own.
+ */
+static rspamd_mempool_t *
+rspamd_url_candidate_pool(struct url_callback_data *cb)
+{
+	static const unsigned int max_rejected = 16;
+	static const gsize max_used = 256 * 1024;
+
+	if (cb->nrejected < max_rejected) {
+		return cb->pool;
+	}
+
+	if (cb->candidates_pool != NULL &&
+		rspamd_mempool_get_used_size(cb->candidates_pool) > max_used) {
+		rspamd_mempool_delete(cb->candidates_pool);
+		cb->candidates_pool = NULL;
+	}
+
+	if (cb->candidates_pool == NULL) {
+		cb->candidates_pool = rspamd_mempool_new_short_lived("url");
+	}
+
+	return cb->candidates_pool;
+}
+
+/* Makes an url of a candidate, `cb->url_str` is the text of it */
+static int
+rspamd_url_parse_candidate(struct url_callback_data *cb,
+						   const url_match_t *m,
+						   rspamd_mempool_t *pool,
+						   struct rspamd_url **purl)
+{
+	struct rspamd_url *url;
+
+	if (m->add_prefix || m->prefix[0] != '\0') {
+		cb->len = m->m_len + strlen(m->prefix);
+		cb->url_str = rspamd_mempool_alloc(pool, cb->len + 1);
+		cb->len = rspamd_snprintf(cb->url_str,
+								  cb->len + 1,
+								  "%s%*s",
+								  m->prefix,
+								  (int) m->m_len,
+								  m->m_begin);
+		cb->prefix_added = TRUE;
+	}
+	else {
+		cb->url_str = rspamd_mempool_alloc(pool, m->m_len + 1);
+		cb->len = rspamd_strlcpy(cb->url_str, m->m_begin, m->m_len + 1);
+		cb->prefix_added = FALSE;
+	}
+
+	url = rspamd_mempool_alloc0(pool, sizeof(struct rspamd_url));
+	g_strstrip(cb->url_str);
+	*purl = url;
+
+	return rspamd_url_parse(url, cb->url_str,
+							strlen(cb->url_str), pool,
+							RSPAMD_URL_PARSE_TEXT, cb->lua_state);
+}
+
 static int
 rspamd_url_trie_generic_callback_common(struct rspamd_multipattern *mp,
 										unsigned int strnum,
@@ -4711,7 +4779,6 @@ rspamd_url_trie_generic_callback_common(struct rspamd_multipattern *mp,
 
 	matcher = &g_array_index(cb->matchers, struct url_matcher,
 							 strnum);
-	pool = cb->pool;
 
 	if ((matcher->flags & URL_MATCHER_FLAG_NOHTML) && cb->how == RSPAMD_URL_FIND_STRICT) {
 		/* Do not try to match non-html like urls in html texts, continue matching */
@@ -4754,30 +4821,15 @@ rspamd_url_trie_generic_callback_common(struct rspamd_multipattern *mp,
 
 	if (matcher->start(cb, pos, &m) &&
 		matcher->end(cb, pos, &m)) {
-		if (m.add_prefix || matcher->prefix[0] != '\0') {
-			cb->len = m.m_len + strlen(matcher->prefix);
-			cb->url_str = rspamd_mempool_alloc(cb->pool, cb->len + 1);
-			cb->len = rspamd_snprintf(cb->url_str,
-									  cb->len + 1,
-									  "%s%*s",
-									  m.prefix,
-									  (int) m.m_len,
-									  m.m_begin);
-			cb->prefix_added = TRUE;
-		}
-		else {
-			cb->url_str = rspamd_mempool_alloc(cb->pool, m.m_len + 1);
-			cb->len = rspamd_strlcpy(cb->url_str, m.m_begin, m.m_len + 1);
-			cb->prefix_added = FALSE;
-		}
-
 		cb->start = m.m_begin;
+		pool = rspamd_url_candidate_pool(cb);
+		rc = rspamd_url_parse_candidate(cb, &m, pool, &url);
 
-		url = rspamd_mempool_alloc0(pool, sizeof(struct rspamd_url));
-		g_strstrip(cb->url_str);
-		rc = rspamd_url_parse(url, cb->url_str,
-							  strlen(cb->url_str), pool,
-							  RSPAMD_URL_PARSE_TEXT, cb->lua_state);
+		if (rc == URI_ERRNO_OK && url->hostlen > 0 && pool != cb->pool) {
+			/* This one is a result */
+			pool = cb->pool;
+			rc = rspamd_url_parse_candidate(cb, &m, pool, &url);
+		}
 
 		if (rc == URI_ERRNO_OK && url->hostlen > 0) {
 			/* Only an accepted candidate hides the ones that end inside it */
@@ -5070,6 +5122,10 @@ void rspamd_url_find_multiple(rspamd_mempool_t *pool,
 								   in, inlen,
 								   rspamd_url_trie_generic_callback_multiple, &cb, NULL);
 	}
+
+	if (cb.candidates_pool != NULL) {
+		rspamd_mempool_delete(cb.candidates_pool);
+	}
 }
 
 static void rspamd_url_find_in_query_depth(rspamd_mempool_t *pool,
@@ -5273,6 +5329,10 @@ void rspamd_url_find_single(rspamd_mempool_t *pool,
 		rspamd_multipattern_lookup(url_scanner->search_trie_strict,
 								   in, inlen,
 								   rspamd_url_trie_generic_callback_single, &cb, NULL);
+	}
+
+	if (cb.candidates_pool != NULL) {
+		rspamd_mempool_delete(cb.candidates_pool);
 	}
 }
 

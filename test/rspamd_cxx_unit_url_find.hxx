@@ -253,6 +253,54 @@ TEST_SUITE("url_find")
 
 		rspamd_mempool_delete(pool);
 	}
+
+	TEST_CASE("the pool keeps only the urls that are found")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "url_find", 0);
+		url_find_ensure_scanner(pool);
+
+		std::string text;
+		std::vector<std::string> expected;
+		std::vector<std::size_t> positions;
+
+		/* Not a host that a text can have */
+		for (auto i = 0; i < 20000; i++) {
+			text += "http://%/x ";
+
+			if (i % 1000 == 7) {
+				auto url = "http://example.com/" + std::to_string(i);
+
+				positions.push_back(text.size());
+				text += url + " ";
+				expected.push_back(url);
+			}
+		}
+
+		std::vector<url_find_hit> hits;
+		const auto used = rspamd_mempool_get_used_size(pool);
+
+		rspamd_url_find_multiple(pool, text.data(), text.size(), RSPAMD_URL_FIND_ALL,
+								 nullptr, url_find_collect_cb, &hits, nullptr);
+		CHECK(rspamd_mempool_get_used_size(pool) - used < 64 * 1024);
+
+		REQUIRE(hits.size() == expected.size());
+		for (std::size_t i = 0; i < hits.size(); i++) {
+			CHECK(hits[i].url == expected[i]);
+			CHECK(hits[i].start == positions[i]);
+			CHECK(hits[i].end == positions[i] + expected[i].size());
+		}
+
+		/* The first one that is found is the same as well */
+		std::vector<url_find_hit> first;
+		const auto pos = text.find("http://example.com/1007");
+
+		rspamd_url_find_single(pool, text.data() + 1000, pos + 50 - 1000, RSPAMD_URL_FIND_ALL,
+							   url_find_collect_cb, &first);
+		REQUIRE(first.size() == 1);
+		CHECK(first[0].url == expected[1]);
+
+		rspamd_mempool_delete(pool);
+	}
 }
 
 #endif
