@@ -136,6 +136,7 @@ local config = {
 local processors = {}
 -- PDF objects outer grammar in LPEG style (performing table captures)
 local pdf_outer_grammar
+local pdf_first_grammar
 local pdf_text_grammar
 
 -- Used to match objects
@@ -345,7 +346,38 @@ local function generic_grammar_elts()
 end
 
 
--- Generates a grammar to parse outer elements (external objects in PDF notation)
+-- The values with brackets around them that are read already, for a grammar whose input
+-- is a part of a stream. `ends` has the positions after them by their first positions, or
+-- false for what cannot be read, `base` is where the input starts, and `skipped` is the
+-- number of bytes that were not read again
+local no_known_values = { base = 0, skipped = 0, ends = {}, values = {} }
+local known_values = no_known_values
+
+-- `pos` is after the first byte of the value here
+local function skip_known_value(_, pos)
+  local known = known_values
+  local after = known.ends[known.base + pos - 1]
+
+  if not after then
+    return false
+  end
+
+  known.skipped = known.skipped + after - known.base - pos
+
+  return after - known.base
+end
+
+local function is_not_known(_, pos)
+  return known_values.ends[known_values.base + pos] == nil
+end
+
+local function get_known_value(pos)
+  return known_values.values[known_values.base + pos]
+end
+
+-- Generates the grammars to parse outer elements (external objects in PDF
+-- notation): all the elements of the input, and only the first one, with the
+-- position after it. The second one takes the values that are read already
 local function gen_outer_grammar()
   local V = lpeg.V
   local gen = generic_grammar_elts()
@@ -353,9 +385,9 @@ local function gen_outer_grammar()
   -- as well
   local sp = (gen.ws + gen.comment) ^ 0
 
-  return lpeg.P {
-    "EXPR";
+  local rules = {
     EXPR = gen.ws ^ 0 * V("ELT") ^ 0 * gen.ws ^ 0,
+    FIRST = sp * V("ELT") * lpeg.Cp(),
     ELT = V("ARRAY") + V("DICT") + V("ATOM"),
     ATOM = gen.ws ^ 0 * (gen.comment + gen.boolean + gen.ref +
         gen.number * -gen.regular + V("STRING") + gen.id + gen.keyword) * gen.ws ^ 0,
@@ -364,6 +396,19 @@ local function gen_outer_grammar()
     ARRAY = "[" * gen.ws ^ 0 * lpeg.Ct(V("ELT") ^ 0) * gen.ws ^ 0 * "]",
     STRING = lpeg.P { gen.str + gen.hexstr },
   }
+
+  rules[1] = "EXPR"
+  local all = lpeg.P(rules)
+  local known = lpeg.Cp() * lpeg.Cmt(1, skip_known_value) / get_known_value
+  local not_known = lpeg.Cmt(true, is_not_known)
+
+  rules[1] = "FIRST"
+
+  for name, start in pairs({ ARRAY = "[", DICT = "<<", STRING = lpeg.S("(<") - "<<" }) do
+    rules[name] = #lpeg.P(start) * (known + not_known * rules[name])
+  end
+
+  return all, lpeg.P(rules)
 end
 
 -- Calculate text quality confidence score using UTF-8 aware analysis
@@ -431,6 +476,20 @@ local function calculate_text_confidence(text)
   score = score + space_score * 0.15
 
   return score
+end
+
+-- Bytes that are white space
+local ws_bytes = { [0] = true, [9] = true, [10] = true, [12] = true, [13] = true, [32] = true }
+-- Bytes that an array or a dictionary can have inside only as a part of
+-- something: `(`, `)`, `<`, `>`, `[`, `]`, `{`, `}`, and `%` that starts a comment
+local bracket_bytes = {
+  [40] = true, [41] = true, [60] = true, [62] = true, [91] = true, [93] = true,
+  [123] = true, [125] = true, [37] = true,
+}
+local hex_bytes = {}
+
+for c in ('0123456789abcdefABCDEF'):gmatch('.') do
+  hex_bytes[c:byte()] = true
 end
 
 -- Marks the start of a text object in the instructions of a content stream
@@ -577,7 +636,7 @@ end
 -- Call immediately on require
 compile_tries()
 config_module()
-pdf_outer_grammar = gen_outer_grammar()
+pdf_outer_grammar, pdf_first_grammar = gen_outer_grammar()
 pdf_text_grammar = gen_text_grammar()
 
 local function extract_text_data(specific)
@@ -596,6 +655,31 @@ end
 -- Generates index for major/minor pair
 local function obj_ref(major, minor)
   return major * 10.0 + 1.0 / (minor + 1.0)
+end
+
+-- Sorts a list of numbers, or a list with the function `less` for its elements. The
+-- time for it does not depend on the order that the list has before
+local function sort_list(list, less)
+  for i = 2, #list do
+    local ordered
+
+    if less then
+      ordered = not less(list[i], list[i - 1])
+    else
+      ordered = list[i - 1] <= list[i]
+    end
+
+    if not ordered then
+      for j = #list, 2, -1 do
+        local k = math.random(j)
+        list[j], list[k] = list[k], list[j]
+      end
+
+      table.sort(list, less)
+
+      return
+    end
+  end
 end
 
 -- Return indirect object reference (if needed)
@@ -845,8 +929,10 @@ local function maybe_extract_object_stream(obj, pdf, task)
 end
 
 local dict_start_patt = lpeg.S('\0 \r\n\t\f') ^ 0 * lpeg.P('<<')
+local bracket_start_patt = lpeg.S('\0 \r\n\t\f') ^ 0 * lpeg.S('<[(')
 
-local function parse_object_grammar(obj, task, pdf)
+-- `parsed` is what the matcher has given for the object before, if it was called
+local function parse_object_grammar(obj, task, pdf, parsed)
   -- Parse grammar
   local obj_dict_span
   if obj.stream then
@@ -856,7 +942,13 @@ local function parse_object_grammar(obj, task, pdf)
   end
 
   if obj_dict_span:len() < config.max_processing_size then
-    local ret, obj_or_err = pcall(pdf_outer_grammar.match, pdf_outer_grammar, obj_dict_span)
+    local ret, obj_or_err
+
+    if parsed then
+      ret, obj_or_err = parsed.ok, parsed.value
+    else
+      ret, obj_or_err = pcall(pdf_outer_grammar.match, pdf_outer_grammar, obj_dict_span)
+    end
 
     if ret then
       if type(obj_or_err) ~= 'table' and dict_start_patt:match(obj_dict_span) then
@@ -1276,15 +1368,245 @@ end
 
 -- This function is intended to unpack objects from ObjStm crappy structure
 local compound_obj_grammar
+-- Gives the position of a value after white space and comments
+local value_start_patt
 local function compound_obj_grammar_gen()
   if not compound_obj_grammar then
     local gen = generic_grammar_elts()
     compound_obj_grammar = gen.ws ^ 0 * (gen.comment * gen.ws ^ 1) ^ 0 *
         lpeg.Ct(lpeg.Ct(gen.number * gen.ws ^ 1 * gen.number * gen.ws ^ 0) ^ 1)
+    value_start_patt = (gen.ws + gen.comment) ^ 0 * lpeg.Cp()
   end
 
   return compound_obj_grammar
 end
+
+-- Tells if what starts at `pos` can only end with a bracket
+local function is_bracketed(data, pos)
+  return bracket_start_patt:match(data, pos) ~= nil
+end
+
+-- Finds the values that start at the offsets `starts` of an object stream, which are in
+-- order: gives the positions of their first bytes, after white space and comments, and
+-- the positions after their last ones, or false for a bracket that is never closed.
+--
+-- What there is from some position on depends only on the bytes after it. So one pass
+-- from the end of the stream to its start is enough for all the values, whatever of
+-- them is inside of others
+local function find_values(input, starts)
+  local byte = string.byte
+  local data = tostring(input)
+  local first, last = {}, {}
+  local nstart = #starts
+  -- The brackets that close something: `)`, and then `]` and `>>` together. For each of
+  -- them there is its position and what is known for the position after it
+  local str_pos, str_closer, str_outer, nstr = {}, {}, {}, 0
+  local pos, outer, npos = {}, {}, 0
+  -- For the position after the current one: the closing bracket that comes first and is
+  -- not of something that is opened after this position (by its number, 0 if there is
+  -- none), when it is inside of a string and when it is not
+  local in_str, in_any = 0, 0
+  -- The same for the next position
+  local in_str2, in_any2 = 0, 0
+  -- The value after white space and comments: its first byte, and the end of it
+  local value, value_end = #data + 1, false
+  -- All of these for the end of the line
+  local eol_any, eol_value, eol_end = 0, #data + 1, false
+  -- Where a name, a number or a word that has the position in it ends
+  local word_end = #data + 1
+  -- The end of a string of hex digits that has the position in it, or false
+  local hex_end, hex_any = false, 0
+
+  for i = #data, 1, -1 do
+    local c = byte(data, i)
+    local cur_str, cur_any = in_str, in_any
+    local is_word = false
+
+    if ws_bytes[c] then
+      if c == 10 or c == 13 or c == 12 then
+        eol_any, eol_value, eol_end = cur_any, value, value_end
+      end
+    elseif c == 37 then
+      cur_any, value, value_end = eol_any, eol_value, eol_end
+      hex_end = false
+    elseif not bracket_bytes[c] then
+      value, value_end = i, word_end
+      -- A slash starts a name, and is not inside of one
+      is_word = c ~= 47
+
+      if c == 92 then
+        -- Inside of a string, the byte after it is not a bracket
+        cur_str = in_str2
+      end
+
+      if not hex_bytes[c] then
+        hex_end = false
+      end
+    else
+      value, value_end = i, false
+
+      if c == 40 then
+        if in_str > 0 then
+          value_end = str_pos[in_str] + 1
+          cur_str, cur_any = str_outer[in_str], str_closer[in_str]
+        else
+          cur_any = 0
+        end
+      elseif c == 41 then
+        nstr = nstr + 1
+        str_pos[nstr], str_outer[nstr], str_closer[nstr] = i, in_str, in_any
+        cur_str, cur_any = nstr, 0
+      elseif c == 93 then
+        npos = npos + 1
+        pos[npos], outer[npos] = i, in_any
+        cur_any = npos
+      elseif c == 62 and byte(data, i + 1) == 62 then
+        npos = npos + 1
+        pos[npos], outer[npos] = i, in_any2
+        cur_any = npos
+      elseif c == 91 or (c == 60 and byte(data, i + 1) == 60) then
+        local closer = c == 91 and in_any or in_any2
+        cur_any = 0
+
+        if closer > 0 and byte(data, pos[closer]) == c + 2 then
+          value_end = pos[closer] + (c == 91 and 1 or 2)
+          cur_any = outer[closer]
+        end
+      elseif c == 60 and hex_end then
+        value_end, cur_any = hex_end, hex_any
+      else
+        cur_any = 0
+      end
+
+      if c == 62 then
+        hex_end, hex_any = i + 1, in_any
+      else
+        hex_end = false
+      end
+    end
+
+    if not is_word then
+      word_end = i
+    end
+
+    in_str2, in_any2 = in_str, in_any
+    in_str, in_any = cur_str, cur_any
+
+    while nstart > 0 and starts[nstart] == i - 1 do
+      first[nstart], last[nstart] = value, value_end
+      nstart = nstart - 1
+    end
+  end
+
+  return first, last
+end
+
+-- What is read of an object stream more than once for the members that are not before the
+-- next one of the list, if they are inside of the strings or comments of others
+local max_shared_size = 4 * 1024 * 1024
+-- The memory in kilobytes that the members of an object stream can take in this case
+local max_shared_memory = 256 * 1024
+
+-- Reads the members of an object stream that the offset of another member cuts,
+-- each of them up to its own end. `members` has what is known by their `starts`, and
+-- `next_starts` has where the next pair of the list leads to.
+--
+-- Members can be inside of each other. The shortest ones are read first, and the ones
+-- around them take their values, so the elements of arrays and dictionaries are read
+-- once. A string or a comment can also have members inside, and it is read again for
+-- each of them. The members that are before the next one of the list, as they normally
+-- are, come first, and the limits for them are the time of the file and the memory. The
+-- others have a limit for the size as well. Strings are the last ones of both
+local function read_cut_members(uncompressed, pdf, starts, members, next_starts)
+  if #starts == 0 or pdf_deadline_exceeded(pdf) then
+    return
+  end
+
+  local first, last = find_values(uncompressed, starts)
+  local total = #uncompressed
+  local limit = total + max_shared_size
+  local order = {}
+
+  for i = 1, #starts do
+    if last[i] then
+      local pos = first[i]
+      local len = last[i] - pos
+      local next_start = next_starts[starts[i]]
+      local is_before_next = next_start >= last[i] - 1
+
+      if not is_bracketed(uncompressed, pos) then
+        -- A number can be the first part of a reference
+        len = math.min(len + 128, (is_before_next and next_start or total) - pos + 1)
+      end
+
+      if len < config.max_processing_size then
+        local byte1, byte2 = uncompressed:byte(pos, pos + 1)
+        local is_container = byte1 == 91 or (byte1 == 60 and byte2 == 60)
+
+        -- By the length, and then by the number
+        order[#order + 1] = (is_before_next and 0 or 2 ^ 47) + (is_container and 0 or 2 ^ 46) +
+            len * 2 ^ 20 + i
+      end
+    end
+  end
+
+  sort_list(order)
+
+  local known = { base = 0, skipped = 0, ends = {}, values = {} }
+  local done, work = 0, 0
+  local max_memory = collectgarbage('count') + max_shared_memory
+
+  for n, key in ipairs(order) do
+    if done > limit and key >= 2 ^ 47 then
+      pdf.flags.decode_limit = true
+      break
+    end
+
+    local i = key % 2 ^ 20
+    local len = (key % 2 ^ 46 - i) / 2 ^ 20
+
+    if n % 100 == 0 or work > 32768 then
+      if pdf_deadline_exceeded(pdf) then
+        break
+      end
+
+      work = 0
+
+      if collectgarbage('count') > max_memory then
+        collectgarbage()
+
+        -- It is too much if the most of it is not garbage
+        if collectgarbage('count') > max_memory - max_shared_memory / 2 then
+          pdf.flags.decode_limit = true
+          break
+        end
+      end
+    end
+
+    known.base, known.skipped = first[i] - 1, 0
+    known_values = known
+
+    local ok, value, after = pcall(pdf_first_grammar.match, pdf_first_grammar,
+        uncompressed:span(first[i], len))
+    local is_read = ok and after
+
+    local nread = math.max(0, len - known.skipped)
+
+    done, work = done + nread, work + nread
+
+    if is_read then
+      members[starts[i]].value = value
+    end
+
+    if is_bracketed(uncompressed, first[i]) then
+      known.values[first[i]] = value
+      known.ends[first[i]] = is_read and first[i] + after - 1
+    end
+  end
+
+  known_values = no_known_values
+end
+
 local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nobjs)
   -- First, we need to parse data line by line likely to find a line
   -- that consists of pairs of numbers
@@ -1319,75 +1641,137 @@ local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nob
       elts[i] = nil
     end
 
+    -- A member ends where the next one starts. The pairs can be in any order, and
+    -- several of them can name the same place, so the next one is looked for by
+    -- the offsets: this way no part of the stream belongs to two members
+    local total = #uncompressed
+    local member_starts = {}
+    local starts = {}
+    -- Where the pair after the one for this offset leads to
+    local next_starts = {}
+    local ordered = true
+
     for i, pair in ipairs(elts) do
-      -- An ObjStm is the cheapest way to manufacture objects: a small
-      -- compressed stream expands into as many members as it likes, so both the
-      -- global ceiling and the deadline have to be honoured while unpacking
+      local offset = type(pair) == 'table' and pair[1] and pair[2] and math.floor(pair[2] + first)
+
+      if offset and offset >= 0 and offset < total then
+        local n = #starts
+        ordered = ordered and (n == 0 or starts[n] < offset)
+        starts[n + 1] = offset
+        member_starts[i] = offset
+
+        local next_pair = elts[i + 1]
+        next_starts[offset] = math.max(next_starts[offset] or 0,
+            math.min(next_pair and next_pair[2] and math.floor(next_pair[2] + first) or total, total))
+      else
+        lua_util.debugm(N, task, 'invalid pair in compound object at index %s', i)
+      end
+    end
+
+    if not ordered then
+      sort_list(starts)
+    end
+
+    local member_ends = {}
+    local next_start = total
+
+    for i = #starts, 1, -1 do
+      if starts[i] < next_start then
+        member_ends[starts[i]] = next_start
+        next_start = starts[i]
+      end
+    end
+
+    -- What the members are, by the places where they start
+    local members = {}
+    local cut, ncut = {}, 0
+
+    for i, start in ipairs(starts) do
+      local span_len = member_ends[start] - start
+
+      if not members[start] and span_len < config.max_processing_size then
+        -- An ObjStm is the cheapest way to manufacture objects: a small
+        -- compressed stream expands into as many members as it likes, so both the
+        -- global ceiling and the deadline have to be honoured while unpacking
+        if (i % 100 == 0 or span_len > 32768) and pdf_deadline_exceeded(pdf) then
+          lua_util.debugm(N, task, 'pdf: timeout unpacking a compound object after spending %s seconds, ' ..
+              '%s elements processed',
+              pdf.timeout_processing, i)
+          break
+        end
+
+        local span = uncompressed:span(start + 1, span_len)
+        local ok, value = pcall(pdf_outer_grammar.match, pdf_outer_grammar, span)
+
+        members[start] = { ok = ok, value = value }
+
+        if ok and type(value) ~= 'table' and start + span_len < total then
+          -- The next offset can lead inside of this member. Then nothing is there but
+          -- white space, or a bracket that is not closed, where the matcher gives the
+          -- position that it has reached, or a part of a plain value. Such a part
+          -- looks like a whole one, so it is not taken for a part if the pairs are
+          -- in order
+          local value_pos = value_start_patt:match(span)
+          local is_cut = not ordered
+
+          if value_pos > span_len then
+            is_cut = true
+          elseif is_bracketed(span, value_pos) then
+            is_cut = type(value) == 'number'
+          end
+
+          if is_cut then
+            ncut = ncut + 1
+            cut[ncut] = start
+          end
+        end
+      end
+    end
+
+    read_cut_members(uncompressed, pdf, cut, members, next_starts)
+
+    -- The objects are the ones that the pairs name, in the order of the pairs
+    local known = {}
+
+    for i, pair in ipairs(elts) do
       if stored >= config.max_total_pdf_objects then
         lua_util.debugm(N, task, 'pdf: reached the total object limit (%s) while unpacking a compound object',
             config.max_total_pdf_objects)
         break
       end
 
-      if i % 100 == 0 then
-        local now = rspamd_util.get_ticks()
-
-        if now >= pdf.end_timestamp then
-          pdf.timeout_processing = now - pdf.start_timestamp
-
-          lua_util.debugm(N, task, 'pdf: timeout unpacking a compound object after spending %s seconds, ' ..
-              '%s elements processed',
-              pdf.timeout_processing, i)
-          break
-        end
+      if i % 100 == 0 and pdf_deadline_exceeded(pdf) then
+        lua_util.debugm(N, task, 'pdf: timeout storing a compound object after spending %s seconds, ' ..
+            '%s elements processed',
+            pdf.timeout_processing, i)
+        break
       end
 
-      -- Defensive: check pair is a valid table
-      if type(pair) ~= 'table' or not pair[1] or not pair[2] then
-        lua_util.debugm(N, task, 'invalid pair in compound object at index %s', i)
-      else
-        local obj_number, offset = pair[1], pair[2]
+      local start = member_starts[i]
 
-        offset = offset + first
-        if offset < #uncompressed then
-          local span_len
-          if i == #elts then
-            span_len = #uncompressed - offset
-          else
-            local next_pair = elts[i + 1]
-            if type(next_pair) == 'table' and next_pair[2] then
-              span_len = (next_pair[2] + first) - offset
-            else
-              span_len = #uncompressed - offset
-            end
-          end
+      if start and known[start] ~= nil then
+        -- The same bytes under another number are the same object
+        if known[start] then
+          pdf.ref[obj_ref(pair[1], 0)] = known[start]
+        end
+      elseif start and (members[start] or member_ends[start] - start >= config.max_processing_size) then
+        local obj_number = pair[1]
+        local ref = obj_ref(obj_number, 0)
+        local obj = {
+          [pdf_obj_marker] = true,
+          major = obj_number,
+          minor = 0, -- Implicit
+          data = uncompressed:span(start + 1, member_ends[start] - start),
+          ref = ref
+        }
 
-          if span_len > 0 and offset + span_len <= #uncompressed then
-            -- Wrap span extraction in pcall
-            local span_ok, span_data = pcall(function()
-              return uncompressed:span(offset + 1, span_len)
-            end)
-            if not span_ok or not span_data then
-              lua_util.debugm(N, task, 'cannot extract span for compound object %s', obj_number)
-            else
-              local obj = {
-                [pdf_obj_marker] = true,
-                major = obj_number,
-                minor = 0, -- Implicit
-                data = span_data,
-                ref = obj_ref(obj_number, 0)
-              }
-              parse_object_grammar(obj, task, pdf)
+        parse_object_grammar(obj, task, pdf, members[start])
+        known[start] = false
 
-              if obj.dict then
-                stored = stored + 1
-                pdf.objects[stored] = obj
-              end
-            end
-          else
-            lua_util.debugm(N, task, 'invalid span_len for compound object %s:%s; offset = %s, len = %s',
-                pair[1], pair[2], offset + span_len, #uncompressed)
-          end
+        if obj.dict then
+          stored = stored + 1
+          pdf.objects[stored] = obj
+          known[start] = pdf.ref[ref]
         end
       end
     end
