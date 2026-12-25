@@ -33,6 +33,7 @@
 #include "libutil/cxx/hash_util.hxx"
 #include <memory>
 #include <string>
+#include <string_view>
 #include "function2/function2.hpp"
 
 namespace rspamd::css {
@@ -44,8 +45,20 @@ namespace rspamd::html {
 
 struct html_block;
 
+/*
+ * The parts of the base url that links are joined to, each from its start
+ */
+struct html_base_parts {
+	std::string_view scheme;      /* Without the colon */
+	std::string_view authority;   /* Up to the end of the host and port */
+	std::string_view directory;   /* Up to the last slash of the path, may be empty */
+	std::string_view path;        /* Up to the query */
+	std::string_view no_fragment; /* Up to the fragment */
+};
+
 struct html_content {
 	struct rspamd_url *base_url = nullptr;
+	html_base_parts base_parts;
 	struct html_tag *root_tag = nullptr;
 	int flags = 0;
 	std::vector<bool> tags_seen;
