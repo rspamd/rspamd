@@ -19,6 +19,7 @@
 #include "html_entities.hxx"
 #include "libserver/css/css_selector.hxx"
 #include "libserver/task.h"
+#include "libserver/cfg_file.h"
 
 #include <vector>
 #include "contrib/fmt/include/fmt/core.h"
@@ -1289,6 +1290,103 @@ TEST_SUITE("html")
 		CHECK(div->find_component<html_component_opacity>().value()->get_numeric_value() == doctest::Approx(0.5));
 		CHECK(div->find_component<html_component_tabindex>().value()->get_numeric_value() == -3);
 
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("html urls that are known take no memory of the task")
+	{
+		rspamd_url_init(NULL);
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(),
+										"html", 0);
+		auto *url_set = kh_init(rspamd_url_hash);
+		struct rspamd_task fake_task;
+		memset(&fake_task, 0, sizeof(fake_task));
+		fake_task.task_pool = pool;
+
+		auto process = [&](const std::string &input) -> html_content * {
+			GByteArray *tmp = g_byte_array_sized_new(input.size());
+			g_byte_array_append(tmp, (const uint8_t *) input.data(), input.size());
+			auto *hc = html_process_input(&fake_task, tmp, nullptr, url_set, nullptr, true, nullptr);
+			g_byte_array_free(tmp, TRUE);
+			REQUIRE(hc != nullptr);
+
+			return hc;
+		};
+
+		constexpr const auto nlinks = 200;
+		const auto base = "http://1.2.3.4/" + std::string(2000, 'a') + "/";
+		std::string input = "<html><head><base href=\"" + base + "\"></head><body>";
+
+		for (auto i = 0; i < nlinks; i++) {
+			input += "<a href=x>1</a><img src=x><a href=y>2</a>";
+		}
+
+		const auto used = rspamd_mempool_get_used_size(pool);
+		auto *hc = process(input);
+		CHECK(rspamd_mempool_get_used_size(pool) - used < nlinks * 3000);
+
+		/* The base is not a url of the message */
+		CHECK(kh_size(url_set) == 2);
+
+		auto found = 0;
+		hc->traverse_all_tags([&](const html_tag *t) -> bool {
+			if (t->id == Tag_A) {
+				REQUIRE(std::holds_alternative<rspamd_url *>(t->extra));
+				auto *url = std::get<rspamd_url *>(t->extra);
+				CHECK(rspamd_url_set_get(url_set, url) == url);
+				CHECK(std::string_view{url->string, url->urllen} == base + (found % 2 == 0 ? "x" : "y"));
+				CHECK(url->count >= nlinks);
+				found++;
+			}
+
+			return true;
+		});
+		CHECK(found == nlinks * 2);
+		CHECK(hc->images.size() == nlinks);
+
+		for (const auto *img: hc->images) {
+			REQUIRE(img->url != nullptr);
+			CHECK(std::string_view{img->url->string, img->url->urllen} == base + "x");
+			CHECK((img->flags & RSPAMD_HTML_FLAG_IMAGE_EXTERNAL) != 0);
+		}
+
+		/* A second base is not used, whatever number of them is there */
+		input = "<html><head><base href=\"" + base + "\">";
+
+		for (auto i = 0; i < nlinks; i++) {
+			input += "<base href=b" + std::to_string(i) + ">";
+		}
+
+		const auto used_before = rspamd_mempool_get_used_size(pool);
+		hc = process(input + "</head><body><a href=z>3</a>");
+		CHECK(rspamd_mempool_get_used_size(pool) - used_before < nlinks * 3000);
+		CHECK(kh_size(url_set) == 3);
+
+		/* No place for new urls: the known ones are found, and the others are not kept */
+		auto cfg = std::make_unique<struct rspamd_config>();
+		memset(cfg.get(), 0, sizeof(*cfg));
+		cfg->max_urls = 3;
+		cfg->max_html_len = 1024 * 1024;
+		fake_task.cfg = cfg.get();
+		hc = process("<html><head><base href=\"" + base + "\"></head><body>"
+														  "<a href=n>1</a><img src=n><a href=y>2</a><img src=y>");
+		CHECK(kh_size(url_set) == 3);
+		found = 0;
+		hc->traverse_all_tags([&](const html_tag *t) -> bool {
+			if (t->id == Tag_A) {
+				CHECK(std::holds_alternative<rspamd_url *>(t->extra) == (t->find_href() == "y"));
+				found++;
+			}
+
+			return true;
+		});
+		CHECK(found == 2);
+		REQUIRE(hc->images.size() == 2);
+		CHECK(hc->images[0]->url == nullptr);
+		REQUIRE(hc->images[1]->url != nullptr);
+		CHECK(std::string_view{hc->images[1]->url->string, hc->images[1]->url->urllen} == base + "y");
+
+		kh_destroy(rspamd_url_hash, url_set);
 		rspamd_mempool_delete(pool);
 	}
 

@@ -56,9 +56,20 @@ struct html_base_parts {
 	std::string_view no_fragment; /* Up to the fragment */
 };
 
+struct html_mempool_deleter {
+	void operator()(rspamd_mempool_t *pool) const
+	{
+		rspamd_mempool_delete(pool);
+	}
+};
+
 struct html_content {
 	struct rspamd_url *base_url = nullptr;
 	html_base_parts base_parts;
+	/* The last link that was joined to the base url */
+	std::string joined_link;
+	/* A pool for the urls of joined links that are not kept */
+	std::unique_ptr<rspamd_mempool_t, html_mempool_deleter> joined_pool;
 	struct html_tag *root_tag = nullptr;
 	int flags = 0;
 	std::vector<bool> tags_seen;
