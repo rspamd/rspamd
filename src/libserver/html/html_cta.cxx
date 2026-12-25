@@ -29,6 +29,8 @@
 #include "libutil/heap.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -129,11 +131,8 @@ static auto optional_attr_contains_any(const std::optional<std::string_view> &at
 
 static auto to_lower_ascii(std::string_view input) -> std::string
 {
-	std::string out;
-	out.reserve(input.size());
-	for (auto ch: input) {
-		out.push_back(static_cast<char>(g_ascii_tolower(static_cast<guchar>(ch))));
-	}
+	std::string out{input};
+	rspamd_str_lc(out.data(), out.size());
 	return out;
 }
 
@@ -185,6 +184,68 @@ static constexpr auto cta_keywords = rspamd::array_of<std::string_view>(
 	"update", "login", "log in", "sign in", "sign up", "signup", "register",
 	"download", "upgrade", "continue", "next", "open", "submit", "apply",
 	"approve", "activate", "subscribe");
+
+/*
+ * Looks for all the keywords in one pass over a text. Each character of each
+ * keyword has a bit, and the bit is set while the text that was read ends with
+ * the keyword up to this character. A keyword does not cross the words of the
+ * state, so a set bit moves to the next character by a shift.
+ */
+class keyword_search {
+	static constexpr std::size_t nwords = 3;
+	using bits = std::array<std::uint64_t, nwords>;
+
+	std::array<bits, 256> chars{};
+	bits first{};
+	bits last{};
+
+public:
+	template<std::size_t N>
+	constexpr explicit keyword_search(const std::array<std::string_view, N> &keywords)
+	{
+		std::array<std::size_t, nwords> used{};
+
+		for (auto kw: keywords) {
+			std::size_t word = 0;
+
+			/* If the keywords need more words, then this does not compile */
+			while (used[word] + kw.size() > 64) {
+				word++;
+			}
+
+			first[word] |= std::uint64_t{1} << used[word];
+
+			for (auto ch: kw) {
+				chars[static_cast<unsigned char>(ch)][word] |= std::uint64_t{1} << used[word]++;
+			}
+
+			last[word] |= std::uint64_t{1} << (used[word] - 1);
+		}
+	}
+
+	[[nodiscard]] auto found_in(std::string_view text) const -> bool
+	{
+		bits state{};
+
+		for (auto ch: text) {
+			const auto &mask = chars[static_cast<unsigned char>(ch)];
+			std::uint64_t found = 0;
+
+			for (std::size_t i = 0; i < nwords; i++) {
+				state[i] = ((state[i] << 1) | first[i]) & mask[i];
+				found |= state[i] & last[i];
+			}
+
+			if (found != 0) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+};
+
+static constexpr keyword_search cta_keyword_search{cta_keywords};
 
 static auto is_service_link_tag(const html_tag &tag, const rspamd_url &url) -> bool
 {
@@ -326,11 +387,8 @@ static auto compute_text_bonus(std::string_view text_lower) -> float
 	}
 
 	float bonus = 0.0f;
-	for (auto kw: cta_keywords) {
-		if (text_lower.find(kw) != std::string_view::npos) {
-			bonus += 0.18f;
-			break;
-		}
+	if (cta_keyword_search.found_in(text_lower)) {
+		bonus += 0.18f;
 	}
 
 	if (text_lower.find('!') != std::string_view::npos) {
@@ -355,18 +413,9 @@ static auto compute_penalty(const html_tag &tag,
 		penalty += 0.35f;
 	}
 	else {
-		unsigned int alpha = 0;
-		unsigned int graph = 0;
-		for (auto ch: text_lower) {
-			if (g_ascii_isspace(static_cast<gchar>(ch))) {
-				continue;
-			}
-			graph++;
-			if (g_ascii_isalpha(static_cast<gchar>(ch))) {
-				alpha++;
-			}
-		}
-		if (graph > 0 && alpha == 0) {
+		/* The text is trimmed, so there is something else than spaces in it */
+		if (std::none_of(text_lower.begin(), text_lower.end(),
+						 [](char ch) { return g_ascii_isalpha(ch); })) {
 			penalty += 0.25f;
 		}
 		if (text_original.size() > 80) {
