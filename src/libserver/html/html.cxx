@@ -3874,18 +3874,25 @@ auto html_process_input(struct rspamd_task *task,
 		if (from_mime && from_mime->len > 0) {
 			struct rspamd_email_address *addr = (struct rspamd_email_address *) g_ptr_array_index(from_mime, 0);
 			if (addr && addr->domain && addr->domain_len > 0) {
+				/*
+				 * It is compared with the hosts of links, that are not longer than this,
+				 * so only the end of a longer domain is looked at and kept
+				 */
+				constexpr const unsigned int max_first_party_len = 1024;
+				const char *dom_end = addr->domain + addr->domain_len;
+				const char *dom = dom_end - std::min(addr->domain_len, max_first_party_len);
 				rspamd_ftok_t tld;
-				if (rspamd_url_find_tld(addr->domain, addr->domain_len, &tld)) {
+				if (rspamd_url_find_tld(dom, dom_end - dom, &tld)) {
 					/* eTLD+1: take the last label before tld and the tld */
-					const char *dom = addr->domain;
-					const char *dom_end = addr->domain + addr->domain_len;
 					const char *tld_begin = tld.begin;
 					/* Find start of the registrable part */
 					const char *p = tld_begin;
 					while (p > dom && *(p - 1) != '.') {
 						p--;
 					}
-					hc->first_party_etld1.assign(p, dom_end - p);
+					if (p > dom || dom == addr->domain) {
+						hc->first_party_etld1.assign(p, dom_end - p);
+					}
 				}
 			}
 		}
