@@ -158,8 +158,10 @@ test.describe.serial("WebUI Status / Throughput / History rendering", () => {
                 .toContainText("Data successfully scanned", {timeout: 10000});
         }
 
-        await page.locator("#history_nav").click();
-        await page.waitForResponse((r) => r.url().includes("/history") && r.ok());
+        await Promise.all([
+            page.waitForResponse((r) => r.url().includes("/history") && r.ok()),
+            clickWhileScrolling(page.locator("#history_nav")),
+        ]);
         await expect(page.locator("#historyTable_history .tabulator-row").first())
             .toBeVisible({timeout: 10000});
         const baseline = await page.locator("#historyTable_history .tabulator-row").count();
