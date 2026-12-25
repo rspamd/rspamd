@@ -890,6 +890,14 @@ rspamd_controller_origin_hint(struct rspamd_controller_worker_ctx *ctx,
 									   "allowed_origins = [\"%s\"];",
 								  verdict->missing);
 		}
+
+		if (strcmp(verdict->header, "Origin") == 0) {
+			/* The page cannot be told from another site if a proxy replaces Host */
+			rspamd_printf_gstring(out, " If this is the address of the web interface "
+									   "itself, a proxy has changed the Host header and "
+									   "must keep it (nginx: proxy_set_header Host "
+									   "$http_host).");
+		}
 		break;
 	case RSPAMD_HTTP_ORIGIN_REMOVED:
 		rspamd_printf_gstring(out, "A password is needed, as this request looks like the one "

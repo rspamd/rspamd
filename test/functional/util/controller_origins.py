@@ -100,6 +100,9 @@ def browser_table(ctl, name='rspamd.example.com'):
         ([*BROWSER, origin('https://evil.example')], 'GET', '/auth', 401, 'allowed_origins = '
          '["https://evil.example"]'),
         ([*BROWSER, origin('null')], 'POST', '/historyreset', 401, other_site),
+        # Or a proxy that sends its own name
+        ([*BROWSER, origin('http://192.0.2.1')], 'POST', '/historyreset', 401,
+         'proxy_set_header Host $http_host'),
         ([*BROWSER, origin('http://127.0.0.1:1')], 'POST', '/historyreset', 401, other_site),
         ([*BROWSER, origin('http://' + local), origin('http://' + local)], 'GET', '/auth', 401,
          other_site),
