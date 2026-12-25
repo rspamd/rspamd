@@ -1588,7 +1588,7 @@ proxy_source_conn_reserve(struct rspamd_proxy_ctx *ctx, const char *key)
 	unsigned int cnt;
 
 	if (ctx->conns_per_source == NULL) {
-		ctx->conns_per_source = g_hash_table_new_full(g_str_hash, g_str_equal,
+		ctx->conns_per_source = g_hash_table_new_full(rspamd_str_hash_secure, rspamd_str_equal,
 													  g_free, NULL);
 	}
 
@@ -4072,7 +4072,7 @@ start_rspamd_proxy(struct rspamd_worker *worker)
 	}
 
 	if (ctx->max_connections_per_source > 0 && ctx->conns_per_source == NULL) {
-		ctx->conns_per_source = g_hash_table_new_full(g_str_hash, g_str_equal,
+		ctx->conns_per_source = g_hash_table_new_full(rspamd_str_hash_secure, rspamd_str_equal,
 													  g_free, NULL);
 		rspamd_mempool_add_destructor(ctx->cfg->cfg_pool,
 									  (rspamd_mempool_destruct_t) g_hash_table_unref,

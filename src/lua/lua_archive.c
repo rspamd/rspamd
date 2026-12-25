@@ -785,7 +785,8 @@ lua_archive_parse_limits(lua_State *L, int opts_idx, struct rspamd_archive_limit
 											   g_free, NULL);
 		}
 		else {
-			lim->files = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+			lim->files = g_hash_table_new_full(rspamd_str_hash_secure, rspamd_str_equal,
+											   g_free, NULL);
 		}
 		lua_pushnil(L);
 		while (lua_next(L, -2) != 0) {
