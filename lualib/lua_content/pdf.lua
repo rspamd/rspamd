@@ -506,12 +506,15 @@ local function gen_text_grammar()
   -- match, and so does an image without an end: looking for the end of each
   -- of a run of those would read the rest of the stream every time
   local junk = 1 - S '([<' - image_start
+  -- Digits that are not a number, as in `12ab`. No token starts in the middle
+  -- of them, so they are skipped together
+  local digits = R '09' ^ 1
 
   local command = text + font + form + number_op + numbers +
       P 'BT' * op_end * Cc(text_object_start) +
       P 'ET' * op_end * Cc '\n' +
       P 'T*' * op_end * Cc '\n' +
-      inline_image + operand + operator + junk
+      inline_image + operand + operator + digits + junk
 
   return sp * Ct((command * sp) ^ 0) * lpeg.Cp()
 end
