@@ -807,14 +807,16 @@ local check_encrypted_name = rspamd_config:register_symbol {
     local function check_part(part)
       if part:is_multipart() then
         local children = part:get_children() or {}
-        local text_kids = {}
+        -- Is there a text child so far, and has one of them the type `text`?
+        local has_text_kid, has_text_type = false, false
 
         for _, cld in ipairs(children) do
           if cld:is_multipart() then
             check_part(cld)
           elseif cld:is_text() then
             seen_text = true
-            text_kids[#text_kids + 1] = cld
+            has_text_kid = true
+            has_text_type = has_text_type or cld:get_type() == 'text'
           else
             local type, subtype, _ = cld:get_type_full()
 
@@ -836,16 +838,9 @@ local check_encrypted_name = rspamd_config:register_symbol {
               end
             end
           end
-          if seen_text and seen_encrypted then
+          if has_text_kid and seen_text and seen_encrypted then
             -- Ensure that our seen text is not really part of pgp #3205
-            for _, tp in ipairs(text_kids) do
-              local t, _ = tp:get_type()
-              seen_text = false -- reset temporary
-              if t and t == 'text' then
-                seen_text = true
-                break
-              end
-            end
+            seen_text = has_text_type
           end
         end
       end
