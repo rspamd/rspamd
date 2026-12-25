@@ -268,6 +268,10 @@ struct rspamd_proxy_session {
 	/* ESMTP arguments from milter session */
 	GHashTable *mail_esmtp_args;
 	GPtrArray *rcpt_esmtp_args;
+
+	/* Use proxy_session_queue_id() to read it */
+	const rspamd_ftok_t *queue_id;
+	gboolean queue_id_resolved;
 };
 
 static gboolean proxy_send_master_message(struct rspamd_proxy_session *session);
@@ -346,50 +350,221 @@ rspamd_proxy_parse_log_tag_type(const char *str)
 	return RSPAMD_PROXY_LOG_TAG_SESSION;
 }
 
-static void
-rspamd_proxy_add_log_tag_header(struct rspamd_http_message *msg,
-								struct rspamd_proxy_session *session,
-								enum rspamd_proxy_log_tag_type log_tag_type)
+static gboolean
+proxy_message_is_v3(struct rspamd_http_message *msg)
 {
-	const rspamd_ftok_t *queue_id_hdr;
+	struct http_parser_url u;
+	rspamd_ftok_t path, v3_path;
 
-	switch (log_tag_type) {
-	case RSPAMD_PROXY_LOG_TAG_SESSION:
-		/* Use session mempool tag (current behavior) */
-		rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER, session->pool->tag.uid,
-										   strnlen(session->pool->tag.uid, sizeof(session->pool->tag.uid)));
-		break;
+	if (msg->url == NULL || msg->url->len == 0 ||
+		http_parser_parse_url(msg->url->str, msg->url->len, 0, &u) != 0 ||
+		!(u.field_set & (1 << UF_PATH))) {
+		return FALSE;
+	}
 
-	case RSPAMD_PROXY_LOG_TAG_QUEUE_ID:
-		/* Try to extract Queue-ID from client message */
-		if (session->client_message) {
-			queue_id_hdr = rspamd_http_message_find_header(session->client_message, QUEUE_ID_HEADER);
-			if (queue_id_hdr) {
-				rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER,
-												   queue_id_hdr->begin, queue_id_hdr->len);
-			}
-			/* If no Queue-ID found, fall back to session tag */
-			else {
-				rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER, session->pool->tag.uid,
-												   strnlen(session->pool->tag.uid, sizeof(session->pool->tag.uid)));
-			}
+	path.begin = msg->url->str + u.field_data[UF_PATH].off;
+	path.len = u.field_data[UF_PATH].len;
+	RSPAMD_FTOK_ASSIGN(&v3_path, "/" MSG_CMD_CHECK_V3);
+
+	return rspamd_ftok_casecmp(&path, &v3_path) == 0;
+}
+
+/*
+ * Parses the metadata part of a v3 request, NULL if it is absent or malformed.
+ * `part` points into the body of `msg`
+ */
+static ucl_object_t *
+proxy_v3_parse_metadata(struct rspamd_proxy_session *session,
+						struct rspamd_http_message *msg,
+						rspamd_ftok_t *part, gboolean *is_msgpack)
+{
+	const rspamd_ftok_t *ct_hdr;
+	const struct rspamd_multipart_entry_c *entry;
+	ucl_object_t *metadata = NULL;
+	const char *body;
+	gsize body_len;
+
+	body = rspamd_http_message_get_body(msg, &body_len);
+	ct_hdr = rspamd_http_message_find_header(msg, "Content-Type");
+
+	if (body == NULL || body_len == 0 || ct_hdr == NULL) {
+		return NULL;
+	}
+
+	struct rspamd_content_type *ct = rspamd_content_type_parse(
+		ct_hdr->begin, ct_hdr->len, session->pool);
+
+	if (ct == NULL || ct->orig_boundary.len == 0) {
+		return NULL;
+	}
+
+	struct rspamd_multipart_form_c *form = rspamd_multipart_form_parse(
+		body, body_len, ct->orig_boundary.begin, ct->orig_boundary.len);
+
+	if (form == NULL) {
+		return NULL;
+	}
+
+	entry = rspamd_multipart_form_find(form, "metadata", sizeof("metadata") - 1);
+
+	if (entry && entry->data_len > 0) {
+		struct ucl_parser *parser = rspamd_ucl_parser_new_untrusted(entry->data_len);
+
+		part->begin = entry->data;
+		part->len = entry->data_len;
+		*is_msgpack = entry->content_type &&
+					  rspamd_substring_search_caseless(entry->content_type,
+													   entry->content_type_len,
+													   "msgpack", sizeof("msgpack") - 1) != -1;
+
+		if (*is_msgpack) {
+			ucl_parser_add_chunk_full(parser, (const unsigned char *) part->begin,
+									  part->len,
+									  ucl_parser_get_default_priority(parser),
+									  UCL_DUPLICATE_APPEND, UCL_PARSE_MSGPACK);
 		}
 		else {
-			/* No client message, fall back to session tag */
-			rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER, session->pool->tag.uid,
-											   strnlen(session->pool->tag.uid, sizeof(session->pool->tag.uid)));
+			ucl_parser_add_chunk(parser, (const unsigned char *) part->begin,
+								 part->len);
 		}
-		break;
 
-	case RSPAMD_PROXY_LOG_TAG_NONE:
-		/* Skip adding log tag header */
-		break;
+		if (ucl_parser_get_error(parser) == NULL) {
+			metadata = ucl_parser_get_object(parser);
+		}
 
-	default:
-		/* Fall back to session tag for unknown types */
-		rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER, session->pool->tag.uid,
-										   strnlen(session->pool->tag.uid, sizeof(session->pool->tag.uid)));
-		break;
+		ucl_parser_free(parser);
+	}
+
+	rspamd_multipart_form_free(form);
+
+	if (metadata && ucl_object_type(metadata) != UCL_OBJECT) {
+		ucl_object_unref(metadata);
+		metadata = NULL;
+	}
+
+	return metadata;
+}
+
+static const rspamd_ftok_t *
+proxy_v3_queue_id(struct rspamd_proxy_session *session)
+{
+	rspamd_ftok_t part, *res = NULL;
+	gboolean is_msgpack;
+	ucl_object_t *metadata;
+	const ucl_object_t *elt;
+
+	metadata = proxy_v3_parse_metadata(session, session->client_message,
+									   &part, &is_msgpack);
+
+	if (metadata == NULL) {
+		return NULL;
+	}
+
+	elt = ucl_object_lookup(metadata, "queue_id");
+
+	if (elt && ucl_object_type(elt) == UCL_STRING) {
+		res = rspamd_mempool_alloc(session->pool, sizeof(*res));
+		res->begin = rspamd_mempool_strdup(session->pool, ucl_object_tostring(elt));
+		res->len = strlen(res->begin);
+	}
+
+	ucl_object_unref(metadata);
+
+	return res;
+}
+
+/* A malformed request is left as is, the backend refuses it */
+static void
+proxy_v3_set_log_tag(struct rspamd_proxy_session *session,
+					 struct rspamd_http_message *msg,
+					 const char *tag, gsize tag_len)
+{
+	rspamd_ftok_t part;
+	gboolean is_msgpack;
+	ucl_object_t *metadata;
+	rspamd_fstring_t *emitted, *new_body;
+	const char *body;
+	gsize body_len, prefix_len;
+
+	metadata = proxy_v3_parse_metadata(session, msg, &part, &is_msgpack);
+
+	if (metadata == NULL) {
+		return;
+	}
+
+	ucl_object_replace_key(metadata, ucl_object_fromlstring(tag, tag_len),
+						   "log_tag", 0, false);
+
+	emitted = rspamd_fstring_sized_new(part.len + tag_len + sizeof("\"log_tag\":\"\","));
+	rspamd_ucl_emit_fstring(metadata,
+							is_msgpack ? UCL_EMIT_MSGPACK : UCL_EMIT_JSON_COMPACT,
+							&emitted);
+	ucl_object_unref(metadata);
+
+	body = rspamd_http_message_get_body(msg, &body_len);
+	prefix_len = part.begin - body;
+
+	new_body = rspamd_fstring_sized_new(body_len - part.len + emitted->len);
+	new_body = rspamd_fstring_append(new_body, body, prefix_len);
+	new_body = rspamd_fstring_append(new_body, emitted->str, emitted->len);
+	new_body = rspamd_fstring_append(new_body, part.begin + part.len,
+									 body_len - prefix_len - part.len);
+	rspamd_fstring_free(emitted);
+
+	rspamd_http_message_set_body_from_fstring_steal(msg, new_body);
+}
+
+/*
+ * Queue-ID of the client request, NULL if absent. A v3 request carries it in
+ * the metadata only, its Queue-Id header is not a part of the protocol
+ */
+static const rspamd_ftok_t *
+proxy_session_queue_id(struct rspamd_proxy_session *session)
+{
+	if (!session->queue_id_resolved && session->client_message) {
+		if (proxy_message_is_v3(session->client_message)) {
+			session->queue_id = proxy_v3_queue_id(session);
+		}
+		else {
+			session->queue_id = rspamd_http_message_find_header(
+				session->client_message, QUEUE_ID_HEADER);
+		}
+
+		session->queue_id_resolved = TRUE;
+	}
+
+	return session->queue_id;
+}
+
+/* A v2 backend gets the tag in the Log-Tag header, a v3 one in the metadata */
+static void
+rspamd_proxy_add_log_tag(struct rspamd_http_message *msg,
+						 struct rspamd_proxy_session *session,
+						 enum rspamd_proxy_log_tag_type log_tag_type)
+{
+	const rspamd_ftok_t *queue_id;
+	const char *tag = session->pool->tag.uid;
+	gsize tag_len = strnlen(tag, sizeof(session->pool->tag.uid));
+
+	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_NONE) {
+		return;
+	}
+
+	if (log_tag_type == RSPAMD_PROXY_LOG_TAG_QUEUE_ID) {
+		queue_id = proxy_session_queue_id(session);
+
+		/* If no Queue-ID found, fall back to session tag */
+		if (queue_id) {
+			tag = queue_id->begin;
+			tag_len = queue_id->len;
+		}
+	}
+
+	if (proxy_message_is_v3(msg)) {
+		proxy_v3_set_log_tag(session, msg, tag, tag_len);
+	}
+	else {
+		rspamd_http_message_add_header_len(msg, LOG_TAG_HEADER, tag, tag_len);
 	}
 }
 
@@ -1340,9 +1515,11 @@ proxy_backend_parse_results(struct rspamd_proxy_session *session,
 		conn->results = ucl_object_lua_import(L, -1);
 		lua_settop(L, 0);
 	}
-	else if (ct && rspamd_substring_search_caseless(ct->begin, ct->len,
-													"multipart/mixed", sizeof("multipart/mixed") - 1) != -1) {
-		/* V3 multipart/mixed response */
+	else if (ct && (rspamd_substring_search_caseless(ct->begin, ct->len,
+													 "multipart/form-data", sizeof("multipart/form-data") - 1) != -1 ||
+					rspamd_substring_search_caseless(ct->begin, ct->len,
+													 "multipart/mixed", sizeof("multipart/mixed") - 1) != -1)) {
+		/* V3 multipart response, the subtype depends on Accept of the client */
 		struct rspamd_content_type *parsed_ct = rspamd_content_type_parse(
 			ct->begin, ct->len, session->pool);
 
@@ -1356,7 +1533,7 @@ proxy_backend_parse_results(struct rspamd_proxy_session *session,
 			in, inlen, parsed_ct->orig_boundary.begin, parsed_ct->orig_boundary.len);
 
 		if (!form) {
-			msg_err_session("cannot parse multipart/mixed response");
+			msg_err_session("cannot parse multipart response");
 			return FALSE;
 		}
 
@@ -1544,11 +1721,22 @@ proxy_call_cmp_script(struct rspamd_proxy_session *session, int cbref)
 		}
 	}
 
-	char log_tag[RSPAMD_LOG_ID_LEN + 1];
-	rspamd_strlcpy(log_tag, session->pool->tag.uid, sizeof(log_tag));
-	lua_pushstring(L, log_tag);
+	/* The same tag as in the logs */
+	char log_tag[MEMPOOL_UID_LEN];
+	int log_tag_len = rspamd_log_process_id(rspamd_log_default_logger(),
+											session->pool->tag.uid, log_tag);
+	lua_pushlstring(L, log_tag, log_tag_len);
 
-	if (lua_pcall(L, 2, 0, err_idx) != 0) {
+	const rspamd_ftok_t *queue_id = proxy_session_queue_id(session);
+
+	if (queue_id) {
+		lua_pushlstring(L, queue_id->begin, queue_id->len);
+	}
+	else {
+		lua_pushnil(L);
+	}
+
+	if (lua_pcall(L, 3, 0, err_idx) != 0) {
 		msg_err_session(
 			"cannot run lua compare script: %s",
 			lua_tostring(L, -1));
@@ -2488,8 +2676,8 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 							}
 						}
 
-						/* Add log tag header based on mirror's configuration */
-						rspamd_proxy_add_log_tag_header(msg, session, m->log_tag_type);
+						/* Add log tag based on mirror's configuration */
+						rspamd_proxy_add_log_tag(msg, session, m->log_tag_type);
 
 						/* Add/overwrite IP header with the actual client IP */
 						proxy_add_client_ip_header(msg, session);
@@ -2659,8 +2847,8 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			}
 		}
 
-		/* Add log tag header based on mirror's configuration */
-		rspamd_proxy_add_log_tag_header(msg, session, m->log_tag_type);
+		/* Add log tag based on mirror's configuration */
+		rspamd_proxy_add_log_tag(msg, session, m->log_tag_type);
 
 		/* Add/overwrite IP header with the actual client IP */
 		proxy_add_client_ip_header(msg, session);
@@ -3523,8 +3711,8 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 			}
 		}
 
-		/* Add log tag header based on backend's configuration */
-		rspamd_proxy_add_log_tag_header(msg, session, backend->log_tag_type);
+		/* Add log tag based on backend's configuration */
+		rspamd_proxy_add_log_tag(msg, session, backend->log_tag_type);
 
 		/* Add/overwrite IP header with the actual client IP */
 		proxy_add_client_ip_header(msg, session);
