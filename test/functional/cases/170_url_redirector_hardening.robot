@@ -15,6 +15,8 @@ ${LONG_MESSAGE}         ${RSPAMD_TESTDIR}/messages/redir_long_non_http.eml
 ${FLAKY_MESSAGE}        ${RSPAMD_TESTDIR}/messages/redir_flaky.eml
 ${SLOW_MESSAGE}         ${RSPAMD_TESTDIR}/messages/redir_slow.eml
 ${MANY_MESSAGE}         ${RSPAMD_TESTDIR}/messages/redir_many.eml
+${SKIP_MESSAGE}         ${RSPAMD_TESTDIR}/messages/redir_skip.eml
+${SKIP_CHAIN_MESSAGE}   ${RSPAMD_TESTDIR}/messages/redir_skip_chain.eml
 ${REDIS_SCOPE}     Suite
 ${RSPAMD_SCOPE}    Suite
 ${RSPAMD_URL_TLD}  ${RSPAMD_TESTDIR}/../lua/unit/test_tld.dat
@@ -61,12 +63,25 @@ REDIRECTOR URLS OVER THE LIMIT ARE TOLD ABOUT
   Scan File  ${MANY_MESSAGE}  Flags=ext_urls  Settings=${SETTINGS}
   Expect Symbol With Exact Options  URL_REDIRECTOR_LIMIT  2
 
+A URL ON THE SKIP MAP IS NOT FETCHED
+  Scan File  ${SKIP_MESSAGE}  Flags=ext_urls  Settings=${SETTINGS}
+  Do Not Expect Extended URL  http://unsubscribed-target.example.net:${RSPAMD_PORT_DUMMY_HTTP}/hello
+  ${log} =  Get File  ${DUMMY_HTTP_LOG}
+  Should Not Contain  ${log}  HEAD /asm/unsubscribe
+
+A REDIRECT TO A URL ON THE SKIP MAP ENDS THE CHAIN
+  Scan File  ${SKIP_CHAIN_MESSAGE}  Flags=ext_urls  Settings=${SETTINGS}
+  Expect Extended URL  http://127.0.0.1:${RSPAMD_PORT_DUMMY_HTTP}/asm/unsubscribe?upn=chain
+  Do Not Expect Extended URL  http://unsubscribed-target.example.net:${RSPAMD_PORT_DUMMY_HTTP}/hello
+  ${log} =  Get File  ${DUMMY_HTTP_LOG}
+  Should Not Contain  ${log}  HEAD /asm/unsubscribe
+
 *** Keywords ***
 Urlredirector Hardening Setup
   Run Dummy Http
   Rspamd Redis Setup
   FOR  ${name}  IN  BACKSLASH_MESSAGE  DOUBLE_MESSAGE  LONG_MESSAGE
-  ...  FLAKY_MESSAGE  SLOW_MESSAGE  MANY_MESSAGE
+  ...  FLAKY_MESSAGE  SLOW_MESSAGE  MANY_MESSAGE  SKIP_MESSAGE  SKIP_CHAIN_MESSAGE
     ${rendered} =  Render Message Template  ${${name}}
     Set Suite Variable  ${${name}}  ${rendered}
   END

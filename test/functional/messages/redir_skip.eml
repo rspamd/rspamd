@@ -1,0 +1,3 @@
+Content-type: text/plain
+
+unsubscribe http://127.0.0.1:${RSPAMD_PORT_DUMMY_HTTP}/asm/unsubscribe?upn=direct

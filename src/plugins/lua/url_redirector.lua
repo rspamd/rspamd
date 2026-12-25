@@ -190,6 +190,7 @@ local settings = {
   top_urls_count = 200, -- how many top urls to save
   redirector_hosts_map = nil, -- check only those redirectors
   redirector_get_urls_map = nil, -- list of regex patterns for which GET should be used instead of HEAD
+  redirector_skip_urls_map = nil, -- list of regex patterns for URLs that are never fetched (e.g. unsubscribe links)
   -- inject intermediate redirect hops into the task
   save_intermediate_redirs = {
     redirectors = false,
@@ -378,11 +379,27 @@ local function should_save_hop(hop_url)
   return cfg.non_redirectors and true or false
 end
 
+local function is_skipped_url(url)
+  return settings.redirector_skip_urls_map
+      and settings.redirector_skip_urls_map:get_key(tostring(url)) and true or false
+end
+
+-- A url on redirector_hosts_map that redirector_skip_urls_map does not exclude
+local function is_redirector_url(url)
+  local host = url:get_host()
+  return host and settings.redirector_hosts_map:get_key(host)
+      and not is_skipped_url(url) and true or false
+end
+
 -- Whether we may issue an HTTP request for this URL under redirectors_only.
 -- Cached chains can end on hops that are not (or are no longer) redirectors,
 -- so the bridges out of the cache walk must re-check the map too, not just
 -- the live 30x path.
 local function may_fetch(task, hop_url)
+  if is_skipped_url(hop_url) then
+    lua_util.debugm(N, task, 'url %s is on redirector_skip_urls_map', hop_url)
+    return false
+  end
   if not settings.redirectors_only then
     return true
   end
@@ -1063,8 +1080,7 @@ local function url_redirector_handler(task)
   for _, part in ipairs(task:get_text_parts()) do
     if part:is_html() then
       for _, url in ipairs(part:get_cta_urls(settings.max_urls, true)) do
-        local host = url:get_host()
-        if host and settings.redirector_hosts_map:get_key(host) then
+        if is_redirector_url(url) then
           local key = tostring(url)
           if not seen[key] then
             lua_util.debugm(N, task, 'prefer CTA url %s for redirector', key)
@@ -1099,8 +1115,7 @@ local function url_redirector_handler(task)
         if proto ~= 'http' and proto ~= 'https' then
           return false
         end
-        local host = url:get_host()
-        if host and settings.redirector_hosts_map:get_key(host) then
+        if is_redirector_url(url) then
           local key = tostring(url)
           if not seen[key] then
             lua_util.debugm(N, task, 'consider redirector url %s', key)
@@ -1138,11 +1153,9 @@ local function url_redirector_handler(task)
     local counted = {}
 
     for _, url in ipairs(task:get_urls({ 'http', 'https' }) or {}) do
-      local host = url:get_host()
       local key = tostring(url)
 
-      if host and not seen[key] and not counted[key]
-          and settings.redirector_hosts_map:get_key(host) then
+      if not seen[key] and not counted[key] and is_redirector_url(url) then
         counted[key] = true
         left_out = left_out + 1
       end
@@ -1207,6 +1220,12 @@ if opts then
         settings.redirector_get_urls_map = lua_maps.map_add_from_ucl(
             settings.redirector_get_urls_map, 'regexp',
             'URL redirector: URLs to fetch with GET instead of HEAD')
+      end
+
+      if settings.redirector_skip_urls_map then
+        settings.redirector_skip_urls_map = lua_maps.map_add_from_ucl(
+            settings.redirector_skip_urls_map, 'regexp',
+            'URL redirector: URLs that are never fetched')
       end
 
       lua_redis.register_prefix(settings.key_prefix .. '[a-z0-9]{32}', N,
