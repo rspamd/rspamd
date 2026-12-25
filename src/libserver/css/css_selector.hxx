@@ -30,7 +30,7 @@
 #include "parse_error.hxx"
 #include "css_parser.hxx"
 #include "libserver/html/html_tags.h"
-#include "libcryptobox/cryptobox.h"
+#include "libutil/cxx/hash_util.hxx"
 
 namespace rspamd::html {
 struct html_tag;
@@ -297,9 +297,7 @@ public:
 			return static_cast<std::size_t>(std::get<tag_id_t>(sel.value));
 		}
 		else {
-			const auto &sv = std::get<std::string_view>(sel.value);
-
-			return rspamd_cryptobox_fast_hash(sv.data(), sv.size(), 0xdeadbabe);
+			return rspamd::smart_str_hash_secure{}(std::get<std::string_view>(sel.value));
 		}
 	}
 };

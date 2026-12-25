@@ -4073,7 +4073,9 @@ auto html_process_input(struct rspamd_task *task,
 	 * Past the tags limit a part can hold any number of links, so one that
 	 * repeats an earlier one is taken from here without parsing it again
 	 */
-	ankerl::unordered_dense::map<std::string_view, struct rspamd_url *> past_limit_hrefs;
+	ankerl::unordered_dense::map<std::string_view, struct rspamd_url *,
+								 rspamd::smart_str_hash_secure>
+		past_limit_hrefs;
 
 	auto process_href_tag_past_limit = [&](struct html_tag *tag) -> std::optional<struct rspamd_url *> {
 		auto raw_href = tag->find_href();

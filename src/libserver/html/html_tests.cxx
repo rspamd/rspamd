@@ -17,6 +17,7 @@
 #include "config.h"
 #include "html.hxx"
 #include "html_entities.hxx"
+#include "libserver/css/css_selector.hxx"
 #include "libserver/task.h"
 
 #include <vector>
@@ -1289,6 +1290,32 @@ TEST_SUITE("html")
 		CHECK(div->find_component<html_component_tabindex>().value()->get_numeric_value() == -3);
 
 		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("html tables with names from messages use a random seed")
+	{
+		/* The places of names are not those that a hash with a constant seed gives */
+		auto check = [](auto &&constant_hash, auto &&hash) -> void {
+			/* A table takes the place of a name from the high bits */
+			constexpr const auto shift = 54;
+			auto names = 0, same = 0;
+
+			for (auto i = 0; names < 32; i++) {
+				const auto name = fmt::format("name{}", i);
+
+				if ((constant_hash(name) >> shift) == 0) {
+					names++;
+					same += (hash(name) >> shift) == 0;
+				}
+			}
+
+			CHECK(same < names);
+		};
+
+		check(ankerl::unordered_dense::hash<std::string_view>{},
+			  decltype(html_content::link_domain_counts)::hasher{});
+		check([](std::string_view name) { return rspamd_cryptobox_fast_hash(name.data(), name.size(), 0xdeadbabe); },
+			  [](std::string_view name) { return std::hash<css::css_simple_selector>{}(css::css_simple_selector{name}); });
 	}
 }
 

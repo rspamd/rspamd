@@ -30,6 +30,7 @@
 #include <array>
 #include <algorithm>
 #include "contrib/ankerl/unordered_dense.h"
+#include "libutil/cxx/hash_util.hxx"
 #include <memory>
 #include <string>
 #include "function2/function2.hpp"
@@ -80,7 +81,9 @@ struct html_content {
 	/* Aggregated HTML features */
 	struct rspamd_html_features features;
 	/* Helper: per-domain link counts */
-	ankerl::unordered_dense::map<std::string, unsigned int> link_domain_counts;
+	ankerl::unordered_dense::map<std::string, unsigned int,
+								 rspamd::smart_str_hash_secure, rspamd::smart_str_equal>
+		link_domain_counts;
 	/* Heuristic weights for button-like links */
 	ankerl::unordered_dense::map<struct rspamd_url *, float> url_button_weights;
 	/* First-party eTLD+1 derived from message (e.g. From:) */
