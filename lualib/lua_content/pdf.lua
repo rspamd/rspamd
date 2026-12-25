@@ -1291,6 +1291,13 @@ local process_inline_action
 -- This function processes javascript string and returns JS hash and JS rspamd_text
 local function process_javascript(task, pdf, js, obj)
   local rspamd_cryptobox_hash = require "rspamd_cryptobox_hash"
+  local source = js
+
+  if source ~= nil and pdf.script_sources[source] then
+    -- Any number of actions can run the same string or the same stream
+    return pdf.script_sources[source]
+  end
+
   if type(js) == 'string' then
     js = rspamd_text.fromstring(js):oneline()
   elseif type(js) == 'userdata' then
@@ -1311,6 +1318,7 @@ local function process_javascript(task, pdf, js, obj)
 
   if pdf.scripts[bin_hash] then
     -- Duplicate
+    pdf.script_sources[source] = pdf.scripts[bin_hash]
     return pdf.scripts[bin_hash]
   end
 
@@ -1321,6 +1329,7 @@ local function process_javascript(task, pdf, js, obj)
     object = obj,
   }
   pdf.scripts[bin_hash] = njs
+  pdf.script_sources[source] = njs
   return njs
 end
 
@@ -1363,14 +1372,21 @@ local function process_action(task, pdf, obj)
       end
 
       if launch then
-        if type(launch) == 'string' then
+        local text = pdf.launch_sources[launch]
+
+        if text then
+          obj.launch = text
+        elseif type(launch) == 'string' then
           obj.launch = rspamd_text.fromstring(launch):exclude_chars('%n%c')
-          lua_util.debugm(N, task, 'extracted launch from %s:%s: %s',
-              obj.major, obj.minor, obj.launch)
         elseif type(launch) == 'userdata' then
           -- Same as the javascript above: an owned buffer is rewritten in place
           -- unless the copy is asked for, and this one is the cached stream
           obj.launch = launch:exclude_chars('%n%c', true)
+        end
+
+        if obj.launch then
+          -- The same name or stream can be there for any number of actions
+          pdf.launch_sources[launch] = obj.launch
           lua_util.debugm(N, task, 'extracted launch from %s:%s: %s',
               obj.major, obj.minor, obj.launch)
         else
@@ -1494,6 +1510,13 @@ local function process_inline_actions(task, pdf, obj, dict)
 
   if type(additional) == 'table' then
     additional = dict_of(additional)
+
+    if pdf.seen_actions[additional] then
+      -- Objects can share one dictionary, and all of its actions are known
+      return
+    end
+
+    pdf.seen_actions[additional] = true
 
     local n = 0
 
@@ -2396,6 +2419,11 @@ end
 local function postprocess_pdf_objects(task, input, pdf)
   pdf.objects = {} -- objects table
   pdf.ref = {} -- references table
+  -- What is known about the actions: dictionaries of additional actions that are
+  -- done, scripts and names of programs by the string or the stream they are from
+  pdf.seen_actions = {}
+  pdf.script_sources = {}
+  pdf.launch_sources = {}
   drop_markers_in_streams(task, input, pdf)
   extract_outer_objects(task, input, pdf)
 
