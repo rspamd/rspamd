@@ -92,6 +92,10 @@ struct rspamd_storage_shmem {
  */
 #define RSPAMD_HTTP_FLAG_ORDERED_HEADERS (1 << 10)
 /**
+ * Shared memory of the body does not need a name: it is used by this process only
+ */
+#define RSPAMD_HTTP_FLAG_SHMEM_ANONYMOUS (1 << 11)
+/**
  * Options for HTTP connection
  */
 enum rspamd_http_options {
@@ -104,6 +108,7 @@ enum rspamd_http_options {
 	RSPAMD_HTTP_CLIENT_SSL = 1u << 6u,
 	/* The certificate of the peer is not verified: such a connection is pooled apart */
 	RSPAMD_HTTP_CLIENT_SSL_NOVERIFY = 1u << 7u,
+	RSPAMD_HTTP_SHARED_ANONYMOUS = 1u << 8u, /**< Bodies in shared memory have no name */
 };
 
 typedef int (*rspamd_http_body_handler_t)(struct rspamd_http_connection *conn,

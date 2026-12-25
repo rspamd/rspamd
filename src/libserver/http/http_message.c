@@ -202,6 +202,30 @@ void rspamd_http_message_shmem_unref(struct rspamd_storage_shmem *p)
 	REF_RELEASE(p);
 }
 
+static struct rspamd_storage_shmem *
+rspamd_http_shmem_create(int *fd)
+{
+	struct rspamd_storage_shmem *name = g_malloc(sizeof(*name));
+
+	REF_INIT_RETAIN(name, rspamd_http_shname_dtor);
+#ifdef HAVE_SANE_SHMEM
+#if defined(__DragonFly__)
+	// DragonFly uses regular files for shm. User rspamd is not allowed to create
+	// files in the root.
+	name->shm_name = g_strdup("/tmp/rhm.XXXXXXXXXXXXXXXXXXXX");
+#else
+	name->shm_name = g_strdup("/rhm.XXXXXXXXXXXXXXXXXXXX");
+#endif
+	*fd = rspamd_shmem_mkstemp(name->shm_name);
+#else
+	/* XXX: assume that tempdir is /tmp */
+	name->shm_name = g_strdup("/tmp/rhm.XXXXXXXXXXXXXXXXXXXX");
+	*fd = mkstemp(name->shm_name);
+#endif
+
+	return name;
+}
+
 gboolean
 rspamd_http_message_set_body(struct rspamd_http_message *msg,
 							 const char *data, gsize len)
@@ -223,22 +247,17 @@ rspamd_http_message_set_body(struct rspamd_http_message *msg,
 		 */
 		msg->flags &= ~RSPAMD_HTTP_FLAG_SHMEM_IMMUTABLE;
 
-		storage->shared.name = g_malloc(sizeof(*storage->shared.name));
-		REF_INIT_RETAIN(storage->shared.name, rspamd_http_shname_dtor);
-#ifdef HAVE_SANE_SHMEM
-#if defined(__DragonFly__)
-		// DragonFly uses regular files for shm. User rspamd is not allowed to create
-		// files in the root.
-		storage->shared.name->shm_name = g_strdup("/tmp/rhm.XXXXXXXXXXXXXXXXXXXX");
-#else
-		storage->shared.name->shm_name = g_strdup("/rhm.XXXXXXXXXXXXXXXXXXXX");
-#endif
-		storage->shared.shm_fd = rspamd_shmem_mkstemp(storage->shared.name->shm_name);
-#else
-		/* XXX: assume that tempdir is /tmp */
-		storage->shared.name->shm_name = g_strdup("/tmp/rhm.XXXXXXXXXXXXXXXXXXXX");
-		storage->shared.shm_fd = mkstemp(storage->shared.name->shm_name);
-#endif
+		storage->shared.name = NULL;
+		storage->shared.shm_fd = -1;
+
+		if (msg->flags & RSPAMD_HTTP_FLAG_SHMEM_ANONYMOUS) {
+			storage->shared.shm_fd = rspamd_shmem_anonymous("rhm");
+		}
+
+		/* Fall back to a named segment if there are no anonymous ones */
+		if (storage->shared.shm_fd == -1) {
+			storage->shared.name = rspamd_http_shmem_create(&storage->shared.shm_fd);
+		}
 
 		if (storage->shared.shm_fd == -1) {
 			goto shm_fail;
