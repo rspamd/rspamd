@@ -1469,11 +1469,47 @@ rspamd_recipients_distance(struct rspamd_task *task, GArray *args,
 	return FALSE;
 }
 
+/*
+ * Finds the children of a multipart that are leaf text parts and not HTML, so
+ * they are real alternatives of the other children (e.g. text/calendar).
+ * Returns the child if there is only one, the multipart itself if there are
+ * more, NULL if there is none
+ */
+static struct rspamd_mime_part *
+rspamd_mime_part_find_not_html_child(struct rspamd_mime_part *multipart)
+{
+	const rspamd_ftok_t html_tok = {.begin = "html", .len = 4};
+	struct rspamd_mime_part *child, *found = NULL;
+	unsigned int i;
+
+	if (multipart->specific.mp == NULL || multipart->specific.mp->children == NULL) {
+		return NULL;
+	}
+
+	PTR_ARRAY_FOREACH(multipart->specific.mp->children, i, child)
+	{
+		if (child->ct && (child->ct->flags & RSPAMD_CONTENT_TYPE_TEXT) &&
+			rspamd_ftok_casecmp(&child->ct->subtype, &html_tok) != 0) {
+			if (found) {
+				return multipart;
+			}
+
+			found = child;
+		}
+	}
+
+	return found;
+}
+
 gboolean
 rspamd_has_only_html_part(struct rspamd_task *task, GArray *args,
 						  void *unused)
 {
 	struct rspamd_mime_text_part *p;
+	/* What is found for each multipart/alternative, as many parts can share it */
+	GHashTable *not_html = NULL;
+	const rspamd_ftok_t alt_tok = {.begin = "alternative", .len = 11};
+	gboolean ret = FALSE;
 	unsigned int i;
 
 	/*
@@ -1482,71 +1518,50 @@ rspamd_has_only_html_part(struct rspamd_task *task, GArray *args,
 	 *
 	 * We check two things:
 	 * 1. alt_text_part: a text/plain sibling found in text_parts
-	 * 2. MIME structure: a sibling leaf text/* (non-html) part in a
-	 *    multipart/alternative ancestor — covers alternatives like
+	 * 2. MIME structure: a sibling leaf text (non-html) part in a
+	 *    multipart/alternative ancestor - covers alternatives like
 	 *    text/calendar that may not be in text_parts due to no_text flag
 	 */
 	PTR_ARRAY_FOREACH(MESSAGE_FIELD(task, text_parts), i, p)
 	{
-		if (!IS_TEXT_PART_ATTACHMENT(p) && IS_TEXT_PART_HTML(p)) {
-			if (p->alt_text_part != NULL) {
-				/* Has a text/plain alternative */
-				continue;
+		if (IS_TEXT_PART_ATTACHMENT(p) || !IS_TEXT_PART_HTML(p) || p->alt_text_part != NULL) {
+			continue;
+		}
+
+		/* Walk up to find multipart/alternative and its child with our HTML part */
+		struct rspamd_mime_part *branch = p->mime_part, *parent = branch->parent_part;
+
+		while (parent && !(IS_PART_MULTIPART(parent) && parent->ct &&
+						   rspamd_ftok_casecmp(&parent->ct->subtype, &alt_tok) == 0)) {
+			branch = parent;
+			parent = parent->parent_part;
+		}
+
+		gpointer found = NULL;
+
+		if (parent) {
+			if (not_html == NULL) {
+				not_html = g_hash_table_new(g_direct_hash, g_direct_equal);
 			}
 
-			/* Check MIME structure: walk up to find multipart/alternative */
-			struct rspamd_mime_part *mime_part = p->mime_part;
-			struct rspamd_mime_part *parent = mime_part->parent_part;
-			gboolean has_structural_alt = FALSE;
-			rspamd_ftok_t alt_tok = {.begin = "alternative", .len = 11};
-			rspamd_ftok_t html_tok = {.begin = "html", .len = 4};
-
-			while (parent) {
-				if (IS_PART_MULTIPART(parent) && parent->ct &&
-					rspamd_ftok_casecmp(&parent->ct->subtype, &alt_tok) == 0) {
-
-					if (parent->specific.mp && parent->specific.mp->children) {
-						GPtrArray *children = parent->specific.mp->children;
-
-						/* Find which direct child branch contains our HTML part */
-						struct rspamd_mime_part *our_branch = mime_part;
-						while (our_branch->parent_part &&
-							   our_branch->parent_part != parent) {
-							our_branch = our_branch->parent_part;
-						}
-
-						/* Check siblings for leaf text/* non-html parts */
-						for (unsigned int j = 0; j < children->len; j++) {
-							struct rspamd_mime_part *sibling =
-								g_ptr_array_index(children, j);
-
-							if (sibling == our_branch) {
-								continue;
-							}
-
-							/* A leaf text/* part that isn't html is a
-							 * real alternative (e.g. text/calendar) */
-							if (sibling->ct &&
-								(sibling->ct->flags & RSPAMD_CONTENT_TYPE_TEXT) &&
-								rspamd_ftok_casecmp(&sibling->ct->subtype,
-													&html_tok) != 0) {
-								has_structural_alt = TRUE;
-								break;
-							}
-						}
-					}
-					break;
-				}
-				parent = parent->parent_part;
+			if (!g_hash_table_lookup_extended(not_html, parent, NULL, &found)) {
+				found = rspamd_mime_part_find_not_html_child(parent);
+				g_hash_table_insert(not_html, parent, found);
 			}
+		}
 
-			if (!has_structural_alt) {
-				return TRUE;
-			}
+		if (found == NULL || found == branch) {
+			/* No alternative but the part itself */
+			ret = TRUE;
+			break;
 		}
 	}
 
-	return FALSE;
+	if (not_html) {
+		g_hash_table_unref(not_html);
+	}
+
+	return ret;
 }
 
 static gboolean
