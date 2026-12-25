@@ -998,6 +998,20 @@ local function maybe_dereference_object(elt, pdf, task)
   return elt
 end
 
+-- Adds `size` bytes, or what takes as much time, to the work that is done since the
+-- last look at the clock. Returns true if it is time to look at it again
+local function pdf_work_done(pdf, size)
+  pdf.work = pdf.work + size
+
+  if pdf.work < 65536 then
+    return false
+  end
+
+  pdf.work = 0
+
+  return true
+end
+
 -- Returns true if the deadline of this pdf has passed and remembers that
 local function pdf_deadline_exceeded(pdf)
   if not pdf.end_timestamp then
@@ -2526,8 +2540,15 @@ end
 -- Returns the text and whether it is already UTF-8. A UTF-16 string is
 -- decoded here; anything else is left as raw character codes for the font
 -- encoding to interpret.
-local function sanitize_pdf_text(s)
+--
+-- What a UTF-16 string is decoded to is kept in `decoded`: a page can draw one
+-- string, or one stream, any number of times.
+local function sanitize_pdf_text(s, decoded)
   if not s or #s < 4 then return s, false end
+
+  if decoded[s] then
+    return decoded[s], true
+  end
 
   local nulls_odd = 0
   local nulls_even = 0
@@ -2601,8 +2622,10 @@ local function sanitize_pdf_text(s)
         end
 
         if garbage_limit > 0 then
-           return '', false
+           conv = ''
         end
+
+        decoded[s] = conv
 
         return conv, true
      end
@@ -3021,6 +3044,43 @@ local function collect_pages(task, pdf)
   return pages
 end
 
+-- Gives what reads as a text of the text of a page, or of a part of it
+local function readable_text(res, task, obj)
+  if #res == 0 or not config.text_quality_enabled or #res < config.text_quality_min_length then
+    return res
+  end
+
+  -- Page-level confidence check before storing text
+  local page_confidence = calculate_text_confidence(strip_invisible_chars(res))
+
+  if page_confidence >= config.text_quality_threshold then
+    return res
+  end
+
+  -- The page as a whole reads as garbage, which is what a font that
+  -- cannot be decoded gives. The lines that read as text are kept
+  -- nevertheless: garbage added to a page must not take its text away
+  local kept = {}
+
+  for line in res:gmatch('[^\n]+') do
+    if #line >= config.text_quality_min_length and
+        calculate_text_confidence(strip_invisible_chars(line)) >= config.text_quality_threshold then
+      kept[#kept + 1] = line
+    end
+  end
+
+  lua_util.debugm(N, task, 'low confidence page text for %s:%s (%.2f), %s lines are kept',
+      obj.major, obj.minor, page_confidence, #kept)
+
+  if #kept == 0 then
+    return ''
+  end
+
+  kept[#kept + 1] = ''
+
+  return table.concat(kept, '\n')
+end
+
 local function search_text(task, pdf, mpart)
   -- What is worked out once per font, cmap or stream is kept here and not in
   -- the tables of the document: a dictionary that is written inline is parsed
@@ -3031,6 +3091,9 @@ local function search_text(task, pdf, mpart)
   -- it, and by the name of their base
   pdf.encodings = { [false] = {} }
   pdf.stream_ops = {}
+  pdf.decoded_strings = {}
+  -- What is done since the last look at the clock
+  pdf.work = 0
   -- Bytes of content read out of streams so far, each stream counted once
   pdf.text_size = 0
   -- Bytes of text that the pages have produced. A cmap can turn two bytes of
@@ -3040,10 +3103,12 @@ local function search_text(task, pdf, mpart)
   local text_pages = {}
   local invisible = 0
 
+  local max_text = config.max_extracted_text_size
+
   for _, page in ipairs(collect_pages(task, pdf)) do
     local obj = page.obj
 
-    if text_out >= config.max_extracted_text_size then
+    if text_out >= max_text then
       pdf.flags.text_truncated = true
       lua_util.debugm(N, task, 'pdf: produced %s bytes of text, stop extracting', text_out)
       break
@@ -3060,7 +3125,6 @@ local function search_text(task, pdf, mpart)
 
     local builder = rspamd_pdf_text.builder(1024)
     local timed_out = false
-    local nops = 0
     local nforms = 0
     -- The state of the text as the instructions change it
     local st = {
@@ -3071,6 +3135,17 @@ local function search_text(task, pdf, mpart)
       invisible = false,
     }
     local use_cmap = false
+    -- The parts of the text of the page that are checked
+    local page_text = {}
+    local page_len = 0
+
+    -- Checks the text that is in the buffer, and keeps what reads as a text
+    local function take_text()
+      local text = readable_text(tostring(builder:finish()), task, obj)
+
+      page_len = page_len + #text
+      page_text[#page_text + 1] = text
+    end
 
     local function select_font(fonts, fname)
       local font = fonts and fname and fonts[fname]
@@ -3088,6 +3163,30 @@ local function search_text(task, pdf, mpart)
       end
     end
 
+    -- Counts what an instruction takes, or a piece of its text, and returns false
+    -- if the page has to end there
+    local function may_go_on(size)
+      if not pdf_work_done(pdf, size) then
+        return true
+      end
+
+      local len = builder:len()
+      local is_full = len > max_text
+
+      if pdf_deadline_exceeded(pdf, is_full and len) then
+        timed_out = true
+
+        return false
+      end
+
+      if is_full then
+        -- Not all of it has to be a text, and then there is a place for more
+        take_text()
+      end
+
+      return text_out + page_len <= max_text
+    end
+
     -- Replays instructions into the buffer, decoding each run with the
     -- encoding of the font that was current when it was drawn
     local function replay(ops, resources, depth)
@@ -3095,10 +3194,7 @@ local function search_text(task, pdf, mpart)
       local font_name
 
       for _, chunk in ipairs(ops) do
-        nops = nops + 1
-
-        if nops % 4096 == 0 and (pdf_deadline_exceeded(pdf) or builder:len() > config.max_extracted_text_size) then
-          timed_out = pdf.timeout_processing ~= nil
+        if not may_go_on(16) then
           return false
         end
 
@@ -3120,7 +3216,9 @@ local function search_text(task, pdf, mpart)
             end
 
             for _, piece in ipairs(chunk[2]) do
-              if piece == false then
+              if not may_go_on(piece and #piece + 16 or 16) then
+                return false
+              elseif piece == false then
                 -- A word gap from a TJ offset, not a character
                 builder:add_char(' ')
               else
@@ -3134,7 +3232,7 @@ local function search_text(task, pdf, mpart)
                   builder:add_encoded(piece)
                   st.drawn = st.drawn + builder:count_codes(piece)
                 else
-                  local decoded, is_utf8 = sanitize_pdf_text(piece)
+                  local decoded, is_utf8 = sanitize_pdf_text(piece, pdf.decoded_strings)
 
                   if decoded and #decoded > 0 then
                     if is_utf8 then
@@ -3258,40 +3356,12 @@ local function search_text(task, pdf, mpart)
       break
     end
 
-    local res = tostring(builder:finish())
+    take_text()
+    local res = table.concat(page_text)
 
-    if #res > 0 and config.text_quality_enabled and #res >= config.text_quality_min_length then
-      -- Page-level confidence check before storing text
-      local page_confidence = calculate_text_confidence(strip_invisible_chars(res))
-
-      if page_confidence < config.text_quality_threshold then
-        -- The page as a whole reads as garbage, which is what a font that
-        -- cannot be decoded gives. The lines that read as text are kept
-        -- nevertheless: garbage added to a page must not take its text away
-        local kept = {}
-
-        for line in res:gmatch('[^\n]+') do
-          if #line >= config.text_quality_min_length and
-              calculate_text_confidence(strip_invisible_chars(line)) >= config.text_quality_threshold then
-            kept[#kept + 1] = line
-          end
-        end
-
-        lua_util.debugm(N, task, 'low confidence page text for %s:%s (%.2f), %s lines are kept',
-            obj.major, obj.minor, page_confidence, #kept)
-
-        if #kept > 0 then
-          kept[#kept + 1] = ''
-          res = table.concat(kept, '\n')
-        else
-          res = ''
-        end
-      end
-    end
-
-    if text_out + #res > config.max_extracted_text_size then
+    if text_out + #res > max_text then
       -- Keep what fits, cut between characters
-      local keep = config.max_extracted_text_size - text_out
+      local keep = max_text - text_out
 
       while keep > 0 do
         local b = res:byte(keep + 1)
