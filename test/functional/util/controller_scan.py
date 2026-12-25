@@ -15,16 +15,18 @@ BOUNDARY = '----controller-scan'
 _message_id = itertools.count(1)
 
 
-def Unique_Message(words=200, subject='test'):
+def Unique_Message(words=200, subject='test', message_id=None, to='<recipient@example.net>',
+                   encoding='7bit', body=None):
     """A message of cacophony.za.org that has not been learned yet.
 
     0 words give a message that is too short for Bayes.
     """
     number = next(_message_id)
-    body = ' '.join(f'word{number}x{i}' for i in range(int(words))) or 'Hi'
-    return (f'From: <bob@cacophony.za.org>\r\nTo: <recipient@example.net>\r\nSubject: {subject}\r\n'
-            f'Message-ID: <{number}@cacophony.za.org>\r\nMIME-Version: 1.0\r\n'
-            f'Content-Type: text/plain\r\n\r\n{body}\r\n')
+    message_id = message_id or f'{number}@cacophony.za.org'
+    body = body or ' '.join(f'word{number}x{i}' for i in range(int(words))) or 'Hi'
+    return (f'From: <bob@cacophony.za.org>\r\nTo: {to}\r\nSubject: {subject}\r\n'
+            f'Message-ID: <{message_id}>\r\nMIME-Version: 1.0\r\n'
+            f'Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{body}\r\n')
 
 
 def Controller_Scan(password, message, command='checkv2', password_in='header', args_in='header',

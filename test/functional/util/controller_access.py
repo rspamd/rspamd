@@ -339,7 +339,11 @@ def case_error_encrypted(args, directory):
                 outputs.append((result.returncode, [
                     line for line in (result.stdout + result.stderr).splitlines()
                     if not line.startswith('Results for file')]))
-            check('B' * length in str(outputs[0]), length, 'plain:', outputs[0])
+            # rspamc shows the reason phrase, which has at most 1024 bytes of the error
+            shown = ('<' + 'B' * length)[:1024]
+            check(f'HTTP error: 404, {shown}' in str(outputs[0]), length, 'plain:', outputs[0])
+            code, body, _ = ctl.get('/learnspam', [password(ENABLE)], name.read_bytes())
+            check(code == 404 and 'B' * length in json.loads(body)['error'], length, 'got', code, body)
             check(outputs[0] == outputs[1], length, 'encrypted:', outputs[1])
 
 

@@ -28,6 +28,22 @@ Refused messages
   learnspam    ${EMPTY}    condition   200    all learn conditions denied learning spam in condition
   learnclass   ham         condition   200    all learn conditions denied learning ham in condition
 
+Long Message-ID in an error does not make the reply unreadable
+  ${message_id} =  Evaluate  'm' * 100000 + '@example.net'
+  ${message} =  Unique Message  words=0  message_id=${message_id}
+  ${headers} =  Create Dictionary  Classifier=limits
+  @{result} =  HTTP Status And Reason  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}  /learnspam
+  ...  ${message}  ${headers}
+  Should Be Equal As Integers  ${result}[0]  422
+  Length Should Be  ${result}[1]  1024
+  ${error} =  Evaluate  json.loads($result[2])['error']  modules=json
+  Should Start With  ${error}  ${result}[1]
+  Should Contain  ${error}  ${message_id}> contains less tokens than required for limits classifier
+  Create File  ${RSPAMD_TMPDIR}/long_id.eml  ${message}
+  ${result} =  Run Rspamc  -h  ${RSPAMD_LOCAL_ADDR}:${RSPAMD_PORT_CONTROLLER}  --classifier  limits
+  ...  learn_spam  ${RSPAMD_TMPDIR}/long_id.eml
+  Should Contain  ${result.stdout}  contains less tokens than required for limits classifier  values=False
+
 Refused autolearning is not an error
   ${message} =  Unique Message  words=0  subject=autolearn
   @{result} =  HTTP  POST  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}  /checkv2  ${message}

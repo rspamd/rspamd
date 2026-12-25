@@ -728,6 +728,7 @@ rspamd_controller_write_error(struct rspamd_http_connection_entry *entry,
 							  int code, rspamd_fstring_t *status,
 							  const char *hint, const char *allowed_method)
 {
+	static const gsize max_reason_len = 1024;
 	struct rspamd_http_message *msg;
 	rspamd_fstring_t *reply;
 
@@ -746,6 +747,11 @@ rspamd_controller_write_error(struct rspamd_http_connection_entry *entry,
 	}
 
 	reply = rspamd_http_error_hint_to_json(status->str, status->len, hint);
+	/*
+	 * The body has the full text. Clients limit the size of the head, and an
+	 * error can have a Message-ID of any length in it
+	 */
+	status->len = MIN(status->len, max_reason_len);
 	rspamd_http_message_set_body_from_fstring_steal(msg,
 													rspamd_controller_maybe_compress(entry, reply, msg));
 	rspamd_http_connection_reset(entry->conn);
