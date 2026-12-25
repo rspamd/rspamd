@@ -127,4 +127,21 @@ context('DKIM_TRACE in the reputation plugin', function()
       assert_equal(case[3], check(case[2]))
     end)
   end
+
+  -- A rule is skipped for a message with a valid signature of a domain from its whitelist
+  local whitelist_cases = {
+    { 'whitelist: a good signature', { 'good.com:+' }, '' },
+    { 'whitelist: a good signature of a subdomain', { 'other.com:-', 'mail.good.com:+' }, '' },
+    { 'whitelist: a failed signature', { 'good.com:-', 'other.com:+' }, 'RR:good.com.r RR:other.com.a' },
+    { 'whitelist: signatures without a result', { 'good.com:~', 'good.com:?', 'other.com:+' },
+      'RR:good.com.u RR:other.com.a' },
+    { 'whitelist: a colon in a domain', { 'mail:www.good.com:~', 'other.com:+' }, 'RR:good.com.u RR:other.com.a' },
+    { 'whitelist: another domain', { 'other.com:+' }, 'RR:other.com.a' },
+  }
+
+  for _, case in ipairs(whitelist_cases) do
+    test(case[1], function()
+      assert_equal(case[3], check(case[2], { whitelist = { 'good.com' } }))
+    end)
+  end
 end)

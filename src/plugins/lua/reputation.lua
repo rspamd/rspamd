@@ -1352,7 +1352,8 @@ local function parse_rule(name, tbl)
             local dominated_trace = (task:get_symbol('DKIM_TRACE') or {})[1]
             if dominated_trace and dominated_trace.options then
               for _, opt in ipairs(dominated_trace.options) do
-                local dom = opt:match('^([^:]+):')
+                -- `domain:result`: only a valid signature tells who sent a message
+                local dom = opt:match('^(.+):%+$')
                 if dom then
                   dominated[rspamd_util.get_tld(dom)] = true
                 end
