@@ -362,3 +362,90 @@ context("Rspamd_text:save_in_file() test", function()
     assert_true(closed)
   end)
 end)
+
+context("Rspamd_text:lines() test", function()
+  local rspamd_text = require "rspamd_text"
+
+  -- Lines are separated by LF, and only the text after the last LF is separated by CR;
+  -- empty lines after a line are skipped, and CR at the end of a line is removed
+  local function split(str)
+    local res, pos = {}, 1
+    while pos <= #str do
+      local sep = str:find("\n", pos, true) or str:find("\r", pos, true) or #str + 1
+      res[#res + 1] = (str:sub(pos, sep - 1):gsub("[\r\n]+$", ""))
+      pos = str:find("[^\r\n]", sep) or #str + 1
+    end
+    return res
+  end
+
+  local function lines(str, stringify)
+    local res = {}
+    for line in rspamd_text.fromstring(str):lines(stringify) do
+      res[#res + 1] = tostring(line)
+    end
+    return res
+  end
+
+  local cases = {
+    { "", {} },
+    { "one", { "one" } },
+    { "one\ntwo", { "one", "two" } },
+    { "one\r\ntwo\r\n", { "one", "two" } },
+    { "one\rtwo\rthree", { "one", "two", "three" } },
+    { "one\rtwo\nthree\rfour\r\rfive", { "one\rtwo", "three", "four", "five" } },
+    { "one\ntwo\rthree\n", { "one", "two\rthree" } },
+    { "\r\n\r\none", { "", "one" } },
+    { "\rone\r", { "", "one" } },
+  }
+
+  for i, case in ipairs(cases) do
+    test("lines of a text, case " .. i, function()
+      assert_rspamd_table_eq({ expect = case[2], actual = lines(case[1], true) })
+      assert_rspamd_table_eq({ expect = case[2], actual = lines(case[1], false) })
+      assert_rspamd_table_eq({ expect = case[2], actual = split(case[1]) })
+    end)
+  end
+
+  test("lines of all short texts", function()
+    local chars = { "a", "\r", "\n" }
+    local bad
+    for len = 1, 8 do
+      for num = 0, 3 ^ len - 1 do
+        local t, n = {}, num
+        for i = 1, len do
+          t[i] = chars[n % 3 + 1]
+          n = math.floor(n / 3)
+        end
+        local str = table.concat(t)
+        if table.concat(split(str), "|") ~= table.concat(lines(str, true), "|") then
+          bad = bad or string.format("%q", str)
+        end
+      end
+    end
+    assert_nil(bad)
+  end)
+
+  test("two iterators over one text", function()
+    local txt = rspamd_text.fromstring("a\nb\rc")
+    local first, second = txt:lines(true), txt:lines(true)
+    assert_equal("a", first())
+    assert_equal("b", first())
+    assert_equal("a", second())
+    assert_equal("c", first())
+    assert_nil(first())
+    assert_equal("b", second())
+    assert_equal("c", second())
+    assert_nil(second())
+  end)
+
+  test("many lines that end with CR", function()
+    local n = 0
+    for line in rspamd_text.fromstring(string.rep("ab\r", 20000)):lines(true) do
+      n = n + 1
+      if line ~= "ab" then
+        break
+      end
+    end
+    assert_equal(20000, n)
+  end)
+end)
