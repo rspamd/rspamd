@@ -973,9 +973,10 @@ local function extract_text_data(specific)
   return res
 end
 
--- Generates index for major/minor pair
+-- Generates index for major/minor pair. It is a string, as the numbers are what the
+-- file says, and some of them can have the same place in a table
 local function obj_ref(major, minor)
-  return major * 10.0 + 1.0 / (minor + 1.0)
+  return string.format('%.17g:%.17g', major, minor)
 end
 
 -- Sorts a list of numbers, or a list with the function `less` for its elements. The
