@@ -1183,7 +1183,7 @@ rspamd_init_ssl_ctx_common(void)
 
 	ret->s = ssl_ctx;
 	ret->sessions = rspamd_lru_hash_new_full(client_cache_size,
-											 g_free, (GDestroyNotify) SSL_SESSION_free, rspamd_str_hash,
+											 g_free, (GDestroyNotify) SSL_SESSION_free, rspamd_str_hash_secure,
 											 rspamd_str_equal);
 	SSL_CTX_set_app_data(ssl_ctx, ret);
 	SSL_CTX_sess_set_new_cb(ssl_ctx, rspamd_ssl_new_client_session);

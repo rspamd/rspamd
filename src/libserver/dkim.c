@@ -532,7 +532,7 @@ rspamd_dkim_parse_hdrlist_common(struct rspamd_dkim_common_ctx *ctx,
 
 	c = param;
 	p = param;
-	ctx->htable = g_hash_table_new(rspamd_strcase_hash, rspamd_strcase_equal);
+	ctx->htable = g_hash_table_new(rspamd_strcase_hash_secure, rspamd_strcase_equal);
 	/* Owned by the pool from now on, whichever way the parsing ends */
 	rspamd_mempool_add_destructor(ctx->pool,
 								  (rspamd_mempool_destruct_t) rspamd_dkim_hlist_free,

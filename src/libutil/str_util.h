@@ -57,18 +57,37 @@ gsize rspamd_str_copy_lc(const char *src, char *dst, gsize size);
 unsigned int rspamd_str_lc_utf8(char *str, unsigned int size);
 
 /*
+ * Hash functions for tables.
+ *
+ * Tables with keys from messages or from the network use a random seed: it is
+ * made once and is the same in a process and in the workers that it starts, so
+ * the order of such a table is different after each start. The functions with a
+ * constant seed are for tables with data of the configuration, as these are
+ * also listed in the order of the table.
+ */
+
+/*
  * Hash table utility functions for case insensitive hashing
  */
 uint64_t rspamd_icase_hash(const char *in, gsize len, uint64_t seed);
 
+/* Constant seed */
 unsigned int rspamd_strcase_hash(gconstpointer key);
+
+/* Random seed */
+unsigned int rspamd_strcase_hash_secure(gconstpointer key);
 
 gboolean rspamd_strcase_equal(gconstpointer v, gconstpointer v2);
 
 /*
  * Hash table utility functions for case sensitive hashing
  */
+
+/* Constant seed */
 unsigned int rspamd_str_hash(gconstpointer key);
+
+/* Random seed */
+unsigned int rspamd_str_hash_secure(gconstpointer key);
 
 gboolean rspamd_str_equal(gconstpointer v, gconstpointer v2);
 
@@ -76,14 +95,17 @@ gboolean rspamd_str_equal(gconstpointer v, gconstpointer v2);
 /*
  * Hash table utility functions for hashing fixed strings
  */
+
+/* Random seed */
 unsigned int rspamd_ftok_icase_hash(gconstpointer key);
 
 gboolean rspamd_ftok_icase_equal(gconstpointer v, gconstpointer v2);
 
-/* Use in khash for speed */
+/* Use in khash for speed. Constant seed; keys from messages use a random one */
 #define rspamd_ftok_hash(key) _wyhash32((key)->begin, (key)->len, 0)
 #define rspamd_ftok_equal(v1, v2) ((v1)->len == (v2)->len && memcmp((v1)->begin, (v2)->begin, (v1)->len) == 0)
 
+/* Random seed */
 unsigned int rspamd_gstring_icase_hash(gconstpointer key);
 
 gboolean rspamd_gstring_icase_equal(gconstpointer v, gconstpointer v2);
