@@ -1918,6 +1918,14 @@ html_set_base_url(rspamd_mempool_t *pool, struct html_content *hc, struct rspamd
 	std::string_view str{url->string, url->urllen};
 	auto authority_end = std::min(static_cast<std::size_t>(url->hostshift) + url->hostlen,
 								  str.size());
+	std::string_view host{rspamd_url_host_unsafe(url), url->hostlen};
+
+	if (url->hostshift > 0 && str[url->hostshift - 1] == '[' &&
+		authority_end < str.size() && str[authority_end] == ']') {
+		/* The host is an IPv6 address, its brackets are not a part of it in the url */
+		authority_end++;
+		host = str.substr(url->hostshift - 1, url->hostlen + 2);
+	}
 
 	/* A port belongs to the authority of the base */
 	if (authority_end < str.size() && str[authority_end] == ':') {
@@ -1940,8 +1948,7 @@ html_set_base_url(rspamd_mempool_t *pool, struct html_content *hc, struct rspamd
 
 	if (authority_end > max_part_len) {
 		/* A long user name or a port with many zeros: neither is taken from the text of the url */
-		auto authority = fmt::format("{}://{}", base.scheme,
-									 std::string_view{rspamd_url_host_unsafe(url), url->hostlen});
+		auto authority = fmt::format("{}://{}", base.scheme, host);
 
 		if (auto port = rspamd_url_get_port_if_special(url); port != 0) {
 			authority += fmt::format(":{}", port);

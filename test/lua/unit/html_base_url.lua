@@ -70,6 +70,23 @@ context("HTML base url", function()
     }))
   end)
 
+  test("links are joined to an IPv6 address", function()
+    for _, base in ipairs({ "http://[2001:db8::1]", "http://[2001:db8::1]:8080" }) do
+      assert_nil(check(base, {
+        ["x"] = base .. "/x",
+        ["/x"] = base .. "/x",
+      }))
+      assert_nil(check(base .. "/a/b", {
+        ["x"] = base .. "/a/x",
+        ["/x"] = base .. "/x",
+        ["?x"] = base .. "/a/b?x",
+      }))
+    end
+    assert_nil(check("http://" .. string.rep("u", 3000) .. "@[2001:db8::1]:8080/a/", {
+      ["x"] = "http://[2001:db8::1]:8080/x",
+    }))
+  end)
+
   test("a path of 2048 bytes is joined", function()
     local base = "http://example.com/" .. string.rep("d", 2046) .. "/"
     assert_nil(check(base, {
