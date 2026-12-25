@@ -525,7 +525,8 @@ rspamd_config.HEADER_RCONFIRM_MISMATCH = {
     local cread = task:get_header('X-Confirm-Reading-To')
 
     if task:has_from('mime') then
-      header_from = task:get_from('mime')[1]
+      -- As it was sent, not as the aliases plugin rewrites it
+      header_from = task:get_from({ 'mime', 'orig' })[1]
     end
 
     local header_cread = nil
@@ -537,7 +538,8 @@ rspamd_config.HEADER_RCONFIRM_MISMATCH = {
     end
 
     if header_from and header_cread then
-      if not string.find(header_from['addr'], header_cread['addr']) then
+      -- These are addresses, not Lua patterns
+      if not util.strequal_caseless(header_from['addr'], header_cread['addr']) then
         return true
       end
     end
