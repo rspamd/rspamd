@@ -2559,6 +2559,9 @@ local function collect_pages(task, pdf)
   local pages = {}
   local seen = {}
   local nnodes = 0
+  -- The arrays of /Kids that are read to the end, by the depth of their node
+  local seen_kids = {}
+  local nkids = 0
 
   local function walk(node, resources, depth)
     if not is_pdf_object(node) or seen[node] or depth > 32 or nnodes >= 100000 then
@@ -2580,9 +2583,24 @@ local function collect_pages(task, pdf)
     if type(kids) == 'table' and dict.Type ~= 'Page' then
       kids = dict_of(kids)
 
+      -- Nodes can share an array that is an object of its own. All the nodes
+      -- in it are known after the first time, but for those that were too deep
+      -- in the tree, and they are not reached from the same depth or below
+      if seen_kids[kids] and seen_kids[kids] <= depth then
+        return
+      end
+
       for i = 1, #kids do
+        nkids = nkids + 1
+
+        if pdf.timeout_processing or (nkids % 1024 == 0 and pdf_deadline_exceeded(pdf)) then
+          return
+        end
+
         walk(maybe_dereference_object(kids[i], pdf, task), resources, depth + 1)
       end
+
+      seen_kids[kids] = depth
     elseif node.contents then
       pages[#pages + 1] = { obj = node, resources = resources }
     end
