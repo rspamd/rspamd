@@ -89,6 +89,7 @@ LUA_FUNCTION_DEF(task, get_message);
  * Updates task message with another message; It also parses a message to
  * fill the internal structures.
  * Input might be a string, a lua_text or a table of the former stuff.
+ * The canonical message of a /checkv3 request is dropped.
  * @param {string/text/table} msg new message to set
  * @return {boolean,number} if a message has been set + its raw size
  */
@@ -342,6 +343,7 @@ LUA_FUNCTION_DEF(task, inject_part);
 /***
  * @method task:get_text_parts([include_virtual])
  * Get all text (and HTML) parts found in a message. By default, injected/virtual parts are excluded.
+ * The parts are those of the canonical message when a /checkv3 request has one.
  * @param {boolean} include_virtual if true, include injected/virtual parts (default: false)
  * @return {table rspamd_text_part} list of text parts
  */
@@ -349,6 +351,7 @@ LUA_FUNCTION_DEF(task, get_text_parts);
 /***
  * @method task:get_parts([include_virtual])
  * Get all mime parts found in a message. By default, injected/virtual parts are excluded.
+ * The parts are those of the canonical message when a /checkv3 request has one.
  * @param {boolean} include_virtual if true, include injected/virtual parts (default: false)
  * @return {table rspamd_mime_part} list of mime parts
  */
@@ -383,6 +386,8 @@ LUA_FUNCTION_DEF(task, set_request_header);
 /***
  * @method task:get_subject()
  * Returns task subject (either from the protocol override or from a header)
+ * The header is the one of the canonical message when a /checkv3 request has
+ * one, while task:get_header('Subject') reads the message as received.
  * @return {string} value of a subject (decoded)
  */
 LUA_FUNCTION_DEF(task, get_subject);
@@ -579,6 +584,8 @@ LUA_FUNCTION_DEF(task, has_recipients);
  * - `addr` - address part of the address
  * - `user` - user part (if present) of the address, e.g. `blah`
  * - `domain` - domain part (if present), e.g. `foo.com`
+ *
+ * MIME recipients come from the canonical message when a /checkv3 request has one.
  * @param {integer|string} type if specified has the following meaning: `0` or `any` means try SMTP recipients and fallback to MIME if failed, `1` or `smtp` means checking merely SMTP recipients and `2` or `mime` means MIME recipients only
  * @return {list of addresses} list of recipients or `nil`
  */
@@ -650,6 +657,8 @@ LUA_FUNCTION_DEF(task, has_from);
  *   - [8bit] - contains 8bit characters
  *   - [aliased] - address was rewritten by aliases resolution
  *   - [original] - address is the pre-rewrite original preserved by `task:set_from`
+ *
+ * MIME senders come from the canonical message when a /checkv3 request has one.
  * @param {integer|string|table} type if specified has the following meaning: `0` or `any` means try SMTP sender and fallback to MIME if failed, `1` or `smtp` means checking merely SMTP sender and `2` or `mime` means MIME `From:` only. A table of strings may combine the type with additional flavours: `orig` (or `original`) returns the addresses as they were seen in the message, before any rewrite done via `task:set_from`, e.g. `task:get_from({'mime', 'orig'})`
  * @return {address} sender or `nil`
  */
@@ -2009,6 +2018,10 @@ lua_task_set_message(lua_State *L)
 		}
 
 		if (message_set) {
+			/* The canonical message describes the content being replaced */
+			task->canonical_msg.begin = NULL;
+			task->canonical_msg.len = 0;
+
 			if (rspamd_message_parse(task)) {
 				rspamd_message_process(task);
 				lua_pushboolean(L, TRUE);

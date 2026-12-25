@@ -721,8 +721,9 @@ def connection_admitted(addr, port, timeout=5):
     return data != b""
 
 
-def _build_multipart(boundary, metadata_json, message_bytes):
-    """Build a multipart/form-data body with metadata and message parts."""
+def _build_multipart(boundary, metadata_json, message_bytes, extra_parts=None):
+    """Build a multipart/form-data body with metadata and message parts,
+    followed by extra_parts, a list of (name, bytes)."""
     body = b""
     body += ("--" + boundary + "\r\n").encode()
     body += b"Content-Disposition: form-data; name=\"metadata\"\r\n"
@@ -739,8 +740,24 @@ def _build_multipart(boundary, metadata_json, message_bytes):
         message_bytes = message_bytes.encode('utf-8')
     body += message_bytes
     body += b"\r\n"
+    for name, data in extra_parts or []:
+        body += ("--" + boundary + "\r\n").encode()
+        body += ("Content-Disposition: form-data; name=\"%s\"\r\n" % name).encode()
+        body += b"\r\n"
+        body += data
+        body += b"\r\n"
     body += ("--" + boundary + "--\r\n").encode()
     return body
+
+
+def _v3_extra_parts(canonical, extra_part):
+    """canonical: path of the canonical message, "" for an empty part"""
+    parts = []
+    if canonical is not None:
+        parts.append(("canonical", open(canonical, "rb").read() if canonical else b""))
+    if extra_part:
+        parts.append((extra_part, b"x"))
+    return parts
 
 
 def _build_multipart_single(boundary, part_name, part_data, content_type=None):
@@ -795,7 +812,7 @@ def _parse_multipart_response(body, content_type):
     raise ValueError("No 'result' part found in multipart response")
 
 
-def Scan_File_V3(filename, metadata=None, **headers):
+def Scan_File_V3(filename, metadata=None, canonical=None, **headers):
     """Send a /checkv3 multipart request and set ${SCAN_RESULT}."""
     addr = BuiltIn().get_variable_value("${RSPAMD_LOCAL_ADDR}")
     port = BuiltIn().get_variable_value("${RSPAMD_PORT_NORMAL}")
@@ -805,7 +822,8 @@ def Scan_File_V3(filename, metadata=None, **headers):
     message_data = open(filename, "rb").read()
 
     boundary = "----rspamd-test-%016x" % random.getrandbits(64)
-    body = _build_multipart(boundary, meta_json, message_data)
+    body = _build_multipart(boundary, meta_json, message_data,
+                            _v3_extra_parts(canonical, None))
 
     headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
     if "Queue-Id" not in headers:
@@ -828,6 +846,7 @@ def Scan_File_V3(filename, metadata=None, **headers):
 
 def Scan_File_V3_Expect_Error(filename, expected_status, metadata=None,
                                body_override=None, content_type_override=None,
+                               canonical=None, extra_part=None,
                                **headers):
     """Send a /checkv3 request and expect a specific HTTP error status."""
     addr = BuiltIn().get_variable_value("${RSPAMD_LOCAL_ADDR}")
@@ -841,7 +860,8 @@ def Scan_File_V3_Expect_Error(filename, expected_status, metadata=None,
         meta = metadata if metadata else {}
         meta_json = json.dumps(meta)
         message_data = open(filename, "rb").read() if filename else b""
-        body = _build_multipart(boundary, meta_json, message_data)
+        body = _build_multipart(boundary, meta_json, message_data,
+                                _v3_extra_parts(canonical, extra_part))
 
     if content_type_override:
         headers["Content-Type"] = content_type_override

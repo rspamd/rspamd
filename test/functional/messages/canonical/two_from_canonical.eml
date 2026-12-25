@@ -1,0 +1,9 @@
+From: Bank <foo@reject.cacophony.za.org>
+To: bar@example.com
+Subject: hello
+Message-ID: <two-from@example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: base64
+
+aGVsbG8K
