@@ -53,6 +53,12 @@ Unknown map
   ${reply} =  Controller Reply  400  POST  /plugins/maps/query_json  {"maps": ["no_such_map"], "values": ["x"]}
   Should Be Equal  ${reply}[error]  no such map: no_such_map
 
+Error of a wrong query names the field
+  ${reply} =  Controller Reply  400  POST  /plugins/maps/query_json  {"value": ["x"]}
+  Should Contain  ${reply}[error]  values
+  ${reply} =  Controller Reply  400  POST  /plugins/maps/query_json  {"values": ["x", 5]}
+  Should Contain  ${reply}[error]  values
+
 Number of results is limited
   ${reply} =  Query Values  200  no.such.value  100000  "report_misses": true, "maps": ["${FILE_MAP}"]
   Length Should Be  ${reply}[results]  100000

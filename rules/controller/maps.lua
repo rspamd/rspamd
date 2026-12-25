@@ -198,7 +198,7 @@ local function handle_query_json(task, conn)
 
   ok, err = query_json_schema:transform(obj)
   if not ok then
-    conn:send_error(400, err)
+    conn:send_error(400, T.format_error(err))
     return
   end
 
