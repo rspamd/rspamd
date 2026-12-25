@@ -7200,8 +7200,9 @@ fuzzy_check_send_lua_learn(struct fuzzy_rule *rule,
 
 	/* Get upstream */
 	if (!rspamd_session_blocked(task->s)) {
-		while ((selected = rspamd_upstream_get(rule->write_servers,
-											   RSPAMD_UPSTREAM_SEQUENTIAL, NULL, 0))) {
+		/* Forced: a rotation set in the config would select them endlessly */
+		while ((selected = rspamd_upstream_get_forced(rule->write_servers,
+													  RSPAMD_UPSTREAM_SEQUENTIAL, NULL, 0))) {
 			/* Create UDP socket */
 			addr = rspamd_upstream_addr_next(selected);
 
