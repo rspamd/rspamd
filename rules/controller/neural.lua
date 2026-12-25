@@ -476,6 +476,7 @@ return {
   config = {
     handler = handle_config,
     enable = true,
+    allow_get = true,
     need_task = false,
   },
   learn_message = {
@@ -486,6 +487,7 @@ return {
   status = {
     handler = handle_status,
     enable = true,
+    allow_get = true,
     need_task = false,
   },
   train = {

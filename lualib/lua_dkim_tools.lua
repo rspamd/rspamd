@@ -127,6 +127,13 @@ end
 local function prepare_dkim_signing(N, task, settings)
   local is_local, is_sign_networks, is_authed
 
+  -- The client chooses the envelope and the user of a scan, so without this check the read-only
+  -- password of the controller would be enough to sign anything with the keys of the server
+  if task:has_flag('read_only') then
+    lua_util.debugm(N, task, 'no signing for a scan with the read-only password')
+    return false, {}
+  end
+
   if settings.use_http_headers then
     local res, tbl = parse_dkim_http_headers(N, task, settings)
 

@@ -79,6 +79,74 @@ TEST_SUITE("rspamd_maps")
 		}
 	}
 
+	TEST_CASE("credentials in a map uri are left out of the names used for logging")
+	{
+		const std::string uri = "http://user:pass@example.com:8080/list?q#f",
+						  uri_log = "http://***@example.com:8080/list?q#f";
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		void *data = nullptr;
+
+		auto check_backend = [&](struct rspamd_map *map) {
+			REQUIRE(map->backends->len == 1);
+			auto *bk = (struct rspamd_map_backend *) g_ptr_array_index(map->backends, 0);
+
+			/* It is a key in the configuration and what the request is made of */
+			CHECK(std::string{bk->uri} == uri);
+			CHECK(std::string{bk->uri_log} == uri_log);
+			REQUIRE(bk->protocol == MAP_PROTO_HTTP);
+			CHECK(std::string{bk->data.hd->userinfo} == "Basic dXNlcjpwYXNz");
+			CHECK(std::string{bk->data.hd->host} == "example.com");
+			CHECK(int(bk->data.hd->port) == 8080);
+			CHECK(std::string{bk->data.hd->path} == "/list");
+			CHECK(std::string{bk->data.hd->rest} == "?q#f");
+		};
+
+		SUBCASE("a plain uri")
+		{
+			auto *map = rspamd_map_add(cfg, uri.c_str(), "test", nullptr, nullptr,
+									   nullptr, &data, nullptr, 0);
+			REQUIRE(map != nullptr);
+			CHECK(std::string{map->name} == uri);
+			CHECK(std::string{map->name_log} == uri_log);
+			check_backend(map);
+		}
+
+		SUBCASE("a list of uris")
+		{
+			auto *obj = ucl_object_typed_new(UCL_ARRAY);
+			ucl_array_append(obj, ucl_object_fromstring(uri.c_str()));
+			auto *map = rspamd_map_add_from_ucl(cfg, obj, "test", nullptr, nullptr,
+												nullptr, &data, nullptr, 0);
+			ucl_object_unref(obj);
+			REQUIRE(map != nullptr);
+			CHECK(std::string{map->name} == uri);
+			CHECK(std::string{map->name_log} == uri_log);
+			check_backend(map);
+		}
+
+		SUBCASE("an object with a name")
+		{
+			auto *obj = ucl_object_typed_new(UCL_OBJECT);
+			ucl_object_insert_key(obj, ucl_object_fromstring(uri.c_str()), "url", 0, false);
+			ucl_object_insert_key(obj, ucl_object_fromstring("my map"), "name", 0, false);
+			auto *map = rspamd_map_add_from_ucl(cfg, obj, "test", nullptr, nullptr,
+												nullptr, &data, nullptr, 0);
+			ucl_object_unref(obj);
+			REQUIRE(map != nullptr);
+			CHECK(std::string{map->name} == "my map");
+			CHECK(std::string{map->name_log} == "my map");
+			check_backend(map);
+		}
+
+		SUBCASE("an unknown protocol")
+		{
+			CHECK(rspamd_map_add(cfg, "ftp://user:pass@example.com/", "test", nullptr,
+								 nullptr, nullptr, &data, nullptr, 0) == nullptr);
+		}
+
+		rspamd_config_free(cfg);
+	}
+
 	TEST_CASE("regexp map skips an invalid regexp given twice")
 	{
 		struct rspamd_map map;

@@ -143,6 +143,10 @@ void rspamd_roll_history_update(struct roll_history *history,
 		rspamd_strlcpy(row->message_id, MESSAGE_FIELD(task, message_id),
 					   sizeof(row->message_id));
 	}
+	else {
+		/* The slot has the id of an older message */
+		row->message_id[0] = '\0';
+	}
 	if (task->auth_user) {
 		rspamd_strlcpy(row->user, task->auth_user, sizeof(row->user));
 	}

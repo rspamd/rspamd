@@ -541,6 +541,92 @@ context("Dynamic configuration registry", function()
       assert_rspamd_table_eq({ expect = {}, actual = filtered.modules })
     end)
 
+    test("names of secrets", function()
+      local dynconf = fresh()
+      local secret = {
+        'auth', 'http_auth', 'X-Auth', 'auth_string', 'auth_key', 'Authorization', 'Proxy-Authorization',
+        'bearer', 'cookie', 'Set-Cookie', 'cookies', 'cookie_key', 'credential', 'aws_credentials',
+        'passphrase', 'key_passphrase', 'pwd', 'db_pwd', 'access_key', 'auth_token',
+      }
+      local harmless = {
+        'authenticated', 'skip_authenticated', 'auth_servers', 'authorized', 'check_authorized',
+        'reuse_auth_results', 'trusted_authserv_id', 'cookie_valid_time', 'cookie_is_pattern', 'author',
+        'passthrough', 'pass', 'encryption_key', 'key_prefix', 'max_tokens', 'forbearer',
+      }
+      local defaults = {}
+      for _, k in ipairs(secret) do
+        defaults[k] = 'value'
+      end
+      for _, k in ipairs(harmless) do
+        defaults[k] = 'value'
+      end
+      dynconf.register('names', { defaults = defaults, opts = false })
+      local dumped = dynconf.dump().modules.names.defaults
+      for _, k in ipairs(secret) do
+        assert_equal(dumped[k], '***', k)
+      end
+      for _, k in ipairs(harmless) do
+        assert_equal(dumped[k], 'value', k)
+      end
+    end)
+
+    test("flags, scores and groups of options are not secrets", function()
+      local dynconf = fresh()
+      dynconf.register('flags', {
+        defaults = { use_auth = true, no_auth = false, RCVD_VIA_SMTP_AUTH = 1.5, require_cookie = true,
+                     smtp_auth = { priority = 1, name = 'n', password = 'p1' },
+                     auth = { { 'user', 'p2' } }, http_auth = { 'user', 'p3' } },
+        opts = false,
+      })
+      local d = dynconf.dump().modules.flags.defaults
+      assert_equal(d.use_auth, true)
+      assert_equal(d.no_auth, false)
+      assert_equal(d.RCVD_VIA_SMTP_AUTH, 1.5)
+      assert_equal(d.require_cookie, true)
+      assert_rspamd_table_eq({ expect = { priority = 1, name = 'n', password = '***' }, actual = d.smtp_auth })
+      assert_equal(d.auth, '***')
+      assert_equal(d.http_auth, '***')
+    end)
+
+    test("a map in the settings is not looked up", function()
+      local dynconf = fresh()
+      local map = setmetatable({}, { __index = function() error('lookup in a map') end })
+      dynconf.register('mapmod', { defaults = {}, opts = false, transform = function(t)
+        t.smtp_auth = map
+        return t
+      end })
+      assert_rspamd_table_eq({ expect = {}, actual = dynconf.dump().modules.mapmod.effective.smtp_auth })
+    end)
+
+    test("credentials in URLs are redacted", function()
+      local dynconf = fresh()
+      local static = {
+        url = 'http://user:hunter2@example.com/hook',
+        map = { 'https://user:hunter2@example.com/a', '/etc/rspamd/local.map', { 'http://user:hunter2@example.com' } },
+        urls = 'http://user:hunter2@one.example.com,http://user:hunter2@two.example.com/x',
+        plain = 'http://example.com/user@x',
+        email = 'postmaster@example.com',
+      }
+      dynconf.register_static('urlmod', static)
+      local m = dynconf.dump().modules.urlmod
+      for _, what in ipairs({ 'static', 'effective' }) do
+        assert_rspamd_table_eq({
+          expect = {
+            url = 'http://***@example.com/hook',
+            map = { 'https://***@example.com/a', '/etc/rspamd/local.map', { 'http://***@example.com' } },
+            urls = 'http://***@one.example.com,http://***@two.example.com/x',
+            plain = 'http://example.com/user@x',
+            email = 'postmaster@example.com',
+          },
+          actual = m[what],
+        })
+      end
+      assert_rspamd_table_eq({
+        expect = static,
+        actual = dynconf.dump({ redact = false }).modules.urlmod.static,
+      })
+    end)
+
     test("dump_json is valid and redacted", function()
       local dynconf = fresh()
       dynconf.register('jsonmod', { defaults = { password = 'hunter2', n = 1 }, opts = false })
@@ -554,6 +640,22 @@ context("Dynamic configuration registry", function()
       local obj = parser:get_object()
       assert_equal(obj.modules.jsonmod.effective.password, '***')
       assert_equal(obj.modules.jsonmod.effective.n, 1)
+    end)
+
+    test("register_static takes paths of secrets", function()
+      local dynconf = fresh()
+      local opts = { rules = { a = { url = 'http://example.com/token', name = 'a' }, b = { name = 'b' } }, url = 'u' }
+      dynconf.register_static('secretmod', opts, { 'rules.*.url' })
+      local m = dynconf.dump().modules.secretmod
+      for _, what in ipairs({ 'static', 'effective' }) do
+        assert_rspamd_table_eq({
+          expect = { rules = { a = { url = '***', name = 'a' }, b = { name = 'b' } }, url = 'u' },
+          actual = m[what],
+        })
+      end
+      -- Nothing is shown if the list is wrong
+      dynconf.register_static('badmod', { zone = 'secret.example.com' }, 'zone')
+      assert_nil(dynconf.dump().modules.badmod)
     end)
 
     test("register_static records static config only", function()

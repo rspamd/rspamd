@@ -269,7 +269,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
             return new Promise((resolve) => {
                 const xhr = new XMLHttpRequest();
                 xhr.open("GET", neighbour.url + endpoint, true);
-                xhr.setRequestHeader("Password", common.getPassword());
+                common.setRequestHeaders(xhr);
                 const timeout = Math.min(common.getAjaxTimeout() || Infinity, 10000);
                 if (timeout > 0) xhr.timeout = timeout;
 
@@ -277,8 +277,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     if (xhr.status >= 200 && xhr.status < 300) {
                         resolve({state: "ok"});
                     } else if (xhr.status === 500) {
-                        const data = parseJsonOrEmpty(xhr.responseText);
-                        resolve({state: "degraded", reason: data.error || xhr.statusText});
+                        resolve({state: "degraded", reason: common.replyReason(xhr)});
                     } else {
                         resolve({state: "unknown"});
                     }
@@ -574,11 +573,12 @@ define(["app/common", "app/libft", "d3pie", "d3"],
 
                 function widget(k, v, cls) {
                     const c = (typeof cls === "undefined") ? "" : cls;
-                    const titleAtt = d3.format(",")(v) + " " + k;
+                    const name = common.escapeHTML(k);
+                    const titleAtt = d3.format(",")(v) + " " + name;
                     return '<div class="card stat-box d-inline-block text-center shadow-sm me-3 px-3">' +
                         '<div class="widget overflow-hidden p-2' + c + '" title="' + titleAtt +
                         '"><strong class="d-block mt-2 mb-1 fw-bold">' +
-                        d3.format(".3~s")(v) + "</strong>" + k + "</div></div>";
+                        d3.format(".3~s")(v) + "</strong>" + name + "</div></div>";
                 }
 
                 // Skip to the next iteration; scan_times is an aggregate
@@ -601,7 +601,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     statWidgets.insertAdjacentHTML("beforeend",
                         '<div class="' + cls + 'float-start px-3"' + title + ">" +
                         '<strong class="d-block mt-2 mb-1 fw-bold">' +
-                        val + "</strong>" + i + "</div>");
+                        common.escapeHTML(val) + "</strong>" + i + "</div>");
                 } else if (i === "actions") {
                     Object.entries(item).forEach(([action, count]) => {
                         stat_w[widgetsOrder.indexOf(action)] = widget(action, count);
@@ -869,7 +869,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     for (let idx = 0; idx < entries.length; idx++) {
                         const [cls, count] = entries[idx];
                         segments.push(`<span class="bayes-balance-segment ${classToBalanceClass[cls] ?? "balance-special"}"` +
-                            ` style="flex-grow:${count}" title="${common.escapeHTML(parts[idx])}"></span>`);
+                            ` data-learns="${count}" title="${common.escapeHTML(parts[idx])}"></span>`);
                     }
                     const label = `Learns balance: ${parts.join("; ")}`;
 
@@ -972,6 +972,11 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                         renderCell(coerceNumber(statfile.users), `text-end ${cls}`),
                     ].join("")}</tr>`);
                 });
+
+                // Content-Security-Policy permits this, but no style attribute
+                bayesTbody.querySelectorAll(".bayes-balance-segment").forEach((segment) => {
+                    segment.style.flexGrow = segment.dataset.learns;
+                });
             }
 
             // One address per line with its liveness mark when the status
@@ -1070,7 +1075,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                     fuzzyTbody.insertAdjacentHTML("beforeend", "<tr>" + serverCellAt(i) +
                         "<td" + titleAttr + ">" + common.escapeHTML(storage) + roBadge +
                         downBadge(statusInfo, storage) + "</td>" +
-                        '<td class="text-end">' + hashes + "</td></tr>");
+                        '<td class="text-end">' + common.escapeHTML(hashes) + "</td></tr>");
                 });
                 missing.forEach((storage, i) => {
                     const info = ruleInfo?.[storage];
@@ -1122,7 +1127,7 @@ define(["app/common", "app/libft", "d3pie", "d3"],
         function probeNeighbour(neighbour, endpoint, onload) {
             const xhr = new XMLHttpRequest();
             xhr.open("GET", neighbour.url + endpoint, true);
-            xhr.setRequestHeader("Password", common.getPassword());
+            common.setRequestHeaders(xhr);
             const timeout = Math.min(common.getAjaxTimeout() || Infinity, 10000);
             if (timeout > 0) xhr.timeout = timeout;
             xhr.onload = () => onload(xhr);
@@ -1386,18 +1391,17 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                             promises.push(new Promise((resolve) => {
                                 const xhr = new XMLHttpRequest();
                                 xhr.open("GET", neighbours_status[e].url + "auth", true);
-                                xhr.setRequestHeader("Password", common.getPassword());
+                                common.setRequestHeaders(xhr);
                                 const timeout = common.getAjaxTimeout();
                                 if (timeout > 0) xhr.timeout = timeout;
 
-                                function onFailure(errorThrown) {
+                                function onFailure(reason) {
                                     if (!(alerted in sessionStorage)) {
                                         sessionStorage.setItem(alerted, true);
                                         common.logError({
                                             server: neighbours_status[e].name,
                                             endpoint: "graph",
-                                            message: "Cannot receive legacy stats data" +
-                                                (errorThrown ? ": " + errorThrown : ""),
+                                            message: "Cannot receive legacy stats data: " + reason,
                                             httpStatus: xhr.status,
                                             errorType: "http_error"
                                         });
@@ -1416,10 +1420,10 @@ define(["app/common", "app/libft", "d3pie", "d3"],
                                         process_node_stat(e);
                                         resolve();
                                     } else {
-                                        onFailure(xhr.statusText);
+                                        onFailure(common.replyReason(xhr));
                                     }
                                 };
-                                xhr.onerror = () => onFailure(xhr.statusText);
+                                xhr.onerror = () => onFailure(common.replyReason(xhr));
                                 xhr.ontimeout = () => onFailure("timeout");
                                 xhr.send();
                             }));

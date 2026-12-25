@@ -59,7 +59,12 @@ local DEFAULT_MODULES = { 'actions', 'scores', 'symbols' }
 local SECRET_WORDS = {
   'password', 'passwd', 'secret', 'token', 'api_key', 'apikey', 'privkey',
   'private_key', 'secret_key', 'fuzzy_key', 'shingles_key',
+  'passphrase', 'pwd', 'credential', 'credentials', 'cookies',
+  'auth_string', 'auth_key', 'access_key', 'cookie_key',
 }
+-- The same for the words that name other things too: a flag (`use_auth = true`), a group of options
+-- (`auth { api_key = ... }`), a symbol with its score. Only a string or a list is a secret there
+local SECRET_VALUE_WORDS = { 'auth', 'authorization', 'bearer', 'cookie' }
 
 local modules = {}       -- name -> module descriptor
 local backends = {}      -- name -> backend implementation
@@ -739,11 +744,18 @@ end
 exports.register = register
 
 --[[[
--- @function lua_dynconf.register_static(module, opts)
+-- @function lua_dynconf.register_static(module, opts, secret)
 -- Records the raw static configuration of a module for dump visibility only (no dynamic paths)
+-- @param {table} secret optional array of dotted paths that are redacted in dumps, as in `register`
 --]]
-function exports.register_static(name, opts)
+function exports.register_static(name, opts, secret)
   if type(name) ~= 'string' or modules[name] then
+    return
+  end
+  local secrets, err = parse_patterns(secret, 'secret')
+  if not secrets then
+    -- A module that is absent from the dump is better than its secrets there
+    logger.errx(rspamd_config, 'cannot register the configuration of %s: %s', name, err)
     return
   end
   ensure_framework()
@@ -754,7 +766,7 @@ function exports.register_static(name, opts)
     static = deepcopy(static),
     raw_base = deepcopy(static),
     patterns = {},
-    secrets = {},
+    secrets = secrets,
     hooks = {},
     overrides = {},
     merged = {},
@@ -1061,18 +1073,24 @@ end
 
 -- Dump -------------------------------------------------------------------------------------------
 
-local function is_secret_key(key)
-  local k = tostring(key):lower():gsub('%-', '_')
-  if k == 'key' then
-    return true
-  end
-  for _, w in ipairs(SECRET_WORDS) do
+local function has_word(key, words)
+  for _, w in ipairs(words) do
     -- The whole name or its last words: `password`, `redis_password`
-    if k == w or (#k > #w and k:sub(-#w - 1) == '_' .. w) then
+    if key == w or (#key > #w and key:sub(-#w - 1) == '_' .. w) then
       return true
     end
   end
   return false
+end
+
+local function is_secret(key, value)
+  local k = tostring(key):lower():gsub('%-', '_')
+  if k == 'key' or has_word(k, SECRET_WORDS) then
+    return true
+  end
+  -- Settings can hold maps, which look keys up when they are indexed
+  local is_value = type(value) == 'string' or (type(value) == 'table' and rawget(value, 1) ~= nil)
+  return is_value and has_word(k, SECRET_VALUE_WORDS)
 end
 
 local function dump_value(mod, value, path, redact, depth)
@@ -1081,6 +1099,9 @@ local function dump_value(mod, value, path, redact, depth)
     return '<function>'
   elseif tv == 'userdata' then
     return '<userdata>'
+  elseif tv == 'string' and redact then
+    -- The name of an option with a URL does not tell that there is a password in it
+    return lua_util.redact_url_userinfo(value)
   elseif tv ~= 'table' then
     return value
   end
@@ -1093,7 +1114,7 @@ local function dump_value(mod, value, path, redact, depth)
     path[#path + 1] = k
     local secret = false
     if redact and v ~= nil then
-      secret = is_secret_key(k) or matches_any(mod.secrets, path)
+      secret = is_secret(k, v) or matches_any(mod.secrets, path)
     end
     if secret then
       -- A secret subtree is hidden entirely
@@ -1111,7 +1132,7 @@ end
 -- Returns a plain table describing the registry: framework state, backends, and for every module its
 -- defaults, static configuration, overrides per source, effective values and dynamic paths.
 -- @param {table} opts `module` limits the dump to one module, `redact = false` disables redaction of
--- secrets (keys like password, token, api_key and the module's `secret` paths)
+-- secrets (keys like password, token, api_key, the module's `secret` paths and the user info of URLs)
 --]]
 function exports.dump(opts)
   opts = opts or {}

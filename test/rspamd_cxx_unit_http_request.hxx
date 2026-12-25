@@ -44,9 +44,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace http_request_test {
 
@@ -289,6 +291,67 @@ TEST_SUITE("http_request")
 		CHECK(msg->method == HTTP_QUERY);
 
 		rspamd_http_message_unref(msg);
+	}
+
+	TEST_CASE("arguments of a query")
+	{
+		using arguments = std::map<std::string, std::string>;
+		/* It is longer than the minimal allocation of a string */
+		const std::string path{"/a-path-that-leaves-no-slack"};
+		const std::vector<std::pair<std::string, arguments>> cases{
+			{"", {}},
+			{"?", {}},
+			{"?a", {{"a", ""}}},
+			{"?a&b", {{"a", ""}, {"b", ""}}},
+			{"?a=1&b=2", {{"a", "1"}, {"b", "2"}}},
+			{"?a=", {{"a", ""}}},
+			{"?a==", {{"a", ""}}},
+			{"?a=&b=1", {{"a", ""}, {"b", "1"}}},
+			{"?a=&b=", {{"a", ""}, {"b", ""}}},
+			{"?a=1&b=2&c=", {{"a", "1"}, {"b", "2"}, {"c", ""}}},
+			{"?a=1&", {{"a", "1"}}},
+			{"?a=b%3Dc", {{"a", "b=c"}}},
+			{"?a=\"b\"", {{"a", "b"}}},
+			/* Nothing is left of a value */
+			{"?a=\"", {{"a", ""}}},
+			{"?a=\"\"", {{"a", ""}}},
+			{"?a=%22", {{"a", ""}}},
+			{"?a=%", {{"a", ""}}},
+		};
+
+		for (const auto &[query, expected]: cases) {
+			CAPTURE(query);
+			const auto url = path + query;
+
+			/* The next byte after the url either belongs to nobody or can be taken for a part of it */
+			for (const std::string tail: {"", "=", "&", "\""}) {
+				CAPTURE(tail);
+				const auto memory = url + tail;
+				auto *msg = rspamd_http_new_message(HTTP_REQUEST);
+
+				rspamd_fstring_free(msg->url);
+				msg->url = rspamd_fstring_new_init(memory.data(), memory.size());
+				REQUIRE(msg->url->allocated == memory.size());
+				msg->url->len = url.size();
+
+				auto *parsed = rspamd_http_message_parse_query(msg);
+				arguments got;
+				GHashTableIter it;
+				gpointer k, v;
+				g_hash_table_iter_init(&it, parsed);
+
+				while (g_hash_table_iter_next(&it, &k, &v)) {
+					const auto *name = static_cast<const rspamd_ftok_t *>(k);
+					const auto *value = static_cast<const rspamd_ftok_t *>(v);
+					got.emplace(std::string{name->begin, name->len},
+								std::string{value->begin, value->len});
+				}
+
+				CHECK((got == expected));
+				g_hash_table_unref(parsed);
+				rspamd_http_message_unref(msg);
+			}
+		}
 	}
 
 	TEST_CASE("server: a QUERY request is parsed")

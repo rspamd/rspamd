@@ -146,16 +146,29 @@ local client_forbidden_flags = {
   message_rewrite = true,
 }
 
+-- Learning needs the enable password (/learnspam, /learnham), so a scan with the read-only one
+-- cannot ask for it either. Settings of the server and flags that rules set are not limited
+local read_only_forbidden_flags = {
+  learn_spam = true,
+  learn_ham = true,
+}
+
 -- Removes the flags above from client supplied settings, in place
 local function sanitize_client_settings(task, settings_obj)
   if type(settings_obj) ~= 'table' or type(settings_obj.flags) ~= 'table' then
     return settings_obj
   end
 
+  local is_read_only = task:has_flag('read_only')
   local flags = {}
   for _, fl in ipairs(settings_obj.flags) do
-    if client_forbidden_flags[tostring(fl):lower()] then
+    -- For task:set_flag a name ends at a NUL byte, so what follows must not hide it here
+    local name = tostring(fl):lower():match('^[%w_]*')
+    if client_forbidden_flags[name] then
       rspamd_logger.warnx(task, 'ignore flag %s in client supplied settings', fl)
+    elseif is_read_only and read_only_forbidden_flags[name] then
+      rspamd_logger.warnx(task, 'ignore flag %s in client supplied settings: ' ..
+          'learning is not permitted with the read-only password', fl)
     else
       flags[#flags + 1] = fl
     end

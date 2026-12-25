@@ -48,6 +48,7 @@ SET(LIBRSPAMDSERVERSRC
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_util.c
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_message.c
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_connection.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/http/http_origin.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_router.c
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_context.c
         ${CMAKE_CURRENT_SOURCE_DIR}/maps/map.c

@@ -70,6 +70,16 @@ struct rspamd_main;
 struct ucl_parser *rspamd_ucl_parser_new_untrusted(gsize inlen);
 
 /**
+ * Check if a header is one of the privileged message source controls
+ * (File/Path/Shm/Shm-Offset/Shm-Length), which make rspamd read the message
+ * from a local object named by the client. They must never be taken from query
+ * arguments: that is all that a forged GET can carry.
+ * @param hn_tok name of a header
+ * @return
+ */
+gboolean rspamd_protocol_is_privileged_header(const rspamd_ftok_t *hn_tok);
+
+/**
  * Process headers into HTTP message and set appropriate task fields
  * @param task
  * @param msg

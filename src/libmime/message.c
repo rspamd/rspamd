@@ -1415,8 +1415,10 @@ rspamd_message_process_text_part_maybe(struct rspamd_task *task,
 		}
 
 		rspamd_task_insert_result(task, GTUBE_SYMBOL, 0, NULL);
-
-		return TRUE;
+		/*
+		 * The scan ends here, but fuzzy learning, selectors and rspamadm read
+		 * the text of this part as of any other one
+		 */
 	}
 
 	/* Post process part */

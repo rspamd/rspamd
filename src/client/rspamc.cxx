@@ -326,6 +326,8 @@ struct rspamc_command {
 	gboolean is_controller;
 	gboolean is_privileged;
 	gboolean need_input;
+	/* See rspamd_client_command_flags */
+	unsigned int flags = RSPAMD_CLIENT_COMMAND_DEFAULT;
 
 	void (*command_output_func)(FILE *, ucl_object_t *obj);
 };
@@ -348,6 +350,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
+		.flags = RSPAMD_CLIENT_COMMAND_LEARN,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_LEARN_HAM,
@@ -357,6 +360,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
+		.flags = RSPAMD_CLIENT_COMMAND_LEARN,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_LEARN_CLASS,
@@ -366,6 +370,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
+		.flags = RSPAMD_CLIENT_COMMAND_LEARN,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_NEURAL_LEARN,
@@ -405,6 +410,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = FALSE,
+		.flags = RSPAMD_CLIENT_COMMAND_POST,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_STAT,
@@ -424,6 +430,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = FALSE,
+		.flags = RSPAMD_CLIENT_COMMAND_POST,
 		.command_output_func = rspamc_stat_output},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_COUNTERS,
@@ -2442,7 +2449,8 @@ rspamc_process_input(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 		else if (cmd.need_input) {
 			const char *path = path_override.empty() ? cmd.path : path_override.c_str();
 			rspamd_client_command(conn, path, attrs, in, rspamc_client_cb,
-								  cbdata, compressed, dictionary, cbdata->filename.c_str(), &err);
+								  cbdata, compressed, dictionary, cbdata->filename.c_str(),
+								  cmd.flags, &err);
 		}
 		else {
 			const char *path = path_override.empty() ? cmd.path : path_override.c_str();
@@ -2455,6 +2463,7 @@ rspamc_process_input(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 								  compressed,
 								  dictionary,
 								  cbdata->filename.c_str(),
+								  cmd.flags,
 								  &err);
 		}
 	}
@@ -2729,6 +2738,7 @@ rspamc_fetch_neural_config(struct ev_loop *ev_base, GQueue *attrs)
 							  compressed,
 							  dictionary,
 							  "neural_config",
+							  RSPAMD_CLIENT_COMMAND_DEFAULT,
 							  &err);
 	}
 }
