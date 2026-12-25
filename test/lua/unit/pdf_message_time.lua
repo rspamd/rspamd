@@ -469,6 +469,46 @@ context("PDF files of a message", function()
     assert_equal(4, files)
   end)
 
+  test("The files have an equal part of the text if there is much of it", function()
+    local line = 'some words of a text'
+    local content = "BT /F1 12 Tf " .. string.rep('(' .. line .. ") ' ", 1000) .. ' ET'
+    local size = (#line + 1) * 1000 + 1
+    local files = {}
+
+    for i = 1, 20 do
+      files[i] = pages_file({ content, 'BT /F1 12 Tf (page two) Tj ET' })
+    end
+
+    -- All of the text
+    local outputs = process_message(files)
+
+    for i = 1, #files do
+      assert_equal(size + 10, #text_of(outputs[i]))
+      assert_nil(outputs[i].flags.text_truncated)
+    end
+
+    -- There is a place for the text of five files, and then for a part of the others
+    outputs = with_option('max_message_text_size', size * 5, function()
+      return (process_message(files))
+    end)
+    local total, whole = 0, 0
+
+    for i = 1, #files do
+      local len = #text_of(outputs[i])
+      total = total + len
+
+      if outputs[i].flags.text_truncated then
+        assert_true(len >= size / 4 - 1)
+      else
+        whole = whole + 1
+        assert_equal(size + 10, len)
+      end
+    end
+
+    assert_true(whole >= 4)
+    assert_true(total <= size * 10)
+  end)
+
   test("Files that keep much in the memory do not wait", function()
     -- To read such a stream takes more than a part of the time, so all the files wait
     local spaces = string.rep(' ', 2000000)

@@ -128,8 +128,10 @@ local config = {
   -- if it is not set. If they need more together, each file has an equal part of
   -- it, and what a file does not need is for the others
   pdf_message_timeout = nil,
-  -- The memory for what is parsed of all the files of a message. If they need more, the
-  -- files that have the most in the memory end first
+  -- The text of all the files of a message, and the memory for what is parsed of them.
+  -- If there is more, each file can still have an equal part of that size of the text,
+  -- and the files that have the most in the memory end first
+  max_message_text_size = 16 * 1024 * 1024,
   max_message_memory = 256 * 1024 * 1024,
   text_quality_threshold = 0.4, -- Minimum confidence to accept extracted text
   text_quality_min_length = 10, -- Minimum text length to apply quality filtering
@@ -3200,8 +3202,17 @@ local function search_text(task, pdf)
 
   local max_text = config.max_extracted_text_size
 
+  -- The files of a message share a limit as well. `size` is what the file has now
+  local function set_text_limit(size)
+    if pdf.text_limit then
+      max_text = math.max(text_out, math.min(config.max_extracted_text_size, pdf.text_limit(size)))
+    end
+  end
+
   for _, page in ipairs(collect_pages(task, pdf)) do
     local obj = page.obj
+
+    set_text_limit(text_out)
 
     if text_out >= max_text then
       pdf.flags.text_truncated = true
@@ -3266,6 +3277,7 @@ local function search_text(task, pdf)
       end
 
       local len = builder:len()
+      set_text_limit(text_out + page_len + len)
       local is_full = len > max_text
 
       if pdf_deadline_exceeded(pdf, is_full and len) then
@@ -3461,6 +3473,7 @@ local function search_text(task, pdf)
 
     take_text()
     local res = table.concat(page_text)
+    set_text_limit(text_out + #res)
 
     if text_out + #res > max_text then
       -- Keep what fits, cut between characters
@@ -3561,9 +3574,10 @@ end
 -- Parses one file, which has `time` seconds for that, and `url_time` more for the
 -- search for URLs. `wait_for_time` is called when more time is needed, if there can
 -- be more; it gets the time that the next step needs and the size of the data that the
--- file keeps, and returns the time for the file from now on, or nil. Gives the output
--- object and the URLs, or nothing if it does not look like a file of this type
-local function parse_pdf(input, task, time, url_time, wait_for_time)
+-- file keeps, and returns the time for the file from now on, or nil. `text_limit` gets
+-- the size of the text that the file has, and gives the size that it can have. Gives the
+-- output object and the URLs, or nothing if it does not look like a file of this type
+local function parse_pdf(input, task, time, url_time, wait_for_time, text_limit)
   -- Matching and collecting the occurrences is where the time goes on a file
   -- built to waste it, so the deadline starts before that work, not after
   local start_ts = rspamd_util.get_ticks()
@@ -3588,6 +3602,7 @@ local function parse_pdf(input, task, time, url_time, wait_for_time)
 
     pdf_object.url_time = url_time
     pdf_object.wait_for_time = wait_for_time
+    pdf_object.text_limit = text_limit
     -- Objects whose streams are decoded, and the size of what is kept of the streams
     -- in any case
     pdf_object.decoded = {}
@@ -3757,7 +3772,7 @@ end)() == true
 local function run_file(file, task, time)
   local function parse(first_time)
     file.output, file.urls = parse_pdf(file.part:get_content(), task, first_time or 0, file.url_time,
-        first_time and file.can_wait and coroutine.yield or nil)
+        first_time and file.can_wait and coroutine.yield or nil, file.text_limit)
   end
 
   local memory = collectgarbage('count')
@@ -3801,11 +3816,21 @@ local function parse_files(files, task)
   local time_limit = config.pdf_message_timeout or config.pdf_process_timeout * 2
   local time_left = time_limit
   local share = math.min(time_limit / nfiles, config.pdf_process_timeout)
+  local text_left = config.max_message_text_size
+  local text_share = math.floor(text_left / nfiles)
   local max_memory = config.max_message_memory / 1024
   local memory_limit = collectgarbage('count') + max_memory
   local next_check = memory_limit
   local first_turn = true
   local done, waiting = {}, {}
+
+  -- Gives the size of the text that a file can have, which has `size` bytes of it now
+  local function text_limit(file, size)
+    text_left = text_left - (size - file.text_size)
+    file.text_size = size
+
+    return math.max(size + text_left, text_share)
+  end
 
   local function run(file, time)
     local start_ts = rspamd_util.get_ticks()
@@ -3816,6 +3841,13 @@ local function parse_files(files, task)
     time_left = time_left - spent
 
     if is_done then
+      local size = 0
+
+      for _, text in ipairs(file.output and file.output.text_pages or {}) do
+        size = size + #text
+      end
+
+      text_limit(file, size)
       done[#done + 1] = file
     else
       waiting[#waiting + 1] = file
@@ -3887,9 +3919,12 @@ local function parse_files(files, task)
 
   for _, file in ipairs(files) do
     file.spent, file.needed = 0, 0
-    file.memory, file.kept = 0, 0
+    file.memory, file.kept, file.text_size = 0, 0, 0
     file.url_time = share * url_time_share
     file.can_wait = can_wait and nfiles > 1
+    file.text_limit = function(size)
+      return text_limit(file, size)
+    end
   end
 
   while #files > 0 do
