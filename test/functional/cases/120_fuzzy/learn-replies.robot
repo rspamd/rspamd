@@ -120,7 +120,51 @@ Learn From Lua
   Expect Symbol  SPAMTRAP
   Count In Log Should Be  , list: LUA_LEARN:  ${accepted + 2}
 
+Storages Without An Address
+  [Documentation]  The name of a storage or of a service is not resolved
+  Learn Should Fail  NO_ADDRESS  500
+  ...  fuzzy storage is not available: too many errors or no address
+  FOR  ${rule}  IN  NO_ADDRESS_AND_GOOD  NO_SERVICE_AND_GOOD
+    Learn Should Fail  ${rule}  500
+    ...  1 of 2 fuzzy storages failed: fuzzy storage is not available: too many errors or no address
+  END
+
+Storages That Are Out Of Use
+  [Documentation]  A storage with too many errors in 10 seconds is not contacted for
+  ...              a while, so it does not get the update, and this is a failure
+  [Setup]  Restart With Max Errors  1
+  FOR  ${pause}  IN  0s  0s  10s
+    Sleep  ${pause}
+    FOR  ${rule}  IN  TWO_SILENT  SILENT_AND_GOOD  CANNOT_CONNECT_AND_GOOD
+      Learn  ${rule}  /fuzzyadd  ${HASH}
+    END
+  END
+  # The good storage gets all of them, also when the other one is removed from the
+  # list while this list is in use
+  Count In Log Should Be  (CANNOT_CONNECT_AND_GOOD rule) is used for write  ${3}
+
+  ${contacted} =  Count In Log  (TWO_SILENT rule) is used for write
+  Learn Should Fail  TWO_SILENT  500
+  ...  2 of 2 fuzzy storages failed: fuzzy storage is not available: too many errors or no address
+  Count In Log Should Be  (TWO_SILENT rule) is used for write  ${contacted}
+  FOR  ${rule}  IN  SILENT_AND_GOOD  CANNOT_CONNECT_AND_GOOD
+    ${contacted} =  Count In Log  (${rule} rule) is used for write
+    Learn Should Fail  ${rule}  500
+    ...  1 of 2 fuzzy storages failed: fuzzy storage is not available: too many errors or no address
+    # The other storage has the hash
+    Count In Log Should Be  (${rule} rule) is used for write  ${contacted + 1}
+  END
+  Learn Should Succeed  TWO_GOOD
+
 *** Keywords ***
+Restart With Max Errors
+  [Arguments]  ${max_errors}
+  Rspamd Teardown
+  Set Suite Variable  ${RSPAMD_FUZZY_MAX_ERRORS}  ${max_errors}
+  Rspamd Setup
+  ${pid} =  Wait Until Keyword Succeeds  15s  0.2s  Get Controller Pid
+  Set Suite Variable  ${CONTROLLER_PID}  ${pid}
+
 Learn Replies Setup
   Set Suite Variable  ${RSPAMD_PORT_DUMMY_FUZZY}  ${RSPAMD_PORT_DUMMY_UDP + 10}
   ${pidfile} =  Set Variable  ${RSPAMD_TMP_PREFIX}/dummy_fuzzy-${RSPAMD_PORT_DUMMY_FUZZY}.pid

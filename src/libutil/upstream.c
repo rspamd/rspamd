@@ -1949,6 +1949,27 @@ gsize rspamd_upstreams_count_total(struct upstream_list *ups)
 	return ups->ups->len;
 }
 
+gsize rspamd_upstreams_count_empty_srv(struct upstream_list *ups)
+{
+	gsize n = 0;
+	unsigned int i;
+	struct upstream *up;
+
+	if (ups == NULL) {
+		return 0;
+	}
+
+	for (i = 0; i < ups->ups->len; i++) {
+		up = g_ptr_array_index(ups->ups, i);
+		if ((up->flags & RSPAMD_UPSTREAM_FLAG_SRV_RESOLVE) &&
+			(up->srv_members == NULL || g_hash_table_size(up->srv_members) == 0)) {
+			n++;
+		}
+	}
+
+	return n;
+}
+
 gsize rspamd_upstreams_alive(struct upstream_list *ups)
 {
 	return ups != NULL ? ups->alive->len : 0;

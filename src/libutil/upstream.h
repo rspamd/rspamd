@@ -201,6 +201,14 @@ gsize rspamd_upstreams_count(struct upstream_list *ups);
 gsize rspamd_upstreams_count_total(struct upstream_list *ups);
 
 /**
+ * Returns the count of SRV parents without members: their name is not resolved
+ * (yet) or has no records. There is no upstream that could be selected for them.
+ * @param ups
+ * @return
+ */
+gsize rspamd_upstreams_count_empty_srv(struct upstream_list *ups);
+
+/**
  * Returns the number of upstreams in the list
  * @param ups
  * @return

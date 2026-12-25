@@ -6841,7 +6841,7 @@ register_fuzzy_controller_call(struct fuzzy_learn_request *req,
 	struct upstream *selected;
 	rspamd_inet_addr_t *addr;
 	int sock;
-	unsigned int nselected = 0;
+	unsigned int nselected = 0, ntotal;
 
 	/* Get upstream - use write_servers for learn/unlearn operations */
 	while ((selected = rspamd_upstream_get_forced(rule->write_servers,
@@ -6869,7 +6869,23 @@ register_fuzzy_controller_call(struct fuzzy_learn_request *req,
 		}
 	}
 
-	if (nselected == 0) {
+	ntotal = rspamd_upstreams_count(rule->write_servers) +
+			 rspamd_upstreams_count_empty_srv(rule->write_servers);
+
+	if (nselected < ntotal) {
+		/* These are not selected for a while, so they do not get this command */
+		msg_warn_task("%ud of %ud fuzzy storages of %s rule are not used for write: "
+					  "too many errors or no address",
+					  ntotal - nselected, ntotal, rule->name);
+
+		for (; nselected < ntotal; nselected++) {
+			req->nstorages++;
+			fuzzy_learn_request_add_error(req, 500,
+										  "fuzzy storage is not available: "
+										  "too many errors or no address");
+		}
+	}
+	else if (nselected == 0) {
 		msg_warn_task("no fuzzy storage is available for %s rule", rule->name);
 		req->nstorages++;
 		fuzzy_learn_request_add_error(req, 500, "no fuzzy storage is available");
