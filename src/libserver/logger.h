@@ -105,6 +105,14 @@ void rspamd_log_close(rspamd_logger_t *logger);
 
 
 rspamd_logger_t *rspamd_log_default_logger(void);
+
+/**
+ * Apply the configured log tag length and stripping policy
+ * @param processed_id buffer of at least MEMPOOL_UID_LEN bytes, not NUL terminated
+ * @return length of the processed tag
+ */
+int rspamd_log_process_id(rspamd_logger_t *logger,
+						  const char *id, char *processed_id);
 /* Select an existing logger without changing its ownership. */
 void rspamd_log_set_default_logger(rspamd_logger_t *logger);
 rspamd_logger_t *rspamd_log_emergency_logger(void);

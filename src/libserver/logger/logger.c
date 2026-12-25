@@ -490,7 +490,7 @@ rspamd_log_write_ringbuffer(rspamd_logger_t *rspamd_log,
 	elt->ts = rspamd_get_calendar_ticks();
 
 	if (id) {
-		rspamd_strlcpy(elt->id, id, sizeof(elt->id));
+		elt->id[rspamd_log_process_id(rspamd_log, id, elt->id)] = '\0';
 	}
 	else {
 		rspamd_strlcpy(elt->id, "", sizeof(elt->id));
