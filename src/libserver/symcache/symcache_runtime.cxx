@@ -864,9 +864,7 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 		 */
 		if (profile || (item->internal_flags & cache_item::bit_slow)) {
 			ev_now_update_if_cheap(task->event_loop);
-			/* The wall clock might be moved back during a scan */
-			dyn_item->start_msec = std::max(ev_now(task->event_loop) - profile_start, 0.0) * 1e3;
-			dyn_item->timed = true;
+			dyn_item->set_start((ev_now(task->event_loop) - profile_start) * 1e3);
 		}
 		else {
 			dyn_item->start_msec = 0;
@@ -1315,7 +1313,7 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 						 * is nothing to shift, but it still needs the idle timer.
 						 */
 						if (other_dyn_item->timed) {
-							other_dyn_item->start_msec += diff;
+							other_dyn_item->set_start(other_dyn_item->start_msec + diff);
 
 							msg_debug_cache_task("slow sync rule %s(%d); adjust start time for pending rule %s(%d) by %.2fms to %dms",
 												 item->symbol.c_str(), item->id,

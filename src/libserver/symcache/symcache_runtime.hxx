@@ -27,6 +27,9 @@
 
 #include "symcache_internal.hxx"
 
+#include <algorithm>
+#include <limits>
+
 struct rspamd_scan_result;
 
 namespace rspamd::symcache {
@@ -73,17 +76,28 @@ static inline auto item_status_to_str(cache_item_status status) -> const char *
 /**
  * These items are saved within task structure and are used to track
  * symbols execution.
- * Each symcache item occupies a single dynamic item, that currently has 12 bytes
+ * Each symcache item occupies a single dynamic item, that currently has 8 bytes
  * length
  */
 struct cache_dynamic_item {
-	std::uint32_t start_msec; /* Relative to task time */
-	std::uint32_t async_events;
+	std::uint16_t start_msec; /* Relative to task time */
 	cache_item_status status;
 	bool timed; /* True if start_msec was stamped when the item started */
+	std::uint32_t async_events;
+
+	/*
+	 * An item that starts later than `start_msec` can store (65 seconds) is not
+	 * timed. The wall clock might be moved back during a scan, hence the lower
+	 * bound.
+	 */
+	auto set_start(double msec) -> void
+	{
+		timed = msec <= std::numeric_limits<std::uint16_t>::max();
+		start_msec = timed ? static_cast<std::uint16_t>(std::max(msec, 0.0)) : 0;
+	}
 };
 
-static_assert(sizeof(cache_dynamic_item) == sizeof(std::uint32_t) * 3);
+static_assert(sizeof(cache_dynamic_item) == sizeof(std::uint64_t));
 static_assert(std::is_trivial_v<cache_dynamic_item>);
 
 /**
