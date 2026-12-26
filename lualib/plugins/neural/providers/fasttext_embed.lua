@@ -508,8 +508,20 @@ neural_common.register_provider('fasttext_embed', {
       local subj = task:get_subject()
       if subj and #subj > 0 then
         -- Simple whitespace tokenization for subject
+        local subj_words = {}
         for w in subj:gmatch('%S+') do
-          table.insert(words, 1, w:lower())
+          subj_words[#subj_words + 1] = w:lower()
+        end
+
+        -- The words of the subject go before the words of the body, and the
+        -- last one is the first. Keep this order: models are trained with it
+        local body_words = words
+        words = {}
+        for i = #subj_words, 1, -1 do
+          words[#words + 1] = subj_words[i]
+        end
+        for i = 1, #body_words do
+          words[#words + 1] = body_words[i]
         end
       end
     end

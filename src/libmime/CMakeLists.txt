@@ -14,6 +14,7 @@ SET(LIBRSPAMDMIMESRC
 				${CMAKE_CURRENT_SOURCE_DIR}/lang_detection.c
 		${CMAKE_CURRENT_SOURCE_DIR}/lang_detection_fasttext.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/mime_string.cxx
+		${CMAKE_CURRENT_SOURCE_DIR}/smime.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/pdf_glyphs.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/pdf_cmap.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/archive_7z.cxx

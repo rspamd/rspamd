@@ -169,18 +169,14 @@ local function whitelist_cb(symbol, rule, task)
       local sym = task:get_symbol('DKIM_TRACE')
       local dkim_opts = sym[1]['options']
       if dkim_opts then
-        fun.each(function(val)
-          if val[2] == '+' then
-            local tld = rspamd_util.get_tld(val[1])
-            find_domain(tld, 'dkim_success')
-          elseif val[2] == '-' then
-            local tld = rspamd_util.get_tld(val[1])
-            find_domain(tld, 'dkim_fail')
+        for _, opt in ipairs(dkim_opts) do
+          -- `domain:result`, where the result is what is after the last colon
+          local domain, result = opt:match('^(.+):([-+])$')
+          if domain then
+            find_domain(rspamd_util.get_tld(domain),
+                result == '+' and 'dkim_success' or 'dkim_fail')
           end
-        end,
-            fun.map(function(s)
-              return lua_util.rspamd_str_split(s, ':')
-            end, dkim_opts))
+        end
       end
     end
   end

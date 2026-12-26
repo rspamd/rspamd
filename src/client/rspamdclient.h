@@ -55,6 +55,14 @@ typedef void (*rspamd_client_callback)(
 
 struct rspamd_http_context;
 
+enum rspamd_client_command_flags {
+	RSPAMD_CLIENT_COMMAND_DEFAULT = 0,
+	/** Send POST even if there is no input, as the command changes data */
+	RSPAMD_CLIENT_COMMAND_POST = 1u << 0u,
+	/** HTTP code 422 is a reply with the reason why a message is not learned, not a failure */
+	RSPAMD_CLIENT_COMMAND_LEARN = 1u << 1u,
+};
+
 /**
  * Start rspamd worker or controller command
  * @param ev_base event base
@@ -79,6 +87,7 @@ struct rspamd_client_connection *rspamd_client_init(
  * @param in input file or NULL if no input required
  * @param cb callback to be called on command completion
  * @param ud opaque user data
+ * @param flags rspamd_client_command_flags
  * @return
  */
 gboolean rspamd_client_command(
@@ -91,6 +100,7 @@ gboolean rspamd_client_command(
 	gboolean compressed,
 	const char *comp_dictionary,
 	const char *filename,
+	unsigned int flags,
 	GError **err);
 
 /**

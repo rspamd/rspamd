@@ -41,7 +41,8 @@ enum rspamd_utf8_normalise_result {
 	RSPAMD_UNICODE_NORM_UNNORMAL = (1 << 0),
 	RSPAMD_UNICODE_NORM_ZERO_SPACES = (1 << 1),
 	RSPAMD_UNICODE_NORM_ERROR = (1 << 2),
-	RSPAMD_UNICODE_NORM_OVERFLOW = (1 << 3)
+	RSPAMD_UNICODE_NORM_OVERFLOW = (1 << 3),
+	RSPAMD_UNICODE_NORM_LONG_MARKS = (1 << 4) /* A row of more than 30 combining marks is kept as it is */
 };
 
 /**
@@ -52,6 +53,15 @@ enum rspamd_utf8_normalise_result {
  * @return TRUE if a string has been normalised
  */
 enum rspamd_utf8_normalise_result rspamd_normalise_unicode_inplace(char *start, gsize *len);
+
+/**
+ * Returns TRUE if the result of normalisation of a text has the flag
+ * RSPAMD_UNICODE_NORM_LONG_MARKS, this is much faster than to normalise it
+ * @param start
+ * @param len
+ * @return
+ */
+gboolean rspamd_unicode_has_long_marks(const char *start, gsize len);
 
 /**
  * Normalises a string like rspamd_normalise_unicode_inplace but writes the
@@ -69,6 +79,13 @@ enum rspamd_utf8_normalise_result rspamd_normalise_unicode_inplace(char *start, 
 enum rspamd_utf8_normalise_result rspamd_normalise_unicode_to(const char *in, gsize in_len,
 															  char *out, gsize out_cap,
 															  gsize *out_len, gsize *needed);
+
+/**
+ * Checks whether UTF-16 text has more than 30 combining marks in a row
+ * @param s
+ * @param len length in 16-bit units
+ */
+gboolean rspamd_utf16_has_long_marks(const gunichar2 *s, gsize len);
 
 /**
  * Transliterate a string to ASCII

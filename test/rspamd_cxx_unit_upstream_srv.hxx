@@ -386,12 +386,14 @@ TEST_SUITE("upstream_srv")
 		/* Even before any apply, a parent exists in ls->ups but neither
 		 * count nor foreach exposes it. */
 		CHECK(rspamd_upstreams_count(t.ups) == 0);
+		CHECK(rspamd_upstreams_count_empty_srv(t.ups) == 1);
 		CHECK(t.members().empty());
 
 		t.apply({{"a.example.com", 11335, 1, 10}});
 		t.activate("a.example.com", "127.0.0.1");
 
 		CHECK(rspamd_upstreams_count(t.ups) == 1);
+		CHECK(rspamd_upstreams_count_empty_srv(t.ups) == 0);
 		CHECK(t.members().size() == 1);
 	}
 }

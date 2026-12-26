@@ -1379,6 +1379,8 @@ struct html_tag {
 	 * content, or 0
 	 */
 	std::uint32_t formatting = 0;
+	/* The answer of has_anchor_parent: 0 or 1, or -1 if nobody has asked yet */
+	mutable std::int8_t inside_anchor = -1;
 
 	// Template method to find component by type
 	template<typename T>
@@ -1607,7 +1609,33 @@ struct html_tag {
 		children.clear();
 		parent = nullptr;
 		depth = 0;
+		inside_anchor = -1;
 		closing.clear();
+	}
+
+	/*
+	 * Tells whether there is an <a> among the parents of this tag. The answer is
+	 * the same for all the tags up to that <a>, or up to the root, so all of them
+	 * keep it, and no tag is passed twice however many tags are asked. The parents
+	 * of a tag can change while the content is parsed: ask a complete tree only.
+	 */
+	auto has_anchor_parent() const -> bool
+	{
+		const auto *top = this;
+
+		while (top->inside_anchor < 0 && top->parent != nullptr && top->parent->id != Tag_A) {
+			top = top->parent;
+		}
+
+		if (top->inside_anchor < 0) {
+			top->inside_anchor = top->parent != nullptr;
+		}
+
+		for (const auto *tag = this; tag != top; tag = tag->parent) {
+			tag->inside_anchor = top->inside_anchor;
+		}
+
+		return top->inside_anchor != 0;
 	}
 
 	auto get_content_length() const -> std::size_t

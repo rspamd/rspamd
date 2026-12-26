@@ -125,10 +125,9 @@ local function init()
   end
 end
 
--- `keep_text`: the part is text that only looks like some format (e.g. a
--- text/plain part with "%PDF-1.4" in it); its content is read, but kept aside
--- as for archives, so that the part stays text
-exports.maybe_process_mime_part = function(part, task, keep_text)
+-- Gives the name and the description of the module that reads a part, if there is
+-- one, and the type of the part
+local function find_module(part, keep_text)
   if not modules_by_mime_type then
     init()
   end
@@ -178,6 +177,24 @@ exports.maybe_process_mime_part = function(part, task, keep_text)
       end
     end
   end
+
+  return pair, mt
+end
+
+-- Gives the name of the module that reads a part, or nil
+exports.get_module_name = function(part)
+  local pair = find_module(part)
+
+  if pair and (pair[2].process_archive or not part:is_archive()) then
+    return pair[1]
+  end
+end
+
+-- `keep_text`: the part is text that only looks like some format (e.g. a
+-- text/plain part with "%PDF-1.4" in it); its content is read, but kept aside
+-- as for archives, so that the part stays text
+exports.maybe_process_mime_part = function(part, task, keep_text)
+  local pair, mt = find_module(part, keep_text)
 
   if pair then
     if part:is_archive() and not pair[2].process_archive then

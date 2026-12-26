@@ -712,7 +712,7 @@ void rspamd_images_link(struct rspamd_task *task)
 	unsigned int i;
 	GHashTable *cid_images;
 
-	cid_images = g_hash_table_new(g_str_hash, g_str_equal);
+	cid_images = g_hash_table_new(rspamd_str_hash_secure, rspamd_str_equal);
 
 	PTR_ARRAY_FOREACH(MESSAGE_FIELD(task, parts), i, part)
 	{

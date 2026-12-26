@@ -17,7 +17,9 @@
 #include "config.h"
 #include "html.hxx"
 #include "html_entities.hxx"
+#include "libserver/css/css_selector.hxx"
 #include "libserver/task.h"
+#include "libserver/cfg_file.h"
 
 #include <vector>
 #include "contrib/fmt/include/fmt/core.h"
@@ -1289,6 +1291,225 @@ TEST_SUITE("html")
 		CHECK(div->find_component<html_component_tabindex>().value()->get_numeric_value() == -3);
 
 		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("html urls that are known take no memory of the task")
+	{
+		rspamd_url_init(NULL);
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(),
+										"html", 0);
+		auto *url_set = kh_init(rspamd_url_hash);
+		struct rspamd_task fake_task;
+		memset(&fake_task, 0, sizeof(fake_task));
+		fake_task.task_pool = pool;
+
+		auto process = [&](const std::string &input) -> html_content * {
+			GByteArray *tmp = g_byte_array_sized_new(input.size());
+			g_byte_array_append(tmp, (const uint8_t *) input.data(), input.size());
+			auto *hc = html_process_input(&fake_task, tmp, nullptr, url_set, nullptr, true, nullptr);
+			g_byte_array_free(tmp, TRUE);
+			REQUIRE(hc != nullptr);
+
+			return hc;
+		};
+
+		constexpr const auto nlinks = 200;
+		const auto base = "http://1.2.3.4/" + std::string(2000, 'a') + "/";
+		std::string input = "<html><head><base href=\"" + base + "\"></head><body>";
+
+		for (auto i = 0; i < nlinks; i++) {
+			input += "<a href=x>1</a><img src=x><a href=y>2</a>";
+		}
+
+		const auto used = rspamd_mempool_get_used_size(pool);
+		auto *hc = process(input);
+		CHECK(rspamd_mempool_get_used_size(pool) - used < nlinks * 3000);
+
+		/* The base is not a url of the message */
+		CHECK(kh_size(url_set) == 2);
+
+		auto found = 0;
+		hc->traverse_all_tags([&](const html_tag *t) -> bool {
+			if (t->id == Tag_A) {
+				REQUIRE(std::holds_alternative<rspamd_url *>(t->extra));
+				auto *url = std::get<rspamd_url *>(t->extra);
+				CHECK(rspamd_url_set_get(url_set, url) == url);
+				CHECK(std::string_view{url->string, url->urllen} == base + (found % 2 == 0 ? "x" : "y"));
+				CHECK(url->count >= nlinks);
+				found++;
+			}
+
+			return true;
+		});
+		CHECK(found == nlinks * 2);
+		CHECK(hc->images.size() == nlinks);
+
+		for (const auto *img: hc->images) {
+			REQUIRE(img->url != nullptr);
+			CHECK(std::string_view{img->url->string, img->url->urllen} == base + "x");
+			CHECK((img->flags & RSPAMD_HTML_FLAG_IMAGE_EXTERNAL) != 0);
+		}
+
+		/* A second base is not used, whatever number of them is there */
+		input = "<html><head><base href=\"" + base + "\">";
+
+		for (auto i = 0; i < nlinks; i++) {
+			input += "<base href=b" + std::to_string(i) + ">";
+		}
+
+		const auto used_before = rspamd_mempool_get_used_size(pool);
+		hc = process(input + "</head><body><a href=z>3</a>");
+		CHECK(rspamd_mempool_get_used_size(pool) - used_before < nlinks * 3000);
+		CHECK(kh_size(url_set) == 3);
+
+		/* No place for new urls: the known ones are found, and the others are not kept */
+		auto cfg = std::make_unique<struct rspamd_config>();
+		memset(cfg.get(), 0, sizeof(*cfg));
+		cfg->max_urls = 3;
+		cfg->max_html_len = 1024 * 1024;
+		fake_task.cfg = cfg.get();
+		hc = process("<html><head><base href=\"" + base + "\"></head><body>"
+														  "<a href=n>1</a><img src=n><a href=y>2</a><img src=y>");
+		CHECK(kh_size(url_set) == 3);
+		found = 0;
+		hc->traverse_all_tags([&](const html_tag *t) -> bool {
+			if (t->id == Tag_A) {
+				CHECK(std::holds_alternative<rspamd_url *>(t->extra) == (t->find_href() == "y"));
+				found++;
+			}
+
+			return true;
+		});
+		CHECK(found == 2);
+		REQUIRE(hc->images.size() == 2);
+		CHECK(hc->images[0]->url == nullptr);
+		REQUIRE(hc->images[1]->url != nullptr);
+		CHECK(std::string_view{hc->images[1]->url->string, hc->images[1]->url->urllen} == base + "y");
+
+		kh_destroy(rspamd_url_hash, url_set);
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("html links that show the same text")
+	{
+		rspamd_url_init(NULL);
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(),
+										"html", 0);
+		auto *url_set = kh_init(rspamd_url_hash);
+		struct rspamd_task fake_task;
+		memset(&fake_task, 0, sizeof(fake_task));
+		fake_task.task_pool = pool;
+
+		auto process = [&](const std::string &input) -> html_content * {
+			GByteArray *tmp = g_byte_array_sized_new(input.size());
+			g_byte_array_append(tmp, (const uint8_t *) input.data(), input.size());
+			auto *hc = html_process_input(&fake_task, tmp, nullptr, url_set, nullptr, true, nullptr);
+			g_byte_array_free(tmp, TRUE);
+			REQUIRE(hc != nullptr);
+
+			return hc;
+		};
+
+		constexpr const auto nlinks = 2000;
+		/* U+FF21 is a letter `A` in the normal form, U+200B is not in it */
+		std::string text, normal;
+
+		for (auto i = 0; i < 500; i++) {
+			text += "\uFF21\u200Bb ";
+			normal += "Ab ";
+		}
+
+		normal.pop_back();
+
+		std::string input = "<html><body>";
+
+		for (auto i = 0; i < nlinks; i++) {
+			input += "<a href=http://1.2.3.4/><object>";
+		}
+
+		const auto used = rspamd_mempool_get_used_size(pool);
+		auto *hc = process(input + text);
+		CHECK(rspamd_mempool_get_used_size(pool) - used < nlinks * 1000);
+		REQUIRE(kh_size(url_set) == 1);
+
+		auto visible_of = [](const html_content *content) -> std::string {
+			std::string res;
+			content->traverse_all_tags([&](const html_tag *t) -> bool {
+				if (t->id == Tag_A) {
+					const auto *url = std::get<rspamd_url *>(t->extra);
+					const auto *visible = rspamd_url_get_visible_part(url);
+					res = visible ? visible : "";
+					/* It is the same the next time */
+					CHECK(res == (visible ? rspamd_url_get_visible_part(url) : ""));
+				}
+
+				return true;
+			});
+
+			return res;
+		};
+
+		CHECK(visible_of(hc) == normal);
+
+		/* The next text of the same url, a shorter and a longer one */
+		hc = process("<a href=http://1.2.3.4/> \uFF22 </a>");
+		CHECK(visible_of(hc) == "B");
+		hc = process("<a href=http://1.2.3.4/>" + text + "</a>");
+		CHECK(visible_of(hc) == normal);
+
+		/* A long row of marks is told of without a look at the text */
+		auto flags_of = [&](const std::string &shown) -> unsigned int {
+			static auto n = 0;
+			hc = process("<a href=http://1.2.3.5/" + std::to_string(n++) + ">" + shown + "</a>");
+			unsigned int flags = 0;
+			hc->traverse_all_tags([&](const html_tag *t) -> bool {
+				if (t->id == Tag_A) {
+					flags = std::get<rspamd_url *>(t->extra)->flags;
+				}
+
+				return true;
+			});
+
+			return flags;
+		};
+		std::string marks;
+
+		for (auto i = 0; i < 15; i++) {
+			marks += "\u0345\u0316";
+		}
+
+		CHECK((flags_of(text + marks) & RSPAMD_URL_FLAG_UNNORMALISED) == 0);
+		CHECK((flags_of(text + marks + "\u0316") & RSPAMD_URL_FLAG_UNNORMALISED) != 0);
+		CHECK((flags_of(text + marks + "a\u0316") & RSPAMD_URL_FLAG_UNNORMALISED) == 0);
+
+		kh_destroy(rspamd_url_hash, url_set);
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("html tables with names from messages use a random seed")
+	{
+		/* The places of names are not those that a hash with a constant seed gives */
+		auto check = [](auto &&constant_hash, auto &&hash) -> void {
+			/* A table takes the place of a name from the high bits */
+			constexpr const auto shift = 54;
+			auto names = 0, same = 0;
+
+			for (auto i = 0; names < 32; i++) {
+				const auto name = fmt::format("name{}", i);
+
+				if ((constant_hash(name) >> shift) == 0) {
+					names++;
+					same += (hash(name) >> shift) == 0;
+				}
+			}
+
+			CHECK(same < names);
+		};
+
+		check(ankerl::unordered_dense::hash<std::string_view>{},
+			  decltype(html_content::link_domain_counts)::hasher{});
+		check([](std::string_view name) { return rspamd_cryptobox_fast_hash(name.data(), name.size(), 0xdeadbabe); },
+			  [](std::string_view name) { return std::hash<css::css_simple_selector>{}(css::css_simple_selector{name}); });
 	}
 }
 

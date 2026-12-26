@@ -131,37 +131,27 @@ local function extract_task_score(task, rule)
 end
 
 -- DKIM Selector functions
-local gr
+
+-- Labels for the results of a signature
+local dkim_labels = {
+  ['+'] = 'a',
+  ['-'] = 'r',
+  ['?'] = 'u',
+  ['~'] = 'u',
+}
+
 local function gen_dkim_queries(task, rule)
   local dkim_trace = (task:get_symbol('DKIM_TRACE') or E)[1]
-  local lpeg = require 'lpeg'
   local ret = {}
-
-  if not gr then
-    local semicolon = lpeg.P(':')
-    local domain = lpeg.C((1 - semicolon) ^ 1)
-    local res = lpeg.S '+-?~'
-
-    local function res_to_label(ch)
-      if ch == '+' then
-        return 'a'
-      elseif ch == '-' then
-        return 'r'
-      end
-
-      return 'u'
-    end
-
-    gr = domain * semicolon * (lpeg.C(res ^ 1) / res_to_label)
-  end
 
   if dkim_trace and dkim_trace.options then
     for _, opt in ipairs(dkim_trace.options) do
-      local dom, res = lpeg.match(gr, opt)
+      -- `domain:result`, where the result is what is after the last colon
+      local dom, res = opt:match('^(.+):([-+?~])$')
 
-      if dom and res then
+      if dom then
         local tld = rspamd_util.get_tld(dom)
-        ret[tld] = res
+        ret[tld] = dkim_labels[res]
       end
     end
   end
@@ -1362,7 +1352,8 @@ local function parse_rule(name, tbl)
             local dominated_trace = (task:get_symbol('DKIM_TRACE') or {})[1]
             if dominated_trace and dominated_trace.options then
               for _, opt in ipairs(dominated_trace.options) do
-                local dom = opt:match('^([^:]+):')
+                -- `domain:result`: only a valid signature tells who sent a message
+                local dom = opt:match('^(.+):%+$')
                 if dom then
                   dominated[rspamd_util.get_tld(dom)] = true
                 end

@@ -1905,12 +1905,99 @@ html_is_absolute_url(std::string_view st) -> bool
 }
 
 /*
- * Resolves a link against the base url of the document. Returns
- * false for a data: url, which is never inserted as one
+ * Sets the base url of the document. The parts of it that links are joined to
+ * are found once, and a part that is longer than any real one is not joined:
+ * a base with a long path gives only its scheme and host. Returns false if
+ * something is left out so
  */
 static auto
-html_resolve_against_base(rspamd_mempool_t *pool,
-						  std::string_view &href_value,
+html_set_base_url(rspamd_mempool_t *pool, struct html_content *hc, struct rspamd_url *url) -> bool
+{
+	constexpr const std::size_t max_part_len = 2048;
+	auto &base = hc->base_parts;
+	std::string_view str{url->string, url->urllen};
+	auto authority_end = std::min(static_cast<std::size_t>(url->hostshift) + url->hostlen,
+								  str.size());
+	std::string_view host{rspamd_url_host_unsafe(url), url->hostlen};
+
+	if (url->hostshift > 0 && str[url->hostshift - 1] == '[' &&
+		authority_end < str.size() && str[authority_end] == ']') {
+		/* The host is an IPv6 address, its brackets are not a part of it in the url */
+		authority_end++;
+		host = str.substr(url->hostshift - 1, url->hostlen + 2);
+	}
+
+	/* A port belongs to the authority of the base */
+	if (authority_end < str.size() && str[authority_end] == ':') {
+		auto port_end = authority_end + 1;
+
+		while (port_end < str.size() && g_ascii_isdigit(str[port_end])) {
+			port_end++;
+		}
+
+		if (port_end > authority_end + 1 &&
+			(port_end == str.size() || str[port_end] == '/' ||
+			 str[port_end] == '?' || str[port_end] == '#')) {
+			authority_end = port_end;
+		}
+	}
+
+	hc->base_url = url;
+	base.scheme = str.substr(0, url->protocollen);
+	base.directory = {};
+
+	if (authority_end > max_part_len) {
+		/* A long user name or a port with many zeros: neither is taken from the text of the url */
+		auto authority = fmt::format("{}://{}", base.scheme, host);
+
+		if (auto port = rspamd_url_get_port_if_special(url); port != 0) {
+			authority += fmt::format(":{}", port);
+		}
+
+		auto *buf = rspamd_mempool_alloc_buffer(pool, authority.size());
+		std::copy(authority.begin(), authority.end(), buf);
+		base.authority = base.path = base.no_fragment = {buf, authority.size()};
+
+		return false;
+	}
+
+	base.authority = str.substr(0, authority_end);
+
+	auto path_end = std::min(str.find_first_of("?#", authority_end), str.size());
+
+	if (path_end - authority_end > max_part_len) {
+		base.path = base.no_fragment = base.authority;
+
+		return false;
+	}
+
+	base.path = str.substr(0, path_end);
+
+	if (auto slash = base.path.find_last_of('/');
+		slash != std::string_view::npos && slash >= authority_end) {
+		base.directory = str.substr(0, slash + 1);
+	}
+
+	const auto fragment_start = url->fragmentlen > 0 ? static_cast<std::size_t>(url->fragmentshift) : str.size();
+
+	if (fragment_start - authority_end > max_part_len) {
+		base.no_fragment = base.path;
+
+		return false;
+	}
+
+	base.no_fragment = str.substr(0, fragment_start);
+
+	return true;
+}
+
+/*
+ * Resolves a link against the base url of the document: a joined link
+ * is valid until the next one is resolved. Returns false for a data: url,
+ * which is never inserted as one
+ */
+static auto
+html_resolve_against_base(std::string_view &href_value,
 						  struct html_content *hc) -> bool
 {
 	if (!(hc && hc->base_url)) {
@@ -1925,8 +2012,8 @@ html_resolve_against_base(rspamd_mempool_t *pool,
 	 */
 	auto is_slash = [](char c) { return c == '/' || c == '\\'; };
 	auto scheme_char = [](char c) { return g_ascii_isalnum(c) || c == '+' || c == '-' || c == '.'; };
+	const auto &base = hc->base_parts;
 	std::string_view scheme, rest = href_value;
-	std::string_view base_scheme{hc->base_url->string, hc->base_url->protocollen};
 
 	if (auto colon = href_value.find(':'); colon != std::string_view::npos && colon > 0 &&
 										   g_ascii_isalpha(href_value[0]) &&
@@ -1939,140 +2026,115 @@ html_resolve_against_base(rspamd_mempool_t *pool,
 		return false;
 	}
 
-	bool same_scheme = !scheme.empty() && scheme.size() == base_scheme.size() &&
-					   g_ascii_strncasecmp(scheme.data(), base_scheme.data(), scheme.size()) == 0;
+	bool same_scheme = !scheme.empty() && scheme.size() == base.scheme.size() &&
+					   g_ascii_strncasecmp(scheme.data(), base.scheme.data(), scheme.size()) == 0;
 
 	if (same_scheme) {
 		rest = href_value.substr(scheme.size() + 1);
 	}
 
-	std::string_view base_str{hc->base_url->string, hc->base_url->urllen};
-	auto authority_end = static_cast<std::size_t>(hc->base_url->hostshift) +
-						 hc->base_url->hostlen;
-
-	if (authority_end > base_str.size()) {
-		authority_end = base_str.size();
-	}
-
-	/* A port belongs to the authority of the base */
-	if (authority_end < base_str.size() && base_str[authority_end] == ':') {
-		auto port_end = authority_end + 1;
-
-		while (port_end < base_str.size() &&
-			   g_ascii_isdigit(base_str[port_end])) {
-			port_end++;
-		}
-
-		if (port_end > authority_end + 1 &&
-			(port_end == base_str.size() || base_str[port_end] == '/' ||
-			 base_str[port_end] == '?' || base_str[port_end] == '#')) {
-			authority_end = port_end;
-		}
-	}
-
-	auto path_end = base_str.find_first_of("?#", authority_end);
-
-	if (path_end == std::string_view::npos) {
-		path_end = base_str.size();
-	}
+	auto join = [&](std::string_view prefix, std::string_view separator) -> void {
+		hc->joined_link.assign(prefix);
+		hc->joined_link.append(separator);
+		hc->joined_link.append(rest);
+		href_value = hc->joined_link;
+	};
 
 	if (!scheme.empty() && !same_scheme) {
 		/* Not relative */
 	}
 	else if (rest.size() >= 2 && is_slash(rest[0]) && is_slash(rest[1])) {
 		/* Relative to the scheme */
-		auto len = base_scheme.size() + 1 + rest.size();
-		auto *buf = rspamd_mempool_alloc_buffer(pool, len + 1);
-		auto nlen = (std::size_t) rspamd_snprintf(buf, len + 1, "%*s:%*s",
-												  (int) base_scheme.size(), base_scheme.data(),
-												  (int) rest.size(), rest.data());
-		href_value = {buf, nlen};
+		join(base.scheme, ":");
 	}
 	else if (!rest.empty() && is_slash(rest[0])) {
 		/*
 		 * Relative to the host: the authority of the base, its port
 		 * included, stays
 		 */
-		auto len = authority_end + rest.size();
-		auto *buf = rspamd_mempool_alloc_buffer(pool, len + 1);
-		auto nlen = (std::size_t) rspamd_snprintf(buf, len + 1, "%*s%*s",
-												  (int) authority_end, base_str.data(),
-												  (int) rest.size(), rest.data());
-		href_value = {buf, nlen};
+		join(base.authority, "");
 	}
 	else if (!rest.empty() && rest[0] == '#') {
 		/*
 		 * A fragment link keeps everything of the base but its own
 		 * fragment, its query included
 		 */
-		auto keep_end = base_str.size();
-
-		if (hc->base_url->fragmentlen > 0) {
-			keep_end = hc->base_url->fragmentshift;
-		}
-
-		auto len = keep_end + rest.size();
-		auto *buf = rspamd_mempool_alloc_buffer(pool, len + 1);
-		auto nlen = (std::size_t) rspamd_snprintf(buf, len + 1, "%*s%*s",
-												  (int) keep_end, base_str.data(),
-												  (int) rest.size(), rest.data());
-		href_value = {buf, nlen};
+		join(base.no_fragment, "");
 	}
 	else if (!rest.empty() && rest[0] == '?') {
 		/* A query link keeps the path of the base and replaces the
 		 * query and the fragment of it */
-		auto len = path_end + rest.size();
-		auto *buf = rspamd_mempool_alloc_buffer(pool, len + 1);
-		auto nlen = (std::size_t) rspamd_snprintf(buf, len + 1, "%*s%*s",
-												  (int) path_end, base_str.data(),
-												  (int) rest.size(), rest.data());
-		href_value = {buf, nlen};
+		join(base.path, "");
 	}
-	else {
+	else if (!base.directory.empty()) {
 		/*
-		 * Relative to the path: resolved against its directory part,
-		 * as browsers do, while a query or a fragment of the base
+		 * Relative to the path: resolved against its directory part, slash
+		 * included, as browsers do, while a query or a fragment of the base
 		 * carries over nothing
 		 */
-		auto dir_end = std::string_view::npos;
-
-		if (path_end > authority_end) {
-			dir_end = base_str.substr(authority_end,
-									  path_end - authority_end)
-						  .find_last_of('/');
-
-			if (dir_end != std::string_view::npos) {
-				dir_end += authority_end;
-			}
-		}
-
-		if (dir_end != std::string_view::npos) {
-			/* The directory part of the base path, slash included */
-			auto len = dir_end + 1 + rest.size();
-			auto *buf = rspamd_mempool_alloc_buffer(pool, len + 1);
-			auto nlen = (std::size_t) rspamd_snprintf(buf, len + 1, "%*s%*s",
-													  (int) (dir_end + 1), base_str.data(),
-													  (int) rest.size(), rest.data());
-			href_value = {buf, nlen};
-		}
-		else {
-			/* No directory part: resolve against the root of the host */
-			auto len = authority_end + 1 + rest.size();
-			auto *buf = rspamd_mempool_alloc_buffer(pool, len + 1);
-			auto nlen = (std::size_t) rspamd_snprintf(buf, len + 1, "%*s/%*s",
-													  (int) authority_end, base_str.data(),
-													  (int) rest.size(), rest.data());
-			href_value = {buf, nlen};
-		}
+		join(base.directory, "");
+	}
+	else {
+		/* No directory part: resolve against the root of the host */
+		join(base.authority, "/");
 	}
 
 	return true;
 }
 
+struct html_link_url {
+	struct rspamd_url *url;
+	/* Otherwise it is valid until the url of the next link is made */
+	bool is_kept;
+};
+
+/*
+ * Makes the url of a link that is resolved against the base. A few bytes of the
+ * text give a long url if the base is long. The most of such urls are the ones that
+ * the message has already, so they are made in a pool of their own, and only an url
+ * that can be added to `url_set` is made in `pool`. No url is added if `is_added`
+ * is false
+ */
+static auto
+html_make_link_url(rspamd_mempool_t *pool,
+				   struct html_content *hc,
+				   std::string_view link,
+				   khash_t(rspamd_url_hash) * url_set,
+				   unsigned int max_urls,
+				   bool is_added,
+				   lua_State *L) -> html_link_url
+{
+	constexpr const std::size_t long_link_len = 512;
+	constexpr const std::size_t max_joined_pool = 256 * 1024;
+
+	if (url_set != nullptr && link.size() > long_link_len && link.data() == hc->joined_link.data()) {
+		if (!hc->joined_pool || rspamd_mempool_get_used_size(hc->joined_pool.get()) > max_joined_pool) {
+			hc->joined_pool.reset(rspamd_mempool_new_short_lived("html"));
+		}
+
+		auto input = link;
+		auto *url = html_process_url(hc->joined_pool.get(), input, L).value_or(nullptr);
+
+		if (url == nullptr || !is_added || rspamd_url_set_get(url_set, url) != nullptr ||
+			(max_urls > 0 && kh_size(url_set) >= max_urls)) {
+			return {url, false};
+		}
+	}
+
+	return {html_process_url(pool, link, L).value_or(nullptr), true};
+}
+
+/*
+ * Makes the url of a tag, see `html_make_link_url` for the arguments. An url
+ * that is not kept is not in the tag
+ */
 static auto
 html_process_url_tag(rspamd_mempool_t *pool,
 					 struct html_tag *tag,
 					 struct html_content *hc,
+					 khash_t(rspamd_url_hash) * url_set,
+					 unsigned int max_urls,
+					 bool is_added,
 					 lua_State *L) -> std::optional<struct rspamd_url *>
 {
 	auto found_href_maybe = tag->find_href();
@@ -2103,12 +2165,12 @@ html_process_url_tag(rspamd_mempool_t *pool,
 			href_value = {buf, (std::size_t) (last - buf)};
 		}
 
-		if (!html_resolve_against_base(pool, href_value, hc)) {
+		if (!html_resolve_against_base(href_value, hc)) {
 			/* Image data url, never insert as url */
 			return std::nullopt;
 		}
 
-		auto url = html_process_url(pool, href_value, L).value_or(nullptr);
+		auto [url, is_kept] = html_make_link_url(pool, hc, href_value, url_set, max_urls, is_added, L);
 
 		if (url) {
 			if (tag->id != Tag_A) {
@@ -2116,7 +2178,7 @@ html_process_url_tag(rspamd_mempool_t *pool,
 				url->flags |= RSPAMD_URL_FLAG_SPECIAL;
 			}
 
-			if (std::holds_alternative<std::monostate>(tag->extra)) {
+			if (is_kept && std::holds_alternative<std::monostate>(tag->extra)) {
 				tag->extra = url;
 			}
 
@@ -2476,15 +2538,15 @@ html_process_img_tag(rspamd_mempool_t *pool,
 				if (img->src) {
 
 					std::string_view cpy{*href_value};
-					html_resolve_against_base(pool, cpy, hc);
-					auto maybe_url = html_process_url(pool, cpy, L);
+					html_resolve_against_base(cpy, hc);
+					auto [url, is_kept] = html_make_link_url(pool, hc, cpy, url_set, max_urls, true, L);
 
-					if (maybe_url) {
+					if (url != nullptr) {
 						/* A source that did not resolve to a URL,
 						 * such as a same-document fragment, is not
 						 * an external image */
 						img->flags |= RSPAMD_HTML_FLAG_IMAGE_EXTERNAL;
-						img->url = maybe_url.value();
+						img->url = url;
 
 						img->url->flags |= RSPAMD_URL_FLAG_IMAGE;
 
@@ -2497,6 +2559,10 @@ html_process_img_tag(rspamd_mempool_t *pool,
 							if (existing == nullptr) {
 								/* Too many urls in the set; do not track this one */
 								rspamd_url_note_limit_reached(pool);
+
+								if (!is_kept) {
+									img->url = nullptr;
+								}
 							}
 							else if (existing != img->url) {
 								/*
@@ -2507,6 +2573,10 @@ html_process_img_tag(rspamd_mempool_t *pool,
 								 */
 								existing->flags |= img->url->flags & ~RSPAMD_URL_FLAG_IMAGE;
 								existing->count++;
+
+								if (!is_kept) {
+									img->url = existing;
+								}
 							}
 							else {
 								html_part_add_url(part_urls, img->url);
@@ -3857,18 +3927,25 @@ auto html_process_input(struct rspamd_task *task,
 		if (from_mime && from_mime->len > 0) {
 			struct rspamd_email_address *addr = (struct rspamd_email_address *) g_ptr_array_index(from_mime, 0);
 			if (addr && addr->domain && addr->domain_len > 0) {
+				/*
+				 * It is compared with the hosts of links, that are not longer than this,
+				 * so only the end of a longer domain is looked at and kept
+				 */
+				constexpr const unsigned int max_first_party_len = 1024;
+				const char *dom_end = addr->domain + addr->domain_len;
+				const char *dom = dom_end - std::min(addr->domain_len, max_first_party_len);
 				rspamd_ftok_t tld;
-				if (rspamd_url_find_tld(addr->domain, addr->domain_len, &tld)) {
+				if (rspamd_url_find_tld(dom, dom_end - dom, &tld)) {
 					/* eTLD+1: take the last label before tld and the tld */
-					const char *dom = addr->domain;
-					const char *dom_end = addr->domain + addr->domain_len;
 					const char *tld_begin = tld.begin;
 					/* Find start of the registrable part */
 					const char *p = tld_begin;
 					while (p > dom && *(p - 1) != '.') {
 						p--;
 					}
-					hc->first_party_etld1.assign(p, dom_end - p);
+					if (p > dom || dom == addr->domain) {
+						hc->first_party_etld1.assign(p, dom_end - p);
+					}
 				}
 			}
 		}
@@ -4021,59 +4098,84 @@ auto html_process_input(struct rspamd_task *task,
 	};
 
 	/*
+	 * Adds the url of a tag and the urls in its query to the urls of the message:
+	 * returns the url that is known there, or nullptr if there are too many urls
+	 * in the message to track it
+	 */
+	auto register_tag_url = [&](struct html_tag *tag, struct rspamd_url *url) -> struct rspamd_url * {
+		if (url_set == NULL) {
+			return url;
+		}
+
+		auto *existing = rspamd_url_set_add_or_return(url_set, url, max_urls);
+
+		if (existing == nullptr) {
+			/* Too many urls in the message; do not track this one */
+			rspamd_url_note_limit_reached(pool);
+		}
+		else if (existing == url) {
+			if (cur_url_order) {
+				url->order = (*cur_url_order)++;
+			}
+			url->part_order = cur_url_part_order++;
+			html_process_query_url(pool, url, url_set,
+								   part_urls,
+								   task->cfg ? (lua_State *) task->cfg->lua_state : NULL,
+								   max_urls);
+		}
+		else {
+			/* A link is not an image-only url, whatever came first */
+			existing->flags &= ~RSPAMD_URL_FLAG_IMAGE;
+			/* Replace extra as well */
+			tag->extra = existing;
+			/* Increase count to avoid odd checks failure */
+			existing->count++;
+		}
+
+		return existing;
+	};
+
+	/*
 	 * Registers the url of a tag with FL_HREF (a link, an area, a form...):
 	 * returns nothing if it has no valid url, or nullptr if there are too
 	 * many urls in the message to track it
 	 */
 	auto process_href_tag = [&](struct html_tag *tag) -> std::optional<struct rspamd_url *> {
-		auto maybe_url = html_process_url_tag(pool, tag, hc,
+		auto maybe_url = html_process_url_tag(pool, tag, hc, url_set, max_urls, true,
 											  task->cfg ? (lua_State *) task->cfg->lua_state : NULL);
 
 		if (!maybe_url.has_value()) {
 			return std::nullopt;
 		}
 
-		struct rspamd_url *href_url = maybe_url.value();
-
-		if (url_set != NULL) {
-			struct rspamd_url *maybe_existing =
-				rspamd_url_set_add_or_return(url_set, maybe_url.value(), max_urls);
-			if (maybe_existing == nullptr) {
-				/* Too many urls in the message; do not track this one */
-				rspamd_url_note_limit_reached(pool);
-				href_url = nullptr;
-			}
-			else if (maybe_existing == maybe_url.value()) {
-				if (cur_url_order) {
-					href_url->order = (*cur_url_order)++;
-				}
-				href_url->part_order = cur_url_part_order++;
-				html_process_query_url(pool, href_url, url_set,
-									   part_urls,
-									   task->cfg ? (lua_State *) task->cfg->lua_state : NULL,
-									   max_urls);
-			}
-			else {
-				href_url = maybe_existing;
-				/* A link is not an image-only url, whatever came first */
-				href_url->flags &= ~RSPAMD_URL_FLAG_IMAGE;
-				/* Replace extra as well */
-				tag->extra = maybe_existing;
-				/* Increase count to avoid odd checks failure */
-				href_url->count++;
-			}
-		}
+		auto *href_url = register_tag_url(tag, maybe_url.value());
 
 		account_href_url(href_url);
 
 		return href_url;
 	};
 
+	auto set_base_url = [&](struct html_tag *tag, struct rspamd_url *url) -> void {
+		if (html_set_base_url(pool, hc, url)) {
+			return;
+		}
+
+		/*
+		 * The links do not have all of the base, so it is a url of the message
+		 * itself, and so are the urls in its query
+		 */
+		if (auto *base_url = register_tag_url(tag, url); base_url != nullptr) {
+			html_part_add_url(part_urls, base_url);
+		}
+	};
+
 	/*
 	 * Past the tags limit a part can hold any number of links, so one that
 	 * repeats an earlier one is taken from here without parsing it again
 	 */
-	ankerl::unordered_dense::map<std::string_view, struct rspamd_url *> past_limit_hrefs;
+	ankerl::unordered_dense::map<std::string_view, struct rspamd_url *,
+								 rspamd::smart_str_hash_secure>
+		past_limit_hrefs;
 
 	auto process_href_tag_past_limit = [&](struct html_tag *tag) -> std::optional<struct rspamd_url *> {
 		auto raw_href = tag->find_href();
@@ -4294,16 +4396,16 @@ auto html_process_input(struct rspamd_task *task,
 			/*
 			 * Base is allowed only within head tag but HTML is retarded
 			 */
-			auto maybe_url = html_process_url_tag(pool, cur_tag, hc,
+			auto maybe_url = html_process_url_tag(pool, cur_tag, hc, url_set, max_urls,
+												  hc->base_url == nullptr,
 												  task->cfg ? (lua_State *) task->cfg->lua_state : NULL);
 
 			if (maybe_url) {
 				msg_debug_html("got valid base tag");
-				cur_tag->extra = maybe_url.value();
 				cur_tag->flags |= FL_HREF;
 
 				if (hc->base_url == nullptr) {
-					hc->base_url = maybe_url.value();
+					set_base_url(cur_tag, maybe_url.value());
 				}
 				else {
 					msg_debug_html("ignore redundant base tag");
@@ -6059,6 +6161,8 @@ auto html_process_input(struct rspamd_task *task,
 
 			return found == -1 ? end : search_from + found + what.size();
 		};
+		/* Images of the same source are not parsed again, as links are not */
+		decltype(past_limit_hrefs) past_limit_images;
 		auto register_image = [&](std::string_view src) -> void {
 			auto has_prefix = [&](std::string_view prefix) -> bool {
 				return src.size() > prefix.size() &&
@@ -6070,12 +6174,29 @@ auto html_process_input(struct rspamd_task *task,
 				return;
 			}
 
-			html_resolve_against_base(pool, src, hc);
-			auto maybe_url = html_process_url(pool, src, L);
-
-			if (maybe_url) {
+			if (auto it = past_limit_images.find(src); it != past_limit_images.end()) {
 				hc->features.images_external++;
-				auto *img_url = maybe_url.value();
+				it->second->count++;
+				html_part_add_url(part_urls, it->second);
+
+				return;
+			}
+
+			if (url_set != nullptr && max_urls > 0 && kh_size(url_set) >= max_urls) {
+				/* Too many urls in the message: a new one would not be tracked */
+				hc->features.images_external++;
+				rspamd_url_note_limit_reached(pool);
+
+				return;
+			}
+
+			const auto raw_src = src;
+
+			html_resolve_against_base(src, hc);
+			auto *img_url = html_make_link_url(pool, hc, src, url_set, max_urls, true, L).url;
+
+			if (img_url != nullptr) {
+				hc->features.images_external++;
 				img_url->flags |= RSPAMD_URL_FLAG_IMAGE;
 
 				if (url_set != nullptr) {
@@ -6090,6 +6211,8 @@ auto html_process_input(struct rspamd_task *task,
 						existing->count++;
 						img_url = existing;
 					}
+
+					past_limit_images.emplace(raw_src, img_url);
 				}
 
 				html_part_add_url(part_urls, img_url);
@@ -6364,13 +6487,14 @@ auto html_process_input(struct rspamd_task *task,
 					}
 				}
 			}
-			else if (scratch.id == Tag_BASE) {
-				auto maybe_base = html_process_url_tag(pool, &scratch, hc, L);
+			else if (scratch.id == Tag_BASE && hc->base_url == nullptr) {
+				auto maybe_base = html_process_url_tag(pool, &scratch, hc, url_set, max_urls, true, L);
 
-				if (maybe_base && hc->base_url == nullptr) {
-					hc->base_url = maybe_base.value();
+				if (maybe_base) {
+					set_base_url(&scratch, maybe_base.value());
 					/* Links are resolved against it from now on */
 					past_limit_hrefs.clear();
+					past_limit_images.clear();
 				}
 			}
 			else if (scratch.id == Tag_IMG) {

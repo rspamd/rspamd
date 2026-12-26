@@ -25,8 +25,7 @@
 #include "contrib/uthash/utlist.h"
 #include "lua/lua_common.h"
 #include "lua/lua_classnames.h"
-#include <openssl/cms.h>
-#include <openssl/pkcs7.h>
+#include "smime.h"
 #include "rspamd_simdutf.h"
 #include "libserver/worker_activity.h"
 
@@ -1121,7 +1120,7 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 										  (rspamd_mempool_destruct_t) rspamd_fstring_free, parsed);
 		}
 		else {
-			msg_err_task("invalid quoted-printable encoded part, assume 8bit");
+			msg_info_task("invalid quoted-printable encoded part, assume 8bit");
 			if (part->ct) {
 				part->ct->flags |= RSPAMD_CONTENT_TYPE_BROKEN;
 			}
@@ -1158,7 +1157,7 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 			parsed->len = r;
 		}
 		else {
-			msg_err_task("invalid uuencoding in encoded part, assume 8bit");
+			msg_info_task("invalid uuencoding in encoded part, assume 8bit");
 			if (part->ct) {
 				part->ct->flags |= RSPAMD_CONTENT_TYPE_BROKEN;
 			}
@@ -1181,88 +1180,38 @@ rspamd_mime_parse_normal_part_impl(struct rspamd_task *task,
 	rspamd_mime_parser_calc_digest(part);
 
 	if (ct && (ct->flags & RSPAMD_CONTENT_TYPE_SMIME)) {
-		CMS_ContentInfo *cms;
-		const unsigned char *der_beg = part->parsed_data.begin;
-		cms = d2i_CMS_ContentInfo(NULL, &der_beg, part->parsed_data.len);
+		/* A copy: the parser keeps pointers to it */
+		gsize content_len = 0;
+		char *content = rspamd_smime_signed_content(task->task_pool,
+													part->parsed_data.begin,
+													part->parsed_data.len,
+													&content_len);
 
-		if (cms) {
-			const ASN1_OBJECT *asn_ct = CMS_get0_eContentType(cms);
-			int ct_nid = OBJ_obj2nid(asn_ct);
+		if (content) {
+			enum rspamd_mime_parse_error ret;
 
-			if (ct_nid == NID_pkcs7_data) {
-				BIO *bio = BIO_new_mem_buf(part->parsed_data.begin,
-										   part->parsed_data.len);
+			msg_debug_mime("found an additional part inside of "
+						   "smime structure of type %T/%T; length=%z",
+						   &ct->type, &ct->subtype, content_len);
 
-				PKCS7 *p7;
-				p7 = d2i_PKCS7_bio(bio, NULL);
-
-				if (p7) {
-					ct_nid = OBJ_obj2nid(p7->type);
-
-					if (ct_nid == NID_pkcs7_signed && p7->d.sign &&
-						p7->d.sign->contents &&
-						p7->d.sign->contents->type) {
-						PKCS7 *p7_signed_content = p7->d.sign->contents;
-
-						ct_nid = OBJ_obj2nid(p7_signed_content->type);
-
-						/* ASN1_STRING is opaque since OpenSSL 4.0, use accessors */
-						if (ct_nid == NID_pkcs7_data && p7_signed_content->d.data &&
-							ASN1_STRING_length(p7_signed_content->d.data) > 0 &&
-							ASN1_STRING_get0_data(p7_signed_content->d.data)) {
-							int ret;
-							int p7_data_len = ASN1_STRING_length(p7_signed_content->d.data);
-							const unsigned char *p7_data = ASN1_STRING_get0_data(p7_signed_content->d.data);
-
-							msg_debug_mime("found an additional part inside of "
-										   "smime structure of type %T/%T; length=%d",
-										   &ct->type, &ct->subtype, p7_data_len);
-							/*
-							 * Since ASN.1 structures are freed, we need to copy
-							 * the content
-							 */
-							char *cpy = rspamd_mempool_alloc(task->task_pool,
-															 p7_data_len);
-							memcpy(cpy, p7_data, p7_data_len);
-
-							/*
-							 * The copy is all that is needed now: do not keep the
-							 * decoded structures of every level of nested S/MIME
-							 * while the inner levels are parsed
-							 */
-							PKCS7_free(p7);
-							BIO_free(bio);
-							CMS_ContentInfo_free(cms);
-
-							/*
-							 * S/MIME re-enters the parser here without going through
-							 * the multipart/message nesting checks, so account for it
-							 * explicitly to bound recursion on deeply nested S/MIME.
-							 */
-							if (rspamd_mime_parser_too_deep(task, st)) {
-								return RSPAMD_MIME_PARSE_OK;
-							}
-
-							/*
-							 * Not a nested body for the leftovers of st: the
-							 * detached runtime has no leftovers pass of its own
-							 */
-							st->nesting++;
-							ret = rspamd_mime_parse_detached(task, st,
-															 cpy, p7_data_len, err);
-							st->nesting--;
-
-							return ret;
-						}
-					}
-
-					PKCS7_free(p7);
-				}
-
-				BIO_free(bio);
+			/*
+			 * S/MIME re-enters the parser here without going through
+			 * the multipart/message nesting checks, so account for it
+			 * explicitly to bound recursion on deeply nested S/MIME.
+			 */
+			if (rspamd_mime_parser_too_deep(task, st)) {
+				return RSPAMD_MIME_PARSE_OK;
 			}
 
-			CMS_ContentInfo_free(cms);
+			/*
+			 * Not a nested body for the leftovers of st: the
+			 * detached runtime has no leftovers pass of its own
+			 */
+			st->nesting++;
+			ret = rspamd_mime_parse_detached(task, st, content, content_len, err);
+			st->nesting--;
+
+			return ret;
 		}
 	}
 

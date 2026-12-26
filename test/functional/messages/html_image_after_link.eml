@@ -1,0 +1,20 @@
+From: "Sender" <sender@example.com>
+To: rcpt@example.net
+Subject: Image after a link
+Date: Fri, 25 Dec 2026 10:00:00 +0000
+Message-ID: <html_image_after_link@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<html><body><div><a href="https://example.com/">x</a>
+<img src="cid:pic" width="300" height="300"></div></body></html>
+--rel
+Content-Type: image/png
+Content-ID: <pic>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+--rel--

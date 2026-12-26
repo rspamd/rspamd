@@ -225,6 +225,18 @@ Client Shm headers cannot override a permissive proxy's own triplet
   Should Not Contain  ${seen}  Shm-Offset=4096
   Should Not Contain  ${seen}  Shm-Length=16
 
+Body has no name in shared memory if no upstream may open it
+  [Documentation]  This proxy sends all bodies inline, so nobody needs a name in
+  ...              /dev/shm: the space there is limited, and a name is left
+  ...              behind if the worker is killed.
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_PROXY}
+  Should Be Equal  ${segments}  ${{['/memfd:rhm']}}
+
+Body has a name in shared memory if an upstream may open it
+  ${segments} =  Shared Body Mapping  ${PROXY_PROCESS}  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_NORMAL_SLAVE}
+  Length Should Be  ${segments}  1
+  Should Start With  ${segments}[0]  /dev/shm/rhm.
+
 *** Keywords ***
 File Shm Proxy Setup
   # Run the upstream scanner & copy variables. It is deliberately permissive,

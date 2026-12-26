@@ -123,7 +123,16 @@ local config = {
   max_pdf_trailer = 10 * 1024 * 1024, -- Maximum trailer size (to avoid abuse)
   max_pdf_trailer_lines = 100, -- Maximum number of lines in pdf trailer
   max_pdf_trailer_line = 16 * 1024, -- Maximum bytes examined in a single trailer line
-  pdf_process_timeout = 2.0, -- Timeout in seconds for processing
+  pdf_process_timeout = 2.0, -- Timeout in seconds for processing of one file
+  -- Time in seconds for all the files of a message, two times the one for a file
+  -- if it is not set. If they need more together, each file has an equal part of
+  -- it, and what a file does not need is for the others
+  pdf_message_timeout = nil,
+  -- The text of all the files of a message, and the memory for what is parsed of them.
+  -- If there is more, each file can still have an equal part of that size of the text,
+  -- and the files that have the most in the memory end first
+  max_message_text_size = 16 * 1024 * 1024,
+  max_message_memory = 256 * 1024 * 1024,
   text_quality_threshold = 0.4, -- Minimum confidence to accept extracted text
   text_quality_min_length = 10, -- Minimum text length to apply quality filtering
   text_quality_enabled = true, -- Enable text quality filtering
@@ -136,7 +145,9 @@ local config = {
 local processors = {}
 -- PDF objects outer grammar in LPEG style (performing table captures)
 local pdf_outer_grammar
+local pdf_first_grammar
 local pdf_text_grammar
+local pdf_broken_text_grammar
 
 -- Used to match objects
 local object_re = rspamd_regexp.create_cached([=[/(\d+)\s+(\d+)\s+obj\s*/]=])
@@ -273,10 +284,59 @@ local function generic_grammar_elts()
   local sign = S '+-' ^ -1
   local decimal = D ^ 1
   local float = D ^ 1 * P '.' * D ^ 0 + P '.' * D ^ 1
-  grammar_elts.number = C(sign * (float + decimal)) / tonumber
+  -- The same without a value
+  grammar_elts.numeral = sign * (float + decimal)
+  grammar_elts.number = C(grammar_elts.numeral) / tonumber
 
-  -- String
-  grammar_elts.str = P { "(" * C(((1 - S "()\\") + (P '\\' * 1) + V(1)) ^ 0) / pdf_string_unescape * ")" }
+  -- String. Balanced brackets are a part of it, to any depth. Where it ends is
+  -- found first, and what is inside is taken as a whole: the strings that it
+  -- seems to have inside are not strings
+  local plain = ((1 - S '()\\') ^ 1 + P '\\' * 1) ^ 0
+  local balanced = P { '(' * ((1 - S '()\\') ^ 1 + P '\\' * 1 + V(1)) ^ 0 * ')' }
+  local inside = plain * (balanced * plain) ^ 0 * lpeg.Cp()
+
+  -- Gives the position of the bracket that closes the string, from the first
+  -- bracket inside of it
+  local function skip_brackets(s, pos)
+    local ok, last = pcall(inside.match, inside, s, pos)
+
+    if ok then
+      return last
+    end
+
+    -- More levels than the matcher can follow: count them
+    local rest = type(s) == 'string' and s:sub(pos) or tostring(s:span(pos))
+    local depth = 0
+    local i = 1
+
+    while i <= #rest do
+      local c = rest:byte(i)
+
+      if c == 92 then
+        -- A backslash and the byte after it
+        i = i + 1
+      elseif c == 40 then
+        depth = depth + 1
+      elseif c == 41 then
+        if depth == 0 then
+          return pos + i - 1
+        end
+
+        depth = depth - 1
+      end
+
+      i = i + 1
+    end
+
+    return nil
+  end
+
+  local content = plain * (#P '(' * P(skip_brackets)) ^ -1
+  -- Most of the strings have neither brackets nor escapes inside
+  grammar_elts.str = '(' * C((1 - S '()\\') ^ 0) * ')' + '(' * C(content) / pdf_string_unescape * ')'
+  -- The same without a value
+  grammar_elts.literal = '(' * content * ')'
+
   grammar_elts.hexstr = P { "<" * C((hex + grammar_elts.ws) ^ 0) / pdf_hexstring_unescape * ">" }
 
   -- Identifier
@@ -298,7 +358,67 @@ local function generic_grammar_elts()
 end
 
 
--- Generates a grammar to parse outer elements (external objects in PDF notation)
+-- The dictionaries with the key `URI` in the first value that an outer grammar reads:
+-- the search for URLs needs no walk over all the values then
+local uri_dicts = {}
+local is_first_value = true
+
+local function set_dict_value(dict, key, value)
+  if key == 'URI' and dict.URI == nil and is_first_value then
+    uri_dicts[#uri_dicts + 1] = dict
+  end
+
+  dict[key] = value
+
+  return dict
+end
+
+local function first_value_done()
+  is_first_value = false
+end
+
+-- The values with brackets around them that are read already, for a grammar whose input
+-- is a part of a stream. `ends` has the positions after them by their first positions, or
+-- false for what cannot be read, `base` is where the input starts, and `skipped` is the
+-- number of bytes that were not read again
+local no_known_values = { base = 0, skipped = 0, ends = {}, values = {} }
+local known_values = no_known_values
+
+-- `pos` is after the first byte of the value here
+local function skip_known_value(_, pos)
+  local known = known_values
+  local after = known.ends[known.base + pos - 1]
+
+  if not after then
+    return false
+  end
+
+  known.skipped = known.skipped + after - known.base - pos
+
+  return after - known.base
+end
+
+local function is_not_known(_, pos)
+  return known_values.ends[known_values.base + pos] == nil
+end
+
+local function get_known_value(pos)
+  return known_values.values[known_values.base + pos]
+end
+
+-- Runs one of the outer grammars. Gives what `pcall` gives, and the dictionaries before
+-- that, if there are any
+local function match_outer_grammar(grammar, input)
+  uri_dicts, is_first_value = {}, true
+
+  local ok, value, after = pcall(grammar.match, grammar, input)
+
+  return ok and #uri_dicts > 0 and uri_dicts or nil, ok, value, after
+end
+
+-- Generates the grammars to parse outer elements (external objects in PDF
+-- notation): all the elements of the input, and only the first one, with the
+-- position after it. The second one takes the values that are read already
 local function gen_outer_grammar()
   local V = lpeg.V
   local gen = generic_grammar_elts()
@@ -306,17 +426,30 @@ local function gen_outer_grammar()
   -- as well
   local sp = (gen.ws + gen.comment) ^ 0
 
-  return lpeg.P {
-    "EXPR";
-    EXPR = gen.ws ^ 0 * V("ELT") ^ 0 * gen.ws ^ 0,
+  local rules = {
+    EXPR = sp * (V("ELT") * (lpeg.P(true) / first_value_done) * V("ELT") ^ 0) ^ -1 * gen.ws ^ 0,
+    FIRST = sp * V("ELT") * lpeg.Cp(),
     ELT = V("ARRAY") + V("DICT") + V("ATOM"),
     ATOM = gen.ws ^ 0 * (gen.comment + gen.boolean + gen.ref +
         gen.number * -gen.regular + V("STRING") + gen.id + gen.keyword) * gen.ws ^ 0,
-    DICT = "<<" * sp * lpeg.Cf(lpeg.Ct("") * V("KV_PAIR") ^ 0, rawset) * sp * ">>",
+    DICT = "<<" * sp * lpeg.Cf(lpeg.Ct("") * V("KV_PAIR") ^ 0, set_dict_value) * sp * ">>",
     KV_PAIR = lpeg.Cg(gen.id * sp * V("ELT") * sp),
     ARRAY = "[" * gen.ws ^ 0 * lpeg.Ct(V("ELT") ^ 0) * gen.ws ^ 0 * "]",
     STRING = lpeg.P { gen.str + gen.hexstr },
   }
+
+  rules[1] = "EXPR"
+  local all = lpeg.P(rules)
+  local known = lpeg.Cp() * lpeg.Cmt(1, skip_known_value) / get_known_value
+  local not_known = lpeg.Cmt(true, is_not_known)
+
+  rules[1] = "FIRST"
+
+  for name, start in pairs({ ARRAY = "[", DICT = "<<", STRING = lpeg.S("(<") - "<<" }) do
+    rules[name] = #lpeg.P(start) * (known + not_known * rules[name])
+  end
+
+  return all, lpeg.P(rules)
 end
 
 -- Calculate text quality confidence score using UTF-8 aware analysis
@@ -386,6 +519,245 @@ local function calculate_text_confidence(text)
   return score
 end
 
+-- Bytes that are white space
+local ws_bytes = { [0] = true, [9] = true, [10] = true, [12] = true, [13] = true, [32] = true }
+-- Bytes that an array or a dictionary can have inside only as a part of
+-- something: `(`, `)`, `<`, `>`, `[`, `]`, `{`, `}`, and `%` that starts a comment
+local bracket_bytes = {
+  [40] = true, [41] = true, [60] = true, [62] = true, [91] = true, [93] = true,
+  [123] = true, [125] = true, [37] = true,
+}
+local hex_bytes = {}
+
+for c in ('0123456789abcdefABCDEF'):gmatch('.') do
+  hex_bytes[c:byte()] = true
+end
+
+-- The brackets of a content stream where some of them are never closed.
+--
+-- A bracket that is not closed says nothing about what is after it, so it is
+-- skipped as one byte that means nothing. That it is not closed is known at the
+-- end of the stream only, and the way to the end is not taken again for each
+-- bracket: one pass finds all the strings, and what ends the reading of an array
+-- ends it for all the arrays and dictionaries around that place. What is taken as
+-- closed, and where it ends, is the same as in the grammar of the content.
+local function open_brackets(input)
+  local byte = string.byte
+  local data = tostring(input)
+  local len = #data
+  -- Where the strings after the first one that is not closed start and end. The
+  -- strings inside of them are not listed
+  local first_open
+  local starts, ends, nstrings, last = {}, {}, 0, 0
+  -- Arrays and dictionaries that are not closed, by their positions
+  local not_closed = {}
+  -- The data of an image can have brackets and comments that a walk over an array
+  -- takes for its own, so one walk does not always tell about the arrays after the
+  -- image. If too much is walked over again, only an array without other containers
+  -- inside is taken as a whole, as it is where text is
+  local work, max_work = 0, 8 * len + 65536
+  local res = {}
+
+  local function find_strings(pos)
+    local open, nopen = {}, 0
+
+    first_open, nstrings, last = pos, 0, 0
+    work = work + len - pos
+
+    local i = pos + 1
+
+    while i <= len do
+      local c = byte(data, i)
+
+      if c == 92 then
+        i = i + 1
+      elseif c == 40 then
+        nopen = nopen + 1
+        open[nopen] = i
+      elseif c == 41 and nopen > 0 then
+        local start = open[nopen]
+        nopen = nopen - 1
+
+        while nstrings > 0 and starts[nstrings] > start do
+          nstrings = nstrings - 1
+        end
+
+        nstrings = nstrings + 1
+        starts[nstrings], ends[nstrings] = start, i
+      end
+
+      i = i + 1
+    end
+  end
+
+  -- Gives the position after the string that starts at `pos`, if it is closed
+  local function string_end(pos)
+    if first_open and pos >= first_open then
+      -- The places that are asked for are close to each other
+      while last < nstrings and starts[last + 1] <= pos do
+        last = last + 1
+      end
+
+      while last > 0 and starts[last] > pos do
+        last = last - 1
+      end
+
+      if last == 0 or ends[last] < pos then
+        return nil
+      elseif starts[last] == pos then
+        return ends[last] + 1
+      end
+      -- It starts inside of another string, and ends there too
+    end
+
+    local depth = 0
+    local i = pos
+
+    while i <= len do
+      local c = byte(data, i)
+
+      if c == 92 then
+        i = i + 1
+      elseif c == 40 then
+        depth = depth + 1
+      elseif c == 41 then
+        depth = depth - 1
+
+        if depth == 0 then
+          return i + 1
+        end
+      end
+
+      i = i + 1
+    end
+
+    find_strings(pos)
+
+    return nil
+  end
+
+  -- The same for an array or a dictionary. `open` has the ones that it is walked
+  -- through at the moment
+  local open = {}
+
+  local function container_end(pos)
+    local nopen = 0
+    local i = pos
+
+    res.simple_only = work > max_work
+
+    while i <= len do
+      local c = byte(data, i)
+
+      if not bracket_bytes[c] then
+        if res.simple_only and not ws_bytes[c] and (c < 43 or c > 57 or c == 47) then
+          -- Not a number
+          break
+        end
+
+        i = i + 1
+      elseif c == 40 then
+        local after = string_end(i)
+
+        if not after then
+          break
+        end
+
+        i = after
+      elseif c == 37 then
+        repeat
+          i = i + 1
+          c = byte(data, i)
+        until not c or c == 10 or c == 13 or c == 12
+      elseif c == 91 or (c == 60 and byte(data, i + 1) == 60) then
+        if res.simple_only and (nopen > 0 or c == 60) then
+          break
+        end
+
+        nopen = nopen + 1
+        open[nopen] = i
+        i = i + (c == 91 and 1 or 2)
+      elseif c == 60 then
+        local after = i + 1
+
+        while hex_bytes[byte(data, after)] or ws_bytes[byte(data, after)] do
+          after = after + 1
+        end
+
+        if byte(data, after) ~= 62 then
+          break
+        end
+
+        i = after + 1
+      elseif (c == 93 and byte(data, open[nopen]) == 91) or
+          (c == 62 and byte(data, i + 1) == 62 and byte(data, open[nopen]) == 60) then
+        nopen = nopen - 1
+        i = i + (c == 93 and 1 or 2)
+
+        if nopen == 0 then
+          return i
+        end
+      else
+        break
+      end
+    end
+
+    -- All that is open here is not closed
+    for n = 1, nopen do
+      not_closed[open[n]] = true
+    end
+
+    work = work + i - pos
+
+    return nil
+  end
+
+  -- Gives the position after the brackets that are not closed, from `pos` on, and
+  -- after the strings between them that no operator shows. If there is nothing to
+  -- skip, the bracket at `pos` is closed
+  function res.skip(pos)
+    local i = pos
+
+    while i ~= res.closed_pos do
+      local c = byte(data, i)
+      local after
+
+      if c == 40 then
+        after = string_end(i)
+
+        if after then
+          while ws_bytes[byte(data, after)] do
+            after = after + 1
+          end
+
+          local op = byte(data, after)
+
+          -- `Tj`, `'` or `"` can be there, or a comment before it
+          if not op or op == 84 or op == 39 or op == 34 or op == 37 then
+            res.closed_pos = i
+            break
+          end
+        end
+      elseif c == 91 or (c == 60 and byte(data, i + 1) == 60) then
+        after = not not_closed[i] and container_end(i)
+
+        if after then
+          res.closed_pos, res.closed_end = i, after
+          break
+        end
+      elseif not ws_bytes[c] then
+        break
+      end
+
+      i = after or i + 1
+    end
+
+    return i > pos and i
+  end
+
+  return res
+end
+
 -- Marks the start of a text object in the instructions of a content stream
 local text_object_start = { '%bt%' }
 
@@ -398,11 +770,14 @@ local text_object_start = { '%bt%' }
 -- of that may stop the reading, as the text after it is as visible as the
 -- text before it.
 --
--- The match ends early only at a string, an array, a dictionary or an inline
--- image that is never closed, which is where a reader loses the rest of the
--- stream too.
--- The position where it ends is the last value returned.
-local function gen_text_grammar()
+-- One match reads up to a few thousand operators, so that there is a place to
+-- look at the clock, and the position where it ends is the last value returned.
+-- It ends early only at a string, an array, a dictionary or an inline image that
+-- is never closed, which is where a reader loses the rest of the stream too.
+--
+-- The rest of such a stream is read by another grammar, the one for `broken`
+-- streams. It takes the brackets of the stream as an extra argument, see above.
+local function gen_text_grammar(broken)
   local V = lpeg.V
   local P = lpeg.P
   local R = lpeg.R
@@ -417,24 +792,49 @@ local function gen_text_grammar()
   local sp1 = (gen.ws + gen.comment) ^ 1
   local op_end = -regular
 
+  -- What is known about a broken stream
+  local Cmt = lpeg.Cmt
+  local state = lpeg.Carg(1)
+
   -- Tokens that are walked over without a capture
   local num = S '+-' ^ -1 * (R '09' ^ 1 * (P '.' * R '09' ^ 0) ^ -1 + P '.' * R '09' ^ 1) * op_end
   local name = P '/' * regular ^ 0
-  local literal = P { '(' * ((1 - S '()\\') + P '\\' * 1 + V(1)) ^ 0 * ')' }
   local hexstring = P '<' * (R '09' + R 'af' + R 'AF' + gen.ws) ^ 0 * P '>'
   local keyword = regular ^ 1
-  local operand = P {
-    'ARG';
-    ARG = num + literal + V 'DICT' + hexstring + name + V 'ARRAY',
-    ELT = V 'ARG' + keyword,
-    ARRAY = '[' * sp * (V 'ELT' * sp) ^ 0 * ']',
-    -- Keys and values alike: there is no need to pair them to walk over
-    DICT = '<<' * sp * (V 'ELT' * sp) ^ 0 * '>>',
-  }
+  local operand
+
+  if broken then
+    -- An array or a dictionary: it is known that it is closed, and where
+    operand = num + gen.literal + hexstring + name + #S '[<' * Cmt(state, function(_, pos, st)
+      return pos == st.closed_pos and st.closed_end
+    end)
+  else
+    operand = P {
+      'ARG';
+      ARG = num + gen.literal + V 'DICT' + hexstring + name + V 'ARRAY',
+      ELT = V 'ARG' + keyword,
+      ARRAY = '[' * sp * (V 'ELT' * sp) ^ 0 * ']',
+      -- Keys and values alike: there is no need to pair them to walk over
+      DICT = '<<' * sp * (V 'ELT' * sp) ^ 0 * '>>',
+    }
+  end
+
   -- The data of an inline image is binary and ends at `EI` between white space
   local image_start = P 'BI' * op_end
   local inline_image = image_start *
       (1 - (gen.ws * P 'EI' * (gen.ws + -P(1)))) ^ 0 * gen.ws * P 'EI'
+
+  if broken then
+    -- If there is no end after one image, there is none after the next ones
+    inline_image = #image_start * (Cmt(state, function(_, _, st)
+      return not st.no_image_end
+    end) * inline_image + Cmt(state, function(_, _, st)
+      st.no_image_end = true
+
+      return false
+    end))
+  end
+
   local operator = (R 'az' + R 'AZ' + S '*\'"') ^ 1 - image_start
 
   -- Text operators cannot be decoded here: the meaning of a character code
@@ -492,28 +892,58 @@ local function gen_text_grammar()
     end
   end
 
-  local text_arg = Ct(gen.str + gen.hexstr) +
+  local text_op = sp * C(P 'Tj' + P 'TJ' + S '\'"') * op_end
+  -- The values are taken only if the operator is there: any array can start in
+  -- the same way, and it can have any number of elements
+  local text_array = #('[' * sp * ((gen.numeral + gen.literal + hexstring) * sp) ^ 0 * ']' * text_op) *
       '[' * sp * Ct(((gen.number + gen.str + gen.hexstr) * sp) ^ 0) * ']'
-  local text = (text_arg * sp * C(P 'Tj' + P 'TJ' + S '\'"') * op_end) / text_op_handler
+  local text = ((Ct(gen.str + gen.hexstr) + text_array) * text_op) / text_op_handler
   -- The font name is kept: it selects the encoding for the text that follows,
   -- and the size is the measure of the moves between the pieces of text
   local font = Ct(Cc '%font%' * gen.id * sp1 * gen.number) * sp1 * P 'Tf' * op_end
   local form = Ct(Cc '%do%' * gen.id) * sp1 * P 'Do' * op_end
-  local number_op = Ct((gen.number * sp1) ^ 1 * C(P 'Td' + P 'TD' + P 'Tm' + P 'Tr') * op_end) /
-      number_op_handler
+  -- Six operands at most, and the numbers before them are skipped. There can be
+  -- any number of them, so the values are taken only if the operator is there
+  local operand_number = gen.numeral * sp1
+  local six_numbers = operand_number * operand_number * operand_number *
+      operand_number * operand_number * operand_number
+  local number_op_name = C(P 'Td' + P 'TD' + P 'Tm' + P 'Tr') * op_end
+  local last_numbers = Ct(gen.number * sp1 * (gen.number * sp1) ^ -5 * number_op_name) / number_op_handler
+  local number_op = last_numbers +
+      #(six_numbers * operand_number ^ 1 * number_op_name) *
+          (six_numbers * #six_numbers) ^ 0 * (operand_number * #six_numbers) ^ 0 * last_numbers
   local numbers = (num * sp) ^ 1
+  -- Most of the numbers are for the operators that draw lines, and all the names
+  -- above start with the same letter
+  local other_numbers = numbers * -P 'T'
   -- Anything that starts no token. A bracket that is not closed ends the
-  -- match, and so does an image without an end: looking for the end of each
-  -- of a run of those would read the rest of the stream every time
-  local junk = 1 - S '([<' - image_start
+  -- match, and so does an image without an end
+  local junk = broken and P(1) or 1 - S '([<' - image_start
+  -- Digits that are not a number, as in `12ab`. No token starts in the middle
+  -- of them, so they are skipped together
+  local digits = R '09' ^ 1
 
-  local command = text + font + form + number_op + numbers +
+  local command = other_numbers + text + font + form + number_op + numbers +
       P 'BT' * op_end * Cc(text_object_start) +
       P 'ET' * op_end * Cc '\n' +
       P 'T*' * op_end * Cc '\n' +
-      inline_image + operand + operator + junk
+      inline_image + operand + operator + digits + junk
 
-  return sp * Ct((command * sp) ^ 0) * lpeg.Cp()
+  if broken then
+    command = #S '([<' * Cmt(state, function(_, pos, st)
+      return st.skip(pos)
+    end) + command
+  end
+
+  -- 64 times 64 operators at most. Where the reading stops at something that is
+  -- not closed must not be tried by each of the groups, so a group that ends in
+  -- front of a bracket is the last one
+  return P {
+    'MANY';
+    MANY = sp * Ct(V 'SOME' * (-(S '([<' + image_start) * V 'SOME') ^ -63 + -P(1)) * lpeg.Cp(),
+    SOME = V 'COMMAND' * V 'COMMAND' ^ -63,
+    COMMAND = command * sp,
+  }
 end
 
 
@@ -528,8 +958,9 @@ end
 -- Call immediately on require
 compile_tries()
 config_module()
-pdf_outer_grammar = gen_outer_grammar()
+pdf_outer_grammar, pdf_first_grammar = gen_outer_grammar()
 pdf_text_grammar = gen_text_grammar()
+pdf_broken_text_grammar = gen_text_grammar(true)
 
 local function extract_text_data(specific)
   local res = {}
@@ -544,9 +975,35 @@ local function extract_text_data(specific)
   return res
 end
 
--- Generates index for major/minor pair
+-- Generates index for major/minor pair. It is a string, as the numbers are what the
+-- file says, and some of them can have the same place in a table
 local function obj_ref(major, minor)
-  return major * 10.0 + 1.0 / (minor + 1.0)
+  return string.format('%.17g:%.17g', major, minor)
+end
+
+-- Sorts a list of numbers, or a list with the function `less` for its elements. The
+-- time for it does not depend on the order that the list has before
+local function sort_list(list, less)
+  for i = 2, #list do
+    local ordered
+
+    if less then
+      ordered = not less(list[i], list[i - 1])
+    else
+      ordered = list[i - 1] <= list[i]
+    end
+
+    if not ordered then
+      for j = #list, 2, -1 do
+        local k = math.random(j)
+        list[j], list[k] = list[k], list[j]
+      end
+
+      table.sort(list, less)
+
+      return
+    end
+  end
 end
 
 -- Return indirect object reference (if needed)
@@ -567,13 +1024,76 @@ local function maybe_dereference_object(elt, pdf, task)
   return elt
 end
 
--- Returns true if the deadline of this pdf has passed and remembers that
-local function pdf_deadline_exceeded(pdf)
+-- Adds `size` bytes, or what takes as much time, to the work that is done since the
+-- last look at the clock. Returns true if it is time to look at it again
+local function pdf_work_done(pdf, size)
+  pdf.work = pdf.work + size
+
+  if pdf.work < 65536 then
+    return false
+  end
+
+  pdf.work = 0
+
+  return true
+end
+
+-- The time in seconds that is enough to read a byte of an object or of a content
+-- stream, whatever it is
+local max_byte_time = 2e-7
+
+-- Forgets the data of the streams that are decoded. It is decoded once more if there
+-- is a need
+local function drop_decoded_streams(pdf)
+  local decoded = pdf.decoded
+
+  for i = #decoded, 1, -1 do
+    local obj = decoded[i]
+    pdf.decoded_size = pdf.decoded_size - obj.decoded_size
+    obj.uncompressed = nil
+    decoded[i] = nil
+  end
+end
+
+-- Returns true if the deadline of this pdf has passed and remembers that. `size` is
+-- the number of bytes that are read before the next look at the clock, if there
+-- are many of them.
+--
+-- When there are other files in the message, a file whose time has ended waits
+-- here while the others are parsed, and goes on if there is more time for it
+local function pdf_deadline_exceeded(pdf, size)
   if not pdf.end_timestamp then
     return false
   end
 
   local now = rspamd_util.get_ticks()
+
+  if pdf.wait_for_time then
+    local needed = (size or 0) * max_byte_time
+
+    if now + needed < pdf.end_timestamp then
+      return false
+    end
+
+    drop_decoded_streams(pdf)
+
+    local time = pdf.wait_for_time(needed, pdf.kept_size)
+    local waited = rspamd_util.get_ticks() - now
+
+    -- The time of the other files is not the time of this one
+    now = now + waited
+    pdf.start_timestamp = pdf.start_timestamp + waited
+
+    if time then
+      pdf.end_timestamp = now + time
+
+      return false
+    end
+
+    -- There is no time left, and what is known has to do
+    pdf.wait_for_time = nil
+    pdf.end_timestamp = now
+  end
 
   if now >= pdf.end_timestamp then
     pdf.timeout_processing = now - pdf.start_timestamp
@@ -776,10 +1296,19 @@ local function maybe_extract_object_stream(obj, pdf, task)
       return nil
     end
 
+    local decoded_before = pdf.decoded_size
     local uncompressed, filter_err = maybe_apply_filter(dict, real_stream, pdf, task)
 
     if uncompressed then
       obj.uncompressed = uncompressed
+      obj.decoded_size = pdf.decoded_size - decoded_before
+      pdf.decoded[#pdf.decoded + 1] = obj
+
+      if obj.decoded_size >= 65536 then
+        -- The collector does not know how much memory a text has
+        collectgarbage('step', math.floor(obj.decoded_size / 1024))
+      end
+
       lua_util.debugm(N, task, 'extracted object %s:%s: (%s -> %s)',
           obj.major, obj.minor, len, #uncompressed)
       return obj.uncompressed
@@ -796,8 +1325,10 @@ local function maybe_extract_object_stream(obj, pdf, task)
 end
 
 local dict_start_patt = lpeg.S('\0 \r\n\t\f') ^ 0 * lpeg.P('<<')
+local bracket_start_patt = lpeg.S('\0 \r\n\t\f') ^ 0 * lpeg.S('<[(')
 
-local function parse_object_grammar(obj, task, pdf)
+-- `parsed` is what the matcher has given for the object before, if it was called
+local function parse_object_grammar(obj, task, pdf, parsed)
   -- Parse grammar
   local obj_dict_span
   if obj.stream then
@@ -807,7 +1338,14 @@ local function parse_object_grammar(obj, task, pdf)
   end
 
   if obj_dict_span:len() < config.max_processing_size then
-    local ret, obj_or_err = pcall(pdf_outer_grammar.match, pdf_outer_grammar, obj_dict_span)
+    local ret, obj_or_err
+
+    if parsed then
+      ret, obj_or_err = parsed.ok, parsed.value
+      obj.uri_dicts = parsed.uri_dicts
+    else
+      obj.uri_dicts, ret, obj_or_err = match_outer_grammar(pdf_outer_grammar, obj_dict_span)
+    end
 
     if ret then
       if type(obj_or_err) ~= 'table' and dict_start_patt:match(obj_dict_span) then
@@ -881,6 +1419,13 @@ local process_inline_action
 -- This function processes javascript string and returns JS hash and JS rspamd_text
 local function process_javascript(task, pdf, js, obj)
   local rspamd_cryptobox_hash = require "rspamd_cryptobox_hash"
+  local source = js
+
+  if source ~= nil and pdf.script_sources[source] then
+    -- Any number of actions can run the same string or the same stream
+    return pdf.script_sources[source]
+  end
+
   if type(js) == 'string' then
     js = rspamd_text.fromstring(js):oneline()
   elseif type(js) == 'userdata' then
@@ -901,8 +1446,12 @@ local function process_javascript(task, pdf, js, obj)
 
   if pdf.scripts[bin_hash] then
     -- Duplicate
+    pdf.script_sources[source] = pdf.scripts[bin_hash]
     return pdf.scripts[bin_hash]
   end
+
+  -- The text, and the stream that it is from
+  pdf.kept_size = pdf.kept_size + 2 * #js
 
   local njs = {
     data = js,
@@ -911,6 +1460,7 @@ local function process_javascript(task, pdf, js, obj)
     object = obj,
   }
   pdf.scripts[bin_hash] = njs
+  pdf.script_sources[source] = njs
   return njs
 end
 
@@ -953,14 +1503,21 @@ local function process_action(task, pdf, obj)
       end
 
       if launch then
-        if type(launch) == 'string' then
+        local text = pdf.launch_sources[launch]
+
+        if text then
+          obj.launch = text
+        elseif type(launch) == 'string' then
           obj.launch = rspamd_text.fromstring(launch):exclude_chars('%n%c')
-          lua_util.debugm(N, task, 'extracted launch from %s:%s: %s',
-              obj.major, obj.minor, obj.launch)
         elseif type(launch) == 'userdata' then
           -- Same as the javascript above: an owned buffer is rewritten in place
           -- unless the copy is asked for, and this one is the cached stream
           obj.launch = launch:exclude_chars('%n%c', true)
+        end
+
+        if obj.launch then
+          -- The same name or stream can be there for any number of actions
+          pdf.launch_sources[launch] = obj.launch
           lua_util.debugm(N, task, 'extracted launch from %s:%s: %s',
               obj.major, obj.minor, obj.launch)
         else
@@ -1084,6 +1641,13 @@ local function process_inline_actions(task, pdf, obj, dict)
 
   if type(additional) == 'table' then
     additional = dict_of(additional)
+
+    if pdf.seen_actions[additional] then
+      -- Objects can share one dictionary, and all of its actions are known
+      return
+    end
+
+    pdf.seen_actions[additional] = true
 
     local n = 0
 
@@ -1227,15 +1791,245 @@ end
 
 -- This function is intended to unpack objects from ObjStm crappy structure
 local compound_obj_grammar
+-- Gives the position of a value after white space and comments
+local value_start_patt
 local function compound_obj_grammar_gen()
   if not compound_obj_grammar then
     local gen = generic_grammar_elts()
     compound_obj_grammar = gen.ws ^ 0 * (gen.comment * gen.ws ^ 1) ^ 0 *
         lpeg.Ct(lpeg.Ct(gen.number * gen.ws ^ 1 * gen.number * gen.ws ^ 0) ^ 1)
+    value_start_patt = (gen.ws + gen.comment) ^ 0 * lpeg.Cp()
   end
 
   return compound_obj_grammar
 end
+
+-- Tells if what starts at `pos` can only end with a bracket
+local function is_bracketed(data, pos)
+  return bracket_start_patt:match(data, pos) ~= nil
+end
+
+-- Finds the values that start at the offsets `starts` of an object stream, which are in
+-- order: gives the positions of their first bytes, after white space and comments, and
+-- the positions after their last ones, or false for a bracket that is never closed.
+--
+-- What there is from some position on depends only on the bytes after it. So one pass
+-- from the end of the stream to its start is enough for all the values, whatever of
+-- them is inside of others
+local function find_values(input, starts)
+  local byte = string.byte
+  local data = tostring(input)
+  local first, last = {}, {}
+  local nstart = #starts
+  -- The brackets that close something: `)`, and then `]` and `>>` together. For each of
+  -- them there is its position and what is known for the position after it
+  local str_pos, str_closer, str_outer, nstr = {}, {}, {}, 0
+  local pos, outer, npos = {}, {}, 0
+  -- For the position after the current one: the closing bracket that comes first and is
+  -- not of something that is opened after this position (by its number, 0 if there is
+  -- none), when it is inside of a string and when it is not
+  local in_str, in_any = 0, 0
+  -- The same for the next position
+  local in_str2, in_any2 = 0, 0
+  -- The value after white space and comments: its first byte, and the end of it
+  local value, value_end = #data + 1, false
+  -- All of these for the end of the line
+  local eol_any, eol_value, eol_end = 0, #data + 1, false
+  -- Where a name, a number or a word that has the position in it ends
+  local word_end = #data + 1
+  -- The end of a string of hex digits that has the position in it, or false
+  local hex_end, hex_any = false, 0
+
+  for i = #data, 1, -1 do
+    local c = byte(data, i)
+    local cur_str, cur_any = in_str, in_any
+    local is_word = false
+
+    if ws_bytes[c] then
+      if c == 10 or c == 13 or c == 12 then
+        eol_any, eol_value, eol_end = cur_any, value, value_end
+      end
+    elseif c == 37 then
+      cur_any, value, value_end = eol_any, eol_value, eol_end
+      hex_end = false
+    elseif not bracket_bytes[c] then
+      value, value_end = i, word_end
+      -- A slash starts a name, and is not inside of one
+      is_word = c ~= 47
+
+      if c == 92 then
+        -- Inside of a string, the byte after it is not a bracket
+        cur_str = in_str2
+      end
+
+      if not hex_bytes[c] then
+        hex_end = false
+      end
+    else
+      value, value_end = i, false
+
+      if c == 40 then
+        if in_str > 0 then
+          value_end = str_pos[in_str] + 1
+          cur_str, cur_any = str_outer[in_str], str_closer[in_str]
+        else
+          cur_any = 0
+        end
+      elseif c == 41 then
+        nstr = nstr + 1
+        str_pos[nstr], str_outer[nstr], str_closer[nstr] = i, in_str, in_any
+        cur_str, cur_any = nstr, 0
+      elseif c == 93 then
+        npos = npos + 1
+        pos[npos], outer[npos] = i, in_any
+        cur_any = npos
+      elseif c == 62 and byte(data, i + 1) == 62 then
+        npos = npos + 1
+        pos[npos], outer[npos] = i, in_any2
+        cur_any = npos
+      elseif c == 91 or (c == 60 and byte(data, i + 1) == 60) then
+        local closer = c == 91 and in_any or in_any2
+        cur_any = 0
+
+        if closer > 0 and byte(data, pos[closer]) == c + 2 then
+          value_end = pos[closer] + (c == 91 and 1 or 2)
+          cur_any = outer[closer]
+        end
+      elseif c == 60 and hex_end then
+        value_end, cur_any = hex_end, hex_any
+      else
+        cur_any = 0
+      end
+
+      if c == 62 then
+        hex_end, hex_any = i + 1, in_any
+      else
+        hex_end = false
+      end
+    end
+
+    if not is_word then
+      word_end = i
+    end
+
+    in_str2, in_any2 = in_str, in_any
+    in_str, in_any = cur_str, cur_any
+
+    while nstart > 0 and starts[nstart] == i - 1 do
+      first[nstart], last[nstart] = value, value_end
+      nstart = nstart - 1
+    end
+  end
+
+  return first, last
+end
+
+-- What is read of an object stream more than once for the members that are not before the
+-- next one of the list, if they are inside of the strings or comments of others
+local max_shared_size = 4 * 1024 * 1024
+-- The memory in kilobytes that the members of an object stream can take in this case
+local max_shared_memory = 256 * 1024
+
+-- Reads the members of an object stream that the offset of another member cuts,
+-- each of them up to its own end. `members` has what is known by their `starts`, and
+-- `next_starts` has where the next pair of the list leads to.
+--
+-- Members can be inside of each other. The shortest ones are read first, and the ones
+-- around them take their values, so the elements of arrays and dictionaries are read
+-- once. A string or a comment can also have members inside, and it is read again for
+-- each of them. The members that are before the next one of the list, as they normally
+-- are, come first, and the limits for them are the time of the file and the memory. The
+-- others have a limit for the size as well. Strings are the last ones of both
+local function read_cut_members(uncompressed, pdf, starts, members, next_starts)
+  if #starts == 0 or pdf_deadline_exceeded(pdf, #uncompressed) then
+    return
+  end
+
+  local first, last = find_values(uncompressed, starts)
+  local total = #uncompressed
+  local limit = total + max_shared_size
+  local order = {}
+
+  for i = 1, #starts do
+    if last[i] then
+      local pos = first[i]
+      local len = last[i] - pos
+      local next_start = next_starts[starts[i]]
+      local is_before_next = next_start >= last[i] - 1
+
+      if not is_bracketed(uncompressed, pos) then
+        -- A number can be the first part of a reference
+        len = math.min(len + 128, (is_before_next and next_start or total) - pos + 1)
+      end
+
+      if len < config.max_processing_size then
+        local byte1, byte2 = uncompressed:byte(pos, pos + 1)
+        local is_container = byte1 == 91 or (byte1 == 60 and byte2 == 60)
+
+        -- By the length, and then by the number
+        order[#order + 1] = (is_before_next and 0 or 2 ^ 47) + (is_container and 0 or 2 ^ 46) +
+            len * 2 ^ 20 + i
+      end
+    end
+  end
+
+  sort_list(order)
+
+  local known = { base = 0, skipped = 0, ends = {}, values = {} }
+  local done, work = 0, 0
+  local max_memory = collectgarbage('count') + max_shared_memory
+
+  for n, key in ipairs(order) do
+    if done > limit and key >= 2 ^ 47 then
+      pdf.flags.decode_limit = true
+      break
+    end
+
+    local i = key % 2 ^ 20
+    local len = (key % 2 ^ 46 - i) / 2 ^ 20
+
+    if n % 100 == 0 or work > 32768 then
+      if pdf_deadline_exceeded(pdf, 32768) then
+        break
+      end
+
+      work = 0
+
+      if collectgarbage('count') > max_memory then
+        collectgarbage()
+
+        -- It is too much if the most of it is not garbage
+        if collectgarbage('count') > max_memory - max_shared_memory / 2 then
+          pdf.flags.decode_limit = true
+          break
+        end
+      end
+    end
+
+    known.base, known.skipped = first[i] - 1, 0
+    known_values = known
+
+    local dicts, ok, value, after = match_outer_grammar(pdf_first_grammar, uncompressed:span(first[i], len))
+    local is_read = ok and after
+
+    local nread = math.max(0, len - known.skipped)
+
+    done, work = done + nread, work + nread
+
+    if is_read then
+      members[starts[i]].value = value
+      members[starts[i]].uri_dicts = dicts
+    end
+
+    if is_bracketed(uncompressed, first[i]) then
+      known.values[first[i]] = value
+      known.ends[first[i]] = is_read and first[i] + after - 1
+    end
+  end
+
+  known_values = no_known_values
+end
+
 local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nobjs)
   -- First, we need to parse data line by line likely to find a line
   -- that consists of pairs of numbers
@@ -1270,75 +2064,139 @@ local function pdf_compound_object_unpack(_, uncompressed, pdf, task, first, nob
       elts[i] = nil
     end
 
+    -- A member ends where the next one starts. The pairs can be in any order, and
+    -- several of them can name the same place, so the next one is looked for by
+    -- the offsets: this way no part of the stream belongs to two members
+    local total = #uncompressed
+    local member_starts = {}
+    local starts = {}
+    -- Where the pair after the one for this offset leads to
+    local next_starts = {}
+    local ordered = true
+
     for i, pair in ipairs(elts) do
-      -- An ObjStm is the cheapest way to manufacture objects: a small
-      -- compressed stream expands into as many members as it likes, so both the
-      -- global ceiling and the deadline have to be honoured while unpacking
+      local offset = type(pair) == 'table' and pair[1] and pair[2] and math.floor(pair[2] + first)
+
+      if offset and offset >= 0 and offset < total then
+        local n = #starts
+        ordered = ordered and (n == 0 or starts[n] < offset)
+        starts[n + 1] = offset
+        member_starts[i] = offset
+
+        local next_pair = elts[i + 1]
+        next_starts[offset] = math.max(next_starts[offset] or 0,
+            math.min(next_pair and next_pair[2] and math.floor(next_pair[2] + first) or total, total))
+      else
+        lua_util.debugm(N, task, 'invalid pair in compound object at index %s', i)
+      end
+    end
+
+    if not ordered then
+      sort_list(starts)
+    end
+
+    local member_ends = {}
+    local next_start = total
+
+    for i = #starts, 1, -1 do
+      if starts[i] < next_start then
+        member_ends[starts[i]] = next_start
+        next_start = starts[i]
+      end
+    end
+
+    -- What the members are, by the places where they start
+    local members = {}
+    local cut, ncut = {}, 0
+
+    for i, start in ipairs(starts) do
+      local span_len = member_ends[start] - start
+
+      if not members[start] and span_len < config.max_processing_size then
+        -- An ObjStm is the cheapest way to manufacture objects: a small
+        -- compressed stream expands into as many members as it likes, so both the
+        -- global ceiling and the deadline have to be honoured while unpacking
+        if (i % 100 == 0 or span_len > 32768) and pdf_deadline_exceeded(pdf, span_len) then
+          lua_util.debugm(N, task, 'pdf: timeout unpacking a compound object after spending %s seconds, ' ..
+              '%s elements processed',
+              pdf.timeout_processing, i)
+          break
+        end
+
+        local span = uncompressed:span(start + 1, span_len)
+        local dicts, ok, value = match_outer_grammar(pdf_outer_grammar, span)
+
+        members[start] = { ok = ok, value = value, uri_dicts = dicts }
+
+        if ok and type(value) ~= 'table' and start + span_len < total then
+          -- The next offset can lead inside of this member. Then nothing is there but
+          -- white space, or a bracket that is not closed, where the matcher gives the
+          -- position that it has reached, or a part of a plain value. Such a part
+          -- looks like a whole one, so it is not taken for a part if the pairs are
+          -- in order
+          local value_pos = value_start_patt:match(span)
+          local is_cut = not ordered
+
+          if value_pos > span_len then
+            is_cut = true
+          elseif is_bracketed(span, value_pos) then
+            is_cut = type(value) == 'number'
+          end
+
+          if is_cut then
+            ncut = ncut + 1
+            cut[ncut] = start
+          end
+        end
+      end
+    end
+
+    read_cut_members(uncompressed, pdf, cut, members, next_starts)
+
+    -- The objects are the ones that the pairs name, in the order of the pairs
+    local known = {}
+
+    for i, pair in ipairs(elts) do
       if stored >= config.max_total_pdf_objects then
         lua_util.debugm(N, task, 'pdf: reached the total object limit (%s) while unpacking a compound object',
             config.max_total_pdf_objects)
         break
       end
 
-      if i % 100 == 0 then
-        local now = rspamd_util.get_ticks()
-
-        if now >= pdf.end_timestamp then
-          pdf.timeout_processing = now - pdf.start_timestamp
-
-          lua_util.debugm(N, task, 'pdf: timeout unpacking a compound object after spending %s seconds, ' ..
-              '%s elements processed',
-              pdf.timeout_processing, i)
-          break
-        end
+      if i % 100 == 0 and pdf_deadline_exceeded(pdf) then
+        lua_util.debugm(N, task, 'pdf: timeout storing a compound object after spending %s seconds, ' ..
+            '%s elements processed',
+            pdf.timeout_processing, i)
+        break
       end
 
-      -- Defensive: check pair is a valid table
-      if type(pair) ~= 'table' or not pair[1] or not pair[2] then
-        lua_util.debugm(N, task, 'invalid pair in compound object at index %s', i)
-      else
-        local obj_number, offset = pair[1], pair[2]
+      local start = member_starts[i]
 
-        offset = offset + first
-        if offset < #uncompressed then
-          local span_len
-          if i == #elts then
-            span_len = #uncompressed - offset
-          else
-            local next_pair = elts[i + 1]
-            if type(next_pair) == 'table' and next_pair[2] then
-              span_len = (next_pair[2] + first) - offset
-            else
-              span_len = #uncompressed - offset
-            end
-          end
+      if start and known[start] ~= nil then
+        -- The same bytes under another number are the same object
+        if known[start] then
+          pdf.ref[obj_ref(pair[1], 0)] = known[start]
+        end
+      elseif start and (members[start] or member_ends[start] - start >= config.max_processing_size) then
+        local obj_number = pair[1]
+        local ref = obj_ref(obj_number, 0)
+        local obj = {
+          [pdf_obj_marker] = true,
+          major = obj_number,
+          minor = 0, -- Implicit
+          data = uncompressed:span(start + 1, member_ends[start] - start),
+          ref = ref
+        }
 
-          if span_len > 0 and offset + span_len <= #uncompressed then
-            -- Wrap span extraction in pcall
-            local span_ok, span_data = pcall(function()
-              return uncompressed:span(offset + 1, span_len)
-            end)
-            if not span_ok or not span_data then
-              lua_util.debugm(N, task, 'cannot extract span for compound object %s', obj_number)
-            else
-              local obj = {
-                [pdf_obj_marker] = true,
-                major = obj_number,
-                minor = 0, -- Implicit
-                data = span_data,
-                ref = obj_ref(obj_number, 0)
-              }
-              parse_object_grammar(obj, task, pdf)
+        parse_object_grammar(obj, task, pdf, members[start])
+        -- It has the data of the whole stream behind it
+        obj.data = nil
+        known[start] = false
 
-              if obj.dict then
-                stored = stored + 1
-                pdf.objects[stored] = obj
-              end
-            end
-          else
-            lua_util.debugm(N, task, 'invalid span_len for compound object %s:%s; offset = %s, len = %s',
-                pair[1], pair[2], offset + span_len, #uncompressed)
-          end
+        if obj.dict then
+          stored = stored + 1
+          pdf.objects[stored] = obj
+          known[start] = pdf.ref[ref]
         end
       end
     end
@@ -1380,7 +2238,10 @@ local function extract_pdf_compound_objects(task, pdf)
 
           if type(uncompressed) == 'userdata' then
             -- An error in one object must not hide the objects after it
+            local kept_size = pdf.kept_size
+            pdf.kept_size = kept_size + #uncompressed
             local ok, err = pcall(pdf_compound_object_unpack, obj, uncompressed, pdf, task, first, nobjs)
+            pdf.kept_size = kept_size
             if not ok then
               pdf.flags.object_errors = (pdf.flags.object_errors or 0) + 1
               lua_util.debugm(N, task, 'pdf: cannot unpack ObjStm %s:%s: %s',
@@ -1519,15 +2380,11 @@ local function extract_outer_objects(task, input, pdf)
 
   while start_pos <= total_start and end_pos <= total_end do
     -- Timeout check every 500 iterations
-    if start_pos % 500 == 0 then
-      local now = rspamd_util.get_ticks()
-      if now >= pdf.end_timestamp then
-        pdf.timeout_processing = now - pdf.start_timestamp
-        lua_util.debugm(N, task, 'pdf: timeout extracting objects after %s seconds, ' ..
-            '%s stored, %s/%s positions',
-            pdf.timeout_processing, stored, start_pos, total_start)
-        break
-      end
+    if start_pos % 500 == 0 and pdf_deadline_exceeded(pdf) then
+      lua_util.debugm(N, task, 'pdf: timeout extracting objects after %s seconds, ' ..
+          '%s stored, %s/%s positions',
+          pdf.timeout_processing, stored, start_pos, total_start)
+      break
     end
 
     local first = pdf.start_objects[start_pos]
@@ -1630,14 +2487,10 @@ local function attach_pdf_streams(task, input, pdf)
       while start_pos <= total_start and end_pos <= total_end do
         -- Timeout check every 500 iterations
         iter_count = iter_count + 1
-        if iter_count % 500 == 0 then
-          local now = rspamd_util.get_ticks()
-          if now >= pdf.end_timestamp then
-            pdf.timeout_processing = now - pdf.start_timestamp
-            lua_util.debugm(N, task, 'pdf: timeout attaching streams after %s seconds',
-                pdf.timeout_processing)
-            return
-          end
+        if iter_count % 500 == 0 and pdf_deadline_exceeded(pdf) then
+          lua_util.debugm(N, task, 'pdf: timeout attaching streams after %s seconds',
+              pdf.timeout_processing)
+          return
         end
 
         local first = pdf.start_streams[start_pos]
@@ -1694,6 +2547,11 @@ end
 local function postprocess_pdf_objects(task, input, pdf)
   pdf.objects = {} -- objects table
   pdf.ref = {} -- references table
+  -- What is known about the actions: dictionaries of additional actions that are
+  -- done, scripts and names of programs by the string or the stream they are from
+  pdf.seen_actions = {}
+  pdf.script_sources = {}
+  pdf.launch_sources = {}
   drop_markers_in_streams(task, input, pdf)
   extract_outer_objects(task, input, pdf)
 
@@ -1702,16 +2560,12 @@ local function postprocess_pdf_objects(task, input, pdf)
   -- Parse grammar for outer objects
   for i, obj in ipairs(pdf.objects) do
     -- The clock is looked at once in a while, and before every large object
-    if i > 0 and (i % 100 == 0 or obj.len > 32768) then
-      local now = rspamd_util.get_ticks()
-
-      if now >= pdf.end_timestamp then
-        pdf.timeout_processing = now - pdf.start_timestamp
-        lua_util.debugm(N, task, 'pdf: timeout processing grammars after spending %s seconds, ' ..
-            '%s elements processed',
-            pdf.timeout_processing, i)
-        break
-      end
+    if (i % 100 == 0 or obj.len > 32768) and
+        pdf_deadline_exceeded(pdf, obj.stream and obj.stream.start - obj.start or obj.len) then
+      lua_util.debugm(N, task, 'pdf: timeout processing grammars after spending %s seconds, ' ..
+          '%s elements processed',
+          pdf.timeout_processing, i)
+      break
     end
     if obj.ref then
       parse_object_grammar(obj, task, pdf)
@@ -1740,17 +2594,11 @@ local function postprocess_pdf_objects(task, input, pdf)
   for i, obj in ipairs(pdf.objects) do
     if obj.dict then
       -- Types processing
-      if i > 0 and i % 100 == 0 then
-        local now = rspamd_util.get_ticks()
-
-        if now >= pdf.end_timestamp then
-          pdf.timeout_processing = now - pdf.start_timestamp
-
-          lua_util.debugm(N, task, 'pdf: timeout processing dicts after spending %s seconds, ' ..
-              '%s elements processed',
-              pdf.timeout_processing, i)
-          break
-        end
+      if i % 100 == 0 and pdf_deadline_exceeded(pdf) then
+        lua_util.debugm(N, task, 'pdf: timeout processing dicts after spending %s seconds, ' ..
+            '%s elements processed',
+            pdf.timeout_processing, i)
+        break
       end
       -- An error in one object must not hide the objects after it
       local ok, err = pcall(process_dict, task, pdf, obj, obj.dict)
@@ -1766,8 +2614,15 @@ end
 -- Returns the text and whether it is already UTF-8. A UTF-16 string is
 -- decoded here; anything else is left as raw character codes for the font
 -- encoding to interpret.
-local function sanitize_pdf_text(s)
+--
+-- What a UTF-16 string is decoded to is kept in `decoded`: a page can draw one
+-- string, or one stream, any number of times.
+local function sanitize_pdf_text(s, decoded)
   if not s or #s < 4 then return s, false end
+
+  if decoded[s] then
+    return decoded[s], true
+  end
 
   local nulls_odd = 0
   local nulls_even = 0
@@ -1841,8 +2696,10 @@ local function sanitize_pdf_text(s)
         end
 
         if garbage_limit > 0 then
-           return '', false
+           conv = ''
         end
+
+        decoded[s] = conv
 
         return conv, true
      end
@@ -1851,6 +2708,57 @@ local function sanitize_pdf_text(s)
   -- Everything else is character codes: control codes are .notdef in every
   -- simple font encoding, so the decoder drops them without a scan here.
   return s, false
+end
+
+-- Gives the encoding with the name `base` and with the changes of `diffs`, which
+-- is a table or nil. Fonts of one document share a /Differences array as well as
+-- a /ToUnicode stream, so an encoding is made once for each pair, and it is never
+-- changed after that
+local function encoding_of(base, diffs, pdf, task)
+  local known = pdf.encodings[false]
+
+  if base then
+    -- A name with a slash is the same one, and a zero byte ends it
+    base = base:gsub('^/', '')
+    base = base:sub(1, (base:find('\0', 1, true) or 0) - 1)
+  end
+
+  if base and known[base] == nil then
+    known[base] = rspamd_pdf_text.encoding(base) or false
+
+    if not known[base] then
+      lua_util.debugm(N, task, 'unsupported font encoding: %s', base)
+    end
+  end
+
+  if not diffs then
+    return base and known[base] or nil
+  end
+
+  -- Differences still need a base encoding to override, and it is the same one
+  -- for all the names that are not known
+  if not base or not known[base] then
+    base = 'StandardEncoding'
+  end
+
+  local by_base = pdf.encodings[diffs]
+
+  if not by_base then
+    by_base = {}
+    pdf.encodings[diffs] = by_base
+  end
+
+  local enc = by_base[base]
+
+  if not enc then
+    enc = rspamd_pdf_text.encoding(base)
+
+    local napplied = enc:apply_differences(diffs)
+    lua_util.debugm(N, task, 'applied %s differences to font encoding', napplied)
+    by_base[base] = enc
+  end
+
+  return enc
 end
 
 -- Resolves a font into a decoder for its character codes.
@@ -1914,10 +2822,20 @@ local function font_decoder_of(font, pdf, task)
         pdf.flags.decode_limit = true
         lua_util.debugm(N, task, 'ignoring ToUnicode cmap of %s bytes: %s bytes are already parsed',
             #tounicode.uncompressed, pdf.cmap_size)
+      elseif pdf_deadline_exceeded(pdf, #tounicode.uncompressed) then
+        return nil, nil
       else
         local err
-        pdf.cmap_size = pdf.cmap_size + #tounicode.uncompressed
-        cmap, err = rspamd_pdf_text.cmap(tounicode.uncompressed)
+        -- It is decoded again if the file had to wait
+        local program = maybe_extract_object_stream(tounicode, pdf, task)
+
+        if not program then
+          return nil, nil
+        end
+
+        pdf.cmap_size = pdf.cmap_size + #program
+        pdf.kept_size = pdf.kept_size + #program * 4
+        cmap, err = rspamd_pdf_text.cmap(program)
 
         if cmap then
           lua_util.debugm(N, task, 'parsed ToUnicode cmap with %s codes', cmap:size())
@@ -1951,23 +2869,8 @@ local function font_decoder_of(font, pdf, task)
       diffs = dict_of(diffs)
     end
 
-    if type(base) == 'string' then
-      enc = rspamd_pdf_text.encoding(base)
-
-      if not enc then
-        lua_util.debugm(N, task, 'unsupported font encoding: %s', base)
-      end
-    end
-
-    if type(diffs) == 'table' then
-      -- Differences still need a base encoding to override
-      enc = enc or rspamd_pdf_text.encoding('StandardEncoding')
-
-      if enc then
-        local napplied = enc:apply_differences(diffs)
-        lua_util.debugm(N, task, 'applied %s differences to font encoding', napplied)
-      end
-    end
+    enc = encoding_of(type(base) == 'string' and base or nil,
+        type(diffs) == 'table' and diffs or nil, pdf, task)
   end
 
   if enc or cmap then
@@ -2017,48 +2920,60 @@ local function content_stream_ops(task, pdf, tobj)
 
   local len = #uncompressed
 
+  -- The data is not kept while the file waits, but decoded again
+  uncompressed = nil
+
+  if pdf_deadline_exceeded(pdf, len) then
+    return nil
+  end
+
+  uncompressed = maybe_extract_object_stream(tobj, pdf, task)
+
+  if not uncompressed then
+    return nil
+  end
+
   local ops = {}
+  local nops = 0
   local pos = 1
-  -- The grammar stops at a bracket that is never closed. The byte is skipped
-  -- and the reading goes on. Every attempt may walk to the end of the stream
-  -- to learn that the bracket is not closed, so the attempts are bounded by
-  -- what they may read in total, a few times the stream, and not by their
-  -- number: a few brackets at the start must not hide the text after them
-  local work, max_work = 0, 8 * len + 65536
-  local complete = false
+  local grammar = pdf_text_grammar
+  local state
 
-  while work <= max_work do
-    work = work + (len - pos + 1) + 64
+  while pos <= len do
+    if pos > 1 and pdf_deadline_exceeded(pdf, len - pos) then
+      return nil
+    end
 
-    local ok, chunk, stopped = pcall(pdf_text_grammar.match, pdf_text_grammar, uncompressed, pos)
+    local ok, chunk, stopped = pcall(grammar.match, grammar, uncompressed, pos, state)
 
-    if not ok or type(chunk) ~= 'table' then
-      -- Brackets nested deeper than the matcher goes
+    if ok and type(chunk) == 'table' then
+      if nops == 0 then
+        ops = chunk
+        nops = #chunk
+      else
+        for _, op in ipairs(chunk) do
+          nops = nops + 1
+          ops[nops] = op
+        end
+      end
+
+      pos = stopped
+    elseif not state then
+      -- There is a bracket that is never closed, or an image without an end, or
+      -- more brackets in brackets than the matcher can follow
+      grammar = pdf_broken_text_grammar
+      state = open_brackets(uncompressed)
+    else
       pdf.flags.object_errors = (pdf.flags.object_errors or 0) + 1
+      pdf.flags.text_truncated = true
       lua_util.debugm(N, task, 'content of %s:%s cannot be parsed: %s',
           tobj.major, tobj.minor, chunk)
       break
     end
-
-    if #ops == 0 then
-      ops = chunk
-    else
-      local n = #ops
-      for i, op in ipairs(chunk) do
-        ops[n + i] = op
-      end
-    end
-
-    if type(stopped) ~= 'number' or stopped > len then
-      complete = true
-      break
-    end
-
-    pos = stopped + 1
   end
 
-  if not complete then
-    -- Some of the stream is not read
+  if state and state.simple_only then
+    -- Some of the arrays and dictionaries are not taken as a whole
     pdf.flags.text_truncated = true
   end
 
@@ -2126,6 +3041,9 @@ local function collect_pages(task, pdf)
   local pages = {}
   local seen = {}
   local nnodes = 0
+  -- The arrays of /Kids that are read to the end, by the depth of their node
+  local seen_kids = {}
+  local nkids = 0
 
   local function walk(node, resources, depth)
     if not is_pdf_object(node) or seen[node] or depth > 32 or nnodes >= 100000 then
@@ -2147,9 +3065,24 @@ local function collect_pages(task, pdf)
     if type(kids) == 'table' and dict.Type ~= 'Page' then
       kids = dict_of(kids)
 
+      -- Nodes can share an array that is an object of its own. All the nodes
+      -- in it are known after the first time, but for those that were too deep
+      -- in the tree, and they are not reached from the same depth or below
+      if seen_kids[kids] and seen_kids[kids] <= depth then
+        return
+      end
+
       for i = 1, #kids do
+        nkids = nkids + 1
+
+        if pdf.timeout_processing or (nkids % 1024 == 0 and pdf_deadline_exceeded(pdf)) then
+          return
+        end
+
         walk(maybe_dereference_object(kids[i], pdf, task), resources, depth + 1)
       end
+
+      seen_kids[kids] = depth
     elseif node.contents then
       pages[#pages + 1] = { obj = node, resources = resources }
     end
@@ -2208,13 +3141,56 @@ local function collect_pages(task, pdf)
   return pages
 end
 
-local function search_text(task, pdf, mpart)
+-- Gives what reads as a text of the text of a page, or of a part of it
+local function readable_text(res, task, obj)
+  if #res == 0 or not config.text_quality_enabled or #res < config.text_quality_min_length then
+    return res
+  end
+
+  -- Page-level confidence check before storing text
+  local page_confidence = calculate_text_confidence(strip_invisible_chars(res))
+
+  if page_confidence >= config.text_quality_threshold then
+    return res
+  end
+
+  -- The page as a whole reads as garbage, which is what a font that
+  -- cannot be decoded gives. The lines that read as text are kept
+  -- nevertheless: garbage added to a page must not take its text away
+  local kept = {}
+
+  for line in res:gmatch('[^\n]+') do
+    if #line >= config.text_quality_min_length and
+        calculate_text_confidence(strip_invisible_chars(line)) >= config.text_quality_threshold then
+      kept[#kept + 1] = line
+    end
+  end
+
+  lua_util.debugm(N, task, 'low confidence page text for %s:%s (%.2f), %s lines are kept',
+      obj.major, obj.minor, page_confidence, #kept)
+
+  if #kept == 0 then
+    return ''
+  end
+
+  kept[#kept + 1] = ''
+
+  return table.concat(kept, '\n')
+end
+
+local function search_text(task, pdf)
   -- What is worked out once per font, cmap or stream is kept here and not in
   -- the tables of the document: a dictionary that is written inline is parsed
   -- from the file, so a key in it is what the file can supply as well
   pdf.font_decoders = {}
   pdf.tounicode_cmaps = {}
+  -- Encodings by the table of their differences, or false for the ones without
+  -- it, and by the name of their base
+  pdf.encodings = { [false] = {} }
   pdf.stream_ops = {}
+  pdf.decoded_strings = {}
+  -- What is done since the last look at the clock
+  pdf.work = 0
   -- Bytes of content read out of streams so far, each stream counted once
   pdf.text_size = 0
   -- Bytes of text that the pages have produced. A cmap can turn two bytes of
@@ -2224,10 +3200,21 @@ local function search_text(task, pdf, mpart)
   local text_pages = {}
   local invisible = 0
 
+  local max_text = config.max_extracted_text_size
+
+  -- The files of a message share a limit as well. `size` is what the file has now
+  local function set_text_limit(size)
+    if pdf.text_limit then
+      max_text = math.max(text_out, math.min(config.max_extracted_text_size, pdf.text_limit(size)))
+    end
+  end
+
   for _, page in ipairs(collect_pages(task, pdf)) do
     local obj = page.obj
 
-    if text_out >= config.max_extracted_text_size then
+    set_text_limit(text_out)
+
+    if text_out >= max_text then
       pdf.flags.text_truncated = true
       lua_util.debugm(N, task, 'pdf: produced %s bytes of text, stop extracting', text_out)
       break
@@ -2244,7 +3231,6 @@ local function search_text(task, pdf, mpart)
 
     local builder = rspamd_pdf_text.builder(1024)
     local timed_out = false
-    local nops = 0
     local nforms = 0
     -- The state of the text as the instructions change it
     local st = {
@@ -2255,6 +3241,17 @@ local function search_text(task, pdf, mpart)
       invisible = false,
     }
     local use_cmap = false
+    -- The parts of the text of the page that are checked
+    local page_text = {}
+    local page_len = 0
+
+    -- Checks the text that is in the buffer, and keeps what reads as a text
+    local function take_text()
+      local text = readable_text(tostring(builder:finish()), task, obj)
+
+      page_len = page_len + #text
+      page_text[#page_text + 1] = text
+    end
 
     local function select_font(fonts, fname)
       local font = fonts and fname and fonts[fname]
@@ -2272,6 +3269,31 @@ local function search_text(task, pdf, mpart)
       end
     end
 
+    -- Counts what an instruction takes, or a piece of its text, and returns false
+    -- if the page has to end there
+    local function may_go_on(size)
+      if not pdf_work_done(pdf, size) then
+        return true
+      end
+
+      local len = builder:len()
+      set_text_limit(text_out + page_len + len)
+      local is_full = len > max_text
+
+      if pdf_deadline_exceeded(pdf, is_full and len) then
+        timed_out = true
+
+        return false
+      end
+
+      if is_full then
+        -- Not all of it has to be a text, and then there is a place for more
+        take_text()
+      end
+
+      return text_out + page_len <= max_text
+    end
+
     -- Replays instructions into the buffer, decoding each run with the
     -- encoding of the font that was current when it was drawn
     local function replay(ops, resources, depth)
@@ -2279,10 +3301,7 @@ local function search_text(task, pdf, mpart)
       local font_name
 
       for _, chunk in ipairs(ops) do
-        nops = nops + 1
-
-        if nops % 4096 == 0 and (pdf_deadline_exceeded(pdf) or builder:len() > config.max_extracted_text_size) then
-          timed_out = pdf.timeout_processing ~= nil
+        if not may_go_on(16) then
           return false
         end
 
@@ -2304,7 +3323,9 @@ local function search_text(task, pdf, mpart)
             end
 
             for _, piece in ipairs(chunk[2]) do
-              if piece == false then
+              if not may_go_on(piece and #piece + 16 or 16) then
+                return false
+              elseif piece == false then
                 -- A word gap from a TJ offset, not a character
                 builder:add_char(' ')
               else
@@ -2318,7 +3339,7 @@ local function search_text(task, pdf, mpart)
                   builder:add_encoded(piece)
                   st.drawn = st.drawn + builder:count_codes(piece)
                 else
-                  local decoded, is_utf8 = sanitize_pdf_text(piece)
+                  local decoded, is_utf8 = sanitize_pdf_text(piece, pdf.decoded_strings)
 
                   if decoded and #decoded > 0 then
                     if is_utf8 then
@@ -2434,6 +3455,14 @@ local function search_text(task, pdf, mpart)
       end
     end
 
+    if pdf.timeout_processing then
+      -- There was no time for a font
+      timed_out = true
+    elseif pdf.wait_for_time then
+      -- The check of the text below takes some time as well
+      timed_out = pdf_deadline_exceeded(pdf, builder:len())
+    end
+
     -- A page whose content ran out of time is dropped: half of the
     -- instructions decode into text that was never on the page
     if timed_out then
@@ -2442,40 +3471,13 @@ local function search_text(task, pdf, mpart)
       break
     end
 
-    local res = tostring(builder:finish())
+    take_text()
+    local res = table.concat(page_text)
+    set_text_limit(text_out + #res)
 
-    if #res > 0 and config.text_quality_enabled and #res >= config.text_quality_min_length then
-      -- Page-level confidence check before storing text
-      local page_confidence = calculate_text_confidence(strip_invisible_chars(res))
-
-      if page_confidence < config.text_quality_threshold then
-        -- The page as a whole reads as garbage, which is what a font that
-        -- cannot be decoded gives. The lines that read as text are kept
-        -- nevertheless: garbage added to a page must not take its text away
-        local kept = {}
-
-        for line in res:gmatch('[^\n]+') do
-          if #line >= config.text_quality_min_length and
-              calculate_text_confidence(strip_invisible_chars(line)) >= config.text_quality_threshold then
-            kept[#kept + 1] = line
-          end
-        end
-
-        lua_util.debugm(N, task, 'low confidence page text for %s:%s (%.2f), %s lines are kept',
-            obj.major, obj.minor, page_confidence, #kept)
-
-        if #kept > 0 then
-          kept[#kept + 1] = ''
-          res = table.concat(kept, '\n')
-        else
-          res = ''
-        end
-      end
-    end
-
-    if text_out + #res > config.max_extracted_text_size then
+    if text_out + #res > max_text then
       -- Keep what fits, cut between characters
-      local keep = config.max_extracted_text_size - text_out
+      local keep = max_text - text_out
 
       while keep > 0 do
         local b = res:byte(keep + 1)
@@ -2505,85 +3507,77 @@ local function search_text(task, pdf, mpart)
     -- Bytes of the strings drawn in the invisible mode
     pdf.flags.invisible_text = invisible
   end
-
-  if task.inject_part and #text_pages > 0 then
-    task:inject_part('text', text_pages, mpart)
-  end
 end
 
--- This function searches objects for `/URI` key and parses it's content
-local function search_urls(task, pdf, mpart)
-  local function recursive_object_traverse(obj, dict, rec, seen)
-    if rec > 10 then
-      lua_util.debugm(N, task, 'object %s:%s recurses too much',
-          obj.major, obj.minor)
-      return
+-- Makes URLs of the values that the parsed objects have for the key `/URI`
+local function search_urls(task, pdf)
+  local urls = {}
+  pdf.urls = urls
+  -- The objects that are parsed are worth a look when the time of the file has
+  -- ended as well, and a look costs much less than the parsing did
+  local extra_time = rspamd_util.get_ticks() + pdf.url_time
+  local work = 0
+  -- Strings that are too long for a usual link take the most of the time, and they are
+  -- read after all the others
+  local long_ones = {}
+
+  -- Returns false if the time has ended
+  local function add_url(v, obj)
+    -- What an URL takes besides of its length is as much as for some bytes
+    work = work + #v + 64
+
+    if work >= 65536 then
+      work = 0
+
+      if rspamd_util.get_ticks() >= extra_time and
+          (pdf.timeout_processing or pdf_deadline_exceeded(pdf)) then
+        lua_util.debugm(N, task, 'pdf: timeout searching for urls after spending %s seconds, %s urls found',
+            pdf.timeout_processing, #urls)
+
+        return false
+      end
     end
-    -- Defensive: ensure dict is actually a table we can iterate
-    if type(dict) ~= 'table' then
-      return
+
+    -- Wrap URL creation in pcall to handle malformed URLs
+    local url_ok, url = pcall(rspamd_url.create, task:get_mempool(), v, { 'content' })
+
+    if url_ok and url then
+      lua_util.debugm(N, task, 'found url %s in object %s:%s',
+          v, obj.major, obj.minor)
+      urls[#urls + 1] = url
     end
 
-    -- A table reached by two paths is not walked again, or shared tables
-    -- would make the walk exponential in the depth. It is walked again only
-    -- when it is reached closer to the top than before: what was beyond the
-    -- depth limit the first time can be within it now
-    local seen_at = seen[dict]
+    return true
+  end
 
-    if seen_at and seen_at <= rec then
-      return
-    end
+  for _, obj in ipairs(pdf.objects) do
+    for _, dict in ipairs(obj.uri_dicts or {}) do
+      local v = dict.URI
 
-    seen[dict] = rec
-
-    for k, v in pairs(dict) do
-      if type(v) == 'table' then
-        recursive_object_traverse(obj, v, rec + 1, seen)
-      elseif k == 'URI' then
-        v = maybe_dereference_object(v, pdf, task)
-        if type(v) == 'string' then
-          -- Wrap URL creation in pcall to handle malformed URLs
-          local url_ok, url = pcall(rspamd_url.create, task:get_mempool(), v, { 'content' })
-
-          if url_ok and url then
-            lua_util.debugm(N, task, 'found url %s in object %s:%s',
-                v, obj.major, obj.minor)
-            task:inject_url(url, mpart)
-          end
-        elseif type(v) == 'userdata' then
-          -- Handle rspamd_text objects
-          local str_ok, str_v = pcall(tostring, v)
-          if str_ok and str_v then
-            local url_ok, url = pcall(rspamd_url.create, task:get_mempool(), str_v, { 'content' })
-            if url_ok and url then
-              lua_util.debugm(N, task, 'found url %s in object %s:%s',
-                  str_v, obj.major, obj.minor)
-              task:inject_url(url, mpart)
-            end
-          end
+      if type(v) == 'string' then
+        if #v > 4096 then
+          long_ones[#long_ones + 1] = { v, obj }
+        elseif not add_url(v, obj) then
+          return
         end
       end
     end
   end
 
-  for _, obj in ipairs(pdf.objects) do
-    if obj.dict and type(obj.dict) == 'table' then
-      -- Wrap the traversal in pcall to handle any unexpected errors
-      local ok, err = pcall(recursive_object_traverse, obj, obj.dict, 0, {})
-      if not ok then
-        lua_util.debugm(N, task, 'error traversing object %s:%s for URLs: %s',
-            obj.major, obj.minor, err)
-      end
+  for _, long in ipairs(long_ones) do
+    if not add_url(long[1], long[2]) then
+      return
     end
   end
 end
 
-local function process_pdf(input, mpart, task)
-  if not config.enabled then
-    -- Skip processing
-    return {}
-  end
-
+-- Parses one file, which has `time` seconds for that, and `url_time` more for the
+-- search for URLs. `wait_for_time` is called when more time is needed, if there can
+-- be more; it gets the time that the next step needs and the size of the data that the
+-- file keeps, and returns the time for the file from now on, or nil. `text_limit` gets
+-- the size of the text that the file has, and gives the size that it can have. Gives the
+-- output object and the URLs, or nothing if it does not look like a file of this type
+local function parse_pdf(input, task, time, url_time, wait_for_time, text_limit)
   -- Matching and collecting the occurrences is where the time goes on a file
   -- built to waste it, so the deadline starts before that work, not after
   local start_ts = rspamd_util.get_ticks()
@@ -2595,7 +3589,7 @@ local function process_pdf(input, mpart, task)
       tag = 'pdf',
       extract_text = extract_text_data,
       start_timestamp = start_ts,
-      end_timestamp = start_ts + config.pdf_process_timeout,
+      end_timestamp = start_ts + time,
       -- Bytes that the stream filters have produced, and those of them that
       -- went into the cmaps
       decoded_size = 0,
@@ -2605,6 +3599,15 @@ local function process_pdf(input, mpart, task)
     }
     -- Output object that excludes all internal stuff
     local pdf_output = lua_util.shallowcopy(pdf_object)
+
+    pdf_object.url_time = url_time
+    pdf_object.wait_for_time = wait_for_time
+    pdf_object.text_limit = text_limit
+    -- Objects whose streams are decoded, and the size of what is kept of the streams
+    -- in any case
+    pdf_object.decoded = {}
+    pdf_object.kept_size = 0
+
     local grouped_processors = {}
     for npat, matched_positions in pairs(matches) do
       if type(matched_positions) ~= 'table' then
@@ -2642,10 +3645,7 @@ local function process_pdf(input, mpart, task)
     end
 
     for name, processor in pairs(grouped_processors) do
-      local now = rspamd_util.get_ticks()
-
-      if now >= pdf_object.end_timestamp then
-        pdf_object.timeout_processing = now - pdf_object.start_timestamp
+      if pdf_deadline_exceeded(pdf_object) then
         lua_util.debugm(N, task, "pdf: timeout before processing group %s after spending %s seconds",
             name, pdf_object.timeout_processing)
         break
@@ -2679,14 +3679,14 @@ local function process_pdf(input, mpart, task)
       -- Skip text extraction if timeout occurred - partial results would be incorrect
       if config.text_extraction and not pdf_object.timeout_processing then
         -- Wrap in pcall for safety
-        local st_ok, st_err = pcall(search_text, task, pdf_object, mpart)
+        local st_ok, st_err = pcall(search_text, task, pdf_object)
         if not st_ok then
           lua_util.debugm(N, task, "pdf: search_text failed: %s", st_err)
         end
       end
       if config.url_extraction then
         -- Wrap in pcall for safety
-        local su_ok, su_err = pcall(search_urls, task, pdf_object, mpart, pdf_output)
+        local su_ok, su_err = pcall(search_urls, task, pdf_object)
         if not su_ok then
           lua_util.debugm(N, task, "pdf: search_urls failed: %s", su_err)
         end
@@ -2725,7 +3725,7 @@ local function process_pdf(input, mpart, task)
 
         end
       end
-    else
+    elseif not pdf_object.timeout_processing then
       pdf_output.flags.no_objects = true
     end
 
@@ -2751,8 +3751,284 @@ local function process_pdf(input, mpart, task)
       pdf_output.timeout_processing = pdf_object.timeout_processing
     end
 
-    return pdf_output
+    return pdf_output, pdf_object.urls
   end
+end
+
+-- The name of what is kept in the task for all the files of a message
+local message_cache_key = 'lua_content_pdf'
+-- The part of the time of a file that the search for URLs has in any case. To make an
+-- URL takes less than to parse the object that has it
+local url_time_share = 0.5
+
+-- A file can wait in the middle of its work if the calls that are protected from
+-- errors can be left and entered again, which is not so in the oldest Lua
+local can_wait = coroutine.wrap(function()
+  return pcall(coroutine.yield, true)
+end)() == true
+
+-- Parses a file, or goes on with it, for `time` seconds; without `time` it has to end
+-- with what is known. Returns true if there is nothing more to do for the file
+local function run_file(file, task, time)
+  local function parse(first_time)
+    file.output, file.urls = parse_pdf(file.part:get_content(), task, first_time or 0, file.url_time,
+        first_time and file.can_wait and coroutine.yield or nil, file.text_limit)
+  end
+
+  local memory = collectgarbage('count')
+  local ok, needed, kept_size
+
+  if file.can_wait then
+    file.thread = file.thread or coroutine.create(parse)
+    ok, needed, kept_size = coroutine.resume(file.thread, time)
+
+    if ok and coroutine.status(file.thread) == 'suspended' then
+      file.needed = needed
+      file.memory = file.memory + math.max(0, collectgarbage('count') - memory)
+      file.kept = kept_size / 1024
+
+      return false
+    end
+
+    file.thread = nil
+  else
+    ok, needed = pcall(parse, time)
+  end
+
+  if not ok then
+    file.err = needed
+  end
+
+  return true
+end
+
+-- Parses the files of a message.
+--
+-- Each of them has the time of `pdf_process_timeout`, and there is a limit for all
+-- of them. As long as they need less than that together, all are read to their end.
+-- If not, each file has an equal part of the time in any case, whatever the others
+-- are, and what a file does not need is for the others. To have it so, a file waits
+-- when its part has ended, and goes on when all the others had theirs. A step
+-- that needs more than there is left of the part waits as well, and the files that
+-- need the least go on first
+local function parse_files(files, task)
+  local nfiles = #files
+  local time_limit = config.pdf_message_timeout or config.pdf_process_timeout * 2
+  local time_left = time_limit
+  local share = math.min(time_limit / nfiles, config.pdf_process_timeout)
+  local text_left = config.max_message_text_size
+  local text_share = math.floor(text_left / nfiles)
+  local max_memory = config.max_message_memory / 1024
+  local memory_limit = collectgarbage('count') + max_memory
+  local next_check = memory_limit
+  local first_turn = true
+  local done, waiting = {}, {}
+
+  -- Gives the size of the text that a file can have, which has `size` bytes of it now
+  local function text_limit(file, size)
+    text_left = text_left - (size - file.text_size)
+    file.text_size = size
+
+    return math.max(size + text_left, text_share)
+  end
+
+  local function run(file, time)
+    local start_ts = rspamd_util.get_ticks()
+    local is_done = run_file(file, task, time)
+    local spent = rspamd_util.get_ticks() - start_ts
+
+    file.spent = file.spent + spent
+    time_left = time_left - spent
+
+    if is_done then
+      local size = 0
+
+      for _, text in ipairs(file.output and file.output.text_pages or {}) do
+        size = size + #text
+      end
+
+      text_limit(file, size)
+      done[#done + 1] = file
+    else
+      waiting[#waiting + 1] = file
+    end
+  end
+
+  -- What is parsed stays in the memory for the files that wait, and for the rules. If it
+  -- is too much, the rules have to do without the objects, and then some files do not
+  -- wait any longer: first the ones that had their part of the time, and of them the
+  -- ones that have the most. What the files that are done have found is not a reason for
+  -- that: a half of the limit is for the files that wait in any case
+  local function check_memory()
+    local kept, held = 0, 0
+
+    for _, file in ipairs(waiting) do
+      kept = kept + file.kept
+      held = held + file.kept + file.memory
+    end
+
+    if collectgarbage('count') + kept <= next_check then
+      return
+    end
+
+    local start_ts = rspamd_util.get_ticks()
+
+    for _, file in ipairs(done) do
+      if file.output then
+        file.output.objects = nil
+      end
+    end
+
+    collectgarbage()
+    time_left = time_left - (rspamd_util.get_ticks() - start_ts)
+
+    local used = collectgarbage('count') + kept
+    local excess = math.min(used - memory_limit, held - max_memory / 2)
+    -- To collect takes time, so it is not done again before there is much more
+    next_check = math.max(memory_limit, used + max_memory / 4)
+
+    if excess <= 0 then
+      return
+    end
+
+    local files_left = waiting
+    waiting = {}
+    sort_list(files_left, function(f1, f2)
+      local had_part1, had_part2 = f1.spent >= share, f2.spent >= share
+
+      if had_part1 ~= had_part2 then
+        return had_part1
+      end
+
+      return f1.memory + f1.kept > f2.memory + f2.kept
+    end)
+
+    for _, file in ipairs(files_left) do
+      if excess > 0 then
+        excess = excess - file.memory - file.kept
+        run(file)
+
+        if file.output then
+          file.output.objects = nil
+        end
+      else
+        waiting[#waiting + 1] = file
+      end
+    end
+  end
+
+  for _, file in ipairs(files) do
+    file.spent, file.needed = 0, 0
+    file.memory, file.kept, file.text_size = 0, 0, 0
+    file.url_time = share * url_time_share
+    file.can_wait = can_wait and nfiles > 1
+    file.text_limit = function(size)
+      return text_limit(file, size)
+    end
+  end
+
+  while #files > 0 do
+    sort_list(files, function(f1, f2)
+      if f1.needed ~= f2.needed then
+        return f1.needed < f2.needed
+      elseif f1.len ~= f2.len then
+        return f1.len < f2.len
+      end
+
+      return f1.id < f2.id
+    end)
+
+    for i, file in ipairs(files) do
+      local time = math.min(config.pdf_process_timeout - file.spent,
+          math.max(time_left / (#files - i + 1), first_turn and share or file.needed))
+
+      if time_left <= 0 and not first_turn then
+        -- A file that waits for a long step can have most of its part left. It has to
+        -- have the step then, as long as all these steps take no more than a half of the
+        -- limit
+        time = time_left > -time_limit / 2 and share - file.spent or 0
+      end
+
+      run(file, time > 0 and time or nil)
+      check_memory()
+    end
+
+    files, waiting, first_turn = waiting, {}, false
+  end
+end
+
+-- Gives the file of a part. All the files of the message are parsed for the first of
+-- them, so that the time is shared
+local function parse_in_message(mpart, task)
+  local by_id = task:cache_get(message_cache_key)
+
+  if type(by_id) ~= 'table' then
+    -- This module is loaded by that one
+    local lua_content = require "lua_content"
+    local files = {}
+
+    by_id = {}
+
+    for _, part in ipairs(task:get_parts() or {}) do
+      if part:get_length() > 0 and lua_content.get_module_name(part) == 'pdf' then
+        local file = { id = part:get_id(), part = part, len = part:get_length() }
+
+        files[#files + 1] = file
+        by_id[file.id] = file
+      end
+    end
+
+    task:cache_set(message_cache_key, by_id)
+    parse_files(files, task)
+  end
+
+  local id = mpart:get_id()
+  local file = by_id[id]
+
+  if not file then
+    -- It is not known as a file of this type by its part, or it is parsed once more
+    file = { id = id, part = mpart, len = mpart:get_length() }
+    parse_files({ file }, task)
+  end
+
+  by_id[id] = nil
+
+  return file
+end
+
+local function process_pdf(input, mpart, task)
+  if not config.enabled then
+    -- Skip processing
+    return {}
+  end
+
+  local output, urls
+
+  if mpart and mpart.get_id and task.cache_get and task.get_parts then
+    local file = parse_in_message(mpart, task)
+
+    if file.err then
+      error(file.err, 0)
+    end
+
+    output, urls = file.output, file.urls
+  else
+    output, urls = parse_pdf(input, task, config.pdf_process_timeout, config.pdf_process_timeout * url_time_share)
+  end
+
+  if output then
+    if task.inject_part and output.text_pages and #output.text_pages > 0 then
+      task:inject_part('text', output.text_pages, mpart)
+    end
+
+    if task.inject_url then
+      for _, url in ipairs(urls or {}) do
+        task:inject_url(url, mpart)
+      end
+    end
+  end
+
+  return output
 end
 
 -- Processes the PDF trailer

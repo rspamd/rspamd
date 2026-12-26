@@ -58,13 +58,17 @@ static void
 rspamd_http_entry_free(struct rspamd_http_connection_entry *entry)
 {
 	if (entry != NULL) {
+		/* The connection does not own its socket, and it can be freed here */
+		const int fd = entry->conn->fd;
+
 		rspamd_http_connection_unref(entry->conn);
 		if (entry->rt->finish_handler) {
 			entry->rt->finish_handler(entry);
 		}
 
 		DL_DELETE(entry->rt->conns, entry);
-		close(entry->conn->fd);
+		close(fd);
+		g_free(entry->allowed_origin);
 		g_free(entry);
 	}
 }
@@ -92,6 +96,7 @@ rspamd_http_router_error_handler(struct rspamd_http_connection *conn,
 		msg->date = time(NULL);
 		msg->code = err->code;
 		rspamd_http_message_set_body(msg, err->message, strlen(err->message));
+		rspamd_http_router_insert_headers(entry, msg);
 		rspamd_http_connection_reset(entry->conn);
 		rspamd_http_connection_write_message(entry->conn,
 											 msg,
@@ -147,6 +152,19 @@ rspamd_http_router_is_subdir(const char *parent, const char *sub)
 	return (*sub == G_DIR_SEPARATOR || *sub == '\0');
 }
 
+static void
+rspamd_http_router_insert_table(GHashTable *headers, struct rspamd_http_message *msg)
+{
+	GHashTableIter it;
+	gpointer k, v;
+
+	g_hash_table_iter_init(&it, headers);
+
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		rspamd_http_message_add_header(msg, k, v);
+	}
+}
+
 static gboolean
 rspamd_http_router_try_file(struct rspamd_http_connection_entry *entry,
 							rspamd_ftok_t *lookup, gboolean expand_path)
@@ -154,6 +172,7 @@ rspamd_http_router_try_file(struct rspamd_http_connection_entry *entry,
 	struct stat st;
 	int fd;
 	char filebuf[PATH_MAX], realbuf[PATH_MAX], *dir;
+	const char *ct;
 	struct rspamd_http_message *reply_msg;
 
 	rspamd_snprintf(filebuf, sizeof(filebuf), "%s%c%T",
@@ -202,7 +221,12 @@ rspamd_http_router_try_file(struct rspamd_http_connection_entry *entry,
 	reply_msg = rspamd_http_new_message(HTTP_RESPONSE);
 	reply_msg->date = time(NULL);
 	reply_msg->code = 200;
-	rspamd_http_router_insert_headers(entry->rt, reply_msg);
+	rspamd_http_router_insert_headers(entry, reply_msg);
+	ct = rspamd_http_router_detect_ct(realbuf);
+
+	if (ct == http_file_types[HTTP_MAGIC_HTML].ct) {
+		rspamd_http_router_insert_table(entry->rt->html_headers, reply_msg);
+	}
 
 	if (!rspamd_http_message_set_body_from_fd(reply_msg, fd)) {
 		rspamd_http_message_free(reply_msg);
@@ -216,7 +240,7 @@ rspamd_http_router_try_file(struct rspamd_http_connection_entry *entry,
 
 	msg_debug("requested file %s", realbuf);
 	rspamd_http_connection_write_message(entry->conn, reply_msg, NULL,
-										 rspamd_http_router_detect_ct(realbuf), entry,
+										 ct, entry,
 										 entry->rt->timeout);
 
 	return TRUE;
@@ -235,7 +259,7 @@ rspamd_http_router_send_error(GError *err,
 								 strlen(err->message));
 	entry->is_reply = TRUE;
 	err_msg->status = rspamd_fstring_new_init(err->message, strlen(err->message));
-	rspamd_http_router_insert_headers(entry->rt, err_msg);
+	rspamd_http_router_insert_headers(entry, err_msg);
 	rspamd_http_connection_reset(entry->conn);
 	rspamd_http_connection_write_message(entry->conn,
 										 err_msg,
@@ -274,6 +298,11 @@ rspamd_http_router_finish_handler(struct rspamd_http_connection *conn,
 		rspamd_http_entry_free(entry);
 	}
 	else {
+		if (router->origin_handler != NULL) {
+			g_free(entry->allowed_origin);
+			entry->allowed_origin = router->origin_handler(entry, msg);
+		}
+
 		if (G_UNLIKELY(msg->method != HTTP_GET && msg->method != HTTP_POST)) {
 			if (router->unknown_method_handler) {
 				return router->unknown_method_handler(entry, msg);
@@ -420,6 +449,8 @@ rspamd_http_router_new(rspamd_http_router_error_handler_t eh,
 	nrouter->finish_handler = fh;
 	nrouter->response_headers = g_hash_table_new_full(rspamd_strcase_hash,
 													  rspamd_strcase_equal, g_free, g_free);
+	nrouter->html_headers = g_hash_table_new_full(rspamd_strcase_hash,
+												  rspamd_strcase_equal, g_free, g_free);
 	nrouter->event_loop = ctx->event_loop;
 	nrouter->timeout = timeout;
 	nrouter->default_fs_path = NULL;
@@ -478,6 +509,14 @@ void rspamd_http_router_set_unknown_handler(struct rspamd_http_connection_router
 	}
 }
 
+void rspamd_http_router_set_origin_handler(struct rspamd_http_connection_router *router,
+										   rspamd_http_router_origin_handler_t handler)
+{
+	if (router != NULL) {
+		router->origin_handler = handler;
+	}
+}
+
 void rspamd_http_router_add_header(struct rspamd_http_connection_router *router,
 								   const char *name, const char *value)
 {
@@ -487,17 +526,24 @@ void rspamd_http_router_add_header(struct rspamd_http_connection_router *router,
 	}
 }
 
-void rspamd_http_router_insert_headers(struct rspamd_http_connection_router *router,
+void rspamd_http_router_add_html_header(struct rspamd_http_connection_router *router,
+										const char *name, const char *value)
+{
+	if (name != NULL && value != NULL && router != NULL) {
+		g_hash_table_replace(router->html_headers, g_strdup(name),
+							 g_strdup(value));
+	}
+}
+
+void rspamd_http_router_insert_headers(struct rspamd_http_connection_entry *entry,
 									   struct rspamd_http_message *msg)
 {
-	GHashTableIter it;
-	gpointer k, v;
+	if (entry && msg) {
+		rspamd_http_router_insert_table(entry->rt->response_headers, msg);
 
-	if (router && msg) {
-		g_hash_table_iter_init(&it, router->response_headers);
-
-		while (g_hash_table_iter_next(&it, &k, &v)) {
-			rspamd_http_message_add_header(msg, k, v);
+		if (entry->allowed_origin != NULL) {
+			rspamd_http_message_add_header(msg, "Access-Control-Allow-Origin",
+										   entry->allowed_origin);
 		}
 	}
 }
@@ -602,6 +648,7 @@ void rspamd_http_router_free(struct rspamd_http_connection_router *router)
 		g_ptr_array_free(router->regexps, TRUE);
 		g_hash_table_unref(router->paths);
 		g_hash_table_unref(router->response_headers);
+		g_hash_table_unref(router->html_headers);
 		g_free(router);
 	}
 }

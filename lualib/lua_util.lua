@@ -2088,6 +2088,29 @@ end
 exports.url_encode_string = url_encode_string
 
 ---[[[
+-- @function lua_util.redact_url_userinfo(str)
+-- Hides the user info of a URL: `http://user:password@host/x` gives `http://***@host/x`.
+-- The rule is the one of `rspamd_map_uri_redacted` in map.c, but it is applied to
+-- every URL of the string, so a list of URLs can be passed as well.
+--
+-- @param {string} str URL, list of URLs or any other string
+-- @return {string} the same string without credentials
+--
+---]]]
+local function redact_url_userinfo(str)
+  -- The colon is not a part of the pattern, as in `http://a,http://b` it
+  -- belongs to the authority of the first URL
+  return (string.gsub(str, '()//([^/?#]*)', function(pos, authority)
+    -- The last '@' is taken, a raw password can have this character too
+    local host = authority:match('^.*@(.*)$')
+    if host and pos > 1 and str:sub(pos - 1, pos - 1) == ':' then
+      return '//***@' .. host
+    end
+  end))
+end
+exports.redact_url_userinfo = redact_url_userinfo
+
+---[[[
 -- @function lua_util.symbol_options_to_string(options)
 -- Joins symbol options into a comma-separated list suitable for text output
 -- such as X-Spamd-Result. Options are stored verbatim, so an option that

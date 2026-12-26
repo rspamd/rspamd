@@ -18,6 +18,8 @@ define(["app/common", "app/icons", "bootstrap",
     let checked_server = "All SERVERS";
     const timer_id = [];
     let stickyTabsHandle = null;
+    let loginOffered = false; // the login dialog has been shown since the last (re)connect
+    let loginOpen = false; // it is on the screen now
 
     function ajaxSetup(ajax_timeout, setFieldValue, saveToLocalStorage) {
         const timeout = (ajax_timeout && ajax_timeout >= 0) ? ajax_timeout : defaultAjaxTimeout;
@@ -91,6 +93,7 @@ define(["app/common", "app/icons", "bootstrap",
 
         stopTimers();
         cleanCredentials();
+        loginOffered = false;
         ui.connect();
     }
 
@@ -252,16 +255,39 @@ define(["app/common", "app/icons", "bootstrap",
         sessionStorage.setItem("Password", password);
     }
 
+    // Load the tab from the URL, or the current one once more
+    function activateTab() {
+        if (stickyTabsHandle) stickyTabsHandle.destroy();
+        // A click on a tab or on "Disconnect" disables the tabs for a second
+        document.querySelectorAll("#tablist a[disabled]").forEach(enableNav);
+        stickyTabsHandle = initStickyTabs(".nav-tabs-sticky", "#status_nav");
+    }
+
     function displayUI() {
+        const selSrv = document.getElementById("selSrv");
+        function resetServers() {
+            selSrv.replaceChildren(common.el("option", {value: "All SERVERS", text: "All SERVERS"}));
+        }
+
         // In many browsers local storage can only store string.
         // So when we store the boolean true or false, it actually stores the strings "true" or "false".
         common.read_only = sessionStorage.getItem("read_only") === "true";
 
+        document.querySelectorAll(".ro-disable").forEach((el) => { el.disabled = common.read_only; });
+        if (common.read_only) {
+            common.hide(".ro-hide");
+            common.show(".ro-show");
+        } else {
+            common.show(".ro-hide");
+            common.hide(".ro-show");
+        }
+
+        // The menu is needed also if no server replies
+        if (!selSrv.options.length) resetServers();
+
         common.query("auth", {
             success: function (neighbours_status) {
-                const selSrv = document.getElementById("selSrv");
-                selSrv.replaceChildren();
-                selSrv.append(common.el("option", {value: "All SERVERS", text: "All SERVERS"}));
+                resetServers();
                 neighbours_status.forEach((e) => {
                     const selected = checked_server === e.name;
                     const disabled = !selected && !e.status;
@@ -276,30 +302,40 @@ define(["app/common", "app/icons", "bootstrap",
 
                 if (require.defined("app/upload")) require(["app/upload"], (module) => module.getClassifiers());
 
-                document.querySelectorAll(".ro-disable").forEach((el) => { el.disabled = common.read_only; });
-                if (common.read_only) {
-                    common.hide(".ro-hide");
-                    common.show(".ro-show");
-                } else {
-                    common.show(".ro-hide");
-                    common.hide(".ro-show");
-                }
-
                 document.getElementById("preloader").classList.add("d-none");
                 document.querySelectorAll("#navBar, #mainUI").forEach((el) => el.classList.remove("d-none"));
 
-                stickyTabsHandle = initStickyTabs(".nav-tabs-sticky", "#status_nav");
+                if (!stickyTabsHandle) activateTab();
             },
             errorMessage: "Cannot get server status",
             server: "All SERVERS"
         });
     }
 
-    // Show the connect (login) dialog and wire its form submission.
-    function showConnectDialog() {
+    // Show the connect (login) dialog and wire its form submission. `refused` is
+    // the XHR that made it necessary. `server` is set when the UI is already open
+    // without a password and this server wants one: the rest of the UI may work
+    // without it, so the user can close the dialog. It is the status object and not
+    // a name, because a neighbour can be called "local" like the server of the page.
+    // `method` is the one of the refused request.
+    function showConnectDialog(refused, server, method) {
         const connectDialog = document.getElementById("connectDialog");
         const connectForm = document.getElementById("connectForm");
         const connectPassword = document.getElementById("connectPassword");
+
+        function explain(xhr) {
+            const authHint = document.getElementById("authHint");
+            let hint = common.replyField(xhr, "hint") || common.replyField(refused, "hint");
+            if (server) hint = server.name + " > " + (hint || "A password is required");
+            if (xhr.status === 429) hint = "Too many failed logins. Wait a minute and try again.";
+            authHint.textContent = hint;
+            authHint.classList.toggle("d-none", !hint);
+        }
+
+        loginOffered = true;
+        loginOpen = true;
+        explain(refused);
+        document.getElementById("connectClose").classList.toggle("d-none", !server);
 
         function clearFeedback() {
             connectPassword.oninput = null;
@@ -309,6 +345,7 @@ define(["app/common", "app/icons", "bootstrap",
 
         connectDialog.addEventListener("show.bs.modal", () => clearFeedback(), {once: true});
         connectDialog.addEventListener("shown.bs.modal", () => connectPassword.focus(), {once: true});
+        connectDialog.addEventListener("hidden.bs.modal", () => { loginOpen = false; }, {once: true});
         bootstrap.Modal.getOrCreateInstance(connectDialog).show();
 
         connectForm.onsubmit = (e) => {
@@ -331,6 +368,9 @@ define(["app/common", "app/icons", "bootstrap",
                 headers: {
                     Password: password
                 },
+                // A server may let GET pass without a password and refuse only
+                // POST, then GET would accept any password here
+                method: server ? "POST" : "GET",
                 success: function (json) {
                     const [{data}] = json;
                     connectPassword.value = "";
@@ -340,14 +380,22 @@ define(["app/common", "app/icons", "bootstrap",
                         connectForm.onsubmit = null;
                         bootstrap.Modal.getOrCreateInstance(connectDialog).hide();
                         displayUI();
+                        // The UI is open already: load what has been refused before.
+                        // Not later, when all servers have replied, as the user can
+                        // have changed something by then. A refused change is still
+                        // in the form and can be saved now, unless the password is
+                        // a read-only one.
+                        if (stickyTabsHandle && (method === "GET" || data.read_only)) activateTab();
                     }
                 },
                 error: function (_result, xhr, textStatus) {
-                    if (xhr.statusText === "Unauthorized") {
+                    clearFeedback();
+                    explain(xhr);
+                    if (xhr.status === 401) {
                         invalidFeedback("#authUnauthorizedFeedback");
-                    } else {
+                    } else if (xhr.status !== 429) {
                         common.alertMessage("alert-modal alert-danger",
-                            textStatus === "timeout" ? "Request timeout" : xhr.statusText);
+                            textStatus === "timeout" ? "Request timeout" : common.replyReason(xhr));
                     }
                     connectPassword.value = "";
                     connectPassword.focus();
@@ -355,10 +403,17 @@ define(["app/common", "app/icons", "bootstrap",
                 params: {
                     global: false,
                 },
-                server: "local"
+                server: server || "local"
             });
         };
     }
+
+    // Once per (re)connect for the requests that only load data: a refresh or the
+    // next server must not bring the dialog back to a user who has closed it. The
+    // others are sent on a click of the user, who cannot go on without a password.
+    common.onUnauthorized((server, xhr, method) => {
+        if (!loginOpen && (!loginOffered || method !== "GET")) showConnectDialog(xhr, server, method);
+    });
 
 
     // Public functions
@@ -384,14 +439,14 @@ define(["app/common", "app/icons", "bootstrap",
                     // A 2xx /stat whose body isn't JSON means a broken response
                     // (truncated by a proxy, a captive-portal page, etc.): show
                     // the login dialog rather than an empty, half-loaded UI.
-                    showConnectDialog();
+                    showConnectDialog(xhr);
                 }
             } else {
-                showConnectDialog();
+                showConnectDialog(xhr);
             }
         };
-        xhr.onerror = () => showConnectDialog();
-        xhr.ontimeout = () => showConnectDialog();
+        xhr.onerror = () => showConnectDialog(xhr);
+        xhr.ontimeout = () => showConnectDialog(xhr);
         xhr.send();
     };
 

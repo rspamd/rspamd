@@ -288,6 +288,13 @@ unsigned int rspamd_strcase_hash(gconstpointer key)
 	return (unsigned int) rspamd_icase_hash(p, len, rspamd_hash_seed());
 }
 
+unsigned int rspamd_strcase_hash_secure(gconstpointer key)
+{
+	const char *p = key;
+
+	return (unsigned int) rspamd_icase_hash(p, strlen(p), rspamd_hash_seed_secure());
+}
+
 unsigned int rspamd_str_hash(gconstpointer key)
 {
 	gsize len;
@@ -295,6 +302,12 @@ unsigned int rspamd_str_hash(gconstpointer key)
 	len = strlen((const char *) key);
 
 	return (unsigned int) rspamd_cryptobox_fast_hash(key, len, rspamd_hash_seed());
+}
+
+unsigned int rspamd_str_hash_secure(gconstpointer key)
+{
+	return (unsigned int) rspamd_cryptobox_fast_hash(key, strlen((const char *) key),
+													 rspamd_hash_seed_secure());
 }
 
 gboolean
@@ -321,7 +334,7 @@ unsigned int rspamd_ftok_icase_hash(gconstpointer key)
 {
 	const rspamd_ftok_t *f = key;
 
-	return (unsigned int) rspamd_icase_hash(f->begin, f->len, rspamd_hash_seed());
+	return (unsigned int) rspamd_icase_hash(f->begin, f->len, rspamd_hash_seed_secure());
 }
 
 gboolean
@@ -340,7 +353,7 @@ unsigned int rspamd_gstring_icase_hash(gconstpointer key)
 {
 	const GString *f = key;
 
-	return (unsigned int) rspamd_icase_hash(f->str, f->len, rspamd_hash_seed());
+	return (unsigned int) rspamd_icase_hash(f->str, f->len, rspamd_hash_seed_secure());
 }
 
 /* https://graphics.stanford.edu/~seander/bithacks.html#ZeroInWord */

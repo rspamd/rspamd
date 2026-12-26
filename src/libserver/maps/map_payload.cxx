@@ -197,7 +197,7 @@ rspamd_map_payload_decode(const struct rspamd_map_backend *bk,
 	}
 
 	if (opts.encrypted) {
-		msg_debug_map("%s: attempting secretbox decrypt of %z bytes", bk->uri, inlen);
+		msg_debug_map("%s: attempting secretbox decrypt of %z bytes", bk->uri_log, inlen);
 	}
 
 	auto res = rspamd::maps::decode_payload({static_cast<const char *>(in), inlen}, opts);

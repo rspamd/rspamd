@@ -232,3 +232,49 @@ context("Lua util - parse_time_interval", function()
     end)
   end
 end)
+
+context("Lua util - redact_url_userinfo", function()
+  local cases = {
+    -- The same cases as for rspamd_map_uri_redacted
+    { 'not-a-url', 'not-a-url' },
+    { '/etc/rspamd/list.map', '/etc/rspamd/list.map' },
+    { 'http://example.com/path', 'http://example.com/path' },
+    { 'http://example.com:8080/path', 'http://example.com:8080/path' },
+    { 'http://[::1]:8080/path', 'http://[::1]:8080/path' },
+    { 'http://[::1]/path', 'http://[::1]/path' },
+    { 'http://user:pass@example.com/path', 'http://***@example.com/path' },
+    { 'http://user@example.com/path', 'http://***@example.com/path' },
+    { 'http://@example.com/path', 'http://***@example.com/path' },
+    { 'https://u:p@host:8443/p?q#f', 'https://***@host:8443/p?q#f' },
+    { 'https://u:p@host', 'https://***@host' },
+    { 'http://user:pass@[::1]:8080/path', 'http://***@[::1]:8080/path' },
+    { 'http://u:p@[2001:db8::1]/path', 'http://***@[2001:db8::1]/path' },
+    { 'http://a@b:p@host/path', 'http://***@host/path' },
+    { 'http://host/path@x', 'http://host/path@x' },
+    { 'http://host?u@p', 'http://host?u@p' },
+    -- No scheme, no user info
+    { '', '' },
+    { 'user@example.com', 'user@example.com' },
+    { 'user:pass@example.com:6379', 'user:pass@example.com:6379' },
+    { '//user:pass@example.com', '//user:pass@example.com' },
+    { '/srv//user@example.com/x', '/srv//user@example.com/x' },
+    { 'http:///user@example.com', 'http:///user@example.com' },
+    -- Compound schemes of maps, characters that have a meaning for string.gsub
+    { 'fallback+http://u:p@host/x', 'fallback+http://***@host/x' },
+    { 'http://u:p%1@host/%2', 'http://***@host/%2' },
+    -- Already redacted
+    { 'http://***@host/x', 'http://***@host/x' },
+    -- Lists of URLs
+    { 'http://a:b@h1/x,http://c:d@h2/y', 'http://***@h1/x,http://***@h2/y' },
+    { 'http://a:b@h1,http://c:d@h2', 'http://***@h1,http://***@h2' },
+    { 'http://h1, http://c:d@h2;https://e@h3', 'http://h1, http://***@h2;https://***@h3' },
+    { 'http://a:b,c@h1/x', 'http://***@h1/x' },
+  }
+  for _, c in ipairs(cases) do
+    test(string.format('"%s"', c[1]), function()
+      -- Only one value is returned, so the result can be the last argument of a call
+      assert_equal(select('#', util.redact_url_userinfo(c[1])), 1)
+      assert_equal(util.redact_url_userinfo(c[1]), c[2])
+    end)
+  end
+end)

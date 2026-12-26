@@ -482,3 +482,16 @@ REGEXP MULTI SCORES - ISSUE 4981
   ...   Settings={symbols_enabled = [WORDTEST4981]}
   Expect Symbol With Score  WORDTEST4981  4
   Expect Score  4
+
+MAP - SHARED BY RULES - ISSUE 5589
+  [Documentation]  A map id depends on the map description, so rules that share a map must be added in the same order on each start
+  @{result} =  HTTP  GET  ${RSPAMD_LOCAL_ADDR}  ${RSPAMD_PORT_CONTROLLER}  /maps
+  Should Be Equal As Integers  ${result}[0]  200
+  ${descriptions} =  Evaluate  [m.get('description') for m in json.loads($result[1])]  modules=json
+  List Should Contain Value  ${descriptions}  multimap, type combined: COMBINED_MAP_AND
+  List Should Contain Value  ${descriptions}  multimap, type from: DEPS_MAP
+  List Should Contain Value  ${descriptions}  multimap, type from: FROM_MAP
+  List Should Contain Value  ${descriptions}  multimap, type rcpt: RCPT_MAP
+  List Should Contain Value  ${descriptions}  multimap, type received: RCVD_AUTHED_ONE
+  List Should Contain Value  ${descriptions}  multimap, type received: RCVD_TEST_01
+  List Should Contain Value  ${descriptions}  shared map: from

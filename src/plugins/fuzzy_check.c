@@ -240,14 +240,29 @@ struct fuzzy_client_session {
 	int retransmits;
 };
 
+/*
+ * A learn or delete request of the controller. It is sent to all the storages
+ * of all the matching rules but has one reply, which is made of their results
+ */
+struct fuzzy_learn_request {
+	struct rspamd_http_connection_entry *http_entry;
+	GPtrArray *commands; /* Of the last finished storage, to list the hashes */
+	struct {
+		const char *error_message;
+		int error_code;
+	} err; /* The first one of all the storages */
+	unsigned int nstorages;
+	unsigned int nfailed;
+	gboolean wait_storages; /* Reply when all the storages are finished */
+};
+
 struct fuzzy_learn_session {
 	GPtrArray *commands;
-	int *saved;
 	struct {
 		const char *error_message;
 		int error_code;
 	} err;
-	struct rspamd_http_connection_entry *http_entry;
+	struct fuzzy_learn_request *req; /* NULL if learning is started from Lua */
 	struct rspamd_async_session *session;
 	struct upstream *server;
 	struct fuzzy_rule *rule;
@@ -5633,14 +5648,106 @@ fuzzy_check_io_callback(int fd, short what, void *arg)
 
 
 static void
-fuzzy_controller_lua_fin(void *ud)
+fuzzy_learn_session_fin(void *ud)
 {
 	struct fuzzy_learn_session *session = ud;
 
-	(*session->saved)--;
-
 	rspamd_ev_watcher_stop(session->event_loop, &session->ev);
 	close(session->fd);
+}
+
+static void
+fuzzy_learn_request_add_error(struct fuzzy_learn_request *req, int code,
+							  const char *message)
+{
+	req->nfailed++;
+
+	if (req->err.error_message == NULL) {
+		if (code == 401 || code == 407 || code == 429) {
+			/*
+			 * From a storage they tell nothing about the client of the controller,
+			 * who would take 401 for a wrong password
+			 */
+			code = 403;
+		}
+
+		/* The code can come from a storage, so it is not always an HTTP error */
+		req->err.error_code = (code >= 400 && code < 600) ? code : 500;
+		req->err.error_message = message;
+	}
+}
+
+/*
+ * Must be called once for each session, whatever its result is: the request is
+ * replied when the last of its sessions is finished
+ */
+static void
+fuzzy_learn_session_finish(struct fuzzy_learn_session *session)
+{
+	struct fuzzy_learn_request *req = session->req;
+
+	if (req != NULL) {
+		req->commands = session->commands;
+
+		if (session->err.error_message != NULL) {
+			fuzzy_learn_request_add_error(req, session->err.error_code,
+										  session->err.error_message);
+		}
+	}
+
+	rspamd_session_remove_event(session->session, fuzzy_learn_session_fin, session);
+}
+
+/* Called when there are no pending events in the session of the request's task */
+static gboolean
+fuzzy_learn_request_fin(gpointer ud)
+{
+	struct rspamd_task *task = ud;
+	struct fuzzy_learn_request *req = task->fin_arg;
+	struct fuzzy_cmd_io *io;
+	ucl_object_t *reply, *hashes;
+	char hexbuf[rspamd_cryptobox_HASHBYTES * 2 + 1];
+	unsigned int i;
+
+	if (!req->wait_storages) {
+		/* Either replied or not all the storages are known yet */
+		return TRUE;
+	}
+
+	req->wait_storages = FALSE;
+
+	if (req->nfailed > 0) {
+		if (req->nstorages > 1) {
+			rspamd_controller_send_error(req->http_entry, req->err.error_code,
+										 "%ud of %ud fuzzy storages failed: %s",
+										 req->nfailed, req->nstorages,
+										 req->err.error_message);
+		}
+		else {
+			rspamd_controller_send_error(req->http_entry, req->err.error_code,
+										 "%s", req->err.error_message);
+		}
+
+		return TRUE;
+	}
+
+	reply = ucl_object_typed_new(UCL_OBJECT);
+	ucl_object_insert_key(reply, ucl_object_frombool(true),
+						  "success", 0, false);
+	hashes = ucl_object_typed_new(UCL_ARRAY);
+
+	PTR_ARRAY_FOREACH(req->commands, i, io)
+	{
+		rspamd_snprintf(hexbuf, sizeof(hexbuf), "%*xs",
+						(int) sizeof(io->cmd.digest), io->cmd.digest);
+		ucl_array_append(hashes, ucl_object_fromstring(hexbuf));
+	}
+
+	ucl_object_insert_key(reply, hashes, "hashes", 0, false);
+	rspamd_controller_send_ucl(req->http_entry, reply);
+	ucl_object_unref(reply);
+
+	return TRUE;
 }
 
 /* Controller IO */
@@ -5664,35 +5771,9 @@ fuzzy_controller_timer_callback(int fd, short what, void *arg)
 							   session->retransmits,
 							   session->rule->retransmits);
 
-			if (session->session) {
-				rspamd_session_remove_event(session->session, fuzzy_controller_lua_fin,
-											session);
-			}
-			else {
-				if (session->http_entry) {
-					rspamd_controller_send_error(session->http_entry,
-												 500, "IO timeout with fuzzy storage");
-				}
-
-				if (*session->saved > 0) {
-					(*session->saved)--;
-					if (*session->saved == 0) {
-						if (session->http_entry) {
-							rspamd_task_free(session->task);
-						}
-
-						session->task = NULL;
-					}
-				}
-
-				if (session->http_entry) {
-					rspamd_http_connection_unref(session->http_entry->conn);
-				}
-
-				rspamd_ev_watcher_stop(session->event_loop,
-									   &session->ev);
-				close(session->fd);
-			}
+			session->err.error_message = "IO timeout with fuzzy storage";
+			session->err.error_code = 500;
+			fuzzy_learn_session_finish(session);
 		}
 		else {
 			/* Apply backpressure here: at least 100ms up to 500ms */
@@ -5756,7 +5837,7 @@ fuzzy_controller_io_callback(int fd, short what, void *arg)
 			msg_info_task("cannot process fuzzy hash for message: %s",
 						  strerror(errno));
 			session->err.error_message = "read socket error";
-			session->err.error_code = errno;
+			session->err.error_code = 500;
 
 			ret = return_error;
 		}
@@ -5801,7 +5882,12 @@ fuzzy_controller_io_callback(int fd, short what, void *arg)
 					op = "deleted";
 				}
 
-				if (rep->v1.prob > 0.5) {
+				/*
+				 * A storage clears the probability, the value and the flag of
+				 * the reply if the flag is forbidden for this client, but the
+				 * update itself is accepted
+				 */
+				if (rep->v1.prob > 0.5 || rep->v1.value == 0) {
 					msg_info_task("%s fuzzy hash (%s) %*xs, list: %s:%d for "
 								  "message <%s>",
 								  op,
@@ -5867,7 +5953,7 @@ fuzzy_controller_io_callback(int fd, short what, void *arg)
 		/* Send commands to storage */
 		if (!fuzzy_cmd_vector_to_wire(fd, session->commands)) {
 			session->err.error_message = "write socket error";
-			session->err.error_code = errno;
+			session->err.error_code = 500;
 			ret = return_error;
 		}
 	}
@@ -5891,84 +5977,11 @@ fuzzy_controller_io_callback(int fd, short what, void *arg)
 					 errno, strerror(errno));
 		rspamd_upstream_fail(session->server, FALSE, strerror(errno));
 	}
-
-	/*
-	 * XXX: actually, we check merely a single reply, which is not correct...
-	 * XXX: when we send a command, we do not check if *all* commands have been
-	 * written
-	 * XXX: please, please, change this code some day
-	 */
-
-	if (session->session == NULL) {
-		(*session->saved)--;
-
-		if (session->http_entry) {
-			rspamd_http_connection_unref(session->http_entry->conn);
-		}
-
-		rspamd_ev_watcher_stop(session->event_loop, &session->ev);
-		close(session->fd);
-
-		if (*session->saved == 0) {
-			goto cleanup;
-		}
-	}
-	else {
-		/* Lua handler */
-		rspamd_session_remove_event(session->session, fuzzy_controller_lua_fin, session);
-	}
-
-	return;
-
-cleanup:
-	/*
-	 * When we send learn commands to fuzzy storages, this code is executed
-	 * *once* when we have queried all storages. We also don't know which
-	 * storage has been failed.
-	 *
-	 * Therefore, we cleanup sessions earlier and actually this code is wrong.
-	 */
-
-	if (session->err.error_code != 0) {
-		if (session->http_entry) {
-			rspamd_controller_send_error(session->http_entry,
-										 session->err.error_code, session->err.error_message);
-		}
-	}
 	else {
 		rspamd_upstream_ok(session->server);
-
-		if (session->http_entry) {
-			ucl_object_t *reply, *hashes;
-			char hexbuf[rspamd_cryptobox_HASHBYTES * 2 + 1];
-
-			reply = ucl_object_typed_new(UCL_OBJECT);
-
-			ucl_object_insert_key(reply, ucl_object_frombool(true),
-								  "success", 0, false);
-			hashes = ucl_object_typed_new(UCL_ARRAY);
-
-			for (i = 0; i < session->commands->len; i++) {
-				io = g_ptr_array_index(session->commands, i);
-
-				rspamd_snprintf(hexbuf, sizeof(hexbuf), "%*xs",
-								(int) sizeof(io->cmd.digest), io->cmd.digest);
-				ucl_array_append(hashes, ucl_object_fromstring(hexbuf));
-			}
-
-			ucl_object_insert_key(reply, hashes, "hashes", 0, false);
-			rspamd_controller_send_ucl(session->http_entry, reply);
-			ucl_object_unref(reply);
-		}
 	}
 
-	if (session->task != NULL) {
-		if (session->http_entry) {
-			rspamd_task_free(session->task);
-		}
-
-		session->task = NULL;
-	}
+	fuzzy_learn_session_finish(session);
 }
 
 static const char *
@@ -6479,23 +6492,72 @@ void fuzzy_stat_command(struct rspamd_task *task)
 	}
 }
 
-static inline int
-register_fuzzy_controller_call(struct rspamd_http_connection_entry *entry,
-							   struct fuzzy_rule *rule,
-							   struct rspamd_task *task,
-							   GPtrArray *commands,
-							   int *saved)
+static void
+fuzzy_learn_session_start(struct rspamd_task *task,
+						  struct fuzzy_rule *rule,
+						  GPtrArray *commands,
+						  struct upstream *server,
+						  int fd,
+						  struct fuzzy_learn_request *req)
 {
 	struct fuzzy_learn_session *s;
+	struct fuzzy_cmd_io *io, *own_io;
+	unsigned int i;
+
+	s = rspamd_mempool_alloc0(task->task_pool,
+							  sizeof(struct fuzzy_learn_session));
+	s->task = task;
+	s->req = req;
+	s->server = server;
+	s->fd = fd;
+	s->rule = rule;
+	s->session = task->s;
+	s->event_loop = task->event_loop;
+
+	/*
+	 * All the storages of a rule get the same commands, but what is sent and
+	 * what is replied is tracked for each of them, so the flags are not shared
+	 */
+	s->commands = g_ptr_array_sized_new(commands->len);
+	rspamd_mempool_add_destructor(task->task_pool,
+								  rspamd_ptr_array_free_hard, s->commands);
+
+	PTR_ARRAY_FOREACH(commands, i, io)
+	{
+		own_io = rspamd_mempool_alloc(task->task_pool, sizeof(*own_io));
+		memcpy(own_io, io, sizeof(*own_io));
+		g_ptr_array_add(s->commands, own_io);
+	}
+
+	rspamd_ev_watcher_init(&s->ev,
+						   fd,
+						   EV_WRITE,
+						   fuzzy_controller_io_callback,
+						   s);
+	rspamd_ev_watcher_start(s->event_loop, &s->ev, rule->io_timeout);
+	rspamd_session_add_event_full(task->s,
+								  fuzzy_learn_session_fin,
+								  s,
+								  M,
+								  rule->name);
+}
+
+static void
+register_fuzzy_controller_call(struct fuzzy_learn_request *req,
+							   struct fuzzy_rule *rule,
+							   struct rspamd_task *task,
+							   GPtrArray *commands)
+{
 	struct upstream *selected;
 	rspamd_inet_addr_t *addr;
-	struct rspamd_controller_session *session = entry->ud;
 	int sock;
-	int ret = -1;
+	unsigned int nselected = 0, ntotal;
 
 	/* Get upstream - use write_servers for learn/unlearn operations */
 	while ((selected = rspamd_upstream_get_forced(rule->write_servers,
 												  RSPAMD_UPSTREAM_SEQUENTIAL, NULL, 0))) {
+		nselected++;
+		req->nstorages++;
 		/* Create UDP socket */
 		addr = rspamd_upstream_addr_next(selected);
 
@@ -6506,39 +6568,38 @@ register_fuzzy_controller_call(struct rspamd_http_connection_entry *entry,
 						  rule->name,
 						  strerror(errno));
 			rspamd_upstream_fail(selected, TRUE, strerror(errno));
+			fuzzy_learn_request_add_error(req, 500,
+										  "cannot connect to fuzzy storage");
 		}
 		else {
 			msg_info_task("fuzzy storage %s (%s rule) is used for write",
 						  rspamd_inet_address_to_string_pretty(addr),
 						  rule->name);
-			s =
-				rspamd_mempool_alloc0(session->pool,
-									  sizeof(struct fuzzy_learn_session));
-
-			s->task = task;
-			s->commands = commands;
-			s->http_entry = entry;
-			s->server = selected;
-			s->saved = saved;
-			s->fd = sock;
-			s->rule = rule;
-			s->event_loop = task->event_loop;
-			/* We ref connection to avoid freeing before we process fuzzy rule */
-			rspamd_http_connection_ref(entry->conn);
-
-			rspamd_ev_watcher_init(&s->ev,
-								   sock,
-								   EV_WRITE,
-								   fuzzy_controller_io_callback,
-								   s);
-			rspamd_ev_watcher_start(s->event_loop, &s->ev, rule->io_timeout);
-
-			(*saved)++;
-			ret = 1;
+			fuzzy_learn_session_start(task, rule, commands, selected, sock, req);
 		}
 	}
 
-	return ret;
+	ntotal = rspamd_upstreams_count(rule->write_servers) +
+			 rspamd_upstreams_count_empty_srv(rule->write_servers);
+
+	if (nselected < ntotal) {
+		/* These are not selected for a while, so they do not get this command */
+		msg_warn_task("%ud of %ud fuzzy storages of %s rule are not used for write: "
+					  "too many errors or no address",
+					  ntotal - nselected, ntotal, rule->name);
+
+		for (; nselected < ntotal; nselected++) {
+			req->nstorages++;
+			fuzzy_learn_request_add_error(req, 500,
+										  "fuzzy storage is not available: "
+										  "too many errors or no address");
+		}
+	}
+	else if (nselected == 0) {
+		msg_warn_task("no fuzzy storage is available for %s rule", rule->name);
+		req->nstorages++;
+		fuzzy_learn_request_add_error(req, 500, "no fuzzy storage is available");
+	}
 }
 
 static void
@@ -6549,12 +6610,12 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 	struct fuzzy_rule *rule;
 	struct rspamd_controller_session *session = conn_ent->ud;
 	struct rspamd_task *task, **ptask;
-	gboolean processed = FALSE, skip = FALSE;
-	int res = 0;
+	struct fuzzy_learn_request *req;
+	gboolean skip = FALSE;
 	unsigned int i;
 	GPtrArray *commands;
 	lua_State *L;
-	int r, *saved, rules = 0, err_idx;
+	int r, rules = 0, err_idx;
 	struct fuzzy_ctx *fuzzy_module_ctx;
 
 	/* Prepare task */
@@ -6572,7 +6633,18 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 	if (!session->allow_file_shm_input) {
 		task->protocol_flags &= ~RSPAMD_TASK_PROTOCOL_FLAG_ALLOW_FILE_SHM_INPUT;
 	}
-	saved = rspamd_mempool_alloc0(session->pool, sizeof(int));
+
+	req = rspamd_mempool_alloc0(task->task_pool, sizeof(*req));
+	req->http_entry = conn_ent;
+	task->fin_arg = req;
+	task->s = rspamd_task_create_session(task, task->task_pool,
+										 fuzzy_learn_request_fin, NULL,
+										 (event_finalizer_t) rspamd_task_free);
+	/*
+	 * From now on the task belongs to the connection: when that is closed, it
+	 * cancels what is still pending and frees the task
+	 */
+	session->task = task;
 	fuzzy_module_ctx = fuzzy_get_context(ctx->cfg);
 
 	if (!is_hash) {
@@ -6581,7 +6653,6 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 		if (!rspamd_task_load_message(task, msg, msg->body_buf.begin, msg->body_buf.len)) {
 			msg_warn_task("cannot load message for fuzzy");
 			rspamd_controller_send_error(conn_ent, 400, "Message load error");
-			rspamd_task_free(task);
 
 			return;
 		}
@@ -6591,7 +6662,6 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 		if (r == -1) {
 			msg_warn_task("<%s>: cannot process message for fuzzy",
 						  MESSAGE_FIELD(task, message_id));
-			rspamd_task_free(task);
 			rspamd_controller_send_error(conn_ent, 400,
 										 "Message processing error");
 
@@ -6671,8 +6741,6 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 
 		rules++;
 
-		res = 0;
-
 		if (is_hash) {
 			GPtrArray *args;
 			const rspamd_ftok_t *arg;
@@ -6694,11 +6762,10 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 					}
 				}
 
-				res = register_fuzzy_controller_call(conn_ent,
-													 rule,
-													 task,
-													 commands,
-													 saved);
+				if (commands->len > 0) {
+					register_fuzzy_controller_call(req, rule, task, commands);
+				}
+
 				rspamd_mempool_add_destructor(task->task_pool,
 											  rspamd_ptr_array_free_hard, commands);
 				g_ptr_array_free(args, TRUE);
@@ -6706,7 +6773,6 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 			else {
 				rspamd_controller_send_error(conn_ent, 400,
 											 "No hash defined");
-				rspamd_task_free(task);
 				return;
 			}
 		}
@@ -6716,36 +6782,19 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 			msg_debug_task("fuzzy command %d for rule %s, flag %d, value %d",
 						   cmd, rule->name, flag, value);
 			if (commands != NULL) {
-				res = register_fuzzy_controller_call(conn_ent,
-													 rule,
-													 task,
-													 commands,
-													 saved);
+				register_fuzzy_controller_call(req, rule, task, commands);
 				rspamd_mempool_add_destructor(task->task_pool,
 											  rspamd_ptr_array_free_hard, commands);
 			}
 		}
-
-		if (res > 0) {
-			processed = TRUE;
-		}
 	}
 
-	if (res == -1) {
-		if (!processed) {
-			msg_warn_task("cannot send fuzzy request: %s",
-						  strerror(errno));
-			rspamd_controller_send_error(conn_ent, 400, "Message sending error");
-			rspamd_task_free(task);
-
-			return;
-		}
-		else {
-			/* Some rules failed and some rules are OK */
-			msg_warn_task("some rules are not processed, but we still sent this request");
-		}
+	if (req->nstorages > 0) {
+		/* Replies at once if there is no storage to wait for */
+		req->wait_storages = TRUE;
+		rspamd_session_pending(task->s);
 	}
-	else if (!processed) {
+	else {
 		if (rules) {
 			msg_warn_task("no content to generate fuzzy");
 			rspamd_controller_send_error(conn_ent, 404,
@@ -6762,7 +6811,6 @@ fuzzy_modify_handler(struct rspamd_http_connection_entry *conn_ent,
 											 "No fuzzy rules matched for flag %d", flag);
 			}
 		}
-		rspamd_task_free(task);
 	}
 }
 
@@ -6869,10 +6917,8 @@ fuzzy_controller_handler(struct rspamd_http_connection_entry *conn_ent,
 static inline int
 fuzzy_check_send_lua_learn(struct fuzzy_rule *rule,
 						   struct rspamd_task *task,
-						   GPtrArray *commands,
-						   int *saved)
+						   GPtrArray *commands)
 {
-	struct fuzzy_learn_session *s;
 	struct upstream *selected;
 	rspamd_inet_addr_t *addr;
 	int sock;
@@ -6880,8 +6926,9 @@ fuzzy_check_send_lua_learn(struct fuzzy_rule *rule,
 
 	/* Get upstream */
 	if (!rspamd_session_blocked(task->s)) {
-		while ((selected = rspamd_upstream_get(rule->write_servers,
-											   RSPAMD_UPSTREAM_SEQUENTIAL, NULL, 0))) {
+		/* Forced: a rotation set in the config would select them endlessly */
+		while ((selected = rspamd_upstream_get_forced(rule->write_servers,
+													  RSPAMD_UPSTREAM_SEQUENTIAL, NULL, 0))) {
 			/* Create UDP socket */
 			addr = rspamd_upstream_addr_next(selected);
 
@@ -6890,34 +6937,8 @@ fuzzy_check_send_lua_learn(struct fuzzy_rule *rule,
 				rspamd_upstream_fail(selected, TRUE, strerror(errno));
 			}
 			else {
-				s =
-					rspamd_mempool_alloc0(task->task_pool,
-										  sizeof(struct fuzzy_learn_session));
-				s->task = task;
-				s->commands = commands;
-				s->http_entry = NULL;
-				s->server = selected;
-				s->saved = saved;
-				s->fd = sock;
-				s->rule = rule;
-				s->session = task->s;
-				s->event_loop = task->event_loop;
-
-				rspamd_ev_watcher_init(&s->ev,
-									   sock,
-									   EV_WRITE,
-									   fuzzy_controller_io_callback,
-									   s);
-				rspamd_ev_watcher_start(s->event_loop, &s->ev,
-										rule->io_timeout);
-
-				rspamd_session_add_event_full(task->s,
-											  fuzzy_controller_lua_fin,
-											  s,
-											  M,
-											  rule->name);
-
-				(*saved)++;
+				fuzzy_learn_session_start(task, rule, commands, selected, sock,
+										  NULL);
 				ret = 1;
 			}
 		}
@@ -6934,10 +6955,8 @@ fuzzy_check_lua_process_learn(struct rspamd_task *task,
 	gboolean processed = FALSE, res = TRUE;
 	unsigned int i;
 	GPtrArray *commands;
-	int *saved, rules = 0;
+	int rules = 0;
 	struct fuzzy_ctx *fuzzy_module_ctx = fuzzy_get_context(task->cfg);
-
-	saved = rspamd_mempool_alloc0(task->task_pool, sizeof(int));
 
 	PTR_ARRAY_FOREACH(fuzzy_module_ctx->fuzzy_rules, i, rule)
 	{
@@ -6963,8 +6982,7 @@ fuzzy_check_lua_process_learn(struct rspamd_task *task,
 										   value, send_flags);
 
 		if (commands != NULL) {
-			res = fuzzy_check_send_lua_learn(rule, task, commands,
-											 saved);
+			res = fuzzy_check_send_lua_learn(rule, task, commands);
 			rspamd_mempool_add_destructor(task->task_pool,
 										  rspamd_ptr_array_free_hard, commands);
 		}

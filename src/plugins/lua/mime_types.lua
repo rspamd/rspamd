@@ -265,44 +265,72 @@ local package_markup = {
   mhtml = true,
 }
 
+-- Characters by their two hex digits, which can be in any case
+local hex_chars = {}
+
+for i = 0, 255 do
+  local hex = string.format('%02x', i)
+  local high, low = hex:sub(1, 1), hex:sub(2, 2)
+
+  for _, h in ipairs({ high, high:upper() }) do
+    hex_chars[h .. low] = string.char(i)
+    hex_chars[h .. low:upper()] = string.char(i)
+  end
+end
+
 local function check_mime_type(task)
   -- A name as the system that opens the file takes it: Windows drops dots
   -- and spaces at the end of a name, and `::$DATA` names the file itself.
-  -- A name is cut to its end, where the extension is
-  local function clean_name(fname)
+  -- A name is cut to its end, where the extension is.
+  -- With `keep_bad` a character that is no text is not dropped, as '?' stands
+  -- for it in the extension
+  local function clean_name(fname, keep_bad)
     if #fname > settings.max_name_length then
       fname = fname:sub(-settings.max_name_length)
     end
 
-    local len
-    repeat
-      len = #fname
-      local last = len
-      while last > 0 do
-        local b = fname:byte(last)
-        if b > 0x20 and b ~= 0x2e and b ~= 0x7f then
-          break
-        end
+    local last = #fname
+    while last > 0 do
+      local b = fname:byte(last)
+      if b == 0x2e or b == 0x20 or (b >= 0x09 and b <= 0x0d) or
+          (not keep_bad and (b < 0x20 or b == 0x7f)) then
         last = last - 1
+      elseif last >= 7 and fname:byte(last - 6) == 0x3a and
+          fname:sub(last - 6, last):lower() == '::$data' then
+        last = last - 7
+      else
+        break
       end
-      fname = fname:sub(1, last)
-      if #fname >= 7 and fname:sub(-7):lower() == '::$data' then
-        fname = fname:sub(1, -8)
-      end
-    until #fname == len
-
-    return fname
-  end
-
-  local function gen_extension(fname)
-    local parts = lua_util.str_split(clean_name(fname or ''), '.')
-
-    local ext = {}
-    for n = 1, 2 do
-      ext[n] = #parts > n and string.lower(parts[#parts + 1 - n]) or nil
     end
 
-    return ext[1], ext[2], parts
+    return fname:sub(1, last)
+  end
+
+  -- Returns the last extension and the one before it, both in lower case. Only
+  -- the end of a name is read. The first part of a name is no extension.
+  -- With `replace_bad` each character that is no text is replaced with '?'
+  local function gen_extension(fname, replace_bad)
+    fname = clean_name(fname or '', replace_bad)
+
+    -- Dots are looked for from the end
+    local reversed, len = fname:reverse(), #fname
+    local dot = reversed:find('.', 1, true)
+    if not dot then
+      return nil, nil
+    end
+
+    local ext, ext2 = fname:sub(len - dot + 2), nil
+    local prev_dot = reversed:find('.', dot + 1, true)
+    if prev_dot then
+      ext2 = fname:sub(len - prev_dot + 2, len - dot)
+    end
+
+    if replace_bad then
+      ext = ext:gsub('[^%s%g]', '?')
+      ext2 = ext2 and ext2:gsub('[^%s%g]', '?')
+    end
+
+    return ext:lower(), ext2 and ext2:lower()
   end
 
   local function check_filename(fname, ct, is_archive, part, detected_ext, nfiles)
@@ -322,23 +350,23 @@ local function check_mime_type(task)
     end
 
     -- Decode hex encoded characters
-    fname = string.gsub(fname, '%%(%x%x)',
-        function(hex)
-          return string.char(tonumber(hex, 16))
-        end)
-
-    -- Replace potentially bad characters with '?'
-    fname = fname:gsub('[^%s%g]', '?')
-
-    -- Check file is in filename whitelist
-    if settings.filename_whitelist and
-        settings.filename_whitelist:get_key(fname) then
-      logger.debugm("mime_types", task, "skip checking of %s - file is in filename whitelist",
-          fname)
-      return
+    if fname:find('%', 1, true) then
+      fname = fname:gsub('%%(%x%x)', hex_chars)
     end
 
-    local ext, ext2, parts = gen_extension(fname)
+    -- Check file is in filename whitelist
+    if settings.filename_whitelist then
+      -- Replace potentially bad characters with '?'
+      local printable = fname:gsub('[^%s%g]', '?')
+
+      if settings.filename_whitelist:get_key(printable) then
+        logger.debugm("mime_types", task, "skip checking of %s - file is in filename whitelist",
+            printable)
+        return
+      end
+    end
+
+    local ext, ext2 = gen_extension(fname, true)
     -- ext is the last extension, LOWERCASED
     -- ext2 is the one before last extension LOWERCASED
 
@@ -362,7 +390,7 @@ local function check_mime_type(task)
       if not badness_mult and not badness_mult2 then
         return
       end
-      if #parts > 2 then
+      if ext2 then
         -- We need to ensure that next-to-last extension is an extension,
         -- so we check for its length and if it is not a number or date
         if #ext2 > 0 and #ext2 <= 4 and not string.match(ext2, '^%d+[%]%)]?$') then

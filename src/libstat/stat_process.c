@@ -1077,7 +1077,7 @@ rspamd_stat_classifiers_learn(struct rspamd_stat_ctx *st_ctx,
 
 	if (!learned && err && *err == NULL) {
 		if (too_large) {
-			g_set_error(err, rspamd_stat_quark(), 204,
+			g_set_error(err, rspamd_stat_quark(), 422,
 						"<%s> contains more tokens than allowed for %s classifier: "
 						"%d > %d",
 						MESSAGE_FIELD(task, message_id),
@@ -1086,7 +1086,7 @@ rspamd_stat_classifiers_learn(struct rspamd_stat_ctx *st_ctx,
 						sel->cfg->max_tokens);
 		}
 		else if (too_small) {
-			g_set_error(err, rspamd_stat_quark(), 204,
+			g_set_error(err, rspamd_stat_quark(), 422,
 						"<%s> contains less tokens than required for %s classifier: "
 						"%d < %d",
 						MESSAGE_FIELD(task, message_id),
@@ -1140,7 +1140,7 @@ rspamd_stat_backends_learn(struct rspamd_stat_ctx *st_ctx,
 				/* XXX: must be error */
 				if (task->result->passthrough_result) {
 					/* Passthrough email, cannot learn */
-					g_set_error(err, rspamd_stat_quark(), 204,
+					g_set_error(err, rspamd_stat_quark(), 422,
 								"Cannot learn statistics when passthrough "
 								"result has been set; not classified");
 
@@ -1225,7 +1225,7 @@ end:
 			return FALSE;
 		}
 		else if (!backend_found) {
-			g_set_error(err, rspamd_stat_quark(), 204, "all learn conditions "
+			g_set_error(err, rspamd_stat_quark(), 422, "all learn conditions "
 													   "denied learning %s in %s",
 						spam ? "spam" : "ham",
 						classifier ? classifier : "default classifier");
@@ -1424,7 +1424,7 @@ rspamd_stat_classifiers_learn_class(struct rspamd_stat_ctx *st_ctx,
 
 	if (!learned && err && *err == NULL) {
 		if (too_large) {
-			g_set_error(err, rspamd_stat_quark(), 204,
+			g_set_error(err, rspamd_stat_quark(), 422,
 						"<%s> contains more tokens than allowed for %s classifier: "
 						"%d > %d",
 						MESSAGE_FIELD(task, message_id),
@@ -1433,7 +1433,7 @@ rspamd_stat_classifiers_learn_class(struct rspamd_stat_ctx *st_ctx,
 						sel->cfg->max_tokens);
 		}
 		else if (too_small) {
-			g_set_error(err, rspamd_stat_quark(), 204,
+			g_set_error(err, rspamd_stat_quark(), 422,
 						"<%s> contains less tokens than required for %s classifier: "
 						"%d < %d",
 						MESSAGE_FIELD(task, message_id),

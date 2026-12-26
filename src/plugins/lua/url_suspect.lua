@@ -887,7 +887,8 @@ if settings.enabled and settings.checks.obfuscated_text and settings.checks.obfu
   local pattern_meta = {}   -- metadata for each pattern (indexed by pattern position)
 
   if is_pattern_enabled('spaced_protocol') then
-    table.insert(pattern_list, [=[[hH]\s+[tT]\s+[tT]\s+[pP]\s*[sS]?\s*[:\/]]=])
+    -- The spaces after `p` belong to one repeat only, whether there is an `s` or not
+    table.insert(pattern_list, [=[[hH]\s+[tT]\s+[tT]\s+[pP]\s*(?:[sS]\s*)?[:\/]]=])
     pattern_meta[#pattern_list] = { name = 'spaced_protocol' }
   end
 

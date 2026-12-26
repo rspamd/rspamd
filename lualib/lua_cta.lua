@@ -120,6 +120,9 @@ end
 
 load_settings()
 
+-- No DNS name is longer than this
+local max_domain_length = 255
+
 local function etld1_tokens(dom)
   local t = {}
   for token in string.gmatch(string.lower(dom or ''), "[a-z0-9]+") do
@@ -143,16 +146,24 @@ local function jaccard(a, b)
   return inter / uni
 end
 
-M.process_html_links = function(task, part, ctx)
-  local first_party = nil
-  -- Derive first-party from From: if not provided
-  do
+-- Tokens of the first-party domain, which is the domain of From. They are the
+-- same for all HTML parts, so they are made once for a task
+local function first_party_tokens(task)
+  local tokens = task:cache_get('lua_cta_first_party')
+  if not tokens then
     local from = task:get_from('mime') or {}
-    if from[1] and from[1].domain then
-      first_party = from[1].domain
+    local domain = from[1] and from[1].domain
+    if domain and #domain > max_domain_length then
+      domain = nil
     end
+    tokens = etld1_tokens(domain)
+    task:cache_set('lua_cta_first_party', tokens)
   end
 
+  return tokens
+end
+
+M.process_html_links = function(task, part, ctx)
   local cands = ctx.candidates or {}
   if #cands > settings.max_candidates then
     local tmp = {}
@@ -162,7 +173,7 @@ M.process_html_links = function(task, part, ctx)
   local affiliated = 0
   local trackerish = 0
 
-  local fp_tokens = etld1_tokens(first_party)
+  local fp_tokens = first_party_tokens(task)
 
   for _, c in ipairs(cands) do
     local etld1 = c.etld1 or rspamd_util.get_tld(c.host or '') or (c.host or '')

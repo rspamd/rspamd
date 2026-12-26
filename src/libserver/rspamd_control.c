@@ -109,8 +109,7 @@ void rspamd_control_send_error(struct rspamd_control_session *session,
 
 	msg->date = time(NULL);
 	msg->code = code;
-	reply = rspamd_fstring_sized_new(msg->status->len + 16);
-	rspamd_printf_fstring(&reply, "{\"error\":\"%V\"}", msg->status);
+	reply = rspamd_http_error_to_json(msg->status->str, msg->status->len);
 	rspamd_http_message_set_body_from_fstring_steal(msg, reply);
 	rspamd_http_connection_reset(session->conn);
 	rspamd_http_connection_write_message(session->conn,

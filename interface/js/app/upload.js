@@ -38,8 +38,18 @@ define(["app/common", "app/libft"],
             requestAnimationFrame(step);
         }
 
-        function uploadText(data, url, headers, method = "POST") {
+        function uploadText(data, url, headers) {
             return new Promise((resolve) => {
+                // Servers that accepted the request but have not learned: a
+                // message that is already learned (208), and from an old server
+                // also one that cannot be learned (204)
+                let skipped = 0;
+                const reasons = new Set();
+                function skip(_responseText, _statusText, xhr) {
+                    skipped++;
+                    reasons.add(common.replyReason(xhr));
+                }
+
                 function server() {
                     if (common.getSelector("selSrv") === "All SERVERS" &&
                         common.getSelector("selLearnServers") === "random") {
@@ -53,14 +63,15 @@ define(["app/common", "app/libft"],
 
                 common.query(url, {
                     data: data,
-                    method: method,
+                    method: "POST",
                     headers: headers,
-                    success: function (json, jqXHR) {
-                        common.alertMessage("alert-success", "Data successfully uploaded");
-                        if (jqXHR.status !== 200) {
-                            common.alertMessage("alert-info", jqXHR.statusText);
+                    success: function (servers) {
+                        if (servers.filter((e) => e.status).length > skipped) {
+                            common.alertMessage("alert-success", "Data successfully uploaded");
                         }
+                        reasons.forEach((reason) => common.alertMessage("alert-info", reason));
                     },
+                    statusCode: {204: skip, 208: skip},
                     complete: () => resolve(),
                     server: server()
                 });
@@ -68,7 +79,8 @@ define(["app/common", "app/libft"],
         }
 
         function enable_disable_scan_btn(disable) {
-            const scanBtns = "#scan button:not(#cleanScanHistory, #deleteHashesBtn, #scanOptionsToggle, .tab-columns-btn)";
+            const scanBtns = "#scan button:not(#cleanScanHistory, #deleteHashesBtn, #scanOptionsToggle, " +
+                ".tab-columns-btn, #historyTable_scan button)";
             const empty = document.getElementById("scanMsgSource").value.trim().length === 0;
             const isDisabled = disable || empty;
             document.querySelectorAll(scanBtns).forEach((btn) => { btn.disabled = isDisabled; });
@@ -83,23 +95,24 @@ define(["app/common", "app/libft"],
                 success: function (neighbours_status) {
                     const json = neighbours_status[0].data;
 
-                    // Extract fuzzy_hashes from milter headers if available
-                    const fuzzyHeader = json.milter?.add_headers?.["X-Rspamd-Fuzzy"];
-                    if (fuzzyHeader?.value) {
-                        json.fuzzy_hashes = fuzzyHeader.value
-                            .split(",")
-                            .map((h) => h.trim())
-                            .filter((h) => h.length > 0);
-                    }
+                    // Extract fuzzy_hashes from milter headers if available. There is
+                    // one header with a list or a header for each hash. Details may
+                    // follow a hash: "HASH (rule=...; flag=...)", so take the first word.
+                    const fuzzyHashes = [json.milter?.add_headers?.["X-Rspamd-Fuzzy"] ?? []].flat()
+                        .flatMap((header) => (header.value ?? "").split(","))
+                        .map((elt) => elt.trim().split(/\s/, 1)[0])
+                        .filter((hash) => hash.length > 0);
+                    if (fuzzyHashes.length > 0) json.fuzzy_hashes = fuzzyHashes;
 
                     if (json.action) {
                         common.alertMessage("alert-success", "Data successfully scanned");
 
+                        // Must precede process_history_v2, which escapes the row
+                        if (fileSet.files) json.file = fileSet.files[fileSet.index].name;
+
                         const o = libft.process_history_v2({rows: [json]}, "scan");
                         const {items} = o;
                         common.symbols.scan.push(o.symbols[0]);
-
-                        if (fileSet.files) items[0].file = fileSet.files[fileSet.index].name;
 
                         if (Object.prototype.hasOwnProperty.call(common.tables, "scan")) {
                             common.tables.scan.addData(items);
@@ -131,7 +144,7 @@ define(["app/common", "app/libft"],
                         common.alertMessage("alert-danger", "Cannot scan data");
                     }
                 },
-                error: enable_disable_scan_btn,
+                error: () => enable_disable_scan_btn(),
                 errorMessage: "Cannot upload data",
                 statusCode: {
                     404: function () {
@@ -307,7 +320,7 @@ define(["app/common", "app/libft"],
                     flag: document.getElementById("fuzzyFlagText").value,
                     Hash: h
                 };
-                return uploadText(null, "fuzzydelhash", headers, "GET");
+                return uploadText(null, "fuzzydelhash", headers);
             });
 
             Promise.all(promises).finally(() => {

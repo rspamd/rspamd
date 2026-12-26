@@ -30,8 +30,10 @@
 #include <array>
 #include <algorithm>
 #include "contrib/ankerl/unordered_dense.h"
+#include "libutil/cxx/hash_util.hxx"
 #include <memory>
 #include <string>
+#include <string_view>
 #include "function2/function2.hpp"
 
 namespace rspamd::css {
@@ -43,8 +45,31 @@ namespace rspamd::html {
 
 struct html_block;
 
+/*
+ * The parts of the base url that links are joined to, each from its start
+ */
+struct html_base_parts {
+	std::string_view scheme;      /* Without the colon */
+	std::string_view authority;   /* Up to the end of the host and port */
+	std::string_view directory;   /* Up to the last slash of the path, may be empty */
+	std::string_view path;        /* Up to the query */
+	std::string_view no_fragment; /* Up to the fragment */
+};
+
+struct html_mempool_deleter {
+	void operator()(rspamd_mempool_t *pool) const
+	{
+		rspamd_mempool_delete(pool);
+	}
+};
+
 struct html_content {
 	struct rspamd_url *base_url = nullptr;
+	html_base_parts base_parts;
+	/* The last link that was joined to the base url */
+	std::string joined_link;
+	/* A pool for the urls of joined links that are not kept */
+	std::unique_ptr<rspamd_mempool_t, html_mempool_deleter> joined_pool;
 	struct html_tag *root_tag = nullptr;
 	int flags = 0;
 	std::vector<bool> tags_seen;
@@ -80,7 +105,9 @@ struct html_content {
 	/* Aggregated HTML features */
 	struct rspamd_html_features features;
 	/* Helper: per-domain link counts */
-	ankerl::unordered_dense::map<std::string, unsigned int> link_domain_counts;
+	ankerl::unordered_dense::map<std::string, unsigned int,
+								 rspamd::smart_str_hash_secure, rspamd::smart_str_equal>
+		link_domain_counts;
 	/* Heuristic weights for button-like links */
 	ankerl::unordered_dense::map<struct rspamd_url *, float> url_button_weights;
 	/* First-party eTLD+1 derived from message (e.g. From:) */

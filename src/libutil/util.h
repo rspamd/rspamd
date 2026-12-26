@@ -435,6 +435,15 @@ void rspamd_uuid_v7_patch_uid(char uuid[37], const char *tag, gsize tag_len);
 int rspamd_shmem_mkstemp(char *pattern);
 
 /**
+ * Create a shared memory segment without a name: it takes no space in /dev/shm
+ * and is released with its last descriptor and mapping, but it cannot be opened
+ * by another process
+ * @param tag name to show in /proc
+ * @return opened descriptor or -1 if it is not supported or in case of error
+ */
+int rspamd_shmem_anonymous(const char *tag);
+
+/**
  * Return jittered time value
  */
 double rspamd_time_jitter(double in, double jitter);

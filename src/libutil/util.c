@@ -1729,6 +1729,19 @@ void rspamd_uuid_v7_patch_uid(char uuid[37], const char *tag, gsize tag_len)
 	memcpy(uuid + 24, hex + 4, 12);
 }
 
+int rspamd_shmem_anonymous(const char *tag)
+{
+#if defined(HAVE_MEMFD_CREATE)
+	return memfd_create(tag, MFD_CLOEXEC);
+#elif defined(SHM_ANON)
+	return shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
+#else
+	errno = ENOSYS;
+
+	return -1;
+#endif
+}
+
 int rspamd_shmem_mkstemp(char *pattern)
 {
 	static const unsigned int max_attempts = 1024;
