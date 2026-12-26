@@ -851,7 +851,13 @@ void rspamd_tokenize_meta_words(struct rspamd_task *task)
 		addr = g_ptr_array_index(MESSAGE_FIELD(task, from_mime), 0);
 
 		if (addr->name) {
+			gsize nsubject = task->meta_words.a ? kv_size(task->meta_words) : 0;
+
 			rspamd_add_metawords_from_str(addr->name, strlen(addr->name), task);
+
+			for (gsize j = nsubject; j < kv_size(task->meta_words); j++) {
+				kv_A(task->meta_words, j).flags |= RSPAMD_STAT_TOKEN_FLAG_FROM_NAME;
+			}
 		}
 	}
 
