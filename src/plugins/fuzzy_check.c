@@ -788,6 +788,14 @@ fuzzy_tcp_connection_free(struct fuzzy_tcp_connection *conn)
 		g_free(conn->server_name);
 	}
 
+	if (conn->addr) {
+		rspamd_inet_address_free(conn->addr);
+	}
+
+	if (conn->server) {
+		rspamd_upstream_unref(conn->server);
+	}
+
 	g_free(conn);
 }
 
@@ -889,9 +897,10 @@ fuzzy_tcp_connect_async(struct fuzzy_rule *rule,
 	/* Create connection structure */
 	conn = fuzzy_tcp_connection_new(rule, task->event_loop);
 	conn->fd = fd;
-	conn->server = upstream;
+	/* An upstream and its addresses might be replaced when DNS is resolved again */
+	conn->server = rspamd_upstream_ref(upstream);
 	conn->server_name = g_strdup(rspamd_upstream_name(upstream));
-	conn->addr = addr;
+	conn->addr = rspamd_inet_address_copy(addr, NULL);
 	conn->connecting = TRUE;
 	conn->connect_start = rspamd_get_calendar_ticks();
 
