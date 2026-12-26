@@ -577,8 +577,21 @@ namespace {
  */
 struct symcache_slow_timer_fixture : symcache_profile_fixture {
 	bool session_finished = false;
-	bool dependent_started = false;
-	bool dependent_started_in_time = false;
+	unsigned int dependent_started = 0;
+	/* DEPENDENT finishes PENDING, and this must not finish the session */
+	bool dependent_finishes_pending = false;
+	bool finished_in_dependent = false;
+
+	symcache_slow_timer_fixture()
+	{
+		/* Do not depend on the resolution of the coarse clock */
+		clock.attach_loop(loop);
+	}
+
+	~symcache_slow_timer_fixture()
+	{
+		clock.attach_loop(nullptr);
+	}
 
 	void start(double item_time)
 	{
@@ -622,8 +635,11 @@ struct symcache_slow_timer_fixture : symcache_profile_fixture {
 	static void dependent_callback(struct rspamd_task *task, struct rspamd_symcache_dynamic_item *item, gpointer ud)
 	{
 		auto *fx = static_cast<symcache_slow_timer_fixture *>(ud);
-		fx->dependent_started = true;
-		fx->dependent_started_in_time = !fx->session_finished;
+		fx->dependent_started++;
+		if (fx->dependent_finishes_pending) {
+			fx->finish("PENDING");
+			fx->finished_in_dependent = fx->session_finished;
+		}
 		rspamd_symcache_item_async_inc(task, item, "unit-test");
 		rspamd_symcache_item_async_dec_check(task, item, "unit-test");
 	}
@@ -641,7 +657,7 @@ TEST_SUITE("symcache_slow_timer")
 		fx.finish("GATE");
 		/* PENDING and the idle timer */
 		CHECK(rspamd_session_events_pending(fx.task->s) == 2);
-		CHECK_FALSE(fx.dependent_started);
+		CHECK(fx.dependent_started == 0);
 
 		fx.finish("PENDING");
 		CHECK_FALSE(fx.session_finished);
@@ -650,8 +666,49 @@ TEST_SUITE("symcache_slow_timer")
 		fx.clock.advance(0.2);
 		ev_run(fx.loop, EVRUN_NOWAIT);
 		CHECK(fx.session_finished);
-		CHECK(fx.dependent_started);
-		CHECK(fx.dependent_started_in_time);
+		CHECK(fx.dependent_started == 0);
+
+		/* The stage loop that a worker runs at the end of the session */
+		CHECK(fx.run_filters());
+		CHECK(fx.dependent_started == 1);
+	}
+
+	TEST_CASE("the idle timer starts the dependents if other events are pending")
+	{
+		symcache_slow_timer_fixture fx;
+
+		fx.start(0.5);
+		fx.finish("GATE");
+		CHECK(rspamd_session_events_pending(fx.task->s) == 2);
+		CHECK(fx.dependent_started == 0);
+
+		fx.clock.advance(0.2);
+		ev_run(fx.loop, EVRUN_NOWAIT);
+		CHECK_FALSE(fx.session_finished);
+		CHECK(fx.dependent_started == 1);
+		/* Only PENDING */
+		CHECK(rspamd_session_events_pending(fx.task->s) == 1);
+
+		fx.finish("PENDING");
+		CHECK(fx.session_finished);
+		CHECK(fx.run_filters());
+		CHECK(fx.dependent_started == 1);
+	}
+
+	TEST_CASE("the idle timer holds the session while the dependents are started")
+	{
+		symcache_slow_timer_fixture fx;
+
+		fx.dependent_finishes_pending = true;
+		fx.start(0.5);
+		fx.finish("GATE");
+		CHECK(rspamd_session_events_pending(fx.task->s) == 2);
+
+		fx.clock.advance(0.2);
+		ev_run(fx.loop, EVRUN_NOWAIT);
+		CHECK(fx.dependent_started == 1);
+		CHECK_FALSE(fx.finished_in_dependent);
+		CHECK(fx.session_finished);
 	}
 
 	TEST_CASE("a fast item is not slow when it starts after 65536 ms")
@@ -663,7 +720,7 @@ TEST_SUITE("symcache_slow_timer")
 		fx.finish("GATE");
 		/* Only PENDING: no idle timer */
 		CHECK(rspamd_session_events_pending(fx.task->s) == 1);
-		CHECK(fx.dependent_started);
+		CHECK(fx.dependent_started == 1);
 	}
 }
 

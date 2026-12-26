@@ -1137,6 +1137,8 @@ struct rspamd_symcache_delayed_cbdata {
 	symcache_runtime *runtime;
 	struct rspamd_async_event *event;
 	struct ev_timer tm;
+	/* Set when `slow_status` does not belong to this timer any longer */
+	bool resumed;
 };
 
 static void
@@ -1145,7 +1147,9 @@ rspamd_symcache_delayed_item_fin(gpointer ud)
 	auto *cbd = (struct rspamd_symcache_delayed_cbdata *) ud;
 
 	cbd->event = nullptr;
-	cbd->runtime->unset_slow();
+	if (!cbd->resumed) {
+		cbd->runtime->unset_slow();
+	}
 	ev_timer_stop(cbd->task->event_loop, &cbd->tm);
 }
 
@@ -1155,17 +1159,27 @@ rspamd_symcache_delayed_item_cb(EV_P_ ev_timer *w, int what)
 	auto *cbd = (struct rspamd_symcache_delayed_cbdata *) w->data;
 
 	if (cbd->event) {
+		auto *task = cbd->task;
 		/*
-		 * Must precede the removal of the event: if it is the last one, the
-		 * session is finished and the task might be freed along with `cbd`
+		 * If this event is the last one, then its removal finishes the session,
+		 * and the stage loop starts the dependents with all other rules that
+		 * wait for this timer. Otherwise, start them here: they might finish the
+		 * other events, so this one has to hold the session until they return.
 		 */
-		cbd->runtime->process_item_rdeps(cbd->task, cbd->item);
+		if (rspamd_session_events_pending(task->s) > 1) {
+			/* A slow dependent can enable its own timer */
+			cbd->runtime->unset_slow();
+			cbd->resumed = true;
+			cbd->runtime->process_item_rdeps(task, cbd->item);
+		}
 
-		cbd->event = nullptr;
+		if (cbd->event) {
+			cbd->event = nullptr;
 
-		/* Timer will be stopped here; `has_slow` is also reset there */
-		rspamd_session_remove_event(cbd->task->s,
-									rspamd_symcache_delayed_item_fin, cbd);
+			/* Timer will be stopped here; the task might be freed along with `cbd` */
+			rspamd_session_remove_event(task->s,
+										rspamd_symcache_delayed_item_fin, cbd);
+		}
 	}
 }
 
