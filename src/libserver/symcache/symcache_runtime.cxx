@@ -1155,13 +1155,17 @@ rspamd_symcache_delayed_item_cb(EV_P_ ev_timer *w, int what)
 	auto *cbd = (struct rspamd_symcache_delayed_cbdata *) w->data;
 
 	if (cbd->event) {
+		/*
+		 * Must precede the removal of the event: if it is the last one, the
+		 * session is finished and the task might be freed along with `cbd`
+		 */
+		cbd->runtime->process_item_rdeps(cbd->task, cbd->item);
+
 		cbd->event = nullptr;
 
 		/* Timer will be stopped here; `has_slow` is also reset there */
 		rspamd_session_remove_event(cbd->task->s,
 									rspamd_symcache_delayed_item_fin, cbd);
-
-		cbd->runtime->process_item_rdeps(cbd->task, cbd->item);
 	}
 }
 

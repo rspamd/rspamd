@@ -568,4 +568,103 @@ TEST_SUITE("symcache_profile")
 	}
 }
 
+namespace {
+
+/*
+ * Two asynchronous items, GATE and PENDING, and ITEM that starts when GATE is
+ * done; DEPENDENT waits for ITEM. The idle timer is enabled if ITEM is slow,
+ * as PENDING is still in flight.
+ */
+struct symcache_slow_timer_fixture : symcache_profile_fixture {
+	bool session_finished = false;
+	bool dependent_started = false;
+	bool dependent_started_in_time = false;
+
+	void start(double item_time)
+	{
+		add("GATE", 0.0, true);
+		add("PENDING", 0.0, true);
+		add("ITEM", item_time);
+		rspamd_symcache_add_symbol(cache, "DEPENDENT", 0, dependent_callback, this, SYMBOL_TYPE_NORMAL, -1);
+		rspamd_symcache_add_delayed_dependency(cache, "ITEM", "GATE", FALSE);
+		rspamd_symcache_add_delayed_dependency(cache, "DEPENDENT", "ITEM", FALSE);
+		init();
+		make_task();
+		/* The coarse timing is always enabled for a large message */
+		task->msg.len = 3 * 1024 * 1024;
+		task->s = rspamd_session_create(task->task_pool, session_fin, nullptr, nullptr, this);
+
+		CHECK_FALSE(run_filters());
+		/* An item is marked as asynchronous and pending on its second event */
+		for (const auto *name: {"GATE", "PENDING"}) {
+			auto *item = cbdata[name].item;
+			REQUIRE(item != nullptr);
+			rspamd_symcache_item_async_inc(task, item, "unit-test");
+			rspamd_symcache_item_async_dec(task, item, "unit-test");
+		}
+		CHECK(rspamd_session_events_pending(task->s) == 2);
+	}
+
+	void finish(const char *name)
+	{
+		auto &cbd = cbdata[name];
+		REQUIRE(cbd.item != nullptr);
+		rspamd_symcache_item_async_dec_check(task, cbd.item, "unit-test");
+		rspamd_session_remove_event(task->s, profile_event_fin, &cbd);
+	}
+
+	static gboolean session_fin(gpointer ud)
+	{
+		static_cast<symcache_slow_timer_fixture *>(ud)->session_finished = true;
+		return TRUE;
+	}
+
+	static void dependent_callback(struct rspamd_task *task, struct rspamd_symcache_dynamic_item *item, gpointer ud)
+	{
+		auto *fx = static_cast<symcache_slow_timer_fixture *>(ud);
+		fx->dependent_started = true;
+		fx->dependent_started_in_time = !fx->session_finished;
+		rspamd_symcache_item_async_inc(task, item, "unit-test");
+		rspamd_symcache_item_async_dec_check(task, item, "unit-test");
+	}
+};
+
+}// namespace
+
+TEST_SUITE("symcache_slow_timer")
+{
+	TEST_CASE("the idle timer does not use the task after the end of the session")
+	{
+		symcache_slow_timer_fixture fx;
+
+		fx.start(0.5);
+		fx.finish("GATE");
+		/* PENDING and the idle timer */
+		CHECK(rspamd_session_events_pending(fx.task->s) == 2);
+		CHECK_FALSE(fx.dependent_started);
+
+		fx.finish("PENDING");
+		CHECK_FALSE(fx.session_finished);
+
+		/* The last event: a worker may free the task when the session is finished */
+		fx.clock.advance(0.2);
+		ev_run(fx.loop, EVRUN_NOWAIT);
+		CHECK(fx.session_finished);
+		CHECK(fx.dependent_started);
+		CHECK(fx.dependent_started_in_time);
+	}
+
+	TEST_CASE("a fast item is not slow when it starts after 65536 ms")
+	{
+		symcache_slow_timer_fixture fx;
+
+		fx.start(0.0);
+		fx.clock.advance(66.0);
+		fx.finish("GATE");
+		/* Only PENDING: no idle timer */
+		CHECK(rspamd_session_events_pending(fx.task->s) == 1);
+		CHECK(fx.dependent_started);
+	}
+}
+
 #endif

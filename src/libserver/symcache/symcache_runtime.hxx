@@ -77,10 +77,10 @@ static inline auto item_status_to_str(cache_item_status status) -> const char *
  * length
  */
 struct cache_dynamic_item {
-	std::uint16_t start_msec; /* Relative to task time */
-	cache_item_status status;
-	std::uint8_t timed; /* Non-zero if start_msec was stamped when the item started */
-	std::uint32_t async_events;
+	std::uint32_t start_msec : 31; /* Relative to task time */
+	std::uint32_t timed : 1;       /* Non-zero if start_msec was stamped when the item started */
+	std::uint32_t async_events : 24;
+	cache_item_status status : 8;
 };
 
 static_assert(sizeof(cache_dynamic_item) == sizeof(std::uint64_t));
