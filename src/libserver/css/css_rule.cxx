@@ -1127,6 +1127,24 @@ auto css_declarations_block::compile_layer(rspamd::html::html_block &out, bool i
 
 void css_rule::add_value(const css_value &value)
 {
+	if (prop.type == css_property_type::PROPERTY_FONT || prop.type == css_property_type::PROPERTY_BACKGROUND) {
+		/*
+		 * compile_layer takes the last color and the first size of a
+		 * shorthand, so one value of each type is kept
+		 */
+		auto same_type = std::find_if(values.begin(), values.end(), [&value](const auto &v) {
+			return v.value.index() == value.value.index();
+		});
+
+		if (same_type != values.end()) {
+			if (value.to_color()) {
+				*same_type = value;
+			}
+
+			return;
+		}
+	}
+
 	values.push_back(value);
 }
 
@@ -1661,6 +1679,48 @@ TEST_SUITE("css")
 
 		for (const auto &c: cases) {
 			CHECK_MESSAGE(style_is_hidden(pool, c.first) == c.second, std::string{c.first});
+		}
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("shorthands keep only the values that are used")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "css", 0);
+		const css_color blue{0, 0, 255}, white{255, 255, 255};
+
+		struct shorthand_case {
+			const char *style;
+			css_property_type prop;
+			std::size_t nvalues;
+			int font_size; /* -1 if not set */
+			std::optional<css_color> fg, bg;
+		};
+		const std::vector<shorthand_case> cases{
+			{"font:red 12px #fff 14px 0 blue Arial", css_property_type::PROPERTY_FONT, 2, 12, blue, std::nullopt},
+			{"font:12px 14px 16px", css_property_type::PROPERTY_FONT, 1, 12, std::nullopt, std::nullopt},
+			{"font:red #fff blue", css_property_type::PROPERTY_FONT, 1, -1, blue, std::nullopt},
+			{"font:red 12px blue; color:white", css_property_type::PROPERTY_FONT, 2, 12, white, std::nullopt},
+			{"background:red url(a) no-repeat #fff 10px blue", css_property_type::PROPERTY_BACKGROUND, 1, -1, std::nullopt, blue},
+		};
+
+		for (const auto &c: cases) {
+			auto res = process_declaration_tokens(pool, get_rules_parser_functor(pool, c.style));
+			auto rule = res->get_rules().find(css_rule{css_property{c.prop}});
+			auto *block = res->compile_to_block(pool);
+
+			REQUIRE(rule != res->get_rules().end());
+			CHECK_MESSAGE((*rule)->get_values().size() == c.nvalues, std::string{c.style});
+			CHECK_MESSAGE((block->font_mask ? block->font_size : -1) == c.font_size, std::string{c.style});
+			CHECK_MESSAGE((block->fg_color_mask != 0) == c.fg.has_value(), std::string{c.style});
+			CHECK_MESSAGE((block->bg_color_mask != 0) == c.bg.has_value(), std::string{c.style});
+
+			if (c.fg) {
+				CHECK_MESSAGE(block->fg_color == *c.fg, std::string{c.style});
+			}
+			if (c.bg) {
+				CHECK_MESSAGE(block->bg_color == *c.bg, std::string{c.style});
+			}
 		}
 
 		rspamd_mempool_delete(pool);

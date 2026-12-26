@@ -121,6 +121,41 @@ TEST_SUITE("html_cta_scoring")
 		CHECK(fx.weight_for("https://example.com/hidden") == doctest::Approx(0.0f));
 	}
 
+	TEST_CASE("action words in the text of a link")
+	{
+		auto weight_of_text = [](const std::string &text) {
+			return html_fixture{"<html><body><a href=\"https://example.com/\">" + text + "</a></body></html>"}
+				.weight_for("https://example.com/");
+		};
+		const std::string pad(20, 'x');
+		const auto plain = weight_of_text(pad);
+
+		for (const std::string word: {"buy", "purchase", "order", "checkout", "pay", "confirm", "verify",
+									  "update", "login", "log in", "sign in", "sign up", "signup", "register",
+									  "download", "upgrade", "continue", "next", "open", "submit", "apply",
+									  "approve", "activate", "subscribe"}) {
+			CAPTURE(word);
+			auto upper = word;
+			upper[0] = g_ascii_toupper(upper[0]);
+
+			/* At any place of the text, in any case, after its own beginning */
+			for (const auto &text: {word + pad, pad + word, pad + upper + pad, pad + word.substr(0, 2) + word}) {
+				CAPTURE(text);
+				CHECK(weight_of_text(text) == doctest::Approx(plain + 0.18));
+			}
+
+			/* A part of the word is another word */
+			auto other_end = word, other_start = word;
+			other_end.back() = 'z';
+			other_start.front() = 'z';
+			CHECK(weight_of_text(pad + other_end) == doctest::Approx(plain));
+			CHECK(weight_of_text(pad + other_start) == doctest::Approx(plain));
+		}
+
+		/* The end of one word and the start of the next one in the list are not a word */
+		CHECK(weight_of_text(pad + "urchaseorde") == doctest::Approx(plain));
+	}
+
 	TEST_CASE("missing closing tags do not prevent later valid pairs")
 	{
 		for (const auto *name: {"b", "custom-tag"}) {

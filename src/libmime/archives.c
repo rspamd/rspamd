@@ -20,6 +20,7 @@
 #include "archives.h"
 #include "libserver/worker_activity.h"
 #include "libmime/mime_encoding.h"
+#include "contrib/libucl/khash.h"
 #include "rspamd_simdutf.h"
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
@@ -3720,6 +3721,16 @@ rspamd_archive_rar5_add_file(struct rspamd_task *task, struct rspamd_archive *ar
 			rspamd_archive_file_add_unrar_utf_name(task, arch, f, name, len));
 }
 
+/* Where a walk over extra records gets to, by the place where it starts */
+static inline khint_t
+rspamd_rar5_jump_hash(uint64_t key)
+{
+	/* The places are often at the starts of blocks, so all bits of them are mixed */
+	return (khint_t) ((key * (rspamd_hash_seed_secure() | 1)) >> 32);
+}
+
+KHASH_INIT(rspamd_rar5_jumps, uint64_t, uint64_t, true, rspamd_rar5_jump_hash, kh_int64_hash_equal);
+
 /*
  * unrar's quick open cache: a service header named QO, which a locator of
  * the main header points to, holds copies of headers. unrar reads a header
@@ -3745,6 +3756,13 @@ struct rspamd_rar5_qo {
 	uint64_t work; /* copies and reads, and 64 bytes of copies checked */
 	gboolean loaded;
 	gboolean used; /* a cache has been loaded */
+	/* The header that the last locator points to, as main headers can share it */
+	uint64_t svc_pos;   /* where it is, 0 for none */
+	uint64_t svc_start; /* its data, and their unpacked size */
+	uint64_t svc_size;
+	gboolean svc_cache; /* it is a cache that unrar loads */
+	/* For the extra records of these headers, as headers can share them, too */
+	khash_t(rspamd_rar5_jumps) * jumps;
 };
 
 /* unrar's ReadBuffer: the next chunk of the cache data */
@@ -3994,14 +4012,57 @@ rspamd_rar5_unrar_read(const unsigned char *begin, uint64_t file_len, struct rsp
 }
 
 /*
- * Whether unrar takes a file or service header as encrypted: an encryption
- * record of version 0 and at most 2^24 rounds, in an extra area at the end
- * of the header that starts after the name
+ * An extra record of a file or service header as unrar reads it: goes to
+ * the next one, or returns FALSE when it is the last one that is read,
+ * which is broken or an encryption record of version 0 and at most 2^24
+ * rounds. It takes at most RSPAMD_RAR5_EXTRA_READ bytes, 4 numbers and
+ * the rounds, to tell that
+ */
+#define RSPAMD_RAR5_EXTRA_READ 41
+
+static gboolean
+rspamd_rar5_unrar_extra_next(struct rspamd_rar_raw *raw, gboolean *encrypted)
+{
+	uint64_t field_size = rspamd_rar_raw_getv(raw), field_end;
+
+	if (field_size == 0 || field_size > raw->size - raw->pos) {
+		return FALSE;
+	}
+
+	field_end = raw->pos + field_size;
+	field_size = rspamd_rar_raw_getv(raw);
+
+	if (raw->pos > field_end) {
+		/* The type runs past the record */
+		return FALSE;
+	}
+
+	if (field_size == 0x01 && rspamd_rar_raw_getv(raw) == 0) {
+		/* Flags, then the rounds */
+		(void) rspamd_rar_raw_getv(raw);
+
+		if (rspamd_rar_raw_get1(raw) <= 24) {
+			*encrypted = TRUE;
+
+			return FALSE;
+		}
+	}
+
+	raw->pos = field_end;
+
+	return TRUE;
+}
+
+/*
+ * Whether unrar takes a file or service header as encrypted, by the
+ * records of an extra area at the end of the header that starts after the
+ * name
  */
 static gboolean
 rspamd_rar5_unrar_encrypted(const struct rspamd_rar_raw *hraw, uint64_t extra_sz, gsize name_end)
 {
 	struct rspamd_rar_raw raw = *hraw;
+	gboolean encrypted = FALSE;
 
 	if (extra_sz == 0 || raw.size - extra_sz < name_end) {
 		return FALSE;
@@ -4009,35 +4070,10 @@ rspamd_rar5_unrar_encrypted(const struct rspamd_rar_raw *hraw, uint64_t extra_sz
 
 	raw.pos = raw.size - extra_sz;
 
-	while (raw.size - raw.pos >= 2) {
-		uint64_t field_size = rspamd_rar_raw_getv(&raw), field_end;
-
-		if (field_size == 0 || field_size > raw.size - raw.pos) {
-			break;
-		}
-
-		field_end = raw.pos + field_size;
-
-		field_size = rspamd_rar_raw_getv(&raw);
-
-		if (raw.pos > field_end) {
-			/* The type runs past the record */
-			break;
-		}
-
-		if (field_size == 0x01 && rspamd_rar_raw_getv(&raw) == 0) {
-			/* Flags, then the rounds */
-			(void) rspamd_rar_raw_getv(&raw);
-
-			if (rspamd_rar_raw_get1(&raw) <= 24) {
-				return TRUE;
-			}
-		}
-
-		raw.pos = field_end;
+	while (raw.size - raw.pos >= 2 && rspamd_rar5_unrar_extra_next(&raw, &encrypted)) {
 	}
 
-	return FALSE;
+	return encrypted;
 }
 
 /* Whether unrar reads a name as want: UTF-8 as it decodes it, up to a NUL or a byte it cannot read */
@@ -4305,25 +4341,99 @@ rspamd_archive_rar5_unrar_parse(struct rspamd_task *task, struct rspamd_archive 
 	return TRUE;
 }
 
+/* The sizes of the blocks, as powers of 2, that a walk over extra records goes through at once */
+#define RSPAMD_RAR5_JUMP_SMALL 9
+#define RSPAMD_RAR5_JUMP_LARGE 15
+
 /*
- * The quick open cache that a locator points to: a whole service header
- * named QO, not encrypted, whose data are the copies. unrar reads that
- * header from the archive, then goes back to save_pos. subhead_enc is
- * whether the last service header read is encrypted
+ * Where a walk over extra records from pos gets to in the archive: to the
+ * first record past the block that pos is in, or to the record where the
+ * walk ends. The answers that take many steps are kept
+ */
+static uint64_t
+rspamd_rar5_extra_jump(khash_t(rspamd_rar5_jumps) * jumps, const unsigned char *begin,
+					   uint64_t file_len, uint64_t pos, unsigned int shift)
+{
+	uint64_t key = pos << 1 | (shift == RSPAMD_RAR5_JUMP_LARGE), cur = pos, next;
+	uint64_t block_end = ((pos >> shift) + 1) << shift;
+	unsigned int steps = 0;
+	khiter_t k = kh_get(rspamd_rar5_jumps, jumps, key);
+	int r;
+
+	if (k != kh_end(jumps)) {
+		return kh_value(jumps, k);
+	}
+
+	while (cur < block_end) {
+		if (shift == RSPAMD_RAR5_JUMP_LARGE) {
+			next = rspamd_rar5_extra_jump(jumps, begin, file_len, cur, RSPAMD_RAR5_JUMP_SMALL);
+		}
+		else {
+			struct rspamd_rar_raw raw = {begin, file_len, cur, file_len};
+			gboolean encrypted;
+
+			next = rspamd_rar5_unrar_extra_next(&raw, &encrypted) ? raw.pos : cur;
+		}
+
+		if (next == cur) {
+			break;
+		}
+
+		cur = next;
+		steps++;
+	}
+
+	if (steps >= 16) {
+		k = kh_put(rspamd_rar5_jumps, jumps, key, &r);
+		kh_value(jumps, k) = cur;
+	}
+
+	return cur;
+}
+
+/*
+ * The extra area of a header in the archive from its first record at pos up
+ * to end: a later record, such that the walk from there tells the same. The
+ * records before it are whole and do not depend on where the header ends
+ */
+static uint64_t
+rspamd_rar5_extra_skip(khash_t(rspamd_rar5_jumps) * jumps, const unsigned char *begin,
+					   uint64_t file_len, uint64_t pos, uint64_t end)
+{
+	static const unsigned int shifts[] = {RSPAMD_RAR5_JUMP_LARGE, RSPAMD_RAR5_JUMP_SMALL};
+	unsigned int i;
+
+	for (i = 0; i < G_N_ELEMENTS(shifts); i++) {
+		while ((((pos >> shifts[i]) + 1) << shifts[i]) + RSPAMD_RAR5_EXTRA_READ <= end) {
+			uint64_t next = rspamd_rar5_extra_jump(jumps, begin, file_len, pos, shifts[i]);
+
+			if (next == pos || next + RSPAMD_RAR5_EXTRA_READ > end) {
+				break;
+			}
+
+			pos = next;
+		}
+	}
+
+	return pos;
+}
+
+/*
+ * Reads the header at qo_pos, that a locator points to: a quick open cache
+ * is a whole service header named QO, not encrypted, whose data are the
+ * copies. What it is depends on the bytes of the archive only
  */
 static void
-rspamd_rar5_qo_load(struct rspamd_rar5_qo *qo, const unsigned char *begin, uint64_t file_len,
-					uint64_t qo_pos, uint64_t save_pos, gboolean *subhead_enc)
+rspamd_rar5_qo_read_header(struct rspamd_rar5_qo *qo, const unsigned char *begin, uint64_t file_len,
+						   uint64_t qo_pos)
 {
 	struct rspamd_rar5_hdr hdr;
 	struct rspamd_rar_raw raw;
-	uint64_t flags, extra_sz = 0, data_sz = 0, file_flags, unp_size, name_len, start;
-	gsize name_off;
+	uint64_t flags, extra_sz = 0, data_sz = 0, file_flags, unp_size, name_len;
+	gsize name_off, name_end;
 
-	qo->loaded = FALSE;
-	qo->begin = begin;
-	qo->file_len = file_len;
-	qo->phys = save_pos;
+	qo->svc_pos = qo_pos;
+	qo->svc_cache = FALSE;
 
 	if (rspamd_rar5_unrar_read(begin, file_len, NULL, qo_pos, NULL, &hdr) != RSPAMD_RAR5_READ_OK) {
 		return;
@@ -4368,14 +4478,27 @@ rspamd_rar5_qo_load(struct rspamd_rar5_qo *qo, const unsigned char *begin, uint6
 	(void) rspamd_rar_raw_getv(&raw);
 	name_len = rspamd_rar_raw_getv(&raw);
 	name_off = raw.pos;
-	/* The last service header read: whether it is encrypted */
-	*subhead_enc = rspamd_rar5_unrar_encrypted(
-		&raw, extra_sz, name_off + (name_off < raw.size ? MIN(raw.size - name_off, MIN(name_len, 0x10000)) : 0));
+	name_end = name_off + (name_off < raw.size ? MIN(raw.size - name_off, MIN(name_len, 0x10000)) : 0);
 
 	if (data_sz > (uint64_t) G_MAXINT64 - qo_pos - hdr.size ||
-		!rspamd_rar5_unrar_name_is(&raw, name_off, name_len, "QO") || *subhead_enc) {
-		/* Broken, another service, or encrypted (unrar needs the password) */
+		!rspamd_rar5_unrar_name_is(&raw, name_off, name_len, "QO")) {
+		/* Broken, or another service */
 		return;
+	}
+
+	if (extra_sz > 0 && raw.size - extra_sz >= name_end) {
+		uint64_t end = qo_pos + hdr.size;
+
+		if (qo->jumps == NULL) {
+			qo->jumps = kh_init(rspamd_rar5_jumps);
+		}
+
+		extra_sz = end - rspamd_rar5_extra_skip(qo->jumps, begin, file_len, end - extra_sz, end);
+
+		if (rspamd_rar5_unrar_encrypted(&raw, extra_sz, name_end)) {
+			/* unrar needs the password */
+			return;
+		}
 	}
 
 	if (file_flags & 0x8) {
@@ -4383,10 +4506,38 @@ rspamd_rar5_qo_load(struct rspamd_rar5_qo *qo, const unsigned char *begin, uint6
 		unp_size = G_MAXUINT64;
 	}
 
-	start = qo_pos + hdr.size;
+	qo->svc_start = qo_pos + hdr.size;
+	qo->svc_size = unp_size;
+	qo->svc_cache = TRUE;
+}
+
+/*
+ * The quick open cache that a locator points to. unrar reads its header
+ * from the archive, then goes back to save_pos. subhead_enc is whether the
+ * last service header read is encrypted
+ */
+static void
+rspamd_rar5_qo_load(struct rspamd_rar5_qo *qo, const unsigned char *begin, uint64_t file_len,
+					uint64_t qo_pos, uint64_t save_pos, gboolean *subhead_enc)
+{
+	qo->loaded = FALSE;
+	qo->begin = begin;
+	qo->file_len = file_len;
+	qo->phys = save_pos;
+
+	if (qo->svc_pos != qo_pos) {
+		rspamd_rar5_qo_read_header(qo, begin, file_len, qo_pos);
+	}
+
+	if (!qo->svc_cache) {
+		return;
+	}
+
+	/* subhead_enc matters only when a cache is loaded, and this header is not encrypted then */
+	*subhead_enc = FALSE;
 	qo->qo_pos = qo_pos;
-	qo->data_start = start;
-	qo->raw_size = unp_size;
+	qo->data_start = qo->svc_start;
+	qo->raw_size = qo->svc_size;
 	qo->loaded = qo->used = TRUE;
 	rspamd_rar5_qo_rewind(qo);
 }
@@ -4589,6 +4740,10 @@ rspamd_archive_rar5_unrar_qo(struct rspamd_task *task, struct rspamd_archive *ar
 
 	g_hash_table_unref(unique);
 	g_byte_array_free(scratch, TRUE);
+
+	if (qo.jumps) {
+		kh_destroy(rspamd_rar5_jumps, qo.jumps);
+	}
 
 	return fits;
 }

@@ -500,4 +500,114 @@ context("Rar archive listing", function()
       assert_equal("file", names_of(rar)["payload.exe"], "case " .. i)
     end
   end)
+
+  -- A number of the rar 5 format in len bytes
+  local function vint(v, len)
+    local res = {}
+    for i = 1, len do
+      res[i] = string.char(v % 128 + (i < len and 128 or 0))
+      v = math.floor(v / 128)
+    end
+    return table.concat(res)
+  end
+
+  -- The first 23 bytes of a service header named QO, that has rest more bytes and ends with an extra area
+  local function rar5_qo_header(rest, extra_len, data_len)
+    local body = "\3\3" .. vint(extra_len, 3) .. vint(data_len, 3) .. "\8\0\0\0\0\2QO"
+    assert(#body == 16)
+    return "\0\0\0\0" .. vint(#body + rest, 3) .. body
+  end
+
+  -- A rar 5 archive of n main headers, each with a locator. The last of them points to a quick
+  -- open cache, a header with the extra area `extra` and data that tell of copied.exe in place of
+  -- payload.exe. The others point to n - 1 headers of other caches, that share their bytes: each
+  -- of them starts later and ends earlier than the one before it, the first ends after `extra`, too.
+  -- Returns the names in the archive, and whether it is obfuscated
+  local function rar5_with_caches(n, extra)
+    local nshared = n - 1
+    local first = 8 + 16 * n
+    local shared = nshared > 0 and extra or ""
+    local qo_pos = first + 23 * nshared + #shared
+    local res = { "Rar!\26\7\1\0" }
+
+    for i = 1, n do
+      local target = i < n and first + 23 * (i - 1) or qo_pos
+      res[#res + 1] = "\0\0\0\0\11\1\1\7\0\6\1\1" .. vint(target - (8 + 16 * (i - 1)), 4)
+    end
+    for i = 1, nshared do
+      local extra_len = math.max(#shared - (i - 1), 0)
+      res[#res + 1] = rar5_qo_header(23 * (nshared - i) + extra_len, extra_len, 0)
+    end
+
+    local file = rar5_block("\2\0\0\0\32\0\0\10copied.exe")
+    -- The place of the copied header back from the header of the cache, as 64 bits, is below zero
+    local bytes, v = {}, -(23 + #extra + 64)
+    for i = 1, 9 do
+      bytes[i] = string.char(v % 128 + 128)
+      v = math.floor(v / 128)
+    end
+    local copy = rar5_block("\0" .. table.concat(bytes) .. "\1" .. string.char(#file) .. file)
+    res[#res + 1] = shared
+    res[#res + 1] = rar5_qo_header(#extra, #extra, 64)
+    res[#res + 1] = extra
+    res[#res + 1] = copy .. string.rep("\0", 64 - #copy)
+    res[#res + 1] = rar5_file("payload.exe", "MZ")
+    res[#res + 1] = rar5_end
+
+    local task = archive_task(table.concat(res))
+    local arch, names = task:get_archives()[1], {}
+    for _, f in ipairs(arch:get_files_full()) do
+      names[f.name] = true
+    end
+    local obfuscated = arch:is_obfuscated()
+    task:destroy()
+
+    return names, obfuscated
+  end
+
+  test("extra records of a rar 5 quick open cache", function()
+    -- Records of an unknown type without data, an encryption record, and a long record
+    local plain, crypt = string.rep("\1\2", 20000), "\4\1\0\0\15"
+    local long = vint(50001, 3) .. "\3" .. string.rep("\1", 50000)
+    local cases = {
+      { plain, true },
+      { string.rep("\2\3\1", 20000), true },
+      { crypt .. plain, false },
+      { plain .. crypt .. plain, false },
+      { plain .. crypt, false },
+      { long .. plain .. long .. plain, true },
+      { "\1\3" .. long .. plain .. long .. crypt, false },
+      -- An encryption record of another version, or with too many rounds
+      { plain .. "\2\1\1" .. plain .. "\4\1\0\0\25", true },
+      -- What follows a broken record is not read
+      { plain .. "\0" .. crypt .. plain, true },
+      { plain .. "\1\129" .. crypt .. plain, true },
+      -- A record past the end of the header
+      { plain .. "\6\1\0\0\15", true },
+      -- unrar reads zeros past the end of the header
+      { plain .. "\1\1", false },
+      { plain .. "\2\1\128", false },
+    }
+
+    for i, case in ipairs(cases) do
+      -- The cache that the last main header points to is used, whatever the number of headers is
+      for _, n in ipairs({ 1, 2, 400 }) do
+        local names, obfuscated = rar5_with_caches(n, case[1])
+        local what = string.format("case %d, %d main headers", i, n)
+        assert_true(names["payload.exe"], what)
+        assert_equal(case[2], names["copied.exe"] or false, what)
+        assert_false(obfuscated, what)
+      end
+    end
+  end)
+
+  test("headers of rar 5 quick open caches that share a long extra area", function()
+    local start = os.clock()
+    local names, obfuscated = rar5_with_caches(30000, string.rep("\1\2", 400000))
+    assert_true(names["payload.exe"])
+    assert_true(names["copied.exe"])
+    assert_false(obfuscated)
+    -- The shared bytes are read once
+    assert_true(os.clock() - start < 20)
+  end)
 end)

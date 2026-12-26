@@ -304,4 +304,29 @@ context("PDF structure parsing", function()
     assert_nil(res)
     assert_equal('string', type(err))
   end)
+
+  test("Objects with large numbers are told apart", function()
+    local objs = {}
+
+    for _, o in ipairs({
+      { '1 0', '<< /Type /Catalog /Pages 2 0 R >>' },
+      { '2 0', '<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources << /Font << /F1 3 0 R >> >> >>' },
+      { '3 0', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>' },
+      { '4 0', '<< /Type /Page /Parent 2 0 R /Contents 1000000000000000 0 R >>' },
+      { '1000000000000000 0', 'BT /F1 12 Tf (the right text) Tj ET' },
+      { '1000000000000000 1', 'BT /F1 12 Tf (another text) Tj ET' },
+    }) do
+      local data = o[2]
+
+      if data:find('^BT') then
+        data = string.format('<< /Length %d >>\nstream\n%s\nendstream', #data, data)
+      end
+
+      objs[#objs + 1] = string.format('%s obj\n%s\nendobj\n', o[1], data)
+    end
+
+    local res = pdf.process(rspamd_text.fromstring('%PDF-1.5\n' .. table.concat(objs) ..
+        'trailer\n<< /Root 1 0 R >>\n%%EOF\n'), nil, {})
+    assert_equal('the right text\n', tostring(res.text_pages[1]))
+  end)
 end)

@@ -21,6 +21,8 @@
 #include "libserver/html/html_block.hxx"
 
 #include <algorithm>
+#include <optional>
+#include <vector>
 
 /* Keep unit tests implementation here (it'll possibly be moved outside one day) */
 #define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
@@ -35,7 +37,8 @@ class css_style_sheet::impl {
 public:
 	struct selector_entry {
 		std::unique_ptr<css_selector> selector;
-		css_declarations_block_ptr decls;
+		/* Index in `blocks`, the same for all selectors of one rule */
+		unsigned block;
 		/* Source order: at equal specificity a later rule wins */
 		unsigned order;
 		std::uint64_t specificity;
@@ -54,6 +57,27 @@ public:
 	selectors_hash class_selectors;
 	selectors_hash id_selectors;
 	selectors_bucket universal_selectors;
+	/*
+	 * The declarations of a rule and what they compile to: that depends on
+	 * nothing else, so they are compiled once, when some tag needs them
+	 */
+	struct rule_block {
+		css_declarations_block_ptr decls;
+		std::optional<html::html_block> compiled;
+
+		auto get() -> const html::html_block &
+		{
+			if (!compiled) {
+				html::html_block block{};
+
+				decls->compile_into(block);
+				compiled = block;
+			}
+
+			return *compiled;
+		}
+	};
+	std::vector<rule_block> blocks;
 	unsigned next_order = 0;
 	/* The screen views that some rule of a media query belongs to */
 	std::uint8_t conditional_views = 0;
@@ -120,7 +144,13 @@ auto css_style_sheet::add_selector_rule(std::unique_ptr<css_selector> &&selector
 	 */
 	msg_debug_css("added selector: %s", selector->debug_str().c_str());
 	auto specificity = selector->specificity();
-	bucket->push_back(impl::selector_entry{std::move(selector), std::move(decls),
+
+	if (pimpl->blocks.empty() || pimpl->blocks.back().decls != decls) {
+		pimpl->blocks.push_back(impl::rule_block{std::move(decls), std::nullopt});
+	}
+
+	bucket->push_back(impl::selector_entry{std::move(selector),
+										   static_cast<unsigned>(pimpl->blocks.size() - 1),
 										   pimpl->next_order++, specificity, media});
 }
 
@@ -155,7 +185,19 @@ auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag,
 				return;
 			}
 			if (entry.selector->matches(tag, budget)) {
-				matched.push_back(&entry);
+				if (!matched.empty() && matched.back()->block == entry.block &&
+					matched.back()->specificity == entry.specificity) {
+					/*
+					 * Selectors of one rule stand together in the cascade if
+					 * they are of the same specificity, and the same block
+					 * adds nothing when it is merged twice in a row
+					 */
+					matched.back() = &entry;
+				}
+				else {
+					matched.push_back(&entry);
+				}
+
 				has_conditional = has_conditional ||
 								  !(entry.media & css_media_bit(css_media_view::base));
 			}
@@ -236,10 +278,9 @@ auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag,
 
 	/*
 	 * Cascade: the most specific selector wins, source order breaks ties.
-	 * The winner is compiled into the block returned to the caller; the
-	 * others are compiled into a temporary and only fill in what the
-	 * block leaves undefined, so a tag costs one pool allocation however
-	 * many rules match it
+	 * The winner is copied into the block returned to the caller; the
+	 * others only fill in what the block leaves undefined, so a tag costs
+	 * one pool allocation however many rules match it
 	 */
 	std::stable_sort(matched.begin(), matched.end(),
 					 [](const impl::selector_entry *a, const impl::selector_entry *b) {
@@ -252,13 +293,13 @@ auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag,
 						 return a->order > b->order;
 					 });
 
-	auto *res = matched.front()->decls->compile_to_block(pool);
+	auto *res = rspamd_mempool_alloc_type(pool, rspamd::html::html_block);
+	*res = pimpl->blocks[matched.front()->block].get();
 
 	for (auto it = matched.begin() + 1; it != matched.end(); ++it) {
-		rspamd::html::html_block tmp{};
-
-		(*it)->decls->compile_into(tmp);
-		res->set_block(tmp);
+		if ((*it)->block != (*(it - 1))->block) {
+			res->set_block(pimpl->blocks[(*it)->block].get());
+		}
 	}
 
 	return res;
@@ -331,6 +372,47 @@ TEST_SUITE("css")
 			auto fresh = css_parse_style(pool, ".x { color: red }", nullptr);
 			REQUIRE(fresh.first != nullptr);
 			CHECK(fresh.first->check_tag_block(&tag) != nullptr);
+		}
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("a rule with many selectors applies at its heaviest one")
+	{
+		const css_color red{255, 0, 0}, blue{0, 0, 255};
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "css", 0);
+		{
+			html::html_tag tag;
+			tag.id = Tag_SPAN;
+			tag.components.emplace_back(html::html_component_class{"x"});
+
+			auto check = [&](const char *css, const css_color &fg, int font_size) {
+				auto parsed = css_parse_style(pool, css, nullptr);
+				REQUIRE(parsed.first != nullptr);
+
+				/* The caller may change its block, the next one is the same */
+				for (auto i = 0; i < 2; i++) {
+					auto *block = parsed.first->check_tag_block(&tag);
+					REQUIRE(block != nullptr);
+					CHECK_MESSAGE(block->fg_color == fg, std::string{css});
+					CHECK_MESSAGE((block->font_mask ? block->font_size : -1) == font_size, std::string{css});
+					block->set_fgcolor(css_color{1, 2, 3});
+					block->set_font_size(33);
+				}
+			};
+
+			check("*,.x,*,span{color:red} span{color:blue;font-size:7px}", red, 7);
+			check("*,span,*{color:red} .x{font-size:7px} span{color:blue}", blue, 7);
+			check("*,span,*,*{color:red} *,.x,*{font-size:7px} *,*{color:blue;font-size:8px}", red, 7);
+			check(".x,*{color:red} *,span{color:blue!important;font-size:8px} *{color:red;font-size:9px}", blue, 8);
+			check("*,*,*,*{color:red} *,*,*,*{color:blue}", blue, -1);
+
+			/* Rules that are added after a lookup */
+			auto parsed = css_parse_style(pool, "*,span{color:red}", nullptr);
+			REQUIRE(parsed.first != nullptr);
+			CHECK(parsed.first->check_tag_block(&tag)->fg_color == red);
+			parsed = css_parse_style(pool, "*,span,*{color:blue}", std::move(parsed.first));
+			REQUIRE(parsed.first != nullptr);
+			CHECK(parsed.first->check_tag_block(&tag)->fg_color == blue);
 		}
 		rspamd_mempool_delete(pool);
 	}

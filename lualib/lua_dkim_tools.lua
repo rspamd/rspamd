@@ -302,6 +302,14 @@ local function prepare_dkim_signing(N, task, settings)
         if key_entry then
           local parts = lua_util.str_split(key_entry, ':')
 
+          -- The domain of From goes in place of `%`. It is given by a function,
+          -- as gsub reads a percent sign in a string as an escape
+          local function put_domain(entry)
+            return (entry:gsub('%%', function()
+              return hdom
+            end))
+          end
+
           if #parts == 2 then
             -- domain + key
             local selector = settings.selector
@@ -314,13 +322,13 @@ local function prepare_dkim_signing(N, task, settings)
 
             local res = {
               selector = selector,
-              domain = parts[1]:gsub('%%', hdom)
+              domain = put_domain(parts[1])
             }
 
             local st = parts[2]:sub(1, 2)
 
             if st:sub(1, 1) == '/' or st == './' or st == '..' then
-              res.key = parts[2]:gsub('%%', hdom)
+              res.key = put_domain(parts[2])
               lua_util.debugm(N, task, 'perform dkim signing for %s, selector=%s, domain=%s, key file=%s',
                 hdom, selector, res.domain, res.key)
             else
@@ -336,13 +344,13 @@ local function prepare_dkim_signing(N, task, settings)
 
             local res = {
               selector = selector,
-              domain = parts[1]:gsub('%%', hdom)
+              domain = put_domain(parts[1])
             }
 
             local st = parts[3]:sub(1, 2)
 
             if st:sub(1, 1) == '/' or st == './' or st == '..' then
-              res.key = parts[3]:gsub('%%', hdom)
+              res.key = put_domain(parts[3])
               lua_util.debugm(N, task, 'perform dkim signing for %s, selector=%s, domain=%s, key file=%s',
                 hdom, selector, res.domain, res.key)
             else

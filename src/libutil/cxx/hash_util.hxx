@@ -18,9 +18,12 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 #include <string>
 #include "contrib/ankerl/unordered_dense.h"
+#include "libcryptobox/cryptobox.h"
+#include "libutil/util.h"
 
 
 namespace rspamd {
@@ -101,6 +104,16 @@ struct smart_str_hash {
 	auto operator()(const std::string_view &a) const
 	{
 		return ankerl::unordered_dense::hash<std::string_view>()(a);
+	}
+};
+
+/* The same with a random seed, for tables with keys from messages */
+struct smart_str_hash_secure {
+	using is_transparent = void;
+	using is_avalanching = void;
+	auto operator()(std::string_view a) const -> std::uint64_t
+	{
+		return rspamd_cryptobox_fast_hash(a.data(), a.size(), rspamd_hash_seed_secure());
 	}
 };
 

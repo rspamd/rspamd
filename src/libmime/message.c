@@ -2196,6 +2196,11 @@ rspamd_message_other_read_url(struct rspamd_task *task, struct rspamd_mime_part 
 
 		existing->ext->linked_url = other_shown;
 		existing->ext->visible_part = url->ext ? url->ext->visible_part : NULL;
+
+		if (existing->ext->visible_part != NULL) {
+			/* Both have it now, so its buffer is not for another text */
+			existing->ext->visible_part->buf_len = 0;
+		}
 	}
 }
 

@@ -55,6 +55,38 @@ extern "C" size_t __sanitizer_get_current_allocated_bytes(void);
 
 namespace rspamd_dkim_test {
 
+static inline std::string b64(const std::string &in)
+{
+	auto *enc = g_base64_encode(reinterpret_cast<const guchar *>(in.data()), in.size());
+	std::string ret{enc};
+	g_free(enc);
+
+	return ret;
+}
+
+static inline std::string unb64(const std::string &in)
+{
+	gsize len = 0;
+	auto *dec = g_base64_decode(in.c_str(), &len);
+	std::string ret{reinterpret_cast<const char *>(dec), len};
+	g_free(dec);
+
+	return ret;
+}
+
+/* What OpenSSL makes of an encoded SubjectPublicKeyInfo */
+static inline bool openssl_decodes_rsa(const std::string &der)
+{
+	const auto *p = reinterpret_cast<const unsigned char *>(der.data());
+	auto *pkey = d2i_PUBKEY(nullptr, &p, static_cast<long>(der.size()));
+	const auto ret = pkey != nullptr && EVP_PKEY_base_id(pkey) == EVP_PKEY_RSA;
+
+	EVP_PKEY_free(pkey);
+	ERR_clear_error();
+
+	return ret;
+}
+
 /* Base64 of the SubjectPublicKeyInfo of a key, or empty if the key is null */
 static inline std::string spki_b64(EVP_PKEY *pkey)
 {
@@ -69,9 +101,7 @@ static inline std::string spki_b64(EVP_PKEY *pkey)
 		return {};
 	}
 
-	auto *b64 = g_base64_encode(der, len);
-	std::string ret{b64};
-	g_free(b64);
+	auto ret = b64(std::string{reinterpret_cast<const char *>(der), static_cast<std::size_t>(len)});
 	OPENSSL_free(der);
 
 	return ret;
@@ -646,6 +676,90 @@ TEST_SUITE("rspamd_dkim")
 			}
 		}
 #endif
+		SUBCASE("ec key with explicit parameters of a curve")
+		{
+			/* The parameters are those of P-256, but the curve is not named */
+			const std::string explicit_p256 =
+				"MIIBSzCCAQMGByqGSM49AgEwgfcCAQEwLAYHKoZIzj0BAQIhAP////8AAAABAAAAAAAA"
+				"AAAAAAAA////////////////MFsEIP////8AAAABAAAAAAAAAAAAAAAA////////////"
+				"///8BCBaxjXYqjqT57PrvVV2mIa8ZR0GsMxTsPY7zjw+J9JgSwMVAMSdNgiG5wSTamZ4"
+				"4ROdJreBn36QBEEEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/"
+				"m47n60p8D54WK84zV2sxXs7LtkBoN79R9QIhAP////8AAAAA//////////+85vqtpxee"
+				"hPO5ysL8YyVRAgEBA0IABOuM+tDLt8WJjxkkCpGxD9CpgRjFjvOhRz5BO7gnE8qyULHW"
+				"s+MU0n2qz6MNRLW7zc7TP/3znf2A/f+JyAEtyuQ=";
+
+			CHECK(!parse_record("v=DKIM1; k=ecdsa256; p=" + explicit_p256, msg));
+			CHECK(msg.find("not on a named") != std::string::npos);
+			CHECK(!parse_record("v=DKIM1; k=rsa; p=" + explicit_p256, msg));
+			CHECK(msg.find("not an RSA key") != std::string::npos);
+			CHECK(ERR_peek_error() == 0);
+		}
+		SUBCASE("the key type is checked before the key is decoded")
+		{
+			using namespace std::string_literals;
+
+			const auto oid_ec = "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"s;
+			const auto oid_p256 = "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"s;
+			const auto oid_k1 = "\x06\x05\x2b\x81\x04\x00\x0a"s;
+			const auto oid_rsa = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"s;
+			/* The bit string is not a key of any type */
+			const auto spki = [](const std::string &alg) {
+				return b64("\x30"s + char(alg.size() + 6) + "\x30"s + char(alg.size()) + alg + "\x03\x02\x00\x01"s);
+			};
+
+			CHECK(!parse_record("k=rsa; p=" + spki(oid_ec + oid_p256), msg));
+			CHECK(msg.find("not an RSA key") != std::string::npos);
+			CHECK(!parse_record("k=ecdsa256; p=" + spki(oid_rsa + "\x05\x00"s), msg));
+			CHECK(msg.find("not an ECDSA key") != std::string::npos);
+			CHECK(!parse_record("k=ecdsa256; p=" + spki(oid_ec + oid_k1), msg));
+			CHECK(msg.find("not on a named") != std::string::npos);
+			CHECK(!parse_record("k=ecdsa256; p=" + spki(oid_ec), msg));
+			CHECK(msg.find("not on a named") != std::string::npos);
+			/* The type is right, so the key is decoded */
+			CHECK(!parse_record("k=ecdsa256; p=" + spki(oid_ec + oid_p256), msg));
+			CHECK(msg.find("cannot extract pubkey") != std::string::npos);
+			CHECK(!parse_record("k=rsa; p=" + spki(oid_rsa + "\x05\x00"s), msg));
+			CHECK(msg.find("cannot extract pubkey") != std::string::npos);
+			CHECK(ERR_peek_error() == 0);
+		}
+		SUBCASE("forms of an rsa key")
+		{
+			using namespace std::string_literals;
+
+			const auto der = unb64(rsa_2048);
+			const auto oid_rsa = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"s;
+			/* The header of 4 bytes and the algorithm of 15 are before the bit string */
+			REQUIRE(der.compare(6, oid_rsa.size(), oid_rsa) == 0);
+			const auto bits = der.substr(19);
+			const auto indefinite = [](const std::string &content) {
+				return "\x30\x80"s + content + "\0\0"s;
+			};
+			const std::vector<std::string> forms{
+				der,
+				der + "trailing data",
+				indefinite("\x30\x0d"s + oid_rsa + "\x05\x00"s + bits),
+				indefinite(indefinite(oid_rsa + "\x05\x00"s) + bits),
+				/* No parameters */
+				indefinite("\x30\x0b"s + oid_rsa + bits),
+				/* The identifier from X.500 */
+				indefinite("\x30\x08\x06\x04\x55\x08\x01\x01\x05\x00"s + bits),
+				/* The key without the outer structure */
+				der.substr(24),
+				/* Something is missing */
+				der.substr(0, der.size() - 1),
+				der.substr(1),
+				bits,
+			};
+
+			for (const auto &form: forms) {
+				CAPTURE(b64(form));
+				CHECK(parse_record("k=rsa; p=" + b64(form), msg) == openssl_decodes_rsa(form));
+				CHECK(ERR_peek_error() == 0);
+			}
+
+			CHECK(parse_record("k=rsa; p=" + b64(forms[2]), msg));
+			CHECK(!parse_record("k=rsa; p=" + b64(forms[6]), msg));
+		}
 		SUBCASE("rsa key shorter than 1024 bits")
 		{
 			const auto small = gen_rsa_b64(512);

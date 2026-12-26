@@ -567,7 +567,7 @@ rspamd_lru_hash_new(int maxsize,
 {
 	return rspamd_lru_hash_new_full(maxsize,
 									key_destroy, value_destroy,
-									rspamd_strcase_hash, rspamd_strcase_equal);
+									rspamd_strcase_hash_secure, rspamd_strcase_equal);
 }
 
 gpointer

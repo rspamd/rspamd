@@ -30,9 +30,7 @@
 #include <openssl/rsa.h>
 #include <openssl/ec.h>
 #include <openssl/obj_mac.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
-#include <openssl/core_names.h>
-#endif
+#include <openssl/x509.h>
 
 /* special DNS tokens */
 #define DKIM_DNSKEYNAME "_domainkey"
@@ -534,7 +532,7 @@ rspamd_dkim_parse_hdrlist_common(struct rspamd_dkim_common_ctx *ctx,
 
 	c = param;
 	p = param;
-	ctx->htable = g_hash_table_new(rspamd_strcase_hash, rspamd_strcase_equal);
+	ctx->htable = g_hash_table_new(rspamd_strcase_hash_secure, rspamd_strcase_equal);
 	/* Owned by the pool from now on, whichever way the parsing ends */
 	rspamd_mempool_add_destructor(ctx->pool,
 								  (rspamd_mempool_destruct_t) rspamd_dkim_hlist_free,
@@ -1497,41 +1495,85 @@ struct rspamd_dkim_key_cbdata {
 	void *ud;
 };
 
-/* True if the EC key is on a named P-256, P-384 or P-521 curve */
+/*
+ * Checks the algorithm in an encoded SubjectPublicKeyInfo against k= of the
+ * record. OpenSSL decodes keys of any type and on any curve, so this is done
+ * before the key itself is decoded.
+ */
 static bool
-rspamd_dkim_ec_curve_allowed(EVP_PKEY *pkey)
+rspamd_dkim_check_key_algorithm(const unsigned char *in, gsize inlen,
+								enum rspamd_dkim_key_type type, GError **err)
 {
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
-	char name[64];
-	size_t len = 0;
+	const unsigned char *p = in;
+	const ASN1_OBJECT *alg_obj;
+	const void *param;
+	X509_ALGOR *alg = NULL;
+	long len;
+	int tag, tag_class, param_type, alg_nid, curve_nid = NID_undef;
+	int ret = ASN1_get_object(&p, &len, &tag, &tag_class, (long) inlen);
 
-	/* Fails for curves that are not named, so explicit parameters are rejected */
-	if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME,
-									   name, sizeof(name), &len) != 1) {
+	/* 0x80 means an error and 0x1 is the indefinite length */
+	if (!(ret & 0x80) && tag == V_ASN1_SEQUENCE && tag_class == V_ASN1_UNIVERSAL) {
+		if (ret & 0x1) {
+			len = (long) (in + inlen - p);
+		}
+
+		alg = d2i_X509_ALGOR(NULL, &p, len);
+	}
+
+	if (alg == NULL) {
+		g_set_error(err,
+					DKIM_ERROR,
+					DKIM_SIGERROR_KEYFAIL,
+					"cannot extract key algorithm from pubkey");
+		ERR_clear_error();
+
 		return false;
 	}
 
-	return strcmp(name, "prime256v1") == 0 ||
-		   strcmp(name, "secp384r1") == 0 ||
-		   strcmp(name, "secp521r1") == 0;
-#else
-	EC_KEY *ec = EVP_PKEY_get1_EC_KEY(pkey);
-	int nid = NID_undef;
+	X509_ALGOR_get0(&alg_obj, &param_type, &param, alg);
+	alg_nid = OBJ_obj2nid(alg_obj);
 
-	if (ec == NULL) {
-		return false;
+	if (param_type == V_ASN1_OBJECT) {
+		/* Other types are explicit parameters of a curve or no parameters */
+		curve_nid = OBJ_obj2nid((const ASN1_OBJECT *) param);
 	}
 
-	if (EC_KEY_get0_group(ec) != NULL) {
-		/* NID_undef for explicit parameters */
-		nid = EC_GROUP_get_curve_name(EC_KEY_get0_group(ec));
+	X509_ALGOR_free(alg);
+
+	if (type == RSPAMD_DKIM_KEY_RSA) {
+		/* NID_rsa is the old X.500 identifier, OpenSSL takes it for the same key */
+		if (alg_nid != NID_rsaEncryption && alg_nid != NID_rsa) {
+			g_set_error(err,
+						DKIM_ERROR,
+						DKIM_SIGERROR_KEYFAIL,
+						"DKIM key is not an RSA key");
+
+			return false;
+		}
+	}
+	else if (type == RSPAMD_DKIM_KEY_ECDSA) {
+		if (alg_nid != NID_X9_62_id_ecPublicKey) {
+			g_set_error(err,
+						DKIM_ERROR,
+						DKIM_SIGERROR_KEYFAIL,
+						"DKIM key is not an ECDSA key");
+
+			return false;
+		}
+
+		if (curve_nid != NID_X9_62_prime256v1 && curve_nid != NID_secp384r1 &&
+			curve_nid != NID_secp521r1) {
+			g_set_error(err,
+						DKIM_ERROR,
+						DKIM_SIGERROR_KEYFAIL,
+						"DKIM key is not on a named P-256, P-384 or P-521 curve");
+
+			return false;
+		}
 	}
 
-	EC_KEY_free(ec);
-
-	return nid == NID_X9_62_prime256v1 || nid == NID_secp384r1 ||
-		   nid == NID_secp521r1;
-#endif
+	return true;
 }
 
 rspamd_dkim_key_t *
@@ -1639,6 +1681,13 @@ rspamd_dkim_make_key(const char *keydata,
 		}
 	}
 	else {
+		if (!rspamd_dkim_check_key_algorithm(key->keydata, key->decoded_len,
+											 key->type, err)) {
+			REF_RELEASE(key);
+
+			return NULL;
+		}
+
 		key->specific.key_ssl.key_bio = BIO_new_mem_buf(key->keydata, key->decoded_len);
 
 		if (key->specific.key_ssl.key_bio == NULL) {
@@ -1662,45 +1711,6 @@ rspamd_dkim_make_key(const char *keydata,
 			REF_RELEASE(key);
 
 			return NULL;
-		}
-
-		/* d2i_PUBKEY_bio accepts any key type, so check it against k= */
-		EVP_PKEY *evp = key->specific.key_ssl.key_evp;
-
-		if (key->type == RSPAMD_DKIM_KEY_RSA) {
-			if (EVP_PKEY_base_id(evp) != EVP_PKEY_RSA) {
-				g_set_error(err,
-							DKIM_ERROR,
-							DKIM_SIGERROR_KEYFAIL,
-							"DKIM key is not an RSA key");
-				ERR_clear_error();
-				REF_RELEASE(key);
-
-				return NULL;
-			}
-		}
-		else if (key->type == RSPAMD_DKIM_KEY_ECDSA) {
-			if (EVP_PKEY_base_id(evp) != EVP_PKEY_EC) {
-				g_set_error(err,
-							DKIM_ERROR,
-							DKIM_SIGERROR_KEYFAIL,
-							"DKIM key is not an ECDSA key");
-				ERR_clear_error();
-				REF_RELEASE(key);
-
-				return NULL;
-			}
-
-			if (!rspamd_dkim_ec_curve_allowed(evp)) {
-				g_set_error(err,
-							DKIM_ERROR,
-							DKIM_SIGERROR_KEYFAIL,
-							"DKIM key is not on a named P-256, P-384 or P-521 curve");
-				ERR_clear_error();
-				REF_RELEASE(key);
-
-				return NULL;
-			}
 		}
 
 		/*

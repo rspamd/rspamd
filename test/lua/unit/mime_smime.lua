@@ -45,8 +45,19 @@ context("S/MIME content", function()
     "GoHKTLOhHnThTSuz87QPYvANUyYL08xU",
   }
 
-  test("parts of a multipart inside opaque signed data are parsed", function()
-    local msg = table.concat({
+  -- Signed data with the entity below; its certificate is only an integer:
+  --
+  --   Content-Type: text/plain
+  --
+  --   see http://smime-content.example.org/ now
+  local broken_certificate = {
+    "MHUGCSqGSIb3DQEHAqBoMGYCAQExADBWBgkqhkiG9w0BBwGgSQRHQ29udGVudC1UeXBlOiB0ZXh0",
+    "L3BsYWluDQoNCnNlZSBodHRwOi8vc21pbWUtY29udGVudC5leGFtcGxlLm9yZy8gbm93DQqgBTAD",
+    "AgEBMQA=",
+  }
+
+  local function smime_message(lines)
+    return table.concat({
       "From: sender@example.com",
       "To: rcpt@example.com",
       "Subject: signed",
@@ -55,12 +66,15 @@ context("S/MIME content", function()
       "Content-Transfer-Encoding: base64",
       "Content-Disposition: attachment; filename=\"smime.p7m\"",
       "",
-      table.concat(signed, "\r\n"),
+      table.concat(lines, "\r\n"),
       "",
     }, "\r\n")
+  end
 
+  -- Returns the hosts of all urls and the number of text parts
+  local function scan(msg)
     local res, task = rspamd_task.load_from_string(msg, rspamd_config)
-    assert_true(res, "failed to load message")
+    assert(res, "failed to load message")
     task:process_message()
 
     local hosts = {}
@@ -75,8 +89,21 @@ context("S/MIME content", function()
     end
     task:destroy()
 
+    return hosts, texts
+  end
+
+  test("parts of a multipart inside opaque signed data are parsed", function()
+    local hosts, texts = scan(smime_message(signed))
+
     assert_equal(2, texts, "text parts of the signed multipart")
     assert_true(hosts["smime-inner.example.org"], "url of the text part is missing")
     assert_true(hosts["smime-html.example.org"], "url of the html part is missing")
+  end)
+
+  test("content is read when a certificate cannot be decoded", function()
+    local hosts, texts = scan(smime_message(broken_certificate))
+
+    assert_equal(1, texts, "text part of the signed content")
+    assert_true(hosts["smime-content.example.org"], "url of the content is missing")
   end)
 end)

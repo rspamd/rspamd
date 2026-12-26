@@ -205,6 +205,43 @@ TEST_SUITE("tokenizer limits")
 		kv_destroy(words);
 		rspamd_mempool_delete(pool);
 	}
+
+	TEST_CASE("a word with a long row of combining marks is kept as it is")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "tok", 0);
+
+		/* U+0345 goes after U+0316 in the normal form */
+		for (auto nmarks: {15, 16}) {
+			std::string text{"A"}, raw{"a"}, sorted{"a"};
+
+			for (auto i = 0; i < nmarks * 2; i++) {
+				text += i < nmarks ? "\xCD\x85" : "\xCC\x96";
+				raw += i < nmarks ? "\xCD\x85" : "\xCC\x96";
+				sorted += i < nmarks ? "\xCC\x96" : "\xCD\x85";
+			}
+
+			rspamd_word_t tok;
+
+			memset(&tok, 0, sizeof(tok));
+			tok.original.begin = text.data();
+			tok.original.len = text.size();
+			tok.flags = RSPAMD_WORD_FLAG_TEXT | RSPAMD_WORD_FLAG_UTF;
+			rspamd_normalize_single_word(&tok, pool);
+
+			auto res = std::string{tok.normalized.begin, tok.normalized.len};
+
+			if (nmarks == 15) {
+				CHECK(res == sorted);
+				CHECK((tok.flags & RSPAMD_WORD_FLAG_NORMALISED) != 0);
+			}
+			else {
+				CHECK(res == raw);
+				CHECK((tok.flags & RSPAMD_WORD_FLAG_NORMALISED) == 0);
+			}
+		}
+
+		rspamd_mempool_delete(pool);
+	}
 }
 
 #endif

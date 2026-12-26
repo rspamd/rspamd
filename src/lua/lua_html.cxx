@@ -147,6 +147,15 @@ LUA_FUNCTION_DEF(html_tag, get_extra);
 LUA_FUNCTION_DEF(html_tag, get_parent);
 
 /***
+ * @method html_tag:has_anchor_parent()
+ * Checks if a tag is inside of an `a` tag, at any depth. It is the same as to look
+ * for `a` with `get_parent()` up to the root, but the parents are passed
+ * once for all the tags of a part
+ * @return {boolean} true if any parent of the tag is `a`
+ */
+LUA_FUNCTION_DEF(html_tag, has_anchor_parent);
+
+/***
  * @method html_tag:get_flags()
  * Returns flags a specified tag:
  *
@@ -228,6 +237,7 @@ static const struct luaL_reg taglib_m[] = {
 	LUA_INTERFACE_DEF(html_tag, get_type),
 	LUA_INTERFACE_DEF(html_tag, get_extra),
 	LUA_INTERFACE_DEF(html_tag, get_parent),
+	LUA_INTERFACE_DEF(html_tag, has_anchor_parent),
 	LUA_INTERFACE_DEF(html_tag, get_flags),
 	LUA_INTERFACE_DEF(html_tag, get_content),
 	LUA_INTERFACE_DEF(html_tag, get_content_length),
@@ -734,6 +744,22 @@ lua_html_tag_get_parent(lua_State *L)
 		else {
 			lua_pushnil(L);
 		}
+	}
+	else {
+		return luaL_error(L, "invalid arguments");
+	}
+
+	return 1;
+}
+
+static int
+lua_html_tag_has_anchor_parent(lua_State *L)
+{
+	LUA_TRACE_POINT;
+	struct lua_html_tag *ltag = lua_check_html_tag(L, 1);
+
+	if (ltag != NULL) {
+		lua_pushboolean(L, ltag->tag->has_anchor_parent());
 	}
 	else {
 		return luaL_error(L, "invalid arguments");
