@@ -118,6 +118,26 @@ TEST_SUITE("bounded zstd decompression")
 		g_error_free(err);
 	}
 
+	TEST_CASE("advertised size is only a hint if there is no limit")
+	{
+		/* No dictionary and checksum, content size of 8 bytes, window of 2Mb */
+		std::string frame{"\x28\xb5\x2f\xfd\xc0\x58", 6};
+		/* 2^60 bytes, there is no such memory */
+		frame.append("\0\0\0\0\0\0\0\x10", 8);
+		/* The last block: 4 bytes as is */
+		frame.append("\x21\0\0abc\n", 7);
+		REQUIRE(ZSTD_getDecompressedSize(frame.data(), frame.size()) == 1ULL << 60);
+
+		GError *err = nullptr;
+		auto *body = rspamd_zstd_decompress_bounded(nullptr, frame.data(),
+													frame.size(), 0, &err);
+		/* The process must survive, and the content does not match the header */
+		CHECK(body == nullptr);
+		REQUIRE(err != nullptr);
+		CHECK(err->code == RSPAMD_DECOMPRESS_ERROR_DATA);
+		g_error_free(err);
+	}
+
 	TEST_CASE("unknown-size frame over the limit is rejected while streaming")
 	{
 		std::string plain(4 * 1024 * 1024, '\0');

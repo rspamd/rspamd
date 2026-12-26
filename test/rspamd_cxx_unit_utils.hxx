@@ -41,6 +41,31 @@ extern "C" long rspamd_http_parse_keepalive_timeout(const rspamd_ftok_t *tok);
 TEST_SUITE("rspamd_utils")
 {
 
+	TEST_CASE("rspamd_str_regexp_escape of a pattern with invalid UTF-8")
+	{
+		const int utf_glob = RSPAMD_REGEXP_ESCAPE_UTF | RSPAMD_REGEXP_ESCAPE_GLOB;
+		struct {
+			std::string pattern;
+			int flags;
+			std::string expected;
+		} cases[] = {
+			/* These used to give an empty pattern, which matches everything */
+			{"caf\xe9*.example.com", utf_glob, "caf\\x{fffd}.*\\.example\\.com"},
+			{"caf\xe9*", utf_glob | RSPAMD_REGEXP_ESCAPE_ANCHOR, "^(?:caf\\x{fffd}.*)$"},
+			{"\xff.\xc3", RSPAMD_REGEXP_ESCAPE_UTF | RSPAMD_REGEXP_ESCAPE_RE, "\\x{fffd}.\\x{fffd}"},
+			{"\xe9.", RSPAMD_REGEXP_ESCAPE_UTF, "\xef\xbf\xbd\\."},
+			{"caf\xc3\xa9.", RSPAMD_REGEXP_ESCAPE_UTF, "caf\xc3\xa9\\."},
+		};
+
+		for (const auto &c: cases) {
+			gsize len = 0;
+			auto *escaped = rspamd_str_regexp_escape(c.pattern.data(), c.pattern.size(), &len,
+													 (enum rspamd_regexp_escape_flags) c.flags);
+			CHECK(std::string{escaped, len} == c.expected);
+			g_free(escaped);
+		}
+	}
+
 	TEST_CASE("rspamd_strip_smtp_comments_inplace")
 	{
 		std::vector<std::pair<std::string, std::string>> cases{
@@ -77,6 +102,30 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_str_regexp_escape of control characters in UTF mode")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"\x7f", "\\x{7f}"},
+			{"\x01", "\\x{1}"},
+			{"a\x1f", "a\\x{1f}"},
+			{"\x7f\x7f\x7f\x7f\x7f\x7f"
+			 "abc",
+			 "\\x{7f}\\x{7f}\\x{7f}\\x{7f}\\x{7f}\\x{7f}abc"},
+			{"\xc2\x80", "\\x{80}"},
+			{"\xf4\x8f\xbf\xbf", "\\x{10ffff}"},
+		};
+
+		for (auto mode: {RSPAMD_REGEXP_ESCAPE_RE, RSPAMD_REGEXP_ESCAPE_GLOB}) {
+			for (const auto &c: cases) {
+				gsize len = 0;
+				auto *escaped = rspamd_str_regexp_escape(c.first.data(), c.first.size(), &len,
+														 (enum rspamd_regexp_escape_flags)(mode | RSPAMD_REGEXP_ESCAPE_UTF));
+				CHECK(std::string{escaped, len} == c.second);
+				g_free(escaped);
+			}
+		}
+	}
+
 	TEST_CASE("rspamd_http_parse_keepalive_timeout")
 	{
 		std::vector<std::pair<std::string, long>> cases{
@@ -100,6 +149,33 @@ TEST_SUITE("rspamd_utils")
 				CHECK(res == c.second);
 			}
 		}
+	}
+
+	TEST_CASE("rspamd_header_value_fold stops at the end of the value")
+	{
+		const std::string word(100, 'a');
+		/* Only the first `len` bytes are the value */
+		struct {
+			std::string buf;
+			std::size_t len;
+			std::string expected;
+		} cases[] = {
+			{word + ", secret", 101, word + ","},
+			{word + ",", 101, word + ","},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.buf.data(), c.len,
+													0, RSPAMD_TASK_NEWLINES_LF, nullptr);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
+
+		/* The spaces after the value are not a part of its last line */
+		auto *folded = rspamd_header_value_fold("X", 1, "abc\n     def", 5,
+												0, RSPAMD_TASK_NEWLINES_LF, nullptr);
+		CHECK(folded->len <= 5);
+		g_string_free(folded, TRUE);
 	}
 
 	TEST_CASE("rspamd_fstring_gzip tests")
@@ -181,6 +257,29 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_header_value_fold leaves no empty line")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"a\r\n\r\n b", "a\r\n\tb"},
+			{"a\n\n b", "a\r\n\tb"},
+			{"a\r\r b", "a\r\n\tb"},
+			{"a\n \n\n b", "a\r\n\tb"},
+			{"a\r\n\r\nb", "a\r\n\tb"},
+			{"a\n\f b", "a\r\n\tb"},
+			/* One line break and spaces are a fold */
+			{"a\r\n b", "a\r\n b"},
+			{"a\n \t b", "a\n \t b"},
+			{"a\r\tb", "a\r\tb"},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.first.data(), c.first.size(),
+													0, RSPAMD_TASK_NEWLINES_CRLF, nullptr);
+			CHECK(std::string{folded->str, folded->len} == c.second);
+			g_string_free(folded, TRUE);
+		}
+	}
+
 	TEST_CASE("rspamd_message_header_unfold_inplace")
 	{
 		std::vector<std::pair<std::string, std::string>> cases{
@@ -226,6 +325,31 @@ TEST_SUITE("rspamd_utils")
 		}
 	}
 
+	TEST_CASE("rspamd_header_value_fold with nothing before the first fold")
+	{
+		/*
+		 * The result is still empty when these values are folded, and the bytes
+		 * before it used to be checked: only ASan or valgrind can see that
+		 */
+		struct {
+			std::string value;
+			const char *fold_on;
+			std::string expected;
+		} cases[] = {
+			{" " + std::string(119, 'a') + " b", nullptr, "\n\t" + std::string(119, 'a') + "\n\tb"},
+			{std::string(65, 'a') + ",", nullptr, "\n\t" + std::string(65, 'a') + ","},
+			{"abc,", ",", "\n\tabc,"},
+			{" a", " ", "\n\t a"},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.value.data(), c.value.size(),
+													0, RSPAMD_TASK_NEWLINES_LF, c.fold_on);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
+	}
+
 	TEST_CASE("rspamd_http_message_from_url")
 	{
 		std::vector<std::pair<std::string, std::string>> cases{
@@ -249,6 +373,19 @@ TEST_SUITE("rspamd_utils")
 				CHECK(std::string{path, nlen} == c.second);
 				rspamd_http_message_unref(msg);
 			}
+		}
+	}
+
+	TEST_CASE("rspamd_str_regexp_escape keeps zero bytes in UTF mode")
+	{
+		const std::string pattern("a\0b", 3);
+
+		for (int mode: {0, (int) RSPAMD_REGEXP_ESCAPE_RE, (int) RSPAMD_REGEXP_ESCAPE_GLOB}) {
+			gsize len = 0;
+			auto *escaped = rspamd_str_regexp_escape(pattern.data(), pattern.size(), &len,
+													 (enum rspamd_regexp_escape_flags)(mode | RSPAMD_REGEXP_ESCAPE_UTF));
+			CHECK(std::string{escaped, len} == "a\\x{0}b");
+			g_free(escaped);
 		}
 	}
 
@@ -315,6 +452,35 @@ TEST_SUITE("rspamd_utils")
 		unlink(path.c_str());
 	}
 
+	TEST_CASE("rspamd_header_value_fold makes no line of only spaces at the end")
+	{
+		const std::string word(65, 'a'), long_word(100, 'a');
+		const std::string two_words = "x; " + std::string(43, 'a') + " " + std::string(30, 'c');
+		struct {
+			std::string value;
+			const char *fold_on;
+			std::string expected;
+		} cases[] = {
+			{word + " ", nullptr, word + " "},
+			{word + ", ", nullptr, word + ", "},
+			{long_word + "  ", nullptr, long_word + "  "},
+			{std::string(200, ' '), nullptr, std::string(200, ' ')},
+			{"a,b, ", ",", "a,\n\tb, "},
+			{" ", " ", " "},
+			/* The other folds of such a value stay where they are */
+			{two_words + ", ", nullptr, "x; " + std::string(43, 'a') + "\n\t" + std::string(30, 'c') + ", "},
+			{"a b ", " ", "a\n\t b "},
+			{"b ", " ", "\n\tb "},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.value.data(), c.value.size(),
+													0, RSPAMD_TASK_NEWLINES_LF, c.fold_on);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
+	}
+
 	TEST_CASE("rspamd_strto* reject an empty string, also as (NULL, 0)")
 	{
 		glong l = 42;
@@ -345,6 +511,15 @@ TEST_SUITE("rspamd_utils")
 		CHECK(ul == 0x1f);
 	}
 
+	TEST_CASE("rspamd_header_value_fold does not fold on a zero byte")
+	{
+		const std::string value("a\0b,c", 5);
+		auto *folded = rspamd_header_value_fold("X", 1, value.data(), value.size(),
+												0, RSPAMD_TASK_NEWLINES_LF, ",");
+		CHECK(std::string{folded->str, folded->len} == std::string("a\0b,\n\tc", 7));
+		g_string_free(folded, TRUE);
+	}
+
 	TEST_CASE("rspamd_xstrtoul detects an overflow")
 	{
 		/* All the hex digits a gulong holds, then one more */
@@ -355,6 +530,39 @@ TEST_SUITE("rspamd_utils")
 		CHECK(rspamd_xstrtoul(max.data(), max.size(), &ul));
 		CHECK(ul == G_MAXULONG);
 		CHECK_FALSE(rspamd_xstrtoul(over.data(), over.size(), &ul));
+	}
+
+	TEST_CASE("rspamd_header_value_fold replaces a fold of the value with its own")
+	{
+		const std::string word(65, 'a'), long_word(100, 'a');
+		struct {
+			std::string value;
+			enum rspamd_newlines_type how;
+			std::string expected;
+		} cases[] = {
+			{word + ",\r\n b", RSPAMD_TASK_NEWLINES_CRLF, word + ",\r\n\t b"},
+			{word + ",\r\nb", RSPAMD_TASK_NEWLINES_CRLF, word + ",\r\n\tb"},
+			{word + " \r\n b", RSPAMD_TASK_NEWLINES_CRLF, word + "\r\n\t b"},
+			{word + " \n b", RSPAMD_TASK_NEWLINES_LF, word + "\n\t b"},
+			{word + ",\n b", RSPAMD_TASK_NEWLINES_LF, word + ",\n\t b"},
+			{word + ", b", RSPAMD_TASK_NEWLINES_LF, word + ",\n\tb"},
+			/* These lines are too long already, so the fold of the value is enough */
+			{long_word + ",\r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + ",\r\n b"},
+			{long_word + " \r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + " \r\n b"},
+			{long_word + " bb\r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + "\r\n\tbb\r\n b"},
+			{long_word + "  \r\n b", RSPAMD_TASK_NEWLINES_CRLF, long_word + "  \r\n b"},
+			/* Several line breaks are replaced by one fold too */
+			{word + ",\r\n\r\n b", RSPAMD_TASK_NEWLINES_CRLF, word + ",\r\n\t b"},
+			{word + ", \n \n b", RSPAMD_TASK_NEWLINES_LF, word + ",\n\t b"},
+			{word + " \n\nb", RSPAMD_TASK_NEWLINES_LF, word + "\n\tb"},
+		};
+
+		for (const auto &c: cases) {
+			auto *folded = rspamd_header_value_fold("X", 1, c.value.data(), c.value.size(),
+													0, c.how, nullptr);
+			CHECK(std::string{folded->str, folded->len} == c.expected);
+			g_string_free(folded, TRUE);
+		}
 	}
 
 	TEST_CASE("rspamd_tm_to_time")
@@ -385,6 +593,24 @@ TEST_SUITE("rspamd_utils")
 		CHECK(to_time(2100, 1, 1, 0) == 4102444800LL);
 		CHECK(to_time(2100, 3, 1, 0) == 4107542400LL);
 		CHECK(to_time(2400, 2, 29, 0) == 13574563200LL);
+	}
+
+	TEST_CASE("rspamd_str_regexp_escape with both the glob and the regexp flag")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{" ****", " .*.*.*.*"},
+			{"****", ".*.*.*.*"},
+			{"--------", "\\-\\-\\-\\-\\-\\-\\-\\-"},
+			{"a.(b)?", "a.(b).?"},
+		};
+
+		for (const auto &c: cases) {
+			gsize len = 0;
+			auto *escaped = rspamd_str_regexp_escape(c.first.data(), c.first.size(), &len,
+													 (enum rspamd_regexp_escape_flags)(RSPAMD_REGEXP_ESCAPE_GLOB | RSPAMD_REGEXP_ESCAPE_RE));
+			CHECK(std::string{escaped, len} == c.second);
+			g_free(escaped);
+		}
 	}
 
 	TEST_CASE("rspamd_gmtime")
@@ -463,6 +689,27 @@ TEST_SUITE("rspamd_utils")
 
 		INFO("first mismatch at " << first_bad);
 		CHECK(mismatches == 0);
+	}
+
+	TEST_CASE("rspamd_str_regexp_escape stops at the given length")
+	{
+		/* The rest of the buffer is not a part of the pattern */
+		gsize len = 0;
+		auto *escaped = rspamd_str_regexp_escape("abcdef", 3, &len, RSPAMD_REGEXP_ESCAPE_ASCII);
+		CHECK(len == 3);
+		CHECK(std::string{escaped} == "abc");
+		g_free(escaped);
+
+		/* With no terminator, any read past the end is visible to ASan and valgrind */
+		for (const auto *pattern: {"abc", "a-"}) {
+			auto plen = strlen(pattern);
+			auto *raw = (char *) g_malloc(plen);
+			memcpy(raw, pattern, plen);
+			escaped = rspamd_str_regexp_escape(raw, plen, nullptr, RSPAMD_REGEXP_ESCAPE_GLOB);
+			CHECK(std::string{escaped} == (plen == 3 ? "abc" : "a\\-"));
+			g_free(escaped);
+			g_free(raw);
+		}
 	}
 }
 

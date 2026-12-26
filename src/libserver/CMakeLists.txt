@@ -18,7 +18,7 @@ SET(LIBRSPAMDSERVERSRC
         ${CMAKE_CURRENT_SOURCE_DIR}/fuzzy_storage_keys.c
         ${CMAKE_CURRENT_SOURCE_DIR}/fuzzy_storage_ratelimit.c
         ${CMAKE_CURRENT_SOURCE_DIR}/fuzzy_storage_stat.c
-        ${CMAKE_CURRENT_SOURCE_DIR}/fuzzy_wire.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/fuzzy_wire.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/milter.c
         ${CMAKE_CURRENT_SOURCE_DIR}/monitored.c
         ${CMAKE_CURRENT_SOURCE_DIR}/multipart_form.cxx
@@ -28,6 +28,7 @@ SET(LIBRSPAMDSERVERSRC
         ${CMAKE_CURRENT_SOURCE_DIR}/redis_pool.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/roll_history.c
         ${CMAKE_CURRENT_SOURCE_DIR}/spf.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/spf_parser.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/ssl_util.c
         ${CMAKE_CURRENT_SOURCE_DIR}/symcache/symcache_impl.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/symcache/symcache_item.cxx
@@ -53,6 +54,7 @@ SET(LIBRSPAMDSERVERSRC
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_context.c
         ${CMAKE_CURRENT_SOURCE_DIR}/maps/map.c
         ${CMAKE_CURRENT_SOURCE_DIR}/maps/map_helpers.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/maps/map_payload.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/memory_stat.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/html/html_entities.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/html/html_url.cxx

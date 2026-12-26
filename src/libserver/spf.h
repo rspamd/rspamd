@@ -20,6 +20,7 @@
 #include "config.h"
 #include "ref.h"
 #include "addr.h"
+#include "ucl.h"
 
 #ifdef __cplusplus
 extern "C" {

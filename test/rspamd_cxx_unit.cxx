@@ -24,9 +24,11 @@
 #include "rspamd_cxx_unit_utils.hxx"
 #include "rspamd_cxx_unit_symcache_persistence.hxx"
 #include "rspamd_cxx_unit_maps.hxx"
+#include "rspamd_cxx_unit_map_payload.hxx"
 #include "rspamd_cxx_local_ptr.hxx"
 #include "rspamd_cxx_unit_dkim.hxx"
 #include "rspamd_cxx_unit_fuzzy_wire.hxx"
+#include "rspamd_cxx_unit_fuzzy_codec.hxx"
 #include "rspamd_cxx_unit_cryptobox.hxx"
 #include "rspamd_cxx_unit_rfc2047.hxx"
 #include "rspamd_cxx_unit_html_url_rewrite.hxx"
@@ -52,6 +54,8 @@
 #include "rspamd_cxx_unit_stat_parts.hxx"
 #include "rspamd_cxx_unit_multipattern.hxx"
 #include "rspamd_cxx_unit_regexp.hxx"
+#include "rspamd_cxx_unit_regexp_escape.hxx"
+#include "rspamd_cxx_unit_header_fold.hxx"
 #include "rspamd_cxx_unit_re_cache.hxx"
 #include "rspamd_cxx_unit_compression.hxx"
 #include "rspamd_cxx_unit_tokenizer.hxx"
@@ -72,6 +76,7 @@
 #include "rspamd_cxx_unit_lru_hash.hxx"
 #include "rspamd_cxx_unit_str_hash.hxx"
 #include "rspamd_cxx_unit_dkim_cache.hxx"
+#include "rspamd_cxx_unit_spf.hxx"
 #include "rspamd_cxx_unit_mime_expressions.hxx"
 #include "rspamd_cxx_unit_html_only.hxx"
 #include "rspamd_cxx_unit_fuzzy_key_ips.hxx"
@@ -89,6 +94,8 @@
 #include "rspamd_cxx_unit_worker_activity.hxx"
 #include "rspamd_cxx_unit_rdns_short_reply.hxx"
 #include "rspamd_cxx_unit_radix.hxx"
+#include "rspamd_cxx_unit_byte_reader.hxx"
+#include "rspamd_cxx_unit_archives.hxx"
 
 static gboolean verbose = false;
 static const GOptionEntry entries[] =

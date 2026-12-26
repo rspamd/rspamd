@@ -23,6 +23,7 @@
 extern "C" {
 #include "libutil/multipattern.h"
 }
+#include "libutil/str_util.h"
 
 #include <string>
 #include <vector>
@@ -180,6 +181,33 @@ TEST_SUITE("multipattern som")
 		REQUIRE(res.size() == 2);
 		CHECK(res[0] == mp_match{0, 1000, 1000 + (int) needle.size()});
 		CHECK(res[1] == mp_match{0, 50000, 50000 + (int) needle.size()});
+	}
+
+	TEST_CASE("regex: a backslash before a non-ASCII character")
+	{
+		/* `\£` is just `£` for PCRE, in Latin-1 here */
+		auto res = mp_scan({"\\\xa3\\d", "\\\\\xa3"}, RSPAMD_MULTIPATTERN_RE | RSPAMD_MULTIPATTERN_SOM,
+						   "\xa3"
+						   "5 \\\xa3");
+
+		REQUIRE(res.size() == 2);
+		CHECK(res[0] == mp_match{0, 0, 2});
+		CHECK(res[1] == mp_match{1, 3, 5});
+
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"\\\xc2\xa3\\d", "\\x{a3}\\d"},
+			{"\\\\\xc2\xa3", "\\\\\\x{a3}"},
+			{"\\\\\\\xc2\xa3", "\\\\\\x{a3}"},
+			{"[\\\x7f]\\", "[\\x{7f}]\\"},
+		};
+
+		for (const auto &c: cases) {
+			gsize len = 0;
+			auto *escaped = rspamd_str_regexp_escape(c.first.data(), c.first.size(), &len,
+													 (enum rspamd_regexp_escape_flags)(RSPAMD_REGEXP_ESCAPE_RE | RSPAMD_REGEXP_ESCAPE_UTF));
+			CHECK(std::string{escaped, len} == c.second);
+			g_free(escaped);
+		}
 	}
 }
 

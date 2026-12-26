@@ -29,6 +29,12 @@ context("Headers folding unit test", function()
     -- {header, value}, "expected result"
   local cases = {
     {{"test", "test"}, "test"},
+    -- Line breaks at the end of a value
+    {{"X", "abc\n"}, "abc"},
+    {{"X", "abc \r\n\r\n "}, "abc "},
+    {{"X", '"abc"\n'}, '"abc"'},
+    {{"X", "a,b\n", ","}, "a,\r\n\tb"},
+    {{"X", string.rep('a', 65) .. ",\n b\r\n"}, string.rep('a', 65) .. ",\r\n\t b"},
     {{"test1", "_abc _def _ghi _fdjhfd _fhdjkfh _dkhkjd _fdjkf _dshfdks _fhdjfdkhfk _dshfds _fdsjk _fdkhfdks _fdsjf _dkf"},
      "_abc _def _ghi _fdjhfd _fhdjkfh _dkhkjd _fdjkf _dshfdks\r\n\t_fhdjfdkhfk _dshfds _fdsjk _fdkhfdks _fdsjf _dkf"
     },
@@ -44,8 +50,22 @@ context("Headers folding unit test", function()
     {{"Content-Type", "Content-Type: multipart/mixed; boundary=\"---- =_NextPart_000_01BDBF1F.DA8F77EE\" abc def ghfdgfdsgj fdshfgfsdgfdsg hfsdgjfsdg fgsfgjsg"},
      "Content-Type: multipart/mixed; boundary=\"---- =_NextPart_000_01BDBF1F.DA8F77EE\" abc\r\n\tdef ghfdgfdsgj fdshfgfsdgfdsg hfsdgjfsdg fgsfgjsg"
     },
+    -- Line breaks right after a quoted string
+    {{"X", '"a"\nb'}, '"a"\r\n\tb'},
+    {{"X", '"a"\r\nb'}, '"a"\r\n\tb'},
+    {{"X", '"a"\n\nb'}, '"a"\r\n\tb'},
+    {{"X", '"' .. string.rep('a', 60) .. '"\n <a@example.com>'},
+     '"' .. string.rep('a', 60) .. '"\n <a@example.com>'
+    },
     {{"X-Spam-Symbols", "Returnpath_BL2,HFILTER_FROM_BOUNCE,R_PARTS_DIFFER,R_IP_PBL,R_ONE_RCPT,R_googleredir,R_TO_SEEMS_AUTO,R_SPF_NEUTRAL,R_PRIORITY_3,RBL_SPAMHAUS_PBL,HFILTER_MID_NOT_FQDN,MISSING_CTE,R_HAS_URL,RBL_SPAMHAUS_CSS,RBL_SPAMHAUS_XBL,BAYES_SPAM,RECEIVED_RBL10", ','},
      "Returnpath_BL2,\r\n\tHFILTER_FROM_BOUNCE,\r\n\tR_PARTS_DIFFER,\r\n\tR_IP_PBL,\r\n\tR_ONE_RCPT,\r\n\tR_googleredir,\r\n\tR_TO_SEEMS_AUTO,\r\n\tR_SPF_NEUTRAL,\r\n\tR_PRIORITY_3,\r\n\tRBL_SPAMHAUS_PBL,\r\n\tHFILTER_MID_NOT_FQDN,\r\n\tMISSING_CTE,\r\n\tR_HAS_URL,\r\n\tRBL_SPAMHAUS_CSS,\r\n\tRBL_SPAMHAUS_XBL,\r\n\tBAYES_SPAM,\r\n\tRECEIVED_RBL10"
+    },
+    -- Two words that are longer than a line, with two spaces or a comma and a space between them
+    {{"X", string.rep('a', 80) .. '  ' .. string.rep('b', 80)},
+     string.rep('a', 80) .. '\r\n\t ' .. string.rep('b', 80)
+    },
+    {{"X", string.rep('a', 80) .. ', ' .. string.rep('b', 80)},
+     string.rep('a', 80) .. ',\r\n\t ' .. string.rep('b', 80)
     },
   }
   local function escape_spaces(str)
@@ -63,6 +83,16 @@ context("Headers folding unit test", function()
               escape_spaces(c[2]), escape_spaces(fv)))
     end)
   end
+
+  -- This takes minutes if all the spaces are moved for each fold in them
+  test("Headers folding: a long run of spaces", function()
+    for _, len in ipairs({200, 4000000}) do
+      local fv = util.fold_header('X', 'a' .. string.rep(' ', len) .. 'b', 'crlf')
+      -- Each 62 spaces after the fold become 64: the length of a line and of one more fold
+      local nspaces = len - 1 + 2 * math.floor((len - 58) / 62)
+      assert_equal(fv, 'a\r\n\t' .. string.rep(' ', nspaces) .. 'b')
+    end
+  end)
 end)
 
 context("Unstructured header folding unit test", function()

@@ -22,19 +22,36 @@
 #define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
 #include "doctest/doctest.h"
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#include <sodium.h>
+#include <cerrno>
+#include <csignal>
+#include <list>
 #include <vector>
 #include <utility>
 #include <string>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 #include "rspamd.h"
 #include "libcryptobox/cryptobox.h"
 #include "libserver/cfg_file.h"
+#include "libserver/http/http_context.h"
+#include "libserver/http/http_message.h"
 #include "libserver/maps/map_helpers.h"
 #include "libserver/maps/map_private.h"
 #include "contrib/libev/ev.h"
+#include "libserver/dns.h"
+#include "libserver/http/http_private.h"
+#include "libutil/compression.h"
 
 /* Declared non-static in src/libserver/maps/map.c for unit testing */
 extern "C" char *rspamd_map_uri_redacted(const char *uri);
@@ -213,6 +230,43 @@ TEST_SUITE("rspamd_maps")
 		rspamd_config_free(cfg);
 	}
 
+	TEST_CASE("compression and encryption of a map are found by its name")
+	{
+		struct {
+			const char *name;
+			bool compressed;
+			bool encrypted;
+		} cases[] = {
+			{"/nonexistent/test.map", false, false},
+			{"/nonexistent/test.map.zst", true, false},
+			{"/nonexistent/test.map.zstd", true, false},
+			{"/nonexistent/test.map.enc", false, true},
+			{"/nonexistent/test.map.zst.enc", true, true},
+			{"/nonexistent/test.map.ZSTD.Enc", true, true},
+			{"http://127.0.0.1/test.map.zst.enc", true, true},
+			/* Encryption is always the last step */
+			{"/nonexistent/test.map.enc.zst", true, false},
+			{"/nonexistent/zst.enc", false, true},
+		};
+
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		void *user_data = nullptr;
+
+		for (const auto &c: cases) {
+			CAPTURE(std::string{c.name});
+			auto *map = rspamd_map_add(cfg, c.name, nullptr, nullptr, nullptr, nullptr,
+									   &user_data, nullptr, RSPAMD_MAP_DEFAULT);
+			REQUIRE(map != nullptr);
+			REQUIRE(map->backends->len == 1);
+			const auto *bk = (const struct rspamd_map_backend *) g_ptr_array_index(map->backends, 0);
+			CHECK(bool(bk->is_compressed) == c.compressed);
+			CHECK(bool(bk->is_encrypted) == c.encrypted);
+		}
+
+		rspamd_map_remove_all(cfg);
+		rspamd_config_free(cfg);
+	}
+
 	TEST_CASE("map HTTP failures are classified")
 	{
 		for (int code: {301, 302, 400, 401, 403, 404, 410, 451}) {
@@ -323,6 +377,48 @@ TEST_SUITE("rspamd_maps")
 		CHECK_FALSE(parse("soon", delay));
 		CHECK_FALSE(parse("-5", delay));
 		CHECK_FALSE(rspamd_map_parse_retry_after(nullptr, now, &delay));
+	}
+
+	TEST_CASE("static map with compressed data")
+	{
+		/* A frame of zstd with one block that is stored as is */
+		const std::string frame{"\x28\xb5\x2f\xfd\x20\x04\x21\0\0abc\n", 13};
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		auto *obj = ucl_object_typed_new(UCL_OBJECT);
+		auto *data = ucl_object_fromlstring(frame.data(), frame.size());
+		std::string expected{"abc\n"}, content;
+		void *user_data = &content;
+
+		SUBCASE("one string")
+		{
+		}
+
+		SUBCASE("array of strings")
+		{
+			auto *array = ucl_object_typed_new(UCL_ARRAY);
+			ucl_array_append(array, data);
+			ucl_array_append(array, ucl_object_fromlstring(frame.data(), frame.size()));
+			data = array;
+			expected += expected;
+		}
+
+		ucl_object_insert_key(obj, ucl_object_fromstring("zst+static"), "url", 0, false);
+		ucl_object_insert_key(obj, data, "data", 0, false);
+
+		auto *map = rspamd_map_add_from_ucl(
+			cfg, obj, "test",
+			[](char *chunk, int len, struct map_cb_data *cbd, gboolean) -> char * {
+				static_cast<std::string *>(cbd->prev_data)->append(chunk, len);
+				return nullptr;
+			},
+			[](struct map_cb_data *, void **) {}, nullptr, &user_data, nullptr, RSPAMD_MAP_DEFAULT);
+		REQUIRE(map != nullptr);
+		rspamd_map_preload(cfg);
+		CHECK(content == expected);
+
+		rspamd_map_remove_all(cfg);
+		rspamd_config_free(cfg);
+		ucl_object_unref(obj);
 	}
 
 	TEST_CASE("HTTP map polling uses each backend's expiry")
@@ -492,6 +588,106 @@ TEST_SUITE("rspamd_maps")
 		}
 
 		ev_loop_destroy(map.event_loop);
+	}
+
+	TEST_CASE("size limit of an HTTP map is the same in all processes")
+	{
+		/* The process that downloads a map has checked it against this limit */
+		const std::string text(64 * 1024, 'x');
+		gsize map_limit = 0;
+		bool loaded = false;
+
+		SUBCASE("the limit of the map is larger than the common one")
+		{
+			map_limit = text.size();
+			loaded = true;
+		}
+
+		SUBCASE("the limit of the map is less than the data")
+		{
+			map_limit = text.size() - 1;
+		}
+
+		SUBCASE("only the common limit")
+		{
+			map_limit = 0;
+		}
+
+		std::string compressed(ZSTD_compressBound(text.size()), '\0');
+		auto r = ZSTD_compress(compressed.data(), compressed.size(), text.data(), text.size(), 1);
+		REQUIRE(!ZSTD_isError(r));
+
+		/* Shared memory with the reply, as the downloading process leaves it */
+		auto *msg = rspamd_http_new_message(HTTP_RESPONSE);
+		msg->flags |= RSPAMD_HTTP_FLAG_SHMEM;
+		REQUIRE(rspamd_http_message_set_body(msg, compressed.data(), r));
+		auto *shm = rspamd_http_message_shmem_ref(msg);
+		REQUIRE(shm != nullptr);
+
+		struct rspamd_http_map_cache cache{};
+		cache.available = 1;
+		cache.len = r;
+		cache.last_modified = 1;
+		rspamd_strlcpy(cache.shmem_name, shm->shm_name, sizeof(cache.shmem_name));
+
+		struct rspamd_config cfg{};
+		struct rspamd_map map{};
+		struct rspamd_map_shared_data shared{};
+		struct rspamd_worker worker{};
+		struct rspamd_dns_resolver no_resolver{};
+		struct http_map_data data{};
+		struct rspamd_map_backend backend{};
+		void *user_data = nullptr;
+		struct {
+			std::string content;
+			bool finished = false;
+		} result;
+
+		cfg.max_map_size = text.size() / 2;
+		map.cfg = &cfg;
+		map.name = (char *) "test";
+		rspamd_strlcpy(map.tag, "test", sizeof(map.tag));
+		map.user_data = &user_data;
+		map.shared = &shared;
+		map.wrk = &worker;
+		/* The map is downloaded if the shared memory is not good, so do not allow that */
+		map.r = &no_resolver;
+		map.event_loop = ev_loop_new(EVFLAG_AUTO);
+		map.poll_timeout = 60;
+		map.on_load_ud = &result;
+		map.read_callback = [](char *chunk, int len, struct map_cb_data *cbd, gboolean) -> char * {
+			static_cast<decltype(result) *>(cbd->map->on_load_ud)->content.append(chunk, len);
+			return nullptr;
+		};
+		map.fin_callback = [](struct map_cb_data *cbd, void **) {
+			static_cast<decltype(result) *>(cbd->map->on_load_ud)->finished = !cbd->errored;
+		};
+		map.backends = g_ptr_array_new();
+		g_ptr_array_add(map.backends, &backend);
+
+		backend.protocol = MAP_PROTO_HTTP;
+		backend.uri = backend.uri_log = (char *) "http://map.invalid/map.zst";
+		backend.map = &map;
+		backend.data.hd = &data;
+		data.cache = &cache;
+		data.host = (char *) "map.invalid";
+		data.max_size = map_limit;
+
+		rspamd_map_schedule_periodic(&map, RSPAMD_MAP_SCHEDULE_INIT);
+		REQUIRE(map.scheduled_check != nullptr);
+		ev_invoke(map.event_loop, &map.scheduled_check->ev, EV_TIMER);
+		/* Not decomposed, as a failure would print the whole map */
+		CHECK((result.content == (loaded ? text : std::string{})));
+		CHECK(result.finished == loaded);
+
+		if (map.scheduled_check != nullptr) {
+			ev_timer_stop(map.event_loop, &map.scheduled_check->ev);
+			g_free(map.scheduled_check);
+		}
+		g_ptr_array_free(map.backends, TRUE);
+		ev_loop_destroy(map.event_loop);
+		rspamd_http_message_shmem_unref(shm);
+		rspamd_http_message_unref(msg);
 	}
 
 	TEST_CASE("map is reread once all backends are checked, and again after a failure")
@@ -866,6 +1062,476 @@ TEST_SUITE("rspamd_maps")
 				CHECK(res[1] == "last => value2");
 			}
 		}
+	}
+
+	/*
+	 * An event loop with a server that gives the same body for each request. The
+	 * client lives in the same loop, so nothing in the server may block.
+	 */
+	struct map_http_server {
+		struct connection {
+			map_http_server &server;
+			std::string request, reply;
+			ev_io ev;
+
+			connection(map_http_server &srv, int conn)
+				: server(srv)
+			{
+				rspamd_socket_nonblocking(conn);
+				ev_io_init(&ev, ready_cb, conn, EV_READ);
+				ev.data = this;
+				ev_io_start(server.loop, &ev);
+			}
+
+			~connection()
+			{
+				ev_io_stop(server.loop, &ev);
+				close(ev.fd);
+			}
+
+			connection(const connection &) = delete;
+			connection &operator=(const connection &) = delete;
+
+			/* Returns false if there is nothing more to do */
+			auto on_ready() -> bool
+			{
+				if (!reply.empty()) {
+					const auto r = write(ev.fd, reply.data(), reply.size());
+					if (r > 0) {
+						reply.erase(0, r);
+					}
+					return r > 0 ? !reply.empty() : errno == EAGAIN;
+				}
+
+				char buf[1024];
+				const auto r = read(ev.fd, buf, sizeof(buf));
+				if (r <= 0) {
+					return r < 0 && errno == EAGAIN;
+				}
+
+				request.append(buf, r);
+				if (request.find("\r\n\r\n") != std::string::npos) {
+					reply = server.make_reply(request.compare(0, 5, "HEAD ") == 0);
+					ev_io_stop(server.loop, &ev);
+					ev_io_set(&ev, ev.fd, EV_WRITE);
+					ev_io_start(server.loop, &ev);
+				}
+				return true;
+			}
+
+			static void ready_cb(struct ev_loop *, ev_io *w, int)
+			{
+				auto *self = static_cast<connection *>(w->data);
+
+				if (!self->on_ready()) {
+					self->server.connections.remove_if([self](const auto &c) { return &c == self; });
+				}
+			}
+		};
+
+		struct ev_loop *loop = ev_loop_new(EVFLAG_AUTO);
+		struct rspamd_http_context *ctx;
+		std::string body;
+		std::list<connection> connections;
+		/* A client can close a connection before it has got the whole reply */
+		void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+		int fd;
+		std::uint16_t port;
+		ev_io ev;
+
+		explicit map_http_server(std::string content)
+			: body(std::move(content))
+		{
+			struct rspamd_http_context_cfg http_cfg;
+			memset(&http_cfg, 0, sizeof(http_cfg));
+			/* The default context of all HTTP connections of the maps */
+			ctx = rspamd_http_context_create_config(&http_cfg, loop, nullptr);
+
+			struct sockaddr_in sin{};
+			socklen_t slen = sizeof(sin);
+			sin.sin_family = AF_INET;
+			sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+			fd = socket(AF_INET, SOCK_STREAM, 0);
+			REQUIRE(fd != -1);
+			REQUIRE(bind(fd, (struct sockaddr *) &sin, sizeof(sin)) == 0);
+			REQUIRE(listen(fd, 8) == 0);
+			REQUIRE(getsockname(fd, (struct sockaddr *) &sin, &slen) == 0);
+			port = ntohs(sin.sin_port);
+			rspamd_socket_nonblocking(fd);
+
+			ev_io_init(&ev, accept_cb, fd, EV_READ);
+			ev.data = this;
+			ev_io_start(loop, &ev);
+		}
+
+		~map_http_server()
+		{
+			connections.clear();
+			ev_io_stop(loop, &ev);
+			close(fd);
+			rspamd_http_context_free(ctx);
+			ev_loop_destroy(loop);
+			signal(SIGPIPE, old_sigpipe);
+		}
+
+		map_http_server(const map_http_server &) = delete;
+		map_http_server &operator=(const map_http_server &) = delete;
+
+		auto make_reply(bool is_head) const -> std::string
+		{
+			char date[128];
+			rspamd_http_date_format(date, sizeof(date), (time_t) rspamd_get_calendar_ticks());
+			const auto head = std::string{"HTTP/1.1 200 OK\r\nConnection: close\r\nDate: "} + date +
+							  "\r\nContent-Length: ";
+
+			return is_head ? head + "0\r\n\r\n" : head + std::to_string(body.size()) + "\r\n\r\n" + body;
+		}
+
+		static void accept_cb(struct ev_loop *, ev_io *w, int)
+		{
+			auto *self = static_cast<map_http_server *>(w->data);
+			const int conn = accept(w->fd, nullptr, nullptr);
+
+			if (conn != -1) {
+				self->connections.emplace_back(*self, conn);
+			}
+		}
+	};
+
+	static auto secretbox_encrypt(const std::string &text, const unsigned char *key) -> std::string
+	{
+		std::string out(crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES + text.size(), '\0');
+		auto *nonce = reinterpret_cast<unsigned char *>(out.data());
+		randombytes_buf(nonce, crypto_secretbox_NONCEBYTES);
+		crypto_secretbox_easy(nonce + crypto_secretbox_NONCEBYTES,
+							  reinterpret_cast<const unsigned char *>(text.data()), text.size(),
+							  nonce, key);
+
+		return out;
+	}
+
+	/* Bytes that are allocated now, zero if there is no way to know it */
+	static auto allocated_bytes() -> std::size_t
+	{
+		/* Other systems do not have the second macro at all */
+#ifdef __GLIBC__
+#if __GLIBC_PREREQ(2, 33)
+		const auto info = mallinfo2();
+		return info.uordblks + info.hblkhd;
+#endif
+#endif
+		return 0;
+	}
+
+	TEST_CASE("encrypted HTTP map is released if it cannot be cached")
+	{
+		static unsigned int failed;
+		failed = 0;
+
+		struct rspamd_config cfg{};
+		struct rspamd_map map{};
+		struct rspamd_map_shared_data shared{};
+		struct rspamd_worker worker{};
+		struct rspamd_http_map_cache cache{};
+		struct http_map_data data{};
+		struct rspamd_map_backend backend{};
+		void *user_data = nullptr;
+
+		cfg.maps_cache_dir = (char *) "/nonexistent-maps-cache-dir";
+		map.cfg = &cfg;
+		map.name = (char *) "test";
+		rspamd_strlcpy(map.tag, "test", sizeof(map.tag));
+		map.user_data = &user_data;
+		map.shared = &shared;
+		map.wrk = &worker;
+		map.poll_timeout = 0.01;
+		map.active_http = true;
+		map.read_callback = [](char *, int, struct map_cb_data *, gboolean) -> char * {
+			return nullptr;
+		};
+		map.fin_callback = [](struct map_cb_data *cbd, void **) {
+			failed += cbd->errored;
+		};
+		map.backends = g_ptr_array_new();
+		g_ptr_array_add(map.backends, &backend);
+
+		const std::string text(32 * 1024, 'x');
+		randombytes_buf(backend.secretbox_key, sizeof(backend.secretbox_key));
+		backend.has_secretbox_key = TRUE;
+		backend.is_encrypted = TRUE;
+		backend.protocol = MAP_PROTO_HTTP;
+		backend.uri = backend.uri_log = (char *) "http://127.0.0.1/map.enc";
+		backend.map = &map;
+		backend.data.hd = &data;
+
+		map_http_server server{secretbox_encrypt(text, backend.secretbox_key)};
+		map.event_loop = server.loop;
+		data.cache = &cache;
+		data.host = (char *) "127.0.0.1";
+		data.path = (char *) "/map.enc";
+		data.rest = (char *) "";
+		data.port = server.port;
+
+		/* The first ones also fill all kinds of caches and pools */
+		constexpr unsigned int warmup = 4, checked = 16;
+		std::size_t before = 0;
+
+		rspamd_map_schedule_periodic(&map, RSPAMD_MAP_SCHEDULE_INIT);
+		for (unsigned int i = 0; i < warmup + checked; i++) {
+			REQUIRE(map.scheduled_check != nullptr);
+			ev_invoke(server.loop, &map.scheduled_check->ev, EV_TIMER);
+
+			/* The shared memory of the reply is released by a timer */
+			while (failed == i || data.cur_cache_cbd != nullptr) {
+				ev_run(server.loop, EVRUN_ONCE);
+			}
+			REQUIRE(failed == i + 1);
+
+			if (i + 1 == warmup) {
+				before = allocated_bytes();
+			}
+		}
+
+		/* It used to leak a decrypted copy of the map each time */
+		CHECK(allocated_bytes() < before + checked * text.size() / 2);
+
+		if (map.scheduled_check != nullptr) {
+			ev_timer_stop(server.loop, &map.scheduled_check->ev);
+			g_free(map.scheduled_check);
+		}
+		g_ptr_array_free(map.backends, TRUE);
+	}
+
+	/* What a source of a map has and what must come out of it */
+	struct encoded_map {
+		std::string name;
+		std::string body;
+		/* The only limit that is large enough */
+		std::size_t limit;
+		bool loaded;
+	};
+
+	static auto encoded_maps(const std::string &text, const unsigned char *key) -> std::vector<encoded_map>
+	{
+		std::string compressed(ZSTD_compressBound(text.size()), '\0');
+		auto r = ZSTD_compress(compressed.data(), compressed.size(), text.data(), text.size(), 1);
+		REQUIRE(!ZSTD_isError(r));
+		compressed.resize(r);
+
+		const auto encrypted = secretbox_encrypt(text, key);
+		auto damaged = encrypted;
+		damaged.back() ^= 1;
+		/* Nothing but the name tells that it is compressed */
+		const auto skippable = std::string{"\x50\x2a\x4d\x18\x01\0\0\0x", 9} + compressed;
+
+		return {
+			{"map", text, text.size(), true},
+			{"map", compressed, text.size(), true},
+			{"map.zst", compressed, text.size(), true},
+			{"map.zst", skippable, text.size(), true},
+			{"map.zst", compressed, text.size() - 1, false},
+			{"map.zst", text, text.size(), false},
+			{"map.enc", encrypted, encrypted.size(), true},
+			{"map.enc", damaged, damaged.size(), false},
+			{"map.enc", secretbox_encrypt(compressed, key), text.size(), true},
+			{"map.zst.enc", secretbox_encrypt(compressed, key), text.size(), true},
+			{"map.zst.enc", secretbox_encrypt(skippable, key), text.size(), true},
+			{"map.zst.enc", secretbox_encrypt(compressed, key), text.size() - 1, false},
+			{"map.zst.enc", encrypted, encrypted.size(), false},
+		};
+	}
+
+	static auto numbered_hosts() -> std::string
+	{
+		std::string text;
+		for (unsigned int i = 0; i < 1000; i++) {
+			text += "host" + std::to_string(i) + ".example.com\n";
+		}
+
+		return text;
+	}
+
+	/* A map that only stores its content, encrypted ones have the key already */
+	static auto add_content_map(const ucl_object_t *source,
+								struct rspamd_config *cfg, void **user_data,
+								const unsigned char *key) -> struct rspamd_map *
+	{
+		auto *map = rspamd_map_add_from_ucl(
+			cfg, source, "test",
+			[](char *chunk, int len, struct map_cb_data *cbd, gboolean) -> char * {
+				static_cast<std::string *>(cbd->prev_data)->append(chunk, len);
+				return nullptr;
+			},
+			[](struct map_cb_data *cbd, void **) {
+				cbd->map->has_data = !cbd->errored;
+			},
+			nullptr, user_data, nullptr, RSPAMD_MAP_DEFAULT);
+		REQUIRE(map != nullptr);
+		REQUIRE(map->backends->len == 1);
+
+		auto *bk = (struct rspamd_map_backend *) g_ptr_array_index(map->backends, 0);
+		memcpy(bk->secretbox_key, key, sizeof(bk->secretbox_key));
+		bk->has_secretbox_key = TRUE;
+
+		return map;
+	}
+
+	/* The first rounds also fill all kinds of caches and pools */
+	template<typename F>
+	static auto check_no_leaks(std::size_t map_size, F &&load) -> void
+	{
+		constexpr unsigned int warmup = 2, checked = 4;
+		std::size_t before = 0;
+
+		for (unsigned int i = 0; i < warmup + checked; i++) {
+			if (i == warmup) {
+				before = allocated_bytes();
+			}
+			load();
+		}
+
+		CHECK(allocated_bytes() < before + map_size);
+	}
+
+	TEST_CASE("HTTP map is decoded in the same way in all processes")
+	{
+		const auto text = numbered_hosts();
+		unsigned char key[crypto_secretbox_KEYBYTES];
+		randombytes_buf(key, sizeof(key));
+
+		char cache_dir[] = "/tmp/rspamd-map-cache-XXXXXX";
+		REQUIRE(mkdtemp(cache_dir) != nullptr);
+
+		for (const auto &c: encoded_maps(text, key)) {
+			CAPTURE(c.name);
+			CAPTURE(c.body.size());
+			CAPTURE(c.limit);
+			map_http_server server{c.body};
+			auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+			cfg->maps_cache_dir = cache_dir;
+			/* A map can have a larger limit than others */
+			cfg->max_map_size = 100;
+
+			std::string content;
+			std::vector<std::string> segments;
+			void *user_data = &content;
+			const auto uri = "http://127.0.0.1:" + std::to_string(server.port) + "/" + c.name;
+			auto *source = ucl_object_fromstring(uri.c_str());
+			auto *map = add_content_map(source, cfg, &user_data, key);
+			ucl_object_unref(source);
+
+			struct rspamd_worker worker{};
+			auto *hd = ((struct rspamd_map_backend *) g_ptr_array_index(map->backends, 0))->data.hd;
+			hd->max_size = c.limit;
+			map->event_loop = server.loop;
+			map->wrk = &worker;
+			map->poll_timeout = 0.001;
+			map->active_http = true;
+			/* The same map in a process that does not download it */
+			auto passive = *map;
+			passive.active_http = false;
+
+			const auto load = [&](struct rspamd_map *m) {
+				content.clear();
+				m->has_data = false;
+				rspamd_map_schedule_periodic(m, RSPAMD_MAP_SCHEDULE_INIT);
+				REQUIRE(m->scheduled_check != nullptr);
+				ev_invoke(server.loop, &m->scheduled_check->ev, EV_TIMER);
+				/* The next check is scheduled when this one is over */
+				while (m->scheduled_check == nullptr) {
+					ev_run(server.loop, EVRUN_ONCE);
+				}
+				ev_timer_stop(server.loop, &m->scheduled_check->ev);
+				g_free(m->scheduled_check);
+				m->scheduled_check = nullptr;
+
+				CHECK(m->has_data == c.loaded);
+				/* Not decomposed, as a failure would print the whole map */
+				CHECK((content == (c.loaded ? text : std::string{})));
+				segments.emplace_back(hd->cache->shmem_name);
+			};
+
+			check_no_leaks(text.size(), [&]() {
+				/* Otherwise only the first round would download it */
+				hd->cache->available = 0;
+				load(map);
+				CHECK(hd->cache->available == c.loaded);
+				load(&passive);
+
+				/* Replies are released by timers, but the last good one is kept */
+				for (unsigned int i = 0; i < 10 && hd->cur_cache_cbd != nullptr; i++) {
+					ev_run(server.loop, EVRUN_ONCE);
+				}
+				CHECK((hd->cur_cache_cbd != nullptr) == c.loaded);
+
+				/* After a restart there is only the file with the decoded content */
+				content.clear();
+				rspamd_map_preload(cfg);
+				CHECK((content == (c.loaded ? text : std::string{})));
+			});
+
+			rspamd_map_remove_all(cfg);
+			rspamd_config_free(cfg);
+
+			for (const auto &name: segments) {
+				CHECK(shm_open(name.c_str(), O_RDONLY, 0) == -1);
+			}
+		}
+
+		std::filesystem::remove_all(cache_dir);
+	}
+
+	TEST_CASE("file and static maps are decoded")
+	{
+		const auto text = numbered_hosts();
+		unsigned char key[crypto_secretbox_KEYBYTES];
+		randombytes_buf(key, sizeof(key));
+
+		char dir[] = "/tmp/rspamd-map-files-XXXXXX";
+		REQUIRE(mkdtemp(dir) != nullptr);
+
+		const auto check = [&](const encoded_map &c, const ucl_object_t *source, const std::string &expected) {
+			CAPTURE(c.name);
+			CAPTURE(c.body.size());
+			CAPTURE(c.limit);
+			auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+			cfg->max_map_size = c.limit;
+			std::string content;
+			void *user_data = &content;
+			auto *map = add_content_map(source, cfg, &user_data, key);
+
+			check_no_leaks(text.size(), [&]() {
+				content.clear();
+				map->has_data = false;
+				rspamd_map_preload(cfg);
+				CHECK(map->has_data == c.loaded);
+				CHECK((content == expected));
+			});
+
+			rspamd_map_remove_all(cfg);
+			rspamd_config_free(cfg);
+		};
+
+		for (const auto &c: encoded_maps(text, key)) {
+			const auto path = std::string{dir} + "/" + c.name;
+			std::ofstream{path, std::ios::binary} << c.body;
+			auto *file = ucl_object_fromstring(path.c_str());
+			/* Unlike HTTP, a file is read as is if its name has no suffix */
+			check(c, file, c.name == "map" ? c.body : c.loaded ? text
+															   : std::string{});
+			ucl_object_unref(file);
+
+			if (c.name == "map.zst") {
+				auto *obj = ucl_object_typed_new(UCL_OBJECT);
+				ucl_object_insert_key(obj, ucl_object_fromstring("zst+static"), "url", 0, false);
+				ucl_object_insert_key(obj, ucl_object_fromlstring(c.body.data(), c.body.size()), "data", 0, false);
+				check(c, obj, c.loaded ? text : std::string{});
+				ucl_object_unref(obj);
+			}
+		}
+
+		std::filesystem::remove_all(dir);
 	}
 }
 

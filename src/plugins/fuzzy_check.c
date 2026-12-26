@@ -313,10 +313,7 @@ struct fuzzy_tcp_connection {
 	GQueue *write_queue; /* Queue of iovec to send */
 	gsize bytes_sent;    /* Bytes sent from current iovec */
 
-	/* Read state - TCP framing */
-	uint16_t cur_frame_state;     /* 0x0000/0x8000/0xC000 like server */
-	gsize bytes_unprocessed;      /* Bytes in read_buf not yet processed */
-	unsigned char read_buf[8192]; /* Read buffer for incoming data */
+	struct rspamd_fuzzy_frame_reader input; /* Read state - TCP framing */
 
 	/* Encryption keys for this connection */
 	struct rspamd_cryptobox_keypair *local_key; /* Local keypair (can be NULL) */
@@ -745,14 +742,23 @@ static gboolean fuzzy_check_session_is_completed(struct fuzzy_client_session *se
 
 /* Forward declarations for helper functions */
 static gboolean fuzzy_rule_has_encryption(struct fuzzy_rule *rule);
-static void fuzzy_insert_result(struct fuzzy_client_session *session,
-								const struct rspamd_fuzzy_reply *rep,
-								struct rspamd_fuzzy_cmd *cmd,
-								struct fuzzy_cmd_io *io,
-								unsigned int flag);
+static gboolean fuzzy_rule_shares_extensions(struct rspamd_task *task,
+											 struct fuzzy_rule *rule);
+static void fuzzy_insert_reply(struct fuzzy_client_session *session,
+							   const struct rspamd_fuzzy_decoded_reply *reply,
+							   struct fuzzy_cmd_io *io);
 
 #define FUZZY_TCP_RETAIN(x) REF_RETAIN(x)
 #define FUZZY_TCP_RELEASE(x) REF_RELEASE(x)
+
+static void
+fuzzy_tcp_write_buf_free(gpointer p)
+{
+	struct fuzzy_tcp_write_buf *buf = (struct fuzzy_tcp_write_buf *) p;
+
+	g_free(buf->data);
+	g_free(buf);
+}
 
 /**
  * Free TCP connection resources (called by reference counting)
@@ -767,7 +773,7 @@ fuzzy_tcp_connection_free(struct fuzzy_tcp_connection *conn)
 	}
 
 	if (conn->write_queue) {
-		g_queue_free(conn->write_queue);
+		g_queue_free_full(conn->write_queue, fuzzy_tcp_write_buf_free);
 	}
 
 	msg_debug("fuzzy_tcp: freeing connection to %s for rule %s",
@@ -822,9 +828,7 @@ fuzzy_tcp_connection_new(struct fuzzy_rule *rule, struct ev_loop *event_loop)
 	conn->connected = FALSE;
 	conn->connecting = FALSE;
 	conn->failed = FALSE;
-	conn->cur_frame_state = 0x0000;
 	conn->bytes_sent = 0;
-	conn->bytes_unprocessed = 0;
 
 	REF_INIT_RETAIN(conn, fuzzy_tcp_connection_free);
 
@@ -904,6 +908,11 @@ fuzzy_tcp_connect_async(struct fuzzy_rule *rule,
 		conn->peer_key = NULL;
 		conn->encrypted = FALSE;
 	}
+
+	/* Replies are never longer than the last layout of them */
+	rspamd_fuzzy_frame_reader_init(&conn->input,
+								   conn->encrypted ? sizeof(struct rspamd_fuzzy_encrypted_reply_v2)
+												   : sizeof(struct rspamd_fuzzy_reply_v2));
 
 	/* Store in connection pool array BEFORE starting event watcher
 	 * This prevents race condition where another task might create duplicate connection
@@ -1337,8 +1346,7 @@ fuzzy_tcp_write_handler(struct fuzzy_tcp_connection *conn)
 		if (buf->bytes_written >= buf->total_len) {
 			/* Buffer fully sent, remove from queue and free */
 			g_queue_pop_head(conn->write_queue);
-			g_free(buf->data);
-			g_free(buf);
+			fuzzy_tcp_write_buf_free(buf);
 		}
 		else {
 			/* Partial write, wait for next event */
@@ -1472,99 +1480,31 @@ static void
 fuzzy_tcp_process_reply(struct fuzzy_tcp_connection *conn,
 						unsigned char *data, gsize len)
 {
-	struct rspamd_fuzzy_encrypted_reply encrep;
-	struct rspamd_fuzzy_encrypted_reply_v2 encrep_v2;
-	const struct rspamd_fuzzy_reply *rep;
-	const struct rspamd_fuzzy_reply_v2 *rep_v2 = NULL;
-	struct rspamd_fuzzy_reply synthetic_rep;
+	struct rspamd_fuzzy_decoded_reply reply;
+	const struct rspamd_fuzzy_reply *rep = &reply.rep;
 	struct fuzzy_rule *rule = conn->rule;
-	unsigned int required_size;
 	struct fuzzy_tcp_pending_command *pending;
+	const unsigned char *nm = NULL;
+	enum rspamd_fuzzy_wire_status status;
 	uint32_t tag;
-	gboolean is_v2 = FALSE;
 
-	/* Check minimum size — accept v1 as minimum */
-	if (conn->encrypted) {
-		required_size = sizeof(encrep);
-	}
-	else {
-		required_size = sizeof(struct rspamd_fuzzy_reply);
-	}
-
-	if (len < required_size) {
-		msg_warn("fuzzy_tcp: invalid reply size %d from %s, expected at least %d",
-				 (int) len, rspamd_upstream_name(conn->server), (int) required_size);
-		return;
-	}
-
-	/* Detect v2 reply by size */
-	if (conn->encrypted && len >= sizeof(encrep_v2)) {
-		is_v2 = TRUE;
-	}
-	else if (!conn->encrypted && len >= sizeof(struct rspamd_fuzzy_reply_v2)) {
-		is_v2 = TRUE;
-	}
-
-	/* Decrypt if needed - use keys from connection */
 	if (conn->encrypted) {
 		/* Process keys through cache */
 		rspamd_keypair_cache_process(rule->ctx->keypairs_cache,
 									 conn->local_key, conn->peer_key);
-
-		if (is_v2) {
-			memcpy(&encrep_v2, data, sizeof(encrep_v2));
-
-			if (!rspamd_cryptobox_decrypt_nm_inplace((unsigned char *) &encrep_v2.rep,
-													 sizeof(encrep_v2.rep),
-													 encrep_v2.hdr.nonce,
-													 rspamd_pubkey_get_nm(conn->peer_key, conn->local_key),
-													 encrep_v2.hdr.mac)) {
-				msg_warn("fuzzy_tcp: cannot decrypt v2 reply from %s",
-						 rspamd_upstream_name(conn->server));
-				return;
-			}
-
-			rep_v2 = &encrep_v2.rep;
-			/* Build a v1-compatible rep from v2 for primary processing */
-			memset(&synthetic_rep, 0, sizeof(synthetic_rep));
-			synthetic_rep.v1 = rep_v2->v1;
-			memcpy(synthetic_rep.digest, rep_v2->digest, sizeof(synthetic_rep.digest));
-			synthetic_rep.ts = rep_v2->ts;
-			synthetic_rep.reserved[0] = rep_v2->reserved[0];
-			rep = &synthetic_rep;
-		}
-		else {
-			memcpy(&encrep, data, sizeof(encrep));
-
-			if (!rspamd_cryptobox_decrypt_nm_inplace((unsigned char *) &encrep.rep,
-													 sizeof(encrep.rep),
-													 encrep.hdr.nonce,
-													 rspamd_pubkey_get_nm(conn->peer_key, conn->local_key),
-													 encrep.hdr.mac)) {
-				msg_warn("fuzzy_tcp: cannot decrypt reply from %s",
-						 rspamd_upstream_name(conn->server));
-				return;
-			}
-
-			rep = &encrep.rep;
-		}
-	}
-	else {
-		if (is_v2) {
-			rep_v2 = (const struct rspamd_fuzzy_reply_v2 *) data;
-			memset(&synthetic_rep, 0, sizeof(synthetic_rep));
-			synthetic_rep.v1 = rep_v2->v1;
-			memcpy(synthetic_rep.digest, rep_v2->digest, sizeof(synthetic_rep.digest));
-			synthetic_rep.ts = rep_v2->ts;
-			synthetic_rep.reserved[0] = rep_v2->reserved[0];
-			rep = &synthetic_rep;
-		}
-		else {
-			rep = (const struct rspamd_fuzzy_reply *) data;
-		}
+		nm = rspamd_pubkey_get_nm(conn->peer_key, conn->local_key);
 	}
 
-	if (is_v2) {
+	status = rspamd_fuzzy_reply_from_wire(data, len, nm, &reply);
+
+	if (status != RSPAMD_FUZZY_WIRE_OK) {
+		msg_warn("fuzzy_tcp: invalid reply of size %z from %s: %s",
+				 len, rspamd_upstream_name(conn->server),
+				 rspamd_fuzzy_wire_strerror(status));
+		return;
+	}
+
+	if (reply.is_v2) {
 		rule->server_supports_v2 = TRUE;
 	}
 
@@ -1589,26 +1529,7 @@ fuzzy_tcp_process_reply(struct fuzzy_tcp_connection *conn,
 	if (rep->v1.prob > 0.5 ||
 		(pending->io->cmd.cmd == FUZZY_STAT && rep->v1.value == 0 && rep->v1.flag == 0)) {
 		if (pending->io->cmd.cmd == FUZZY_CHECK) {
-			/* Insert result for primary flag */
-			fuzzy_insert_result(pending->session, rep, &pending->io->cmd,
-								pending->io, rep->v1.flag);
-
-			/* Insert results for extra flags from v2 reply */
-			if (rep_v2 && rep_v2->n_extra_flags > 0) {
-				for (uint8_t ei = 0; ei < rep_v2->n_extra_flags && ei < RSPAMD_FUZZY_MAX_EXTRA_FLAGS; ei++) {
-					struct rspamd_fuzzy_reply extra_rep;
-					memset(&extra_rep, 0, sizeof(extra_rep));
-					extra_rep.v1.value = rep_v2->extra_flags[ei].value;
-					extra_rep.v1.flag = rep_v2->extra_flags[ei].flag;
-					extra_rep.v1.tag = rep->v1.tag;
-					extra_rep.v1.prob = rep->v1.prob;
-					memcpy(extra_rep.digest, rep_v2->digest, sizeof(extra_rep.digest));
-					extra_rep.ts = rep_v2->ts;
-
-					fuzzy_insert_result(pending->session, &extra_rep, &pending->io->cmd,
-										pending->io, extra_rep.v1.flag);
-				}
-			}
+			fuzzy_insert_reply(pending->session, &reply, pending->io);
 		}
 		else if (pending->io->cmd.cmd == FUZZY_STAT) {
 			/*
@@ -1701,20 +1622,13 @@ fuzzy_tcp_process_reply(struct fuzzy_tcp_connection *conn,
 static void
 fuzzy_tcp_read_handler(struct fuzzy_tcp_connection *conn)
 {
+	enum rspamd_fuzzy_frame_status status;
+	unsigned char *buf;
+	gsize len;
 	ssize_t r;
-	gsize available_space;
 
-	/* Read data from socket into buffer */
-	available_space = sizeof(conn->read_buf) - conn->bytes_unprocessed;
-	if (available_space == 0) {
-		msg_err("fuzzy_tcp: read buffer full for rule %s, closing connection",
-				conn->rule->name);
-		fuzzy_tcp_connection_close(conn);
-		fuzzy_tcp_connection_cleanup(conn, "read buffer overflow");
-		return;
-	}
-
-	r = read(conn->fd, conn->read_buf + conn->bytes_unprocessed, available_space);
+	buf = rspamd_fuzzy_frame_reader_space(&conn->input, &len);
+	r = read(conn->fd, buf, len);
 
 	if (r == -1) {
 		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
@@ -1745,82 +1659,24 @@ fuzzy_tcp_read_handler(struct fuzzy_tcp_connection *conn)
 		return;
 	}
 
-	conn->bytes_unprocessed += r;
+	rspamd_fuzzy_frame_reader_add(&conn->input, r);
 
 	/* Refresh timeout after successful read - keeps connection alive during active data transfer */
 	fuzzy_tcp_refresh_timeout(conn);
 
-	/* Process frames using state machine */
-	unsigned int processed_offset = 0;
-
-	while (processed_offset < conn->bytes_unprocessed) {
-		uint16_t frame_len;
-
-		/* State: 0x0000 - need first byte of length */
-		if ((conn->cur_frame_state & 0xC000) == 0x0000) {
-			if (processed_offset < conn->bytes_unprocessed) {
-				conn->cur_frame_state = 0x8000 | conn->read_buf[processed_offset];
-				processed_offset++;
-			}
-			else {
-				break;
-			}
-		}
-
-		/* State: 0x8000 - need second byte of length */
-		if ((conn->cur_frame_state & 0xC000) == 0x8000) {
-			if (processed_offset < conn->bytes_unprocessed) {
-				uint16_t first_byte = conn->cur_frame_state & 0xFF;
-				uint16_t second_byte = conn->read_buf[processed_offset];
-				/* Reconstruct in little-endian byte order */
-				conn->cur_frame_state = 0xC000 | (first_byte | (second_byte << 8));
-				processed_offset++;
-			}
-			else {
-				break;
-			}
-		}
-
-		/* State: 0xC000 - have length, reading data */
-		frame_len = conn->cur_frame_state & 0x3FFF;
-
-		if ((conn->encrypted && frame_len > sizeof(struct rspamd_fuzzy_encrypted_reply_v2)) ||
-			(!conn->encrypted && frame_len > sizeof(struct rspamd_fuzzy_reply_v2))) {
-			char error_buf[128];
-			rspamd_snprintf(error_buf, sizeof(error_buf), "invalid frame length: %d", (int) frame_len);
-			msg_err("fuzzy_tcp: invalid frame length %d from %s, closing",
-					(int) frame_len,
-					rspamd_upstream_name(conn->server));
-			fuzzy_tcp_connection_close(conn);
-			fuzzy_tcp_connection_cleanup(conn, error_buf);
-			return;
-		}
-
-		/* Check if we have complete frame */
-		if (conn->bytes_unprocessed - processed_offset >= frame_len) {
-			/* Process complete frame - decrypt and deliver to session */
-			fuzzy_tcp_process_reply(conn, conn->read_buf + processed_offset, frame_len);
-
-			processed_offset += frame_len;
-			conn->cur_frame_state = 0x0000; /* Reset for next frame */
-		}
-		else {
-			/* Incomplete frame, wait for more data */
-			break;
-		}
+	while ((status = rspamd_fuzzy_frame_reader_next(&conn->input, &buf, &len)) ==
+		   RSPAMD_FUZZY_FRAME_READY) {
+		fuzzy_tcp_process_reply(conn, buf, len);
 	}
 
-	/* Move unprocessed data to beginning of buffer */
-	if (processed_offset > 0) {
-		if (processed_offset < conn->bytes_unprocessed) {
-			memmove(conn->read_buf,
-					conn->read_buf + processed_offset,
-					conn->bytes_unprocessed - processed_offset);
-			conn->bytes_unprocessed -= processed_offset;
-		}
-		else {
-			conn->bytes_unprocessed = 0;
-		}
+	if (status == RSPAMD_FUZZY_FRAME_BAD_LENGTH) {
+		char error_buf[128];
+		rspamd_snprintf(error_buf, sizeof(error_buf), "invalid frame length: %z", len);
+		msg_err("fuzzy_tcp: invalid frame length %z from %s, closing",
+				len,
+				rspamd_upstream_name(conn->server));
+		fuzzy_tcp_connection_close(conn);
+		fuzzy_tcp_connection_cleanup(conn, error_buf);
 	}
 }
 
@@ -1976,7 +1832,14 @@ fuzzy_parse_rule(struct rspamd_config *cfg, const ucl_object_t *obj,
 	if ((value = ucl_object_lookup(obj, "no_subject")) != NULL) {
 		rule->no_subject = ucl_obj_toboolean(value);
 	}
-	/* TCP configuration */
+	/* TCP configuration: the defaults are used unless an object sets them */
+	rule->tcp_enabled = FALSE;
+	rule->tcp_auto = FALSE;
+	rule->tcp_threshold = 1.0;    /* >1 req/sec */
+	rule->tcp_window = 1.0;       /* 1 second window */
+	rule->tcp_timeout = 5.0;      /* 5 seconds */
+	rule->tcp_retry_delay = 10.0; /* 10 seconds */
+
 	if ((value = ucl_object_lookup(obj, "tcp")) != NULL) {
 		const ucl_object_t *tcp_obj;
 
@@ -1999,42 +1862,20 @@ fuzzy_parse_rule(struct rspamd_config *cfg, const ucl_object_t *obj,
 			if ((tcp_obj = ucl_object_lookup(value, "threshold")) != NULL) {
 				rule->tcp_threshold = ucl_object_todouble(tcp_obj);
 			}
-			else {
-				rule->tcp_threshold = 1.0; /* Default: >1 req/sec */
-			}
 
 			if ((tcp_obj = ucl_object_lookup(value, "window")) != NULL) {
 				rule->tcp_window = ucl_object_todouble(tcp_obj);
-			}
-			else {
-				rule->tcp_window = 1.0; /* Default: 1 second window */
 			}
 
 			if ((tcp_obj = ucl_object_lookup(value, "timeout")) != NULL) {
 				rule->tcp_timeout = ucl_object_todouble(tcp_obj);
 			}
-			else {
-				rule->tcp_timeout = 5.0; /* Default: 5 seconds */
-			}
 
 			if ((tcp_obj = ucl_object_lookup(value, "retry_delay")) != NULL) {
 				rule->tcp_retry_delay = ucl_object_todouble(tcp_obj);
 			}
-			else {
-				rule->tcp_retry_delay = 10.0; /* Default: 10 seconds */
-			}
 		}
 	}
-	else {
-		/* Default values if no TCP configuration */
-		rule->tcp_enabled = FALSE;
-		rule->tcp_auto = FALSE;
-		rule->tcp_threshold = 1.0;
-		rule->tcp_window = 1.0;
-		rule->tcp_timeout = 5.0;
-		rule->tcp_retry_delay = 10.0;
-	}
-
 
 	if (rule->tcp_enabled) {
 		msg_debug_config("rule %s: TCP explicitly enabled (timeout=%.1fs)",
@@ -3876,20 +3717,42 @@ struct rspamd_cached_shingles {
 	unsigned char *additional_data;
 };
 
+/* Types of cached commands: the same part gives different ones */
+#define FUZZY_CMD_CACHE_TEXT(short_text) ((short_text) ? "short" : "text")
+#define FUZZY_CMD_CACHE_HTML(ignore_domains) ((ignore_domains) ? "html_nd" : "html")
+/* Enough for both keys in hex and all the rest */
+#define FUZZY_CMD_CACHE_KEYLEN 256
+
+/*
+ * Commands are shared by all rules within a task, so the name of a cache has
+ * everything in the rule that the digest, the shingles and the extensions
+ * depend on
+ */
+static void
+fuzzy_cmd_cache_key(struct fuzzy_rule *rule,
+					struct rspamd_task *task,
+					const char *type,
+					char *buf, gsize buflen)
+{
+	rspamd_snprintf(buf, buflen, "fuzzy_%s_%s%s%s_%*xs_%*xs",
+					type,
+					rule->algorithm_str,
+					rule->no_subject ? "_nosubject" : "",
+					fuzzy_rule_shares_extensions(task, rule) ? "_ext" : "",
+					(int) rule->shingles_key->len, rule->shingles_key->str,
+					(int) rule->hash_key->len, rule->hash_key->str);
+}
 
 static struct rspamd_cached_shingles *
 fuzzy_cmd_get_cached(struct fuzzy_rule *rule,
 					 struct rspamd_task *task,
-					 struct rspamd_mime_part *mp)
+					 struct rspamd_mime_part *mp,
+					 const char *type)
 {
-	char key[32];
-	int key_part;
+	char key[FUZZY_CMD_CACHE_KEYLEN];
 	struct rspamd_cached_shingles **cached;
 
-	memcpy(&key_part, rule->shingles_key->str, sizeof(key_part));
-	rspamd_snprintf(key, sizeof(key), "%s%d", rule->algorithm_str,
-					key_part);
-
+	fuzzy_cmd_cache_key(rule, task, type, key, sizeof(key));
 	cached = (struct rspamd_cached_shingles **) rspamd_mempool_get_variable(
 		task->task_pool, key);
 
@@ -3904,16 +3767,13 @@ static void
 fuzzy_cmd_set_cached(struct fuzzy_rule *rule,
 					 struct rspamd_task *task,
 					 struct rspamd_mime_part *mp,
+					 const char *type,
 					 struct rspamd_cached_shingles *data)
 {
-	char key[32];
-	int key_part;
+	char key[FUZZY_CMD_CACHE_KEYLEN];
 	struct rspamd_cached_shingles **cached;
 
-	memcpy(&key_part, rule->shingles_key->str, sizeof(key_part));
-	rspamd_snprintf(key, sizeof(key), "%s%d", rule->algorithm_str,
-					key_part);
-
+	fuzzy_cmd_cache_key(rule, task, type, key, sizeof(key));
 	cached = (struct rspamd_cached_shingles **) rspamd_mempool_get_variable(
 		task->task_pool, key);
 
@@ -4338,7 +4198,7 @@ fuzzy_cmd_from_text_part(struct rspamd_task *task,
 	unsigned int additional_length;
 	unsigned char *additional_data;
 
-	cached = fuzzy_cmd_get_cached(rule, task, mp);
+	cached = fuzzy_cmd_get_cached(rule, task, mp, FUZZY_CMD_CACHE_TEXT(short_text));
 
 	/*
 	 * Important note:
@@ -4482,7 +4342,7 @@ fuzzy_cmd_from_text_part(struct rspamd_task *task,
 		 * Since it is copied when obtained from the cache, it is safe to use
 		 * it this way.
 		 */
-		fuzzy_cmd_set_cached(rule, task, mp, cached);
+		fuzzy_cmd_set_cached(rule, task, mp, FUZZY_CMD_CACHE_TEXT(short_text), cached);
 	}
 
 	io = rspamd_mempool_alloc(task->task_pool, sizeof(*io));
@@ -4612,25 +4472,10 @@ fuzzy_cmd_from_html_part(struct rspamd_task *task,
 		return NULL;
 	}
 
-	/*
-	 * HTML fuzzy uses separate cache key to avoid conflicts with text fuzzy.
-	 * Text parts can have both text hash (short text, no shingles) and HTML hash.
-	 */
-	char html_cache_key[64];
-	int key_part;
-	struct rspamd_cached_shingles **html_cached_ptr;
+	/* Text parts can have both text hash (short text, no shingles) and HTML hash */
+	cached = fuzzy_cmd_get_cached(rule, task, mp, FUZZY_CMD_CACHE_HTML(ignore_link_domains));
 
-	memcpy(&key_part, rule->shingles_key->str, sizeof(key_part));
-	rspamd_snprintf(html_cache_key, sizeof(html_cache_key), "%s%d_html%s",
-					rule->algorithm_str, key_part,
-					ignore_link_domains ? "_nd" : "");
-
-	html_cached_ptr = (struct rspamd_cached_shingles **) rspamd_mempool_get_variable(
-		task->task_pool, html_cache_key);
-
-	if (html_cached_ptr && html_cached_ptr[mp->part_number]) {
-		cached = html_cached_ptr[mp->part_number];
-		/* Copy from HTML-specific cache */
+	if (cached) {
 		additional_length = cached->additional_length;
 		additional_data = cached->additional_data;
 
@@ -4686,13 +4531,7 @@ fuzzy_cmd_from_html_part(struct rspamd_task *task,
 			return NULL;
 		}
 
-		/* Save to HTML-specific cache (not standard text cache) */
-		if (!html_cached_ptr) {
-			html_cached_ptr = rspamd_mempool_alloc0(task->task_pool, sizeof(*html_cached_ptr) *
-																		 (MESSAGE_FIELD(task, parts)->len + 1));
-			rspamd_mempool_set_variable(task->task_pool, html_cache_key, html_cached_ptr, NULL);
-		}
-		html_cached_ptr[mp->part_number] = cached;
+		fuzzy_cmd_set_cached(rule, task, mp, FUZZY_CMD_CACHE_HTML(ignore_link_domains), cached);
 	}
 
 	io = rspamd_mempool_alloc(task->task_pool, sizeof(*io));
@@ -4964,233 +4803,101 @@ fuzzy_cmd_vector_to_wire(int fd, GPtrArray *v)
 }
 
 /*
- * Read replies one-by-one and remove them from req array
+ * Decode a reply with any of the keys of a rule, the keys for reading go first
+ * as they are the most common
  */
-static const struct rspamd_fuzzy_reply *
-fuzzy_process_reply(unsigned char **pos, int *r, GPtrArray *req,
-					struct fuzzy_rule *rule, struct rspamd_fuzzy_cmd **pcmd,
-					struct fuzzy_cmd_io **pio,
-					const struct rspamd_fuzzy_reply_v2 **p_rep_v2)
+static enum rspamd_fuzzy_wire_status
+fuzzy_decrypt_reply(struct fuzzy_rule *rule, const unsigned char *buf, gsize len,
+					struct rspamd_fuzzy_decoded_reply *reply)
 {
-	unsigned char *p = *pos;
-	int remain = *r;
-	unsigned int i, required_size;
+	enum rspamd_fuzzy_wire_status status = RSPAMD_FUZZY_WIRE_BAD_MAC;
+	const struct {
+		struct rspamd_cryptobox_keypair *local;
+		struct rspamd_cryptobox_pubkey *peer;
+	} keys[] = {
+		{rule->read_local_key, rule->read_peer_key},
+		{rule->write_local_key, rule->write_peer_key},
+		{rule->local_key, rule->peer_key},
+	};
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(keys) && status == RSPAMD_FUZZY_WIRE_BAD_MAC; i++) {
+		if (keys[i].local == NULL || keys[i].peer == NULL ||
+			(i > 0 && keys[i].peer == keys[i - 1].peer)) {
+			continue;
+		}
+
+		rspamd_keypair_cache_process(rule->ctx->keypairs_cache,
+									 keys[i].local, keys[i].peer);
+		status = rspamd_fuzzy_reply_from_wire(buf, len,
+											  rspamd_pubkey_get_nm(keys[i].peer, keys[i].local),
+											  reply);
+	}
+
+	return status;
+}
+
+/*
+ * Read replies one-by-one and find their commands in req array
+ */
+static gboolean
+fuzzy_process_reply(unsigned char **pos, int *r, GPtrArray *req,
+					struct fuzzy_rule *rule,
+					struct rspamd_fuzzy_decoded_reply *reply,
+					struct fuzzy_cmd_io **pio)
+{
+	const unsigned char *p = *pos;
+	gboolean encrypted = fuzzy_rule_has_encryption(rule), found = FALSE;
+	gsize size = rspamd_fuzzy_reply_wire_size(MAX(*r, 0), encrypted);
 	struct fuzzy_cmd_io *io;
-	const struct rspamd_fuzzy_reply *rep;
-	struct rspamd_fuzzy_encrypted_reply encrep;
-	struct rspamd_fuzzy_encrypted_reply_v2 encrep_v2;
-	static struct rspamd_fuzzy_reply synthetic_rep;
-	gboolean found = FALSE;
-	gboolean is_v2 = FALSE;
+	unsigned int i;
 
-	if (p_rep_v2) {
-		*p_rep_v2 = NULL;
+	if (size == 0) {
+		return FALSE;
 	}
 
-	/* Use v1 size as minimum */
-	if (fuzzy_rule_has_encryption(rule)) {
-		required_size = sizeof(encrep);
-	}
-	else {
-		required_size = sizeof(struct rspamd_fuzzy_reply);
-	}
+	*pos += size;
+	*r -= size;
 
-	if (remain <= 0 || (unsigned int) remain < required_size) {
-		return NULL;
-	}
+	if (encrypted) {
+		enum rspamd_fuzzy_wire_status status = fuzzy_decrypt_reply(rule, p, size, reply);
 
-	/* Detect v2 by available size */
-	if (fuzzy_rule_has_encryption(rule) && (unsigned int) remain >= sizeof(encrep_v2)) {
-		is_v2 = TRUE;
-	}
-	else if (!fuzzy_rule_has_encryption(rule) && (unsigned int) remain >= sizeof(struct rspamd_fuzzy_reply_v2)) {
-		is_v2 = TRUE;
-	}
-
-	if (fuzzy_rule_has_encryption(rule)) {
-		gsize actual_size = is_v2 ? sizeof(encrep_v2) : sizeof(encrep);
-		*pos += actual_size;
-		*r -= actual_size;
-
-		/* Try to decrypt with available keys, starting with read keys (more common) */
-		struct rspamd_cryptobox_keypair *local_keys[3];
-		struct rspamd_cryptobox_pubkey *peer_keys[3];
-		int nkeys = 0;
-		gboolean decrypted = FALSE;
-
-		/* Try read keys first (most common for CHECK operations) */
-		if (rule->read_peer_key && rule->read_local_key) {
-			local_keys[nkeys] = rule->read_local_key;
-			peer_keys[nkeys] = rule->read_peer_key;
-			nkeys++;
-		}
-		/* Then try write keys if not already added */
-		if (rule->write_peer_key && rule->write_local_key) {
-			gboolean already_added = FALSE;
-			for (int j = 0; j < nkeys; j++) {
-				if (peer_keys[j] == rule->write_peer_key) {
-					already_added = TRUE;
-					break;
-				}
-			}
-			if (!already_added) {
-				local_keys[nkeys] = rule->write_local_key;
-				peer_keys[nkeys] = rule->write_peer_key;
-				nkeys++;
-			}
-		}
-		/* Finally try common keys if not already added */
-		if (rule->peer_key && rule->local_key) {
-			gboolean already_added = FALSE;
-			for (int j = 0; j < nkeys; j++) {
-				if (peer_keys[j] == rule->peer_key) {
-					already_added = TRUE;
-					break;
-				}
-			}
-			if (!already_added) {
-				local_keys[nkeys] = rule->local_key;
-				peer_keys[nkeys] = rule->peer_key;
-				nkeys++;
-			}
+		if (status == RSPAMD_FUZZY_WIRE_BAD_MAC &&
+			size > sizeof(struct rspamd_fuzzy_encrypted_reply)) {
+			/* It can also be a shorter reply with something after it */
+			status = fuzzy_decrypt_reply(rule, p, sizeof(struct rspamd_fuzzy_encrypted_reply), reply);
 		}
 
-		if (is_v2) {
-			memcpy(&encrep_v2, p, sizeof(encrep_v2));
-
-			for (i = 0; i < (unsigned int) nkeys && !decrypted; i++) {
-				struct rspamd_fuzzy_encrypted_reply_v2 encrep_v2_copy;
-				memcpy(&encrep_v2_copy, &encrep_v2, sizeof(encrep_v2_copy));
-
-				rspamd_keypair_cache_process(rule->ctx->keypairs_cache,
-											 local_keys[i], peer_keys[i]);
-
-				if (rspamd_cryptobox_decrypt_nm_inplace((unsigned char *) &encrep_v2_copy.rep,
-														sizeof(encrep_v2_copy.rep),
-														encrep_v2_copy.hdr.nonce,
-														rspamd_pubkey_get_nm(peer_keys[i], local_keys[i]),
-														encrep_v2_copy.hdr.mac)) {
-					memcpy(&encrep_v2, &encrep_v2_copy, sizeof(encrep_v2));
-					decrypted = TRUE;
-					break;
-				}
-			}
-
-			if (!decrypted) {
-				/* Fallback: try as v1 */
-				is_v2 = FALSE;
-				memcpy(&encrep, p, sizeof(encrep));
-
-				for (i = 0; i < (unsigned int) nkeys && !decrypted; i++) {
-					struct rspamd_fuzzy_encrypted_reply encrep_copy;
-					memcpy(&encrep_copy, &encrep, sizeof(encrep_copy));
-
-					rspamd_keypair_cache_process(rule->ctx->keypairs_cache,
-												 local_keys[i], peer_keys[i]);
-
-					if (rspamd_cryptobox_decrypt_nm_inplace((unsigned char *) &encrep_copy.rep,
-															sizeof(encrep_copy.rep),
-															encrep_copy.hdr.nonce,
-															rspamd_pubkey_get_nm(peer_keys[i], local_keys[i]),
-															encrep_copy.hdr.mac)) {
-						memcpy(&encrep, &encrep_copy, sizeof(encrep));
-						decrypted = TRUE;
-						break;
-					}
-				}
-
-				if (!decrypted) {
-					msg_info("cannot decrypt reply with any available keys");
-					return NULL;
-				}
-
-				memcpy(p, &encrep.rep, sizeof(encrep.rep));
-			}
-			else {
-				/* Copy decrypted v2 back and build synthetic v1 rep */
-				memcpy(p, &encrep_v2.rep, sizeof(encrep_v2.rep));
-			}
-		}
-		else {
-			memcpy(&encrep, p, sizeof(encrep));
-
-			for (i = 0; i < (unsigned int) nkeys && !decrypted; i++) {
-				struct rspamd_fuzzy_encrypted_reply encrep_copy;
-				memcpy(&encrep_copy, &encrep, sizeof(encrep_copy));
-
-				rspamd_keypair_cache_process(rule->ctx->keypairs_cache,
-											 local_keys[i], peer_keys[i]);
-
-				if (rspamd_cryptobox_decrypt_nm_inplace((unsigned char *) &encrep_copy.rep,
-														sizeof(encrep_copy.rep),
-														encrep_copy.hdr.nonce,
-														rspamd_pubkey_get_nm(peer_keys[i], local_keys[i]),
-														encrep_copy.hdr.mac)) {
-					memcpy(&encrep, &encrep_copy, sizeof(encrep));
-					decrypted = TRUE;
-					break;
-				}
-			}
-
-			if (!decrypted) {
-				msg_info("cannot decrypt reply with any available keys");
-				return NULL;
-			}
-
-			memcpy(p, &encrep.rep, sizeof(encrep.rep));
+		if (status != RSPAMD_FUZZY_WIRE_OK) {
+			msg_info("cannot decrypt reply with any available keys");
+			return FALSE;
 		}
 	}
 	else {
-		gsize actual_size = is_v2 ? sizeof(struct rspamd_fuzzy_reply_v2)
-								  : sizeof(struct rspamd_fuzzy_reply);
-		*pos += actual_size;
-		*r -= actual_size;
+		rspamd_fuzzy_reply_from_wire(p, size, NULL, reply);
 	}
 
-	if (is_v2) {
-		const struct rspamd_fuzzy_reply_v2 *rv2 = (const struct rspamd_fuzzy_reply_v2 *) p;
-		memset(&synthetic_rep, 0, sizeof(synthetic_rep));
-		synthetic_rep.v1 = rv2->v1;
-		memcpy(synthetic_rep.digest, rv2->digest, sizeof(synthetic_rep.digest));
-		synthetic_rep.ts = rv2->ts;
-		synthetic_rep.reserved[0] = rv2->reserved[0];
-		rep = &synthetic_rep;
-		if (p_rep_v2) {
-			*p_rep_v2 = rv2;
-		}
-	}
-	else {
-		rep = (const struct rspamd_fuzzy_reply *) p;
-	}
 	/*
 	 * Search for tag
 	 */
 	for (i = 0; i < req->len; i++) {
 		io = g_ptr_array_index(req, i);
 
-		if (io->tag == rep->v1.tag) {
+		if (io->tag == reply->rep.v1.tag) {
 			if (!(io->flags & FUZZY_CMD_FLAG_REPLIED)) {
 				io->flags |= FUZZY_CMD_FLAG_REPLIED;
+				*pio = io;
 
-				if (pcmd) {
-					*pcmd = &io->cmd;
-				}
-
-				if (pio) {
-					*pio = io;
-				}
-
-				return rep;
+				return TRUE;
 			}
 			found = TRUE;
 		}
 	}
 
 	if (!found) {
-		msg_info("unexpected tag: %ud", rep->v1.tag);
+		msg_info("unexpected tag: %ud", reply->rep.v1.tag);
 	}
 
-	return NULL;
+	return FALSE;
 }
 
 static void
@@ -5431,12 +5138,35 @@ fuzzy_insert_result(struct fuzzy_client_session *session,
 	}
 }
 
+/*
+ * Insert results for all flags of a reply
+ */
+static void
+fuzzy_insert_reply(struct fuzzy_client_session *session,
+				   const struct rspamd_fuzzy_decoded_reply *reply,
+				   struct fuzzy_cmd_io *io)
+{
+	struct rspamd_fuzzy_reply extra_rep = reply->rep;
+
+	fuzzy_insert_result(session, &reply->rep, &io->cmd, io, reply->rep.v1.flag);
+
+	/* Flags of a reply are about the main result only */
+	memset(extra_rep.reserved, 0, sizeof(extra_rep.reserved));
+
+	for (unsigned int i = 0; i < reply->n_extra_flags; i++) {
+		extra_rep.v1.value = reply->extra_flags[i].value;
+		extra_rep.v1.flag = reply->extra_flags[i].flag;
+		fuzzy_insert_result(session, &extra_rep, &io->cmd, io, extra_rep.v1.flag);
+	}
+}
+
 static int
 fuzzy_check_try_read(struct fuzzy_client_session *session)
 {
 	struct rspamd_task *task;
-	const struct rspamd_fuzzy_reply *rep;
-	struct rspamd_fuzzy_cmd *cmd = NULL;
+	struct rspamd_fuzzy_decoded_reply reply;
+	const struct rspamd_fuzzy_reply *rep = &reply.rep;
+	struct rspamd_fuzzy_cmd *cmd;
 	struct fuzzy_cmd_io *io = NULL;
 	int r, ret;
 	unsigned char buf[2048], *p;
@@ -5456,11 +5186,10 @@ fuzzy_check_try_read(struct fuzzy_client_session *session)
 
 		ret = 0;
 
-		const struct rspamd_fuzzy_reply_v2 *rep_v2 = NULL;
+		while (fuzzy_process_reply(&p, &r, session->commands, session->rule, &reply, &io)) {
+			cmd = &io->cmd;
 
-		while ((rep = fuzzy_process_reply(&p, &r,
-										  session->commands, session->rule, &cmd, &io, &rep_v2)) != NULL) {
-			if (rep_v2) {
+			if (reply.is_v2) {
 				session->rule->server_supports_v2 = TRUE;
 			}
 			/* A legacy storage encodes an empty fuzzy storage (count 0) as
@@ -5469,23 +5198,7 @@ fuzzy_check_try_read(struct fuzzy_client_session *session)
 			if (rep->v1.prob > 0.5 ||
 				(cmd->cmd == FUZZY_STAT && rep->v1.value == 0 && rep->v1.flag == 0)) {
 				if (cmd->cmd == FUZZY_CHECK) {
-					fuzzy_insert_result(session, rep, cmd, io, rep->v1.flag);
-
-					/* Insert extra flag results from v2 reply */
-					if (rep_v2 && rep_v2->n_extra_flags > 0) {
-						for (uint8_t ei = 0; ei < rep_v2->n_extra_flags && ei < RSPAMD_FUZZY_MAX_EXTRA_FLAGS; ei++) {
-							struct rspamd_fuzzy_reply extra_rep;
-							memset(&extra_rep, 0, sizeof(extra_rep));
-							extra_rep.v1.value = rep_v2->extra_flags[ei].value;
-							extra_rep.v1.flag = rep_v2->extra_flags[ei].flag;
-							extra_rep.v1.tag = rep->v1.tag;
-							extra_rep.v1.prob = rep->v1.prob;
-							memcpy(extra_rep.digest, rep_v2->digest, sizeof(extra_rep.digest));
-							extra_rep.ts = rep_v2->ts;
-
-							fuzzy_insert_result(session, &extra_rep, cmd, io, extra_rep.v1.flag);
-						}
-					}
+					fuzzy_insert_reply(session, &reply, io);
 				}
 				else if (cmd->cmd == FUZZY_STAT) {
 					/*
@@ -6095,12 +5808,12 @@ static void
 fuzzy_controller_io_callback(int fd, short what, void *arg)
 {
 	struct fuzzy_learn_session *session = arg;
-	const struct rspamd_fuzzy_reply *rep;
+	struct rspamd_fuzzy_decoded_reply decoded;
+	const struct rspamd_fuzzy_reply *rep = &decoded.rep;
 	struct fuzzy_mapping *map;
 	struct rspamd_task *task;
 	unsigned char buf[2048], *p;
 	struct fuzzy_cmd_io *io;
-	struct rspamd_fuzzy_cmd *cmd = NULL;
 	const char *symbol, *ftype;
 	int r;
 	enum {
@@ -6132,8 +5845,7 @@ fuzzy_controller_io_callback(int fd, short what, void *arg)
 			p = buf;
 			ret = return_want_more;
 
-			while ((rep = fuzzy_process_reply(&p, &r,
-											  session->commands, session->rule, &cmd, &io, NULL)) != NULL) {
+			while (fuzzy_process_reply(&p, &r, session->commands, session->rule, &decoded, &io)) {
 				if ((map =
 						 g_hash_table_lookup(session->rule->mappings,
 											 GINT_TO_POINTER(rep->v1.flag))) == NULL) {
@@ -6147,29 +5859,27 @@ fuzzy_controller_io_callback(int fd, short what, void *arg)
 
 				ftype = "bin";
 
-				if (io) {
-					if ((io->flags & FUZZY_CMD_FLAG_IMAGE)) {
-						ftype = "img";
-					}
-					else if ((io->flags & FUZZY_CMD_FLAG_HTML_DOMAINS)) {
-						ftype = "htmld";
-					}
-					else if ((io->flags & FUZZY_CMD_FLAG_HTML)) {
-						ftype = "html";
-					}
-					else if (io->flags & FUZZY_CMD_FLAG_CONTENT) {
-						ftype = "content";
-					}
-					else if (cmd->shingles_count > 0) {
-						ftype = "txt";
-					}
+				if ((io->flags & FUZZY_CMD_FLAG_IMAGE)) {
+					ftype = "img";
+				}
+				else if ((io->flags & FUZZY_CMD_FLAG_HTML_DOMAINS)) {
+					ftype = "htmld";
+				}
+				else if ((io->flags & FUZZY_CMD_FLAG_HTML)) {
+					ftype = "html";
+				}
+				else if (io->flags & FUZZY_CMD_FLAG_CONTENT) {
+					ftype = "content";
+				}
+				else if (io->cmd.shingles_count > 0) {
+					ftype = "txt";
+				}
 
-					if (io->cmd.cmd == FUZZY_WRITE) {
-						op = "added";
-					}
-					else if (io->cmd.cmd == FUZZY_DEL) {
-						op = "deleted";
-					}
+				if (io->cmd.cmd == FUZZY_WRITE) {
+					op = "added";
+				}
+				else if (io->cmd.cmd == FUZZY_DEL) {
+					op = "deleted";
 				}
 
 				/*
@@ -7665,6 +7375,7 @@ fuzzy_lua_hex_hashes_handler(lua_State *L)
 			 * get hex hashes
 			 */
 			struct rspamd_mime_part *mp;
+			gboolean check_part = FALSE, fuzzy_check = FALSE;
 			int j, part_idx = 1;
 
 			PTR_ARRAY_FOREACH(MESSAGE_FIELD(task, parts), j, mp)
@@ -7675,7 +7386,14 @@ fuzzy_lua_hex_hashes_handler(lua_State *L)
 					continue;
 				}
 
-				cached = fuzzy_cmd_get_cached(rule, task, mp);
+				/* Only the commands for texts are cached with their digests */
+				if (mp->part_type != RSPAMD_MIME_PART_TEXT || !rule->text_hashes ||
+					!fuzzy_rule_check_mimepart(task, rule, mp, &check_part, &fuzzy_check) ||
+					!check_part) {
+					continue;
+				}
+
+				cached = fuzzy_cmd_get_cached(rule, task, mp, FUZZY_CMD_CACHE_TEXT(!fuzzy_check));
 
 				if (cached) {
 					char hexbuf[rspamd_cryptobox_HASHBYTES * 2 + 1];
@@ -8052,8 +7770,9 @@ fuzzy_lua_push_check_result(struct fuzzy_lua_session *session,
 static int
 fuzzy_lua_try_read(struct fuzzy_lua_session *session)
 {
-	const struct rspamd_fuzzy_reply *rep;
-	struct rspamd_fuzzy_cmd *cmd = NULL;
+	struct rspamd_fuzzy_decoded_reply reply;
+	const struct rspamd_fuzzy_reply *rep = &reply.rep;
+	struct rspamd_fuzzy_cmd *cmd;
 	struct fuzzy_cmd_io *io = NULL;
 	int r, ret;
 	unsigned char buf[2048], *p;
@@ -8072,8 +7791,8 @@ fuzzy_lua_try_read(struct fuzzy_lua_session *session)
 
 		ret = 0;
 
-		while ((rep = fuzzy_process_reply(&p, &r,
-										  session->commands, session->rule, &cmd, &io, NULL)) != NULL) {
+		while (fuzzy_process_reply(&p, &r, session->commands, session->rule, &reply, &io)) {
+			cmd = &io->cmd;
 
 			if (session->mode == FUZZY_LUA_SESSION_CHECK && cmd->cmd == FUZZY_CHECK) {
 				/* Misses and error codes are valid results for the check mode */
