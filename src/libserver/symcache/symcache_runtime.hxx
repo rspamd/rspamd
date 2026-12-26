@@ -73,17 +73,17 @@ static inline auto item_status_to_str(cache_item_status status) -> const char *
 /**
  * These items are saved within task structure and are used to track
  * symbols execution.
- * Each symcache item occupies a single dynamic item, that currently has 8 bytes
+ * Each symcache item occupies a single dynamic item, that currently has 12 bytes
  * length
  */
 struct cache_dynamic_item {
-	std::uint32_t start_msec : 31; /* Relative to task time */
-	std::uint32_t timed : 1;       /* Non-zero if start_msec was stamped when the item started */
-	std::uint32_t async_events : 24;
-	cache_item_status status : 8;
+	std::uint32_t start_msec; /* Relative to task time */
+	std::uint32_t async_events;
+	cache_item_status status;
+	bool timed; /* True if start_msec was stamped when the item started */
 };
 
-static_assert(sizeof(cache_dynamic_item) == sizeof(std::uint64_t));
+static_assert(sizeof(cache_dynamic_item) == sizeof(std::uint32_t) * 3);
 static_assert(std::is_trivial_v<cache_dynamic_item>);
 
 /**

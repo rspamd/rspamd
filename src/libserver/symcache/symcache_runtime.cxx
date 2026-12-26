@@ -23,6 +23,7 @@
 #include "utlist.h"
 #include "libserver/worker_util.h"
 #include "libserver/worker_activity.h"
+#include <algorithm>
 #include <limits>
 #include <cmath>
 
@@ -863,14 +864,13 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 		 */
 		if (profile || (item->internal_flags & cache_item::bit_slow)) {
 			ev_now_update_if_cheap(task->event_loop);
-			dyn_item->start_msec = (ev_now(task->event_loop) -
-									profile_start) *
-								   1e3;
-			dyn_item->timed = 1;
+			/* The wall clock might be moved back during a scan */
+			dyn_item->start_msec = std::max(ev_now(task->event_loop) - profile_start, 0.0) * 1e3;
+			dyn_item->timed = true;
 		}
 		else {
 			dyn_item->start_msec = 0;
-			dyn_item->timed = 0;
+			dyn_item->timed = false;
 		}
 		dyn_item->async_events = 0;
 
@@ -1270,8 +1270,10 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 	/* Use the decision recorded when the item started, not the shared bit_slow */
 	if (dyn_item->timed) {
 		ev_now_update_if_cheap(task->event_loop);
-		auto diff = ((ev_now(task->event_loop) - profile_start) * 1e3 -
-					 dyn_item->start_msec);
+		/* The wall clock might be moved back during a scan */
+		auto diff = std::max((ev_now(task->event_loop) - profile_start) * 1e3 -
+								 dyn_item->start_msec,
+							 0.0);
 
 		if (rspamd_worker_is_scanner(task->worker)) {
 			rspamd_set_counter(item->cd, diff);
