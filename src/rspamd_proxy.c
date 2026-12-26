@@ -2249,6 +2249,60 @@ rspamd_proxy_upstream_allows_shm(struct rspamd_proxy_session *session,
 		   session->ctx->allow_file_and_shm_inputs;
 }
 
+struct proxy_shm_check_cbdata {
+	struct rspamd_proxy_session *session;
+	gboolean local;
+	gboolean allowed;
+};
+
+static void
+proxy_shm_check_cb(struct upstream *up, unsigned int idx, void *ud)
+{
+	struct proxy_shm_check_cbdata *cbd = ud;
+
+	if (rspamd_proxy_upstream_allows_shm(cbd->session, cbd->local,
+										 rspamd_upstream_addr_cur(up))) {
+		cbd->allowed = TRUE;
+	}
+}
+
+/*
+ * Whether any backend may open the request in shared memory by its name. A self
+ * scan does not: it runs in this process. If an address changes afterwards, a
+ * body without a name is sent inline
+ */
+static gboolean
+proxy_shared_body_needs_name(struct rspamd_proxy_session *session)
+{
+	struct proxy_shm_check_cbdata cbd = {.session = session};
+	struct rspamd_http_upstream *backend;
+	struct rspamd_http_mirror *m;
+	GHashTableIter it;
+	gpointer k, v;
+	unsigned int i;
+
+	g_hash_table_iter_init(&it, session->ctx->upstreams);
+
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		backend = v;
+
+		if (!backend->self_scan && backend->u) {
+			cbd.local = backend->local;
+			rspamd_upstreams_foreach(backend->u, proxy_shm_check_cb, &cbd);
+		}
+	}
+
+	PTR_ARRAY_FOREACH(session->ctx->mirrors, i, m)
+	{
+		if (m->u) {
+			cbd.local = m->local;
+			rspamd_upstreams_foreach(m->u, proxy_shm_check_cb, &cbd);
+		}
+	}
+
+	return cbd.allowed;
+}
+
 /*
  * An inline body is read into memory by the upstream, so it must obey the
  * configured message size limit. A body that came from the request itself is
@@ -3928,6 +3982,9 @@ proxy_accept_socket(EV_P_ ev_io *w, int revents)
 		 */
 		if (ctx->encrypted_only && !session->local_client) {
 			http_opts |= RSPAMD_HTTP_REQUIRE_ENCRYPTION;
+		}
+		if (!proxy_shared_body_needs_name(session)) {
+			http_opts |= RSPAMD_HTTP_SHARED_ANONYMOUS;
 		}
 		session->client_conn = rspamd_http_connection_new_server(
 			ctx->http_ctx,

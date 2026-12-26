@@ -2187,6 +2187,10 @@ rspamd_http_connection_read_message_common(struct rspamd_http_connection *conn,
 
 	if (flags & RSPAMD_HTTP_FLAG_SHMEM) {
 		req->body_buf.c.shared.shm_fd = -1;
+
+		if (conn->opts & RSPAMD_HTTP_SHARED_ANONYMOUS) {
+			req->flags |= RSPAMD_HTTP_FLAG_SHMEM_ANONYMOUS;
+		}
 	}
 
 	if (priv->peer_key) {
