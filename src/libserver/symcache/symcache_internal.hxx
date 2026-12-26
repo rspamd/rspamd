@@ -363,7 +363,7 @@ private:
 	rspamd_mempool_t *static_pool;
 	std::uint64_t cksum;
 	double total_weight;
-	std::size_t stats_symbols_count;
+	std::size_t stats_symbols_count = 0;
 
 private:
 	std::uint64_t total_hits;
@@ -371,7 +371,8 @@ private:
 	struct rspamd_config *cfg;
 	lua_State *L;
 	double reload_time;
-	double last_profile;
+	/* Zero means that no task has been profiled yet */
+	double last_profile = 0.0;
 
 	/* Symbols and groups selected for precise timing (see `add_profiled_symbol`) */
 	ankerl::unordered_dense::set<std::string> profiled_symbols;
