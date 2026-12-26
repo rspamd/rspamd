@@ -123,7 +123,9 @@ void rspamd_regexp_list_fin(struct map_cb_data *data, void **target);
 void rspamd_regexp_list_dtor(struct map_cb_data *data);
 
 /**
- * FSM for lists parsing (support comments, blank lines and partial replies)
+ * Parses a list of keys with optional values (supports comments, blank lines and
+ * partial replies, see map_kv_parser.hxx). `func` is called for each entry with
+ * zero terminated strings that are valid only during the call
  * @return end of the parsed data; if `final` is FALSE, then an entry at the end
  * of the chunk can be incomplete: it is not inserted, and its start is returned.
  * The next chunk must begin with the data from the returned position
