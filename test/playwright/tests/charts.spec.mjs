@@ -208,6 +208,8 @@ test.describe.serial("WebUI Status / Throughput / History rendering", () => {
         // History table is already loaded from the preceding serial test.
         const colBtn = page.locator("#history .tab-columns-btn");
         await expect(colBtn).toBeEnabled();
+        // The alerts of the scans cover the button and the menu for some seconds
+        await expect(page.locator(".notification-area .alert")).toHaveCount(0, {timeout: 10000});
 
         await colBtn.click();
         const dropdown = page.locator("#history .tab-columns-dropdown");
