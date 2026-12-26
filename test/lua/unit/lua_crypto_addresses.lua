@@ -53,6 +53,10 @@ context("Crypto addresses test", function()
     -- Monero subaddress (95 chars, 8...) and integrated address (106 chars, 4[B-M]...)
     ['8B' .. string.rep('h82pJGF9p7kpzb6eU326EFZf2cDnimbTFVeJtx1qtBmUNJAEqN76R7PwPfHt3oWb8R6cKvhgyxQdDn53jFrK6wFx7RJWhz', 1):sub(1, 93)] = 'monero',
     ['4C' .. string.rep('h82pJGF9p7kpzb6eU326EFZf2cDnimbTFVeJtx1qtBmUNJAEqN', 3):sub(1, 104)] = 'monero',
+    -- Nano: genesis account, burn address (all-zero key) and the legacy xrb_ prefix
+    ['nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3'] = 'nano',
+    ['nano_1111111111111111111111111111111111111111111111111111hifc8npp'] = 'nano',
+    ['xrb_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3'] = 'nano',
   }
 
   -- Same addresses with a busted checksum: every one of these must be rejected
@@ -137,6 +141,12 @@ context("Crypto addresses test", function()
       -- checksum to verify, so that shape is indistinguishable from base64 noise
       'So11111111111111111111111111111111111111112',
       'vQBQPEjJmki5fhBboGBWRJhmcFkMvrr4Fu3tMSJ5Edyn',
+      -- Nano shapes that cannot be an address: first character 5, a 0 and a v
+      -- outside the alphabet, one character short, an unknown prefix
+      'nano_5t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3',
+      'nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuoh0v',
+      'nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr',
+      'ban_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3',
     }
 
     for _, addr in ipairs(junk) do

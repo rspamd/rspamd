@@ -220,6 +220,12 @@ MONERO ADDR MAYBE
   Expect Symbol With Exact Options  MONERO_ADDR_MAYBE
   ...  4Ah82pJGF9p7kpzb6eU326EFZf2cDnimbTFVeJtx1qtBmUNJAEqN76R7PwPfHt3oWb8R6cKvhgyxQdDn53jFrK6wFx7RJWh
 
+NANO ADDR MAYBE
+  Scan File  ${RSPAMD_TESTDIR}/messages/crypto.eml
+  ...  Settings={symbols_enabled = [NANO_ADDR_MAYBE]}
+  Expect Symbol With Exact Options  NANO_ADDR_MAYBE
+  ...  nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3
+
 NO WALLET ADDRESS IN ORDINARY TOKENS
   # A 44 char Base58 run, a commit hash and a UUID: none of them is an address.
   # With no checksum to verify, a Base58 run of that shape matches ordinary
@@ -291,6 +297,7 @@ CRYPTO ADDR CHECK
   ...  ton:EQABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIP8B
   ...  ethereum:0x000000000000000000000000000000000000dEaD
   ...  monero:4Ah82pJGF9p7kpzb6eU326EFZf2cDnimbTFVeJtx1qtBmUNJAEqN76R7PwPfHt3oWb8R6cKvhgyxQdDn53jFrK6wFx7RJWh
+  ...  nano:nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3
 
 CRYPTO ADDR SELECTOR MAP
   # The selector computes the addresses itself, so no dependency on
