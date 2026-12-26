@@ -321,8 +321,7 @@ rspamd_worker_error_handler(struct rspamd_http_connection *conn, GError *err)
 
 			msg->date = time(NULL);
 
-			reply = rspamd_fstring_sized_new(msg->status->len + 16);
-			rspamd_printf_fstring(&reply, "{\"error\":\"%V\"}", msg->status);
+			reply = rspamd_http_error_to_json(msg->status->str, msg->status->len);
 			rspamd_http_message_set_body_from_fstring_steal(msg, reply);
 			rspamd_http_connection_reset(task->http_conn);
 			/* Use a shorter timeout for writing reply */

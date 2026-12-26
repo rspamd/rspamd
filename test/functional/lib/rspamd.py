@@ -44,6 +44,7 @@ import random
 import re
 import sys
 import tempfile
+import time
 
 from robot.api import logger
 from robot.libraries.BuiltIn import BuiltIn
@@ -793,6 +794,32 @@ def _parse_multipart_response(body, content_type):
             return data
 
     raise ValueError("No 'result' part found in multipart response")
+
+
+def Shared_Body_Mapping(process, addr, port):
+    """Send a part of a request body, so that the server keeps waiting for the
+    rest, and return the names of the shared segments that its workers have
+    mapped for it: `/memfd:rhm` or `/dev/shm/rhm.<random>`."""
+    if not sys.platform.startswith("linux"):
+        BuiltIn().skip("needs /proc/<pid>/maps")
+
+    def segments():
+        found = set()
+        for proc in psutil.Process(process.pid).children(recursive=True):
+            with open("/proc/%d/maps" % proc.pid) as f:
+                found.update(re.findall(r"(/memfd:rhm|/dev/shm/rhm\.\S+)", f.read()))
+        return found
+
+    before = segments()
+    with socket.create_connection((addr, int(port)), timeout=5) as s:
+        s.sendall(b"POST /checkv2 HTTP/1.1\r\nHost: localhost\r\n"
+                  b"Content-Length: 65536\r\n\r\n" + b"x" * 4096)
+        for _ in range(50):
+            found = segments() - before
+            if found:
+                return sorted(found)
+            time.sleep(0.1)
+    return []
 
 
 def Scan_File_V3(filename, metadata=None, **headers):

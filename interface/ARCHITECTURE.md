@@ -64,6 +64,7 @@ interface/
 │   ├── bootstrap.min.css
 │   ├── rspamd.css         # Custom styles
 │   ├── icons.css          # Generated Font Awesome icon widths
+│   ├── noscript.css       # Applied only if JavaScript is disabled
 │   └── ...                # Third-party CSS
 ├── js/
 │   ├── main.js            # Entry point & RequireJS configuration
@@ -110,6 +111,8 @@ define(["dependency1", "dependency2"], (dep1, dep2) => {
 `js/app/rspamd.js` - `ui.connect()`
 
 Handles password authentication, stores credentials in `sessionStorage`, detects read-only mode
+
+A controller can let some requests pass without a password and refuse others. The first request without a password that gets 401 opens the login dialog, also in an open UI, with the `hint` of the reply (`common.onUnauthorized()`)
 
 ### Tab Management & Navigation
 `js/app/rspamd.js` - `tabClick()`
@@ -195,6 +198,11 @@ Use function expressions `function() {}` when you need `this` context (event tar
 
 ### API Calls
 Most API communication goes through `common.query(endpoint, options)` which handles multi-server requests, authentication, progress tracking, and error handling.
+
+Requests that change something use `method: "POST"`. To tell the user why a request has failed use `common.replyReason(xhr)`: over HTTP/2 there is no `statusText`.
+
+### Content Security Policy
+The controller sends a policy that permits neither inline scripts and event handlers nor `style` attributes, in `index.html` as well as in HTML written by scripts. Use `addEventListener()`, a class, or a property of `element.style`.
 
 ### Table Management
 Tables use Tabulator. Two main patterns:

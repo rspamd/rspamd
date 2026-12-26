@@ -155,6 +155,24 @@ TEST_SUITE("client protocol")
 		check_error(decode_reply_v2({.code = 200, .status = "OK"}), 200, "HTTP error: 200, OK");
 	}
 
+	TEST_CASE("v2: a message that is not learned")
+	{
+		const auto raw = raw_reply{.code = 422, .status = "Unprocessable Entity", .body = R"({"error": "is a duplicate"})"};
+
+		auto rep = decode_learn_reply_v2(raw);
+		CHECK(field(rep, "error") == "is a duplicate");
+		/* That is a failure of any other command */
+		check_error(decode_reply_v2(raw), 422, "HTTP error: 422, Unprocessable Entity");
+
+		rep = decode_learn_reply_v2({.body = R"({"success": true, "action": "learned"})"});
+		CHECK(field(rep, "action") == "learned");
+
+		check_error(decode_learn_reply_v2({.code = 422, .status = "No text"}), 422, "HTTP error: 422, No text");
+		check_error(decode_learn_reply_v2({.code = 403, .status = "Unauthorized", .body = "{}"}),
+					403, "HTTP error: 403, Unauthorized");
+		check_error(decode_learn_reply_v2({.code = 500, .body = "{}"}), 500, "HTTP error: 500, ");
+	}
+
 	TEST_CASE("v2: message offset")
 	{
 		auto body = std::string{json} + "Subject: new\r\n\r\ntext";

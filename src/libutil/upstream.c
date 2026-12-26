@@ -1345,7 +1345,7 @@ rspamd_upstream_revive_cb(struct ev_loop *loop, ev_timer *w, int revents)
 
 	msg_debug_upstream("revive upstream %s", upstream->name);
 
-	if (upstream->ls) {
+	if (upstream->ls && upstream->active_idx == -1) {
 		/* Mark the time so selection paths can apply slow-start ramping. */
 		upstream->revived_at = ev_now(loop);
 		rspamd_upstream_set_active(upstream->ls, upstream);
@@ -1575,6 +1575,12 @@ rspamd_upstream_set_inactive(struct upstream_list *ls, struct upstream *upstream
 
 	g_assert(upstream != NULL);
 	RSPAMD_UPSTREAM_LOCK(ls);
+
+	if (ls->cur_elt > (unsigned int) upstream->active_idx) {
+		/* Sequential selection must not skip the next upstream */
+		ls->cur_elt--;
+	}
+
 	g_ptr_array_remove_index(ls->alive, upstream->active_idx);
 	upstream->active_idx = -1;
 
@@ -1784,6 +1790,21 @@ void rspamd_upstream_fail(struct upstream *upstream,
 	}
 }
 
+/*
+ * An upstream that has passed a probe is active before its revive timer fires.
+ * Stop this timer and release the reference that set_inactive took for it.
+ */
+static void
+rspamd_upstream_cancel_revive(struct upstream *upstream)
+{
+	if (upstream->ctx && upstream->ctx->event_loop && ev_can_stop(&upstream->ev) &&
+		ev_cb(&upstream->ev) == rspamd_upstream_revive_cb) {
+		ev_timer_stop(upstream->ctx->event_loop, &upstream->ev);
+		g_assert(upstream->ref.refcount > 1);
+		REF_RELEASE(upstream);
+	}
+}
+
 void rspamd_upstream_ok(struct upstream *upstream)
 {
 	struct upstream_addr_elt *addr_elt;
@@ -1811,6 +1832,7 @@ void rspamd_upstream_ok(struct upstream *upstream)
 			upstream->revived_at = upstream->ctx && upstream->ctx->event_loop
 									   ? ev_now(upstream->ctx->event_loop)
 									   : rspamd_get_ticks(FALSE);
+			rspamd_upstream_cancel_revive(upstream);
 			rspamd_upstream_set_active(upstream->ls, upstream);
 		}
 	}
@@ -1925,6 +1947,27 @@ gsize rspamd_upstreams_count_total(struct upstream_list *ups)
 	 * the rule would be rejected on every fresh start.
 	 */
 	return ups->ups->len;
+}
+
+gsize rspamd_upstreams_count_empty_srv(struct upstream_list *ups)
+{
+	gsize n = 0;
+	unsigned int i;
+	struct upstream *up;
+
+	if (ups == NULL) {
+		return 0;
+	}
+
+	for (i = 0; i < ups->ups->len; i++) {
+		up = g_ptr_array_index(ups->ups, i);
+		if ((up->flags & RSPAMD_UPSTREAM_FLAG_SRV_RESOLVE) &&
+			(up->srv_members == NULL || g_hash_table_size(up->srv_members) == 0)) {
+			n++;
+		}
+	}
+
+	return n;
 }
 
 gsize rspamd_upstreams_alive(struct upstream_list *ups)

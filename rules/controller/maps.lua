@@ -15,27 +15,37 @@ limitations under the License.
 ]]--
 
 -- Controller maps plugin
-local maps_cache
-local maps_aliases
+-- The raw url of a map can have a password in it: it is the key here, clients get `uri`
+local maps_cache -- url -> { map, uri, alias }
+local maps_aliases -- alias -> url
+local maps_redacted -- uri -> list of urls: two maps can differ in their credentials only
 local lua_util = require "lua_util"
 local T = require "lua_shape.core"
 local ucl = require "ucl"
+
+-- Each result repeats the uri of its map, so a small request could take gigabytes
+local MAX_RESULTS = 100000
 
 local function maybe_fill_maps_cache()
   if not maps_cache then
     maps_cache = {}
     maps_aliases = {}
+    maps_redacted = {}
     local maps = rspamd_config:get_maps()
     for _, m in ipairs(maps) do
       -- We get the first url here and that's it
       local url = m:get_uri()
       if url ~= 'static' then
         if not maps_cache[url] then
-          local alias = url:match('/([^/]+)$')
-          maps_cache[url] = m
-          if not maps_aliases[alias] then
+          local uri = lua_util.redact_url_userinfo(url)
+          -- There is no alias if the url ends with a slash
+          local alias = uri:match('/([^/]+)$')
+          maps_cache[url] = { map = m, uri = uri, alias = alias }
+          if alias and not maps_aliases[alias] then
             maps_aliases[alias] = url
           end
+          maps_redacted[uri] = maps_redacted[uri] or {}
+          table.insert(maps_redacted[uri], url)
         else
           -- Do not override, as we don't care about duplicate maps that come from different
           -- sources.
@@ -47,13 +57,29 @@ local function maybe_fill_maps_cache()
   end
 end
 
-local function check_specific_map(input, uri, m, results, report_misses)
-  local value = m:get_key(input)
+-- Adds the maps with this name (raw url, alias or the uri that we return) to `selected`
+local function select_maps(name, selected)
+  local urls = maps_redacted[name]
+  if maps_cache[name] then
+    urls = { name }
+  elseif maps_aliases[name] then
+    urls = { maps_aliases[name] }
+  end
+
+  for _, url in ipairs(urls or {}) do
+    selected[url] = maps_cache[url]
+  end
+
+  return urls ~= nil
+end
+
+local function check_specific_map(input, elt, results, report_misses)
+  local value = elt.map:get_key(input)
 
   if value then
     local result = {
-      map = uri,
-      alias = uri:match('/([^/]+)$'),
+      map = elt.uri,
+      alias = elt.alias,
       value = value,
       key = input,
       hit = true,
@@ -61,13 +87,41 @@ local function check_specific_map(input, uri, m, results, report_misses)
     table.insert(results, result)
   elseif report_misses then
     local result = {
-      map = uri,
-      alias = uri:match('/([^/]+)$'),
+      map = elt.uri,
+      alias = elt.alias,
       key = input,
       hit = false,
     }
     table.insert(results, result)
   end
+end
+
+local function query_maps(conn, keys_to_check, maps_to_check, report_misses)
+  local results = {}
+  -- With `report_misses` the number of results is known in advance
+  local too_many = report_misses and #keys_to_check * lua_util.nkeys(maps_to_check) > MAX_RESULTS
+
+  if not too_many then
+    for _, key in ipairs(keys_to_check) do
+      for _, elt in pairs(maps_to_check) do
+        check_specific_map(key, elt, results, report_misses)
+      end
+      if #results > MAX_RESULTS then
+        too_many = true
+        break
+      end
+    end
+  end
+
+  if too_many then
+    conn:send_error(413, string.format('more than %d results, query fewer values or maps', MAX_RESULTS))
+    return
+  end
+
+  conn:send_ucl {
+    success = (#results > 0),
+    results = results
+  }
 end
 
 local function handle_query_map(_, conn, req_params)
@@ -80,16 +134,7 @@ local function handle_query_map(_, conn, req_params)
     keys_to_check = lua_util.str_split(req_params.values, ',')
   end
 
-  local results = {}
-  for _, key in ipairs(keys_to_check) do
-    for uri, m in pairs(maps_cache) do
-      check_specific_map(key, uri, m, results, req_params.report_misses)
-    end
-  end
-  conn:send_ucl {
-    success = (#results > 0),
-    results = results
-  }
+  query_maps(conn, keys_to_check, maps_cache, req_params.report_misses)
 end
 
 local function handle_query_specific_map(_, conn, req_params)
@@ -107,38 +152,29 @@ local function handle_query_specific_map(_, conn, req_params)
     local map_names = lua_util.str_split(req_params.maps, ',')
     maps_to_check = {}
     for _, mn in ipairs(map_names) do
-      if maps_cache[mn] then
-        maps_to_check[mn] = maps_cache[mn]
-      else
-        local alias = maps_aliases[mn]
-
-        if alias then
-          maps_to_check[alias] = maps_cache[alias]
-        else
-          conn:send_error(404, 'no such map: ' .. mn)
-        end
+      if not select_maps(mn, maps_to_check) then
+        conn:send_error(404, 'no such map: ' .. mn)
+        return
       end
     end
   end
 
-  local results = {}
-  for _, key in ipairs(keys_to_check) do
-    for uri, m in pairs(maps_to_check) do
-      check_specific_map(key, uri, m, results, req_params.report_misses)
-    end
-  end
-
-  conn:send_ucl {
-    success = (#results > 0),
-    results = results
-  }
+  query_maps(conn, keys_to_check, maps_to_check, req_params.report_misses)
 end
 
 local function handle_list_maps(_, conn, _)
   maybe_fill_maps_cache()
+  local maps = {}
+  for _, elt in pairs(maps_cache) do
+    table.insert(maps, elt.uri)
+  end
+  local aliases = {}
+  for alias, url in pairs(maps_aliases) do
+    aliases[alias] = maps_cache[url].uri
+  end
   conn:send_ucl {
-    maps = lua_util.keys(maps_cache),
-    aliases = maps_aliases
+    maps = maps,
+    aliases = aliases
   }
 end
 
@@ -151,7 +187,8 @@ local query_json_schema = T.table({
 local function handle_query_json(task, conn)
   maybe_fill_maps_cache()
 
-  local parser = ucl.parser()
+  -- The body comes from a client: the parser applies limits to its depth and size
+  local parser = ucl.untrusted_parser()
   local ok, err = parser:parse_text(task:get_rawbody())
   if not ok then
     conn:send_error(400, err)
@@ -161,42 +198,24 @@ local function handle_query_json(task, conn)
 
   ok, err = query_json_schema:transform(obj)
   if not ok then
-    conn:send_error(400, err)
+    conn:send_error(400, T.format_error(err))
     return
   end
 
   local maps_to_check = {}
-  local report_misses = obj.report_misses
-  local results = {}
 
   if obj.maps then
     for _, mn in ipairs(obj.maps) do
-      if maps_cache[mn] then
-        maps_to_check[mn] = maps_cache[mn]
-      else
-        local alias = maps_aliases[mn]
-
-        if alias then
-          maps_to_check[alias] = maps_cache[alias]
-        else
-          conn:send_error(400, 'no such map: ' .. mn)
-          return
-        end
+      if not select_maps(mn, maps_to_check) then
+        conn:send_error(400, 'no such map: ' .. mn)
+        return
       end
     end
   else
     maps_to_check = maps_cache
   end
 
-  for _, key in ipairs(obj.values) do
-    for uri, m in pairs(maps_to_check) do
-      check_specific_map(key, uri, m, results, report_misses)
-    end
-  end
-  conn:send_ucl {
-    success = (#results > 0),
-    results = results
-  }
+  query_maps(conn, obj.values, maps_to_check, obj.report_misses)
 end
 
 return {

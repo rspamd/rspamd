@@ -326,6 +326,9 @@ struct rspamc_command {
 	gboolean is_controller;
 	gboolean is_privileged;
 	gboolean need_input;
+	/* See rspamd::client::request_v2 */
+	bool learn = false;
+	bool post = false;
 
 	void (*command_output_func)(FILE *, ucl_object_t *obj);
 };
@@ -348,6 +351,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
+		.learn = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_LEARN_HAM,
@@ -357,6 +361,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
+		.learn = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_LEARN_CLASS,
@@ -366,6 +371,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
+		.learn = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_NEURAL_LEARN,
@@ -405,6 +411,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = FALSE,
+		.post = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_STAT,
@@ -424,6 +431,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = FALSE,
+		.post = true,
 		.command_output_func = rspamc_stat_output},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_COUNTERS,
@@ -2416,7 +2424,9 @@ rspamc_process_input(const struct rspamc_command &cmd,
 									 .in = cmd.need_input ? in : nullptr,
 									 .filename = name.c_str(),
 									 .compressed = bool(compressed),
-									 .dictionary = dictionary},
+									 .dictionary = dictionary,
+									 .learn = cmd.learn,
+									 .post = cmd.post},
 								 std::move(cb));
 		}
 	}

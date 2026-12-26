@@ -32,7 +32,9 @@ define(["app/common", "app/tab-utils", "tabulator"],
             Object.entries(altered).forEach(([key, value]) => values.push({name: key, value: value}));
 
             common.query("./savesymbols", {
-                success: function () {
+                success: function (servers) {
+                    // Keep the changes for another attempt after the login
+                    if (servers.some((e) => e.unauthorized)) return;
                     clear_altered();
                     common.alertMessage("alert-modal alert-success", "Symbols successfully saved");
                 },
@@ -70,7 +72,8 @@ define(["app/common", "app/tab-utils", "tabulator"],
                     }
                     item.weight = '<input class="form-control input-sm mb-disabled scorebar ' + label_class +
                         '" autocomplete="off" type="number" step="0.01" tabindex="1" ' +
-                        'value="' + formatter.format(item.weight) + '" id="_sym_' + item.symbol + '"></input>';
+                        'value="' + formatter.format(item.weight) +
+                        '" id="_sym_' + common.escapeHTML(item.symbol) + '"></input>';
                     if (!item.time) {
                         item.time = 0;
                     }

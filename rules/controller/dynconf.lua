@@ -361,6 +361,8 @@ local function handle_savesymbols(task, conn)
   save_patch(task, conn, 'scores', patch, 'symbols', changed, { 506, 'Add symbol failed' })
 end
 
+-- `allow_get`: the endpoint needs the enable password but changes nothing, so it can be used with GET
+-- in the cases where the controller asks for POST
 return {
   saveactions = {
     handler = handle_saveactions,
@@ -372,9 +374,11 @@ return {
     enable = true,
     need_task = true,
   },
+  -- The dump is the configuration of the modules: `redact` hides only the known secrets in it
   dump = {
     handler = handle_dump,
-    enable = false,
+    enable = true,
+    allow_get = true,
   },
   schema = {
     handler = handle_schema,

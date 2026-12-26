@@ -229,6 +229,11 @@ auto send(connection_ptr conn, const request_v2 &req, callback cb) -> tl::expect
 	auto msg = conn->new_message(req.path);
 	auto compressed = req.compressed;
 
+	if (req.post) {
+		/* Otherwise the method depends on whether there is a body */
+		msg->method = HTTP_POST;
+	}
+
 	if (req.in != nullptr) {
 		auto input = conn->load_input(req.in);
 
@@ -272,7 +277,7 @@ auto send(connection_ptr conn, const request_v2 &req, callback cb) -> tl::expect
 	add_header("Accept", "application/msgpack");
 
 	connection::start(std::move(conn), std::move(msg), compressed ? "application/x-compressed" : "text/plain",
-					  decode_reply_v2, std::move(cb));
+					  req.learn ? decode_learn_reply_v2 : decode_reply_v2, std::move(cb));
 
 	return {};
 }

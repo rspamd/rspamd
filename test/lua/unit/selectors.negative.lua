@@ -65,6 +65,27 @@ context("Selectors test", function()
 
       ["junk after list element"] = {
                 selector = "ip;from:addr garbage"},
+
+      ["pool_var fstrings"] = {
+                selector = "pool_var('str_var', 'fstrings')"},
+
+      ["pool_var gstring"] = {
+                selector = "pool_var('str_var', 'gstring')"},
+
+      ["pool_var bucket"] = {
+                selector = "pool_var('str_var', 'bucket')"},
+
+      ["pool_var type in upper case"] = {
+                selector = "pool_var('str_var', 'FSTRINGS')"},
+
+      ["pool_var list of types"] = {
+                selector = "pool_var('int_var', 'double,fstrings')"},
+
+      ["pool_var list of plain types"] = {
+                selector = "pool_var('int_var', 'double, double')"},
+
+      ["pool_var unknown type"] = {
+                selector = "pool_var('str_var', 'something')"},
   }
 
   for case_name, case in pairs(cases) do

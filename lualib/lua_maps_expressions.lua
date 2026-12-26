@@ -36,6 +36,7 @@ limitations under the License.
 
 local lua_selectors = require "lua_selectors"
 local lua_maps = require "lua_maps"
+local lua_util = require "lua_util"
 local rspamd_expression = require "rspamd_expression"
 local rspamd_logger = require "rspamd_logger"
 local fun = require "fun"
@@ -139,7 +140,8 @@ local function create(cfg, obj, module_name)
     module_name = module_name
   }
 
-  for name, rule in pairs(obj.rules) do
+  -- Same order on each start, as rules can share a map
+  for name, rule in lua_util.spairs(obj.rules) do
     local sel = lua_selectors.create_selector_closure(cfg, rule.selector)
 
     if not sel then

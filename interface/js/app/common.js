@@ -44,6 +44,7 @@ define(["nprogress"],
         let activeAjaxCount = 0;
         const ajaxStartCallbacks = [];
         const ajaxCompleteCallbacks = [];
+        const unauthorizedCallbacks = [];
 
         // Mirrors jQuery's global ajax events: ajaxStart fires only on the first
         // outstanding request (0 -> 1); ajaxComplete fires once per completed
@@ -76,6 +77,13 @@ define(["nprogress"],
 
         ui.onAjaxComplete = function (callback) {
             ajaxCompleteCallbacks.push(callback);
+        };
+
+        // Called with the server (its status object), the XHR and the method when a
+        // request that was sent without a password gets 401. The method is the one
+        // of the caller's request, also when the neighbours cannot be read for it.
+        ui.onUnauthorized = function (callback) {
+            unauthorizedCallbacks.push(callback);
         };
 
         // --- Shared vanilla DOM helpers ---
@@ -179,11 +187,38 @@ define(["nprogress"],
             return sessionStorage.getItem("Password");
         }
 
+        // Sets the stored password and `headers` on an opened XHR; `headers` win.
+        // Without a stored password the header is left out, because
+        // setRequestHeader() would send null as the string "null".
+        function setRequestHeaders(xhr, headers) {
+            const password = getPassword();
+            const all = {...(password === null ? {} : {Password: password}), ...headers};
+            Object.keys(all).forEach((name) => xhr.setRequestHeader(name, all[name]));
+        }
+
+        // A text field of the JSON body of a reply, or an empty string.
+        function replyField(xhr, name) {
+            try {
+                const value = JSON.parse(xhr.responseText)[name];
+                return (typeof value === "string") ? value : "";
+            } catch (err) {
+                return "";
+            }
+        }
+
+        // Why the server did not simply do what it was asked for. The reason
+        // phrase cannot be the only source, HTTP/2 does not have it.
+        function replyReason(xhr) {
+            return replyField(xhr, "error") || xhr.statusText ||
+                (xhr.status ? "HTTP " + xhr.status : "Network error");
+        }
+
+        // The text can quote a message or a server reply, so it must not be
+        // parsed as HTML.
         function alertMessage(alertClass, alertText) {
-            const a = document.createElement("div");
-            a.className = "alert " + alertClass + " alert-dismissible fade in show";
-            a.innerHTML = "<button type=\"button\" class=\"btn-close\" data-bs-dismiss=\"alert\" title=\"Dismiss\"></button>" +
-                "<strong>" + alertText + "</strong>";
+            const a = ui.el("div", {class: "alert " + alertClass + " alert-dismissible fade in show"},
+                ui.el("button", {type: "button", class: "btn-close", dataset: {bsDismiss: "alert"}, title: "Dismiss"}),
+                ui.el("strong", {text: alertText}));
             document.querySelector(".notification-area").append(a);
 
             // Fade out, then collapse the height so siblings slide up, then remove.
@@ -290,14 +325,14 @@ define(["nprogress"],
 
             if (!hasErrors) {
                 table.style.display = "none";
-                noErrors.style.display = "";
+                noErrors.classList.remove("d-none");
                 copyBtn.disabled = true;
                 clearBtn.disabled = true;
                 return;
             }
 
             table.style.display = "";
-            noErrors.style.display = "none";
+            noErrors.classList.add("d-none");
             copyBtn.disabled = false;
             clearBtn.disabled = false;
 
@@ -396,6 +431,12 @@ define(["nprogress"],
             return "";
         }
 
+        function requestMethod(o) {
+            return ((o.params && o.params.method) || o.method || "GET").toUpperCase();
+        }
+
+        // `o.probeFor` has the options of the request that is not sent if this one
+        // fails, so its caller must learn about the failure here
         function queryServer(neighbours_status, ind, req_url, o) {
             neighbours_status[ind].checked = false;
             neighbours_status[ind].data = {};
@@ -404,10 +445,11 @@ define(["nprogress"],
 
             const params = o.params || {};
             const isGlobal = params.global !== false;
-            const method = (params.method || o.method || "GET").toUpperCase();
+            const method = requestMethod(o);
             const timeout = (typeof params.timeout === "number") ? params.timeout : ajaxTimeout;
             const {dataType} = params;
-            const headers = {Password: getPassword(), ...(o.headers || {})};
+            const headers = o.headers || {};
+            const withPassword = "Password" in headers || getPassword() !== null;
             const url = neighbours_status[ind].url + req_url;
             const rawBody = !isNil(params.data) ? params.data : o.data;
             const isGet = method === "GET" || method === "HEAD";
@@ -427,7 +469,7 @@ define(["nprogress"],
             const started = performance.now();
             xhr.open(method, requestUrl, true);
 
-            Object.keys(headers).forEach((name) => xhr.setRequestHeader(name, headers[name]));
+            setRequestHeaders(xhr, headers);
 
             // jQuery's default Content-Type for non-FormData bodies. FormData is
             // sent untouched so the browser sets the multipart boundary.
@@ -480,10 +522,11 @@ define(["nprogress"],
                         } else {
                             alertMessage("alert-success", "Request completed");
                         }
-                    } else {
+                    } else if (!neighbours_status.some((elt) => elt.refused)) {
                         alertMessage("alert-danger", "Request failed");
                     }
                     if (o.complete) o.complete();
+                    if (o.probeFor && o.probeFor.complete && !neighbours_status[ind].status) o.probeFor.complete();
                     NProgress.done();
                 }
                 // Decrement after the success/complete callbacks (matching
@@ -497,6 +540,10 @@ define(["nprogress"],
 
             function handleError(textStatus, errorThrown) {
                 neighbours_status[ind].checked = true;
+                // The server understood the request and tells why it does not
+                // act on it: "Request failed" next to that would only confuse
+                neighbours_status[ind].refused = xhr.status === 422;
+                neighbours_status[ind].unauthorized = xhr.status === 401;
 
                 // Determine error type and create detailed message
                 let errorType = "network";
@@ -505,12 +552,14 @@ define(["nprogress"],
                 if (textStatus === "timeout") {
                     errorType = "timeout";
                     detailedMessage = "Request timeout";
-                } else if (xhr.status === 401 || xhr.status === 403) {
+                } else if (xhr.status === 401) {
+                    // Not 403: the password is right, and the reply tells what is wrong
                     errorType = "auth";
                     detailedMessage = "Authentication failed";
                 } else if (xhr.status >= 400 && xhr.status < 600) {
                     errorType = "http_error";
-                    detailedMessage = "HTTP " + xhr.status + (errorThrown ? ": " + errorThrown : "");
+                    detailedMessage = "HTTP " + xhr.status;
+                    if (errorThrown !== detailedMessage) detailedMessage += ": " + errorThrown;
                 } else if (textStatus === "error" && xhr.status === 0) {
                     errorType = "network";
                     detailedMessage = "Network error";
@@ -532,14 +581,18 @@ define(["nprogress"],
                 });
 
                 // Call custom error handler if provided
-                if (o.error) o.error(neighbours_status[ind], xhr, textStatus, errorThrown);
+                const {error} = o.probeFor || o;
+                if (error) error(neighbours_status[ind], xhr, textStatus, errorThrown);
+                if (xhr.status === 401 && !withPassword) {
+                    unauthorizedCallbacks.forEach((cb) => cb(neighbours_status[ind], xhr, requestMethod(o.probeFor || o)));
+                }
                 finish();
             }
 
             xhr.onload = function () {
                 const ok = xhr.status >= 200 && xhr.status < 300;
                 if (!ok) {
-                    handleError("error", xhr.statusText);
+                    handleError("error", replyReason(xhr));
                     return;
                 }
                 try {
@@ -570,8 +623,10 @@ define(["nprogress"],
         // Public functions
 
         ui.alertMessage = alertMessage;
-        ui.getPassword = getPassword;
         ui.logError = logError;
+        ui.replyField = replyField;
+        ui.replyReason = replyReason;
+        ui.setRequestHeaders = setRequestHeaders;
 
         // Get selectors' current state
         ui.getSelector = function (id) {
@@ -598,8 +653,10 @@ define(["nprogress"],
          *   Additional HTTP headers.
          * @param {"GET"|"POST"} [options.method]
          *   HTTP method (defaults to "GET").
-         * @param {string} [options.server]
-         *   Name or base-URL of the target server (defaults to the currently selected Rspamd neighbour).
+         * @param {string|Object} [options.server]
+         *   Name of the target server (defaults to the currently selected Rspamd neighbour), or
+         *   the status object of a server that has been queried. "local" is always the server of
+         *   the page, although a neighbour can have the same name.
          * @param {Object} [options.params]
          *   Extra request settings: global, timeout, dataType ("json"|"text"),
          *   statusCode, etc.
@@ -628,7 +685,7 @@ define(["nprogress"],
          *     1. result: a per-server status object (status:false, data:{}).
          *     2. xhr: XMLHttpRequest (status, statusText, responseText).
          *     3. textStatus: "error" | "timeout" | "abort" | "parsererror".
-         *     4. errorThrown: HTTP statusText or exception message.
+         *     4. errorThrown: reason of the reply (replyReason) or exception message.
          * @param {function()} [options.complete]
          *   Called once all servers have been tried; takes no arguments.
          *
@@ -653,6 +710,7 @@ define(["nprogress"],
             o.server = o.server || ui.getSelector("selSrv");
             if (o.server === "All SERVERS") {
                 queryServer(neighbours_status, 0, "neighbours", {
+                    probeFor: o,
                     success: function (json) {
                         const [{data}] = json;
                         if (!data || Object.keys(data).length === 0) {
@@ -677,7 +735,13 @@ define(["nprogress"],
                     errorMessage: "Cannot receive neighbours data"
                 });
             } else {
-                if (o.server !== "local") {
+                if (typeof o.server === "object") {
+                    neighbours_status = [{
+                        name: o.server.name,
+                        host: o.server.host,
+                        url: o.server.url,
+                    }];
+                } else if (o.server !== "local") {
                     neighbours_status = [{
                         name: o.server,
                         host: ui.neighbours[o.server].host,

@@ -77,9 +77,9 @@ auto parse_ucl(std::string_view text, int code, enum ucl_parse_type type)
 	return ucl_object_ptr{ucl_parser_get_object(parser.get())};
 }
 
-auto has_content(const raw_reply &raw) -> bool
+auto is_success(int code) -> bool
 {
-	return raw.code / 100 == 2 && !raw.body.empty();
+	return code / 100 == 2;
 }
 
 auto http_failure(const raw_reply &raw) -> tl::unexpected<util::error>
@@ -98,9 +98,9 @@ auto find_boundary(std::string_view content_type) -> std::string
 }
 
 /* Both fill everything in `rep` but the result, which they return */
-auto decode_v2(const raw_reply &raw, reply &rep) -> tl::expected<ucl_object_ptr, util::error>
+auto decode_v2(const raw_reply &raw, bool success, reply &rep) -> tl::expected<ucl_object_ptr, util::error>
 {
-	if (!has_content(raw)) {
+	if (!success || raw.body.empty()) {
 		return http_failure(raw);
 	}
 
@@ -135,7 +135,7 @@ auto decode_v2(const raw_reply &raw, reply &rep) -> tl::expected<ucl_object_ptr,
 
 auto decode_v3(const raw_reply &raw, reply &rep) -> tl::expected<ucl_object_ptr, util::error>
 {
-	if (!has_content(raw)) {
+	if (!is_success(raw.code) || raw.body.empty()) {
 		return http_failure(raw);
 	}
 
@@ -201,7 +201,14 @@ auto decode_v3(const raw_reply &raw, reply &rep) -> tl::expected<ucl_object_ptr,
 auto decode_reply_v2(const raw_reply &raw) -> reply
 {
 	reply rep;
-	rep.result = decode_v2(raw, rep);
+	rep.result = decode_v2(raw, is_success(raw.code), rep);
+	return rep;
+}
+
+auto decode_learn_reply_v2(const raw_reply &raw) -> reply
+{
+	reply rep;
+	rep.result = decode_v2(raw, is_success(raw.code) || raw.code == 422, rep);
 	return rep;
 }
 

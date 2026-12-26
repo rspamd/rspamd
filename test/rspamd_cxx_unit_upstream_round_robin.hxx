@@ -22,8 +22,13 @@
 #define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
 #include "doctest/doctest.h"
 
+#include "libserver/cfg_file.h"
 #include "libutil/upstream.h"
+#include "libutil/upstream_internal.h"
+#include "rspamd_test_fake_time.hxx"
+#include "contrib/libev/ev.h"
 
+#include <cmath>
 #include <map>
 #include <string>
 #include <vector>
@@ -78,6 +83,96 @@ struct round_robin_test_ctx {
 
 TEST_SUITE("upstream_round_robin")
 {
+	TEST_CASE("sequential: no upstream is skipped when a failed one is removed")
+	{
+		auto *loop = ev_loop_new(EVFLAG_AUTO);
+		REQUIRE(loop != nullptr);
+
+		for (unsigned int failed = 0; failed < 3; failed++) {
+			SUBCASE(std::to_string(failed).c_str())
+			{
+				rspamd_test::fake_clock clk(1000.0, loop);
+				round_robin_test_ctx t(3);
+				auto expected = t.upstream_ptrs;
+
+				rspamd_upstream_ctx_set_event_loop_for_test(t.ctx, loop);
+				/* An upstream is removed if it has more than one error in 10 seconds */
+				rspamd_upstreams_set_limits(t.ups, NAN, NAN, 10.0, NAN, 1, 0);
+
+				auto select_all = [&]() {
+					std::vector<struct upstream *> res;
+
+					while (auto *up = rspamd_upstream_get_forced(t.ups, RSPAMD_UPSTREAM_SEQUENTIAL,
+																 nullptr, 0)) {
+						res.push_back(up);
+
+						if (up == t.upstream_ptrs[failed]) {
+							rspamd_upstream_fail(up, TRUE, "test");
+						}
+					}
+
+					return res;
+				};
+
+				CHECK(select_all() == expected);
+				CHECK(select_all() == expected);
+				CHECK(rspamd_upstreams_alive(t.ups) == 3);
+				clk.advance(11.0);
+				CHECK(select_all() == expected);
+				CHECK(rspamd_upstreams_alive(t.ups) == 2);
+
+				expected.erase(expected.begin() + failed);
+				CHECK(select_all() == expected);
+				CHECK(select_all() == expected);
+			}
+		}
+
+		ev_loop_destroy(loop);
+	}
+
+	TEST_CASE("an upstream revived by a probe is not added twice")
+	{
+		auto *loop = ev_loop_new(EVFLAG_AUTO);
+		REQUIRE(loop != nullptr);
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+
+		{
+			rspamd_test::fake_clock clk(1000.0, loop);
+			round_robin_test_ctx t(2);
+
+			rspamd_upstreams_library_config(cfg, t.ctx, loop, nullptr);
+			rspamd_upstreams_set_limits(t.ups, 60.0, 0.5, 10.0, NAN, 1, 0);
+
+			auto fail_all = [&]() {
+				for (auto *up: t.upstream_ptrs) {
+					rspamd_upstream_fail(up, TRUE, "test");
+				}
+			};
+
+			for (int i = 0; i < 3; i++) {
+				fail_all();
+				fail_all();
+				clk.advance(11.0);
+				fail_all();
+				REQUIRE(rspamd_upstreams_alive(t.ups) == 0);
+
+				/* All probes and revive timers are due after 90 seconds at most */
+				clk.advance(100.0);
+				auto *up = rspamd_upstream_get_forced(t.ups, RSPAMD_UPSTREAM_SEQUENTIAL,
+													  nullptr, 0);
+				REQUIRE(up != nullptr);
+				rspamd_upstream_ok(up);
+				CHECK(rspamd_upstreams_alive(t.ups) == 1);
+
+				ev_run(loop, EVRUN_NOWAIT);
+				CHECK(rspamd_upstreams_alive(t.ups) == 2);
+			}
+		}
+
+		rspamd_config_free(cfg);
+		ev_loop_destroy(loop);
+	}
+
 	TEST_CASE("equal weights: uniform distribution")
 	{
 		round_robin_test_ctx t(3);

@@ -1007,8 +1007,10 @@ lua_url_get_visible(lua_State *L)
 	LUA_TRACE_POINT;
 	struct rspamd_lua_url *url = lua_check_url(L, 1);
 
-	if (url != NULL && url->url->ext && url->url->ext->visible_part) {
-		lua_pushstring(L, url->url->ext->visible_part);
+	const char *visible = url != NULL ? rspamd_url_get_visible_part(url->url) : NULL;
+
+	if (visible != NULL) {
+		lua_pushstring(L, visible);
 	}
 	else {
 		lua_pushnil(L);

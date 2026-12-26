@@ -48,11 +48,12 @@ SET(LIBRSPAMDSERVERSRC
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_util.c
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_message.c
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_connection.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/http/http_origin.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_router.c
         ${CMAKE_CURRENT_SOURCE_DIR}/http/http_context.c
         ${CMAKE_CURRENT_SOURCE_DIR}/maps/map.c
-        ${CMAKE_CURRENT_SOURCE_DIR}/maps/map_helpers.c
         ${CMAKE_CURRENT_SOURCE_DIR}/maps/map_kv_parser.cxx
+        ${CMAKE_CURRENT_SOURCE_DIR}/maps/map_helpers.c
         ${CMAKE_CURRENT_SOURCE_DIR}/memory_stat.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/html/html_entities.cxx
         ${CMAKE_CURRENT_SOURCE_DIR}/html/html_url.cxx

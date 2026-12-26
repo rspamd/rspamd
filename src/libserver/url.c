@@ -268,6 +268,26 @@ struct rspamd_url_lookahead {
 	const char *at_last;
 	const char *at_end;
 	gboolean at_end_is_stop;
+	/*
+	 * The end of a user name: there is no `:` in [user_from, user_end), and
+	 * user_end is the first `:` or the last `@` of the authority, user_at
+	 */
+	const char *user_from;
+	const char *user_end;
+	const char *user_at;
+	/*
+	 * What follows the last `@` of an authority does not depend on what is
+	 * before it: an input that ends at `host_last` was read from `host_from` up
+	 * to `host_end` with the result `host_ret`
+	 */
+	const char *host_from;
+	const char *host_last;
+	const char *host_end;
+	int host_ret;
+	/* There is nothing in [path_from, path_end) that ends a path, a query or a fragment */
+	const char *path_from;
+	const char *path_end;
+	gboolean path_end_is_stop;
 };
 
 struct url_callback_data {
@@ -287,6 +307,9 @@ struct url_callback_data {
 	const char *rejected_end;
 	/* Bytes of rejected candidates that were looked at again */
 	gsize rescan_spent;
+	/* Candidates are read in this pool when many of them were rejected */
+	rspamd_mempool_t *candidates_pool;
+	unsigned int nrejected;
 	const char *end;
 	const char *last_at;
 	struct rspamd_url_lookahead lookahead;
@@ -1156,6 +1179,89 @@ rspamd_url_userinfo_goes_on(const char *p, const char *last,
 	return *last_at != NULL && p < *last_at;
 }
 
+/*
+ * Reads a port as strtoul does (0 if there is no number, G_MAXULONG if it is
+ * too large), but the text is not NUL-terminated and it ends at `last`
+ */
+static gulong
+rspamd_url_read_port(const char *p, const char *last)
+{
+	gulong port = 0;
+
+	while (p < last && g_ascii_isspace(*p)) {
+		p++;
+	}
+
+	for (; p < last && g_ascii_isdigit(*p); p++) {
+		gulong digit = *p - '0';
+
+		if (port > (G_MAXULONG - digit) / 10) {
+			return G_MAXULONG;
+		}
+
+		port = port * 10 + digit;
+	}
+
+	return port;
+}
+
+/*
+ * Returns the place where the user name of an authority ends, looking from `p`
+ * inside of it: the first `:`, or its last `@` if there is none before that
+ */
+static const char *
+rspamd_url_find_user_end(const char *p, const char *last_at,
+						 struct rspamd_url_lookahead *la)
+{
+	if (la->user_from == NULL || la->user_at != last_at ||
+		p < la->user_from || p > la->user_end) {
+		const char *colon = memchr(p, ':', last_at - p);
+
+		la->user_from = p;
+		la->user_end = colon != NULL ? colon : last_at;
+		la->user_at = last_at;
+	}
+
+	return la->user_end;
+}
+
+/*
+ * Returns the place where a text ends the path of an url. A query and
+ * a fragment end at the same characters
+ */
+static const char *
+rspamd_url_find_path_end(const char *p, const char *last,
+						 struct rspamd_url_lookahead *la)
+{
+	const char *tp = p;
+
+	if (la->path_from != NULL && la->path_from <= p && p <= la->path_end) {
+		if (la->path_end_is_stop || last <= la->path_end) {
+			return MIN(la->path_end, last);
+		}
+
+		/* Nothing to find before path_end, go on from there */
+		tp = la->path_end;
+	}
+	else {
+		la->path_from = p;
+	}
+
+	while (tp < last && !is_url_end(*tp) && !is_lwsp(*tp)) {
+		tp++;
+	}
+
+	la->path_end = tp;
+	la->path_end_is_stop = tp < last;
+
+	return tp;
+}
+
+/*
+ * If `la` is given, then only the result and the end of the url are wanted, so
+ * the parser does not look again at the bytes that `la` knows. The flags are
+ * not complete then.
+ */
 static int
 rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				 char const **end,
@@ -1165,7 +1271,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				 struct rspamd_url_lookahead *la)
 {
 	const char *p = str, *c = str, *last = str + len, *slash = NULL,
-			   *password_start = NULL, *user_start = NULL;
+			   *password_start = NULL, *user_start = NULL, *host_from = NULL;
 	char t = 0;
 	UChar32 uc;
 	glong pt, invisible_len = 0;
@@ -1430,6 +1536,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 												 &authority_at_known)) {
 				/* Not the last `@` of the authority: it is a part of the userinfo */
 				*flags |= RSPAMD_URL_FLAG_OBSCURED;
+
+				if (la != NULL) {
+					p = rspamd_url_find_user_end(p, authority_last_at, la);
+					break;
+				}
 			}
 			else if (t == '@') {
 				/* No password */
@@ -1581,6 +1692,17 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			break;
 		case parse_at:
 			c = p;
+
+			if (la != NULL && host_from == NULL) {
+				if (la->host_from == p && la->host_last == last) {
+					/* This host and all that follows it have been read */
+					p = la->host_end;
+					ret = la->host_ret;
+					goto out;
+				}
+
+				host_from = p;
+			}
 
 			if (t == '@') {
 				*flags |= RSPAMD_URL_FLAG_OBSCURED;
@@ -1797,7 +1919,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			break;
 		case parse_port:
 			if (t == '/' || t == '\\') {
-				pt = strtoul(c, NULL, 10);
+				pt = rspamd_url_read_port(c, last);
 				if (pt == 0 || pt > 65535) {
 					goto out;
 				}
@@ -1808,7 +1930,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				st = parse_suffix_slash;
 			}
 			else if (t == '?') {
-				pt = strtoul(c, NULL, 10);
+				pt = rspamd_url_read_port(c, last);
 				if (pt == 0 || pt > 65535) {
 					goto out;
 				}
@@ -1821,7 +1943,7 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 				st = parse_query;
 			}
 			else if (t == '#') {
-				pt = strtoul(c, NULL, 10);
+				pt = rspamd_url_read_port(c, last);
 				if (pt == 0 || pt > 65535) {
 					goto out;
 				}
@@ -1858,6 +1980,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			}
 			break;
 		case parse_path:
+			if (la != NULL) {
+				p = rspamd_url_find_path_end(p, last, la);
+				goto set;
+			}
+
 			if (t == '?') {
 				if (p - c != 0) {
 					SET_U(u, UF_PATH);
@@ -1890,6 +2017,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			p++;
 			break;
 		case parse_query:
+			if (la != NULL) {
+				p = rspamd_url_find_path_end(p, last, la);
+				goto set;
+			}
+
 			if (t == '#') {
 				if (p - c != 0) {
 					SET_U(u, UF_QUERY);
@@ -1914,6 +2046,11 @@ rspamd_web_parse(struct http_parser_url *u, const char *str, gsize len,
 			p++;
 			break;
 		case parse_part:
+			if (la != NULL) {
+				p = rspamd_url_find_path_end(p, last, la);
+				goto set;
+			}
+
 			if (!(parse_flags & (RSPAMD_URL_PARSE_HREF | RSPAMD_URL_PARSE_UPSTREAM)) && is_url_end(t)) {
 				goto set;
 			}
@@ -1945,7 +2082,7 @@ set:
 
 		break;
 	case parse_port:
-		pt = strtoul(c, NULL, 10);
+		pt = rspamd_url_read_port(c, last);
 		if (pt == 0 || pt > 65535) {
 			goto out;
 		}
@@ -1992,6 +2129,13 @@ set:
 		break;
 	}
 out:
+	if (host_from != NULL) {
+		la->host_from = host_from;
+		la->host_last = last;
+		la->host_end = p;
+		la->host_ret = ret;
+	}
+
 	if (end != NULL) {
 		*end = p;
 	}
@@ -2742,6 +2886,10 @@ rspamd_url_normalise_field(rspamd_mempool_t *pool, struct rspamd_url *uri,
 	}
 	if (flag_zw && (res & RSPAMD_UNICODE_NORM_ZERO_SPACES)) {
 		uri->flags |= RSPAMD_URL_FLAG_ZW_SPACES;
+	}
+	if (res & RSPAMD_UNICODE_NORM_LONG_MARKS) {
+		/* The rest of the part is normalised, the marks are not */
+		uri->flags |= RSPAMD_URL_FLAG_OBSCURED;
 	}
 	if (res & RSPAMD_UNICODE_NORM_ERROR) {
 		uri->flags |= RSPAMD_URL_FLAG_OBSCURED;
@@ -3533,6 +3681,9 @@ url_file_end(struct url_callback_data *cb,
 	return TRUE;
 }
 
+/* The start of an url is not looked for farther than this before its TLD */
+static const unsigned int max_tld_shift = 253 + sizeof("https://");
+
 static gboolean
 url_tld_start(struct url_callback_data *cb,
 			  const char *pos,
@@ -3540,7 +3691,6 @@ url_tld_start(struct url_callback_data *cb,
 {
 	const char *p = pos;
 	unsigned int processed = 0;
-	static const unsigned int max_shift = 253 + sizeof("https://");
 
 	/* Try to find the start of the url by finding any non-urlsafe character or whitespace/punctuation */
 	while (p >= cb->begin) {
@@ -3592,7 +3742,7 @@ url_tld_start(struct url_callback_data *cb,
 		p--;
 		processed++;
 
-		if (processed > max_shift) {
+		if (processed > max_tld_shift) {
 			/* Too long */
 			return FALSE;
 		}
@@ -4122,6 +4272,8 @@ rspamd_url_candidate_rejected(struct url_callback_data *cb, const url_match_t *m
 	const char *cand_end = m->m_begin + m->m_len;
 	gsize limit = 65536 + 4 * (gsize) (cb->end - cb->begin);
 
+	cb->nrejected++;
+
 	if (cb->last_at != NULL && cb->last_at >= m->m_begin && cb->last_at <= cand_end) {
 		/* The address of a rejected mailto: is left for the `@` matcher */
 		cb->last_at = NULL;
@@ -4362,8 +4514,12 @@ rspamd_url_two_pass_emit_tld(struct rspamd_url_two_pass_state *st,
 	return st->ret == 0;
 }
 
+/*
+ * Only the matches in the first `scan_len` bytes are given to the callback, the
+ * urls that start there can go on up to the end of the text
+ */
 static int
-rspamd_url_scan_text_full(const char *in, gsize inlen,
+rspamd_url_scan_text_full(const char *in, gsize inlen, gsize scan_len,
 						  rspamd_multipattern_cb_t func,
 						  struct url_callback_data *cb)
 {
@@ -4376,14 +4532,14 @@ rspamd_url_scan_text_full(const char *in, gsize inlen,
 	st.inlen = inlen;
 
 	/* First pass: collect the (few) static matcher candidates */
-	rspamd_multipattern_lookup(url_scanner->search_trie_strict, in, inlen,
+	rspamd_multipattern_lookup(url_scanner->search_trie_strict, in, scan_len,
 							   rspamd_url_static_collect_cb, &st.matches, NULL);
 
 	/* Second pass: stream TLD anchors, merging static candidates in */
 	if (url_scanner->tld_lookup != NULL) {
-		const char *p = in, *end = in + inlen;
+		const char *p = in, *end = in + inlen, *scan_end = in + scan_len;
 
-		while (p < end && (p = memchr(p, '.', end - p)) != NULL) {
+		while (p < scan_end && (p = memchr(p, '.', scan_end - p)) != NULL) {
 			const char *lstart = p + 1;
 			const char *q = lstart;
 			gboolean capped = FALSE;
@@ -4461,7 +4617,7 @@ rspamd_url_find(rspamd_mempool_t *pool,
 	cb.pool = pool;
 
 	if (how == RSPAMD_URL_FIND_ALL) {
-		ret = rspamd_url_scan_text_full(begin, len, rspamd_url_trie_callback, &cb);
+		ret = rspamd_url_scan_text_full(begin, len, len, rspamd_url_trie_callback, &cb);
 	}
 	else {
 		cb.matchers = url_scanner->matchers_strict;
@@ -4487,6 +4643,113 @@ rspamd_url_find(rspamd_mempool_t *pool,
 	}
 
 	return FALSE;
+}
+
+gboolean
+rspamd_url_find_at_start(rspamd_mempool_t *pool,
+						 const char *begin, gsize len,
+						 char **url_str)
+{
+	struct url_callback_data cb;
+	/*
+	 * An url that starts at `begin` has its scheme, prefix or TLD near to it,
+	 * so a match that ends farther is of some other url
+	 */
+	const gsize near_len = 2 * max_tld_shift;
+	gsize scan_len = MIN(len, near_len);
+
+	if (len > near_len) {
+		const char *p = begin + 1, *at = memchr(p, '@', len - 1);
+
+		/* But an address is found by its `@`, with everything before it that can be a user name */
+		if (at != NULL && at - begin >= near_len) {
+			while (p < at && is_mailsafe(*p)) {
+				p++;
+			}
+
+			if (p == at) {
+				scan_len = at + 1 - begin;
+			}
+		}
+	}
+
+	memset(&cb, 0, sizeof(cb));
+	cb.begin = begin;
+	cb.end = begin + len;
+	cb.how = RSPAMD_URL_FIND_ALL;
+	cb.pool = pool;
+
+	if (rspamd_url_scan_text_full(begin, len, scan_len, rspamd_url_trie_callback, &cb) &&
+		cb.start == begin) {
+		*url_str = cb.url_str;
+
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * Returns the pool to read the next candidate in. A rejected candidate is not used
+ * after that, but what it takes in `cb->pool` stays there. That is fine for a few of
+ * them, as they are in a usual text, and the others have a pool of their own.
+ */
+static rspamd_mempool_t *
+rspamd_url_candidate_pool(struct url_callback_data *cb)
+{
+	static const unsigned int max_rejected = 16;
+	static const gsize max_used = 256 * 1024;
+
+	if (cb->nrejected < max_rejected) {
+		return cb->pool;
+	}
+
+	if (cb->candidates_pool != NULL &&
+		rspamd_mempool_get_used_size(cb->candidates_pool) > max_used) {
+		rspamd_mempool_delete(cb->candidates_pool);
+		cb->candidates_pool = NULL;
+	}
+
+	if (cb->candidates_pool == NULL) {
+		cb->candidates_pool = rspamd_mempool_new_short_lived("url");
+	}
+
+	return cb->candidates_pool;
+}
+
+/* Makes an url of a candidate, `cb->url_str` is the text of it */
+static int
+rspamd_url_parse_candidate(struct url_callback_data *cb,
+						   const url_match_t *m,
+						   rspamd_mempool_t *pool,
+						   struct rspamd_url **purl)
+{
+	struct rspamd_url *url;
+
+	if (m->add_prefix || m->prefix[0] != '\0') {
+		cb->len = m->m_len + strlen(m->prefix);
+		cb->url_str = rspamd_mempool_alloc(pool, cb->len + 1);
+		cb->len = rspamd_snprintf(cb->url_str,
+								  cb->len + 1,
+								  "%s%*s",
+								  m->prefix,
+								  (int) m->m_len,
+								  m->m_begin);
+		cb->prefix_added = TRUE;
+	}
+	else {
+		cb->url_str = rspamd_mempool_alloc(pool, m->m_len + 1);
+		cb->len = rspamd_strlcpy(cb->url_str, m->m_begin, m->m_len + 1);
+		cb->prefix_added = FALSE;
+	}
+
+	url = rspamd_mempool_alloc0(pool, sizeof(struct rspamd_url));
+	g_strstrip(cb->url_str);
+	*purl = url;
+
+	return rspamd_url_parse(url, cb->url_str,
+							strlen(cb->url_str), pool,
+							RSPAMD_URL_PARSE_TEXT, cb->lua_state);
 }
 
 static int
@@ -4516,7 +4779,6 @@ rspamd_url_trie_generic_callback_common(struct rspamd_multipattern *mp,
 
 	matcher = &g_array_index(cb->matchers, struct url_matcher,
 							 strnum);
-	pool = cb->pool;
 
 	if ((matcher->flags & URL_MATCHER_FLAG_NOHTML) && cb->how == RSPAMD_URL_FIND_STRICT) {
 		/* Do not try to match non-html like urls in html texts, continue matching */
@@ -4559,30 +4821,15 @@ rspamd_url_trie_generic_callback_common(struct rspamd_multipattern *mp,
 
 	if (matcher->start(cb, pos, &m) &&
 		matcher->end(cb, pos, &m)) {
-		if (m.add_prefix || matcher->prefix[0] != '\0') {
-			cb->len = m.m_len + strlen(matcher->prefix);
-			cb->url_str = rspamd_mempool_alloc(cb->pool, cb->len + 1);
-			cb->len = rspamd_snprintf(cb->url_str,
-									  cb->len + 1,
-									  "%s%*s",
-									  m.prefix,
-									  (int) m.m_len,
-									  m.m_begin);
-			cb->prefix_added = TRUE;
-		}
-		else {
-			cb->url_str = rspamd_mempool_alloc(cb->pool, m.m_len + 1);
-			cb->len = rspamd_strlcpy(cb->url_str, m.m_begin, m.m_len + 1);
-			cb->prefix_added = FALSE;
-		}
-
 		cb->start = m.m_begin;
+		pool = rspamd_url_candidate_pool(cb);
+		rc = rspamd_url_parse_candidate(cb, &m, pool, &url);
 
-		url = rspamd_mempool_alloc0(pool, sizeof(struct rspamd_url));
-		g_strstrip(cb->url_str);
-		rc = rspamd_url_parse(url, cb->url_str,
-							  strlen(cb->url_str), pool,
-							  RSPAMD_URL_PARSE_TEXT, cb->lua_state);
+		if (rc == URI_ERRNO_OK && url->hostlen > 0 && pool != cb->pool) {
+			/* This one is a result */
+			pool = cb->pool;
+			rc = rspamd_url_parse_candidate(cb, &m, pool, &url);
+		}
 
 		if (rc == URI_ERRNO_OK && url->hostlen > 0) {
 			/* Only an accepted candidate hides the ones that end inside it */
@@ -4866,7 +5113,7 @@ void rspamd_url_find_multiple(rspamd_mempool_t *pool,
 	cb.newlines = nlines;
 
 	if (how == RSPAMD_URL_FIND_ALL) {
-		rspamd_url_scan_text_full(in, inlen,
+		rspamd_url_scan_text_full(in, inlen, inlen,
 								  rspamd_url_trie_generic_callback_multiple, &cb);
 	}
 	else {
@@ -4874,6 +5121,10 @@ void rspamd_url_find_multiple(rspamd_mempool_t *pool,
 		rspamd_multipattern_lookup(url_scanner->search_trie_strict,
 								   in, inlen,
 								   rspamd_url_trie_generic_callback_multiple, &cb, NULL);
+	}
+
+	if (cb.candidates_pool != NULL) {
+		rspamd_mempool_delete(cb.candidates_pool);
 	}
 }
 
@@ -5070,7 +5321,7 @@ void rspamd_url_find_single(rspamd_mempool_t *pool,
 	cb.func = func;
 
 	if (how == RSPAMD_URL_FIND_ALL) {
-		rspamd_url_scan_text_full(in, inlen,
+		rspamd_url_scan_text_full(in, inlen, inlen,
 								  rspamd_url_trie_generic_callback_single, &cb);
 	}
 	else {
@@ -5078,6 +5329,10 @@ void rspamd_url_find_single(rspamd_mempool_t *pool,
 		rspamd_multipattern_lookup(url_scanner->search_trie_strict,
 								   in, inlen,
 								   rspamd_url_trie_generic_callback_single, &cb, NULL);
+	}
+
+	if (cb.candidates_pool != NULL) {
+		rspamd_mempool_delete(cb.candidates_pool);
 	}
 }
 
@@ -5625,6 +5880,25 @@ bool rspamd_url_set_add_or_increase(khash_t(rspamd_url_hash) * set,
 	}
 
 	return true;
+}
+
+const char *
+rspamd_url_get_visible_part(const struct rspamd_url *url)
+{
+	struct rspamd_url_visible_part *visible = url->ext ? url->ext->visible_part : NULL;
+
+	if (visible == NULL) {
+		return NULL;
+	}
+
+	if (!visible->is_normalised) {
+		rspamd_normalise_unicode_inplace(visible->begin, &visible->len);
+		/* Normalisation can only shrink the text */
+		visible->begin[visible->len] = '\0';
+		visible->is_normalised = TRUE;
+	}
+
+	return visible->begin;
 }
 
 struct rspamd_url *

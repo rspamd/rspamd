@@ -27,6 +27,8 @@ context("Selectors test", function()
     task:process_message()
     task:get_mempool():set_variable("int_var", 1)
     task:get_mempool():set_variable("str_var", "str 1")
+    task:get_mempool():set_variable("bool_var", true)
+    task:get_mempool():set_variable("zero_var", 0)
     task:cache_set('cachevar1', 'hello\x00world')
     task:cache_set('cachevar2', {'hello', 'world'})
     if not res then
@@ -231,6 +233,22 @@ context("Selectors test", function()
     ["pool_var double"] = {
                 selector = [[pool_var("int_var", 'double')]],
                 expect = {tostring(1.0)}},
+
+    ["pool_var type in upper case"] = {
+                selector = [[pool_var("int_var", 'Double')]],
+                expect = {tostring(1.0)}},
+
+    ["pool_var bool"] = {
+                selector = [[pool_var("bool_var", 'bool')]],
+                expect = {"true"}},
+
+    ["pool_var int"] = {
+                selector = [[pool_var("zero_var", 'int')]],
+                expect = {"0"}},
+
+    ["pool_var int64"] = {
+                selector = [[pool_var("zero_var", 'int64')]],
+                expect = {"0"}},
 
     ["time"] = {
                 selector = "time",

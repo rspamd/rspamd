@@ -987,8 +987,8 @@ void rspamd_normalize_single_word(rspamd_word_t *tok, rspamd_mempool_t *pool)
 				tok->flags |= RSPAMD_STAT_TOKEN_FLAG_BROKEN_UNICODE;
 			}
 			else {
-				if (end == ulen) {
-					/* Already normalised, just lowercase */
+				if (end == ulen || rspamd_utf16_has_long_marks(tmpbuf + end, ulen - end)) {
+					/* Already normalised or not to be normalised, just lowercase */
 					rspamd_uchars_to_ucs32(tmpbuf, ulen, tok, pool);
 					rspamd_ucs32_to_normalised(tok, pool);
 				}

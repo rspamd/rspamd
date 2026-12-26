@@ -1075,10 +1075,18 @@ rspamd_lua_text_readline(lua_State *L)
 		return 0;
 	}
 
-	const char *sep_pos;
+	const char *sep_pos = NULL;
 
 	/* We look just for `\n` ignoring `\r` as it is very rare nowadays */
-	sep_pos = memchr(t->start + pos, '\n', t->len - pos);
+	if (!lua_toboolean(L, lua_upvalueindex(4))) {
+		sep_pos = memchr(t->start + pos, '\n', t->len - pos);
+
+		if (sep_pos == NULL) {
+			/* No `\n` for the next lines either */
+			lua_pushboolean(L, TRUE);
+			lua_replace(L, lua_upvalueindex(4));
+		}
+	}
 
 	if (sep_pos == NULL) {
 		/* Either last `\n` or `\r` separated text */
@@ -1118,8 +1126,9 @@ lua_text_lines(lua_State *L)
 
 		lua_pushvalue(L, 1);
 		lua_pushboolean(L, stringify);
-		lua_pushinteger(L, 0); /* Current pos */
-		lua_pushcclosure(L, rspamd_lua_text_readline, 3);
+		lua_pushinteger(L, 0);     /* Current pos */
+		lua_pushboolean(L, FALSE); /* No `\n` after the current pos */
+		lua_pushcclosure(L, rspamd_lua_text_readline, 4);
 	}
 	else {
 		return luaL_error(L, "invalid arguments");

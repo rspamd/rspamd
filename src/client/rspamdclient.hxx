@@ -52,6 +52,10 @@ struct request_v2 {
 	bool compressed;
 	/* nullptr if not used */
 	const char *dictionary;
+	/* HTTP code 422 is a reply with the reason why a message is not learned, not a failure */
+	bool learn = false;
+	/* Send POST even if there is no message, as the command changes data */
+	bool post = false;
 };
 
 struct request_v3 {

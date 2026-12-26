@@ -56,7 +56,7 @@ local function handle_learn(task, conn)
 
   ok, err = learn_request_schema:transform(req_params)
   if not ok then
-    conn:send_error(400, err)
+    conn:send_error(400, T.format_error(err))
     return
   end
 
@@ -476,6 +476,7 @@ return {
   config = {
     handler = handle_config,
     enable = true,
+    allow_get = true,
     need_task = false,
   },
   learn_message = {
@@ -486,6 +487,7 @@ return {
   status = {
     handler = handle_status,
     enable = true,
+    allow_get = true,
     need_task = false,
   },
   train = {

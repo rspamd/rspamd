@@ -40,6 +40,7 @@
 #include "rspamd_cxx_unit_upstream_latency.hxx"
 #include "rspamd_cxx_unit_upstream_srv.hxx"
 #include "rspamd_cxx_unit_multipart.hxx"
+#include "rspamd_cxx_unit_smime.hxx"
 #include "rspamd_cxx_unit_content_type.hxx"
 #include "rspamd_cxx_unit_content_negotiation.hxx"
 #include "rspamd_cxx_unit_charset.hxx"
@@ -60,6 +61,8 @@
 #include "rspamd_cxx_unit_http_header_values.hxx"
 #include "rspamd_cxx_unit_http_request.hxx"
 #include "rspamd_cxx_unit_http_pipelined.hxx"
+#include "rspamd_cxx_unit_http_error.hxx"
+#include "rspamd_cxx_unit_http_origin.hxx"
 #include "rspamd_cxx_unit_http_parser.hxx"
 #include "rspamd_cxx_unit_milter_lifecycle.hxx"
 #include "rspamd_cxx_unit_task_input.hxx"
@@ -67,8 +70,10 @@
 #include "rspamd_cxx_unit_ucl_limits.hxx"
 #include "rspamd_cxx_unit_tld_lookup.hxx"
 #include "rspamd_cxx_unit_lru_hash.hxx"
+#include "rspamd_cxx_unit_str_hash.hxx"
 #include "rspamd_cxx_unit_dkim_cache.hxx"
 #include "rspamd_cxx_unit_mime_expressions.hxx"
+#include "rspamd_cxx_unit_html_only.hxx"
 #include "rspamd_cxx_unit_fuzzy_key_ips.hxx"
 #include "rspamd_cxx_unit_lua_task.hxx"
 #include "rspamd_cxx_unit_redis_connection.hxx"
@@ -83,9 +88,9 @@
 #include "rspamd_cxx_unit_fast_random_fork.hxx"
 #include "rspamd_cxx_unit_worker_activity.hxx"
 #include "rspamd_cxx_unit_rdns_short_reply.hxx"
-#include "rspamd_cxx_unit_radix.hxx"
 #include "rspamd_cxx_unit_ip_prefix.hxx"
 #include "rspamd_cxx_unit_client.hxx"
+#include "rspamd_cxx_unit_radix.hxx"
 
 static gboolean verbose = false;
 static const GOptionEntry entries[] =

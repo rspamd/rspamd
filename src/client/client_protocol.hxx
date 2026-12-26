@@ -74,6 +74,8 @@ struct reply {
 };
 
 auto decode_reply_v2(const raw_reply &raw) -> reply;
+/* The same for a learn command: with HTTP code 422 a server tells why a message is not learned */
+auto decode_learn_reply_v2(const raw_reply &raw) -> reply;
 /* Falls back to a single body if the server has not sent a multipart one */
 auto decode_reply_v3(const raw_reply &raw) -> reply;
 

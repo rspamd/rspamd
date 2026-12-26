@@ -197,3 +197,17 @@ RCPT CROSS-DOMAIN ALIAS - NOT FORGED
   Expect Symbol  ALIAS_RESOLVED
   Do Not Expect Symbol  FORGED_RECIPIENTS
   Do Not Expect Symbol  FORGED_SENDER
+
+FORWARDED WITH SRS
+  [Documentation]  The recipient in the rewritten sender is looked for as it is:
+  ...  - and + in it are not special
+  Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
+  ...  From=SRS0=AbCd=EF=my-domain.example.org=user-one@forwarder.example.net
+  ...  Rcpt=user-one@my-domain.example.org
+  Expect Symbol  FWD_SRS
+
+NOT FORWARDED WITH SRS
+  Scan File  ${RSPAMD_TESTDIR}/messages/spam_message.eml
+  ...  From=SRS0=AbCd=EF=other.example.org=user-one@forwarder.example.net
+  ...  Rcpt=.*@other.example.org
+  Do Not Expect Symbol  FWD_SRS

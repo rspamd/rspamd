@@ -1287,6 +1287,9 @@ LUA_FUNCTION_DEF(task, set_flag);
  * - `learn_spam`: learn message as spam
  * - `learn_ham`: learn message as ham
  * - `broken_headers`: header data is broken for a message
+ * - `read_only`: the client has used the read-only password of the controller,
+ *   so a plugin must not sign, train or do anything else that needs the enable
+ *   password; this flag cannot be set from Lua
  * @param {string} flag to check
  * @return {boolean} true if flags is set
  */
@@ -6664,6 +6667,8 @@ lua_task_has_flag(lua_State *L)
 						  RSPAMD_TASK_FLAG_MESSAGE_REWRITE);
 		LUA_TASK_GET_PROTOCOL_FLAG(flag, "milter",
 								   RSPAMD_TASK_PROTOCOL_FLAG_MILTER);
+		LUA_TASK_GET_PROTOCOL_FLAG(flag, "read_only",
+								   RSPAMD_TASK_PROTOCOL_FLAG_READ_ONLY);
 
 		if (!found && strcmp(flag, "hang_blocked") == 0) {
 			/* Not a flag bit: soft rejected by the hang blacklist, not parsed */

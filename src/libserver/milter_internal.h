@@ -61,7 +61,7 @@ enum rspamd_milter_io_state {
 };
 
 KHASH_INIT(milter_headers_hash_t, char *, GArray *, true,
-		   rspamd_strcase_hash, rspamd_strcase_equal);
+		   rspamd_strcase_hash_secure, rspamd_strcase_equal);
 
 struct rspamd_milter_private {
 	struct rspamd_milter_parser parser;
