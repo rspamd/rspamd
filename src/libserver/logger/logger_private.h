@@ -46,7 +46,7 @@ struct rspamd_logger_error_elt {
 	GQuark ptype;
 	pid_t pid;
 	double ts;
-	char id[RSPAMD_LOG_ID_LEN + 1];
+	char id[MEMPOOL_UID_LEN + 1];
 	char module[9];
 	char message[];
 };
@@ -224,9 +224,5 @@ static const struct rspamd_logger_funcs console_log_funcs = {
 	.log = rspamd_log_console_log,
 	.on_fork = NULL,
 };
-
-/* Apply the configured log tag length and stripping policy. */
-int rspamd_log_process_id(rspamd_logger_t *logger,
-						  const char *id, char *processed_id);
 
 #endif
