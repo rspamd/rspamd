@@ -845,6 +845,12 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
             return `<span class="fuzzy-hash-actions d-inline-flex gap-1 ms-1 align-baseline">${copyBtn}${delistBtn}</span>`;
         }
 
+        // The server cuts a very long list, its last element is "... (N more)" then
+        function countRcpts(rcpts) {
+            const cut = (/^\.{3} \((\d{1,9}) more\)$/).exec(rcpts[rcpts.length - 1]);
+            return cut ? rcpts.length - 1 + Number(cut[1]) : rcpts.length;
+        }
+
         ui.process_history_v2 = function (data, table) {
             // Display no more than rcpt_lim recipients
             const rcpt_lim = 3;
@@ -857,7 +863,7 @@ define(["app/common", "bootstrap", "app/tab-utils", "tabulator"],
             data.rows.forEach(
                 (item) => {
                     function more(p) {
-                        const l = item[p].length;
+                        const l = countRcpts(item[p]);
                         return (l > rcpt_lim) ? " … (" + l + ")" : "";
                     }
                     function format_rcpt(smtp, mime) {

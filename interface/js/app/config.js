@@ -213,7 +213,9 @@ define(["app/common", "app/icons", "bootstrap"],
 
         function saveMap(server) {
             common.query("savemap", {
-                success: function () {
+                success: function (servers) {
+                    // Keep the text for another attempt after the login
+                    if (servers.some((e) => e.unauthorized)) return;
                     common.alertMessage("alert-success", "Map data successfully saved");
                     bootstrap.Modal.getOrCreateInstance(document.getElementById("modalDialog")).hide();
                 },

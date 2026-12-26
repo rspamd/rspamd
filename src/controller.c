@@ -890,6 +890,14 @@ rspamd_controller_origin_hint(struct rspamd_controller_worker_ctx *ctx,
 									   "allowed_origins = [\"%s\"];",
 								  verdict->missing);
 		}
+
+		if (strcmp(verdict->header, "Origin") == 0) {
+			/* The page cannot be told from another site if a proxy replaces Host */
+			rspamd_printf_gstring(out, " If this is the address of the web interface "
+									   "itself, a proxy has changed the Host header and "
+									   "must keep it (nginx: proxy_set_header Host "
+									   "$http_host).");
+		}
 		break;
 	case RSPAMD_HTTP_ORIGIN_REMOVED:
 		rspamd_printf_gstring(out, "A password is needed, as this request looks like the one "
@@ -3989,7 +3997,8 @@ rspamd_controller_handle_unknown(struct rspamd_http_connection_entry *conn_ent,
 			rspamd_http_message_add_header(rep, "Access-Control-Allow-Methods",
 										   "POST, GET, OPTIONS");
 			rspamd_http_message_add_header(rep, "Access-Control-Allow-Headers",
-										   "Classifier,Class,Content-Type,Password,Map,Weight,Flag,Hash");
+										   "Classifier,Class,Content-Type,Password,Map,Weight,Flag,Hash,"
+										   "IP,User,From,Rcpt,Helo,Hostname,Pass");
 		}
 		else if ((origin = rspamd_http_message_find_header(msg, "Origin")) != NULL) {
 			/* The browser tells its user nothing but a network error */

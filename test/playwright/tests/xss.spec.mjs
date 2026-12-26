@@ -2,6 +2,7 @@ import {expect, test} from "@playwright/test";
 import {fulfillJSON, historyRow, isAPI, mockTest} from "../helpers/mock.mjs";
 import {loginAndWait, openScanTab} from "../helpers/auth.mjs";
 import {Buffer} from "node:buffer";
+import {clickWhileScrolling} from "../helpers/click.mjs";
 
 // Strings of a message, a file name, Redis or a neighbour must be shown as
 // text. Every payload is an image that fails to load without a request and then
@@ -223,8 +224,8 @@ test.describe("Strings from outside are shown as text", () => {
             await expectNoScript(page);
             // The text for a search in the page
             await expect(details.locator(".visually-hidden")).toHaveText(hash);
-            await details.locator("button.fuzzy-copy").click();
-            await details.locator("button.fuzzy-delist").click();
+            await clickWhileScrolling(details.locator("button.fuzzy-copy"));
+            await clickWhileScrolling(details.locator("button.fuzzy-delist"));
             expect(await page.evaluate(() => window.sent.splice(0))).toEqual([
                 hash, `https://bl.rspamd.com/removal?type=fuzzy&hash=${encodeURIComponent(hash)}`
             ]);
@@ -235,7 +236,7 @@ test.describe("Strings from outside are shown as text", () => {
         await page.locator('#scan button[data-upload="checkv2"]').click();
         // The table of the scans opens its first row itself
         await expectUnchanged(page.locator("#historyTable_scan .tabulator-responsive-collapse"));
-        await page.locator("#history_nav").click();
+        await clickWhileScrolling(page.locator("#history_nav"));
         await expectUnchanged(await expandRow(rowById(page, "#historyTable_history", "row@example.com")));
     });
 

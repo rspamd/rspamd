@@ -1,6 +1,7 @@
 import {expect, test} from "@playwright/test";
 import {fulfillJSON, historyRow} from "../helpers/mock.mjs";
 import {login, loginAndWait} from "../helpers/auth.mjs";
+import {clickWhileScrolling} from "../helpers/click.mjs";
 
 // The WebUI must work with the Content-Security-Policy of the controller, which
 // permits no inline script, no inline event handler and no style attribute.
@@ -123,7 +124,7 @@ test("The WebUI does not violate the policy", async ({page}, testInfo) => {
     });
 
     await test.step("selectors", async () => {
-        await page.locator("#selectors_nav").click();
+        await clickWhileScrolling(page.locator("#selectors_nav"));
         await expect(page.locator("#selectorsMsgArea")).toBeVisible();
     });
 

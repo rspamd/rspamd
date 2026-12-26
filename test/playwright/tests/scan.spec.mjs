@@ -9,7 +9,7 @@ test.describe.serial("Scan flow across WebUI tabs", () => {
     const scannedBefore = {scanTab: 0, throughput: 0};
 
     async function gotoTab(name) {
-        await page.locator(`#${name}_nav`).click();
+        await clickWhileScrolling(page.locator(`#${name}_nav`));
     }
 
     function extractNumber(text) {
@@ -394,7 +394,7 @@ mockTest("Only the hashes of the X-Rspamd-Fuzzy header are copied and sent", asy
     }
 
     // The buttons of the results do not depend on the message in the form
-    await page.locator("#scanClean").click();
+    await clickWhileScrolling(page.locator("#scanClean"));
     await expect(page.locator('#scan button[data-upload="checkv2"]')).toBeDisabled();
     await expect(page.locator("#historyTable_scan button.fuzzy-copy:disabled")).toHaveCount(0);
 });

@@ -29,6 +29,12 @@ test("Every reply to learning is told as it is", async ({page, mockReplies}, tes
         [{json: {success: true}, status: 200}, ["success", "Data successfully uploaded"]],
         // Without a reason phrase, as in HTTP/2
         [{json: {error: REASON}, status: 422}, ["danger", expect.stringContaining(`HTTP 422: ${REASON}`)]],
+        // The password is right: a fuzzy storage does not accept the hash
+        [
+            {json: {error: "fuzzy hash is skipped"}, status: 403},
+            ["danger", expect.stringContaining("HTTP 403: fuzzy hash is skipped")],
+            ["danger", "Request failed"],
+        ],
         [{json: {error: REASON}, status: 208}, ["info", REASON]],
         [{json: {error: REASON}, reason: "Another reason", status: 208}, ["info", REASON]],
         // Older servers refuse with 204, whose body is not readable

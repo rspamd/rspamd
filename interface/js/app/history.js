@@ -366,11 +366,10 @@ define(["app/common", "app/libft", "app/tab-utils", "tabulator"],
             if (!confirm("Are you sure you want to reset history log?")) { // eslint-disable-line no-alert
                 return;
             }
-            libft.destroyTable("history");
-            libft.destroyTable("errors");
-
             common.query("historyreset", {
                 success: function () {
+                    libft.destroyTable("history");
+                    libft.destroyTable("errors");
                     ui.getHistory();
                     ui.getErrors();
                 },

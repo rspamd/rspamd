@@ -23,7 +23,8 @@ password = "q1";
 # browser gets this access only on a page of the controller itself, that is
 # opened by an IP address, as localhost, by the hostname of this machine, by a
 # name from `allowed_origins` or `neighbours`, or over https. Others are asked
-# for the password.
+# for the password. A proxy must not change the Host header, as nginx does by
+# default (use `proxy_set_header Host $http_host;`).
 # Programs (rspamc, curl, monitoring, scripts) are not checked for that, unless
 # they send Origin or Accept-Language as browsers do: such a program should send
 # the Password header. Commands that change data need POST (curl -X POST) if

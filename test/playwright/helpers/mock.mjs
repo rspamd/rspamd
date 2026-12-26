@@ -68,7 +68,7 @@ async function startMockServer(upstream) {
             name: url.pathname.substring(1),
             password: req.headers.password,
         };
-        const {status = 200, reason = "", json} = mock.reply(request);
+        const {status = 200, reason = "", json} = await mock.reply(request);
         mock.requests.push({...request, status});
         res.writeHead(status, reason, {"Content-Type": "application/json"});
         res.end(typeof json === "undefined" ? "" : JSON.stringify(json));
@@ -83,7 +83,7 @@ async function startMockServer(upstream) {
  *
  * @param {RegExp|Function} url - Path to answer, or a predicate that takes a URL
  * @param {Function} reply - Receives {body, method, name, password} and returns
- *   {status, reason, json}; `name` is the path without the leading slash. By
+ *   {status, reason, json} or a promise of it; `name` is the path without the leading slash. By
  *   default there is no reason phrase, as in HTTP/2
  * @returns {Array} the requests received so far, with the status of the reply
  */

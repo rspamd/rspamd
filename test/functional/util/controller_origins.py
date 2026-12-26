@@ -100,6 +100,9 @@ def browser_table(ctl, name='rspamd.example.com'):
         ([*BROWSER, origin('https://evil.example')], 'GET', '/auth', 401, 'allowed_origins = '
          '["https://evil.example"]'),
         ([*BROWSER, origin('null')], 'POST', '/historyreset', 401, other_site),
+        # Or a proxy that sends its own name
+        ([*BROWSER, origin('http://192.0.2.1')], 'POST', '/historyreset', 401,
+         'proxy_set_header Host $http_host'),
         ([*BROWSER, origin('http://127.0.0.1:1')], 'POST', '/historyreset', 401, other_site),
         ([*BROWSER, origin('http://' + local), origin('http://' + local)], 'GET', '/auth', 401,
          other_site),
@@ -424,7 +427,10 @@ def case_cors(args, directory):
                     methods = headers.get_all('Access-Control-Allow-Methods')
                     names = headers.get_all('Access-Control-Allow-Headers')
                     if name == 'preflight' and (is_open or site in readers):
-                        check(methods == ['POST, GET, OPTIONS'] and 'Password' in names[0],
+                        # The last ones are the options of a scan
+                        used = {'Password', 'Map', 'Classifier', 'Flag', 'Weight', 'Hash', 'IP',
+                                'User', 'From', 'Rcpt', 'Helo', 'Hostname', 'Pass'}
+                        check(methods == ['POST, GET, OPTIONS'] and used <= set(names[0].split(',')),
                               mode, site, methods, names)
                     else:
                         check(methods is None and names is None, mode, name, site, methods, names)

@@ -29,6 +29,27 @@ async function expectScrollable(locator) {
     })).toBe(true);
 }
 
+test("Recipients are counted when the server has cut their list", async ({page}, testInfo) => {
+    const recipients = Array.from({length: 12}, (_, i) => `user${i}@example.com`);
+    const first = recipients.slice(0, 3).join(",\u200B");
+    const cut = [...recipients, "... (988 more)"];
+    const rows = [
+        [{rcpt_mime: cut, rcpt_smtp: cut}, `${first} … (1000)`],
+        [{rcpt_mime: recipients, rcpt_smtp: cut}, `[${first} … (1000)] ${first} … (12)`],
+        [{rcpt_mime: recipients, rcpt_smtp: recipients}, `${first} … (12)`],
+        [{rcpt_mime: recipients.slice(0, 3), rcpt_smtp: recipients.slice(0, 3)}, first],
+    ];
+    await fulfillJSON(page, /\/history\?/, {
+        rows: rows.map(([fields], i) => historyRow({...fields, unix_time: 1700000000 - i})),
+        version: 2,
+    });
+    await loginAndWait(page, testInfo);
+    await page.locator("#history_nav").click();
+    const cells = cell(page.locator("#historyTable_history .tabulator-row"), "rcpt_mime_short");
+    await expect(cells).toHaveCount(rows.length);
+    expect(await cells.evaluateAll((els) => els.map((el) => el.textContent))).toEqual(rows.map(([, text]) => text));
+});
+
 test.describe("Rows of messages with long fields", () => {
     test("history", async ({page}, testInfo) => {
         const recipients = Array.from({length: 12}, (_, i) => `user${i}@example.com`);

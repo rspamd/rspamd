@@ -79,8 +79,9 @@ define(["nprogress"],
             ajaxCompleteCallbacks.push(callback);
         };
 
-        // Called with the server (its status object) and the XHR when a request that
-        // was sent without a password gets 401.
+        // Called with the server (its status object), the XHR and the method when a
+        // request that was sent without a password gets 401. The method is the one
+        // of the caller's request, also when the neighbours cannot be read for it.
         ui.onUnauthorized = function (callback) {
             unauthorizedCallbacks.push(callback);
         };
@@ -430,6 +431,12 @@ define(["nprogress"],
             return "";
         }
 
+        function requestMethod(o) {
+            return ((o.params && o.params.method) || o.method || "GET").toUpperCase();
+        }
+
+        // `o.probeFor` has the options of the request that is not sent if this one
+        // fails, so its caller must learn about the failure here
         function queryServer(neighbours_status, ind, req_url, o) {
             neighbours_status[ind].checked = false;
             neighbours_status[ind].data = {};
@@ -438,7 +445,7 @@ define(["nprogress"],
 
             const params = o.params || {};
             const isGlobal = params.global !== false;
-            const method = (params.method || o.method || "GET").toUpperCase();
+            const method = requestMethod(o);
             const timeout = (typeof params.timeout === "number") ? params.timeout : ajaxTimeout;
             const {dataType} = params;
             const headers = o.headers || {};
@@ -519,6 +526,7 @@ define(["nprogress"],
                         alertMessage("alert-danger", "Request failed");
                     }
                     if (o.complete) o.complete();
+                    if (o.probeFor && o.probeFor.complete && !neighbours_status[ind].status) o.probeFor.complete();
                     NProgress.done();
                 }
                 // Decrement after the success/complete callbacks (matching
@@ -535,6 +543,7 @@ define(["nprogress"],
                 // The server understood the request and tells why it does not
                 // act on it: "Request failed" next to that would only confuse
                 neighbours_status[ind].refused = xhr.status === 422;
+                neighbours_status[ind].unauthorized = xhr.status === 401;
 
                 // Determine error type and create detailed message
                 let errorType = "network";
@@ -543,7 +552,8 @@ define(["nprogress"],
                 if (textStatus === "timeout") {
                     errorType = "timeout";
                     detailedMessage = "Request timeout";
-                } else if (xhr.status === 401 || xhr.status === 403) {
+                } else if (xhr.status === 401) {
+                    // Not 403: the password is right, and the reply tells what is wrong
                     errorType = "auth";
                     detailedMessage = "Authentication failed";
                 } else if (xhr.status >= 400 && xhr.status < 600) {
@@ -571,9 +581,10 @@ define(["nprogress"],
                 });
 
                 // Call custom error handler if provided
-                if (o.error) o.error(neighbours_status[ind], xhr, textStatus, errorThrown);
+                const {error} = o.probeFor || o;
+                if (error) error(neighbours_status[ind], xhr, textStatus, errorThrown);
                 if (xhr.status === 401 && !withPassword) {
-                    unauthorizedCallbacks.forEach((cb) => cb(neighbours_status[ind], xhr));
+                    unauthorizedCallbacks.forEach((cb) => cb(neighbours_status[ind], xhr, requestMethod(o.probeFor || o)));
                 }
                 finish();
             }
@@ -699,6 +710,7 @@ define(["nprogress"],
             o.server = o.server || ui.getSelector("selSrv");
             if (o.server === "All SERVERS") {
                 queryServer(neighbours_status, 0, "neighbours", {
+                    probeFor: o,
                     success: function (json) {
                         const [{data}] = json;
                         if (!data || Object.keys(data).length === 0) {
