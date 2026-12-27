@@ -88,6 +88,15 @@ public:
 		}
 	}
 
+	/* Resync `loop` on each change of the time; use nullptr before it is destroyed */
+	void attach_loop(struct ev_loop *loop)
+	{
+		loop_ = loop;
+		if (loop_) {
+			ev_now_resync(loop_);
+		}
+	}
+
 	double now() const
 	{
 		return now_;
