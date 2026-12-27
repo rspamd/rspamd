@@ -324,7 +324,8 @@ int lua_config_radix_from_config(lua_State *L)
 			map->type = RSPAMD_LUA_MAP_RADIX;
 
 			fake_obj = ucl_object_typed_new(UCL_OBJECT);
-			ucl_object_insert_key(fake_obj, ucl_object_ref(obj),
+			/* A copy, as the option keeps its own key in the config */
+			ucl_object_insert_key(fake_obj, ucl_object_copy(obj),
 								  "data", 0, false);
 			ucl_object_insert_key(fake_obj, ucl_object_fromstring("static"),
 								  "url", 0, false);
@@ -384,8 +385,8 @@ int lua_config_radix_from_ucl(lua_State *L)
 		map->type = RSPAMD_LUA_MAP_RADIX;
 
 		fake_obj = ucl_object_typed_new(UCL_OBJECT);
-		ucl_object_insert_key(fake_obj, ucl_object_ref(obj),
-							  "data", 0, false);
+		/* It now belongs to fake_obj, with all values of a repeated key */
+		ucl_object_insert_key(fake_obj, obj, "data", 0, false);
 		ucl_object_insert_key(fake_obj, ucl_object_fromstring("static"),
 							  "url", 0, false);
 
@@ -403,13 +404,11 @@ int lua_config_radix_from_ucl(lua_State *L)
 			msg_err_config("invalid radix map static");
 			lua_pushnil(L);
 			ucl_object_unref(fake_obj);
-			ucl_object_unref(obj);
 
 			return 1;
 		}
 
 		ucl_object_unref(fake_obj);
-		ucl_object_unref(obj);
 		pmap = lua_newuserdata(L, sizeof(void *));
 		map->map = m;
 		m->lua_map = map;

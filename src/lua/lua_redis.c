@@ -103,7 +103,7 @@ struct lua_redis_userdata {
 	struct rspamd_config *cfg;
 	struct rspamd_redis_pool *pool;
 	char *server;
-	char log_tag[RSPAMD_LOG_ID_LEN + 1];
+	char log_tag[MEMPOOL_UID_LEN];
 	struct lua_redis_request_specific_userdata *specific;
 	ev_tstamp timeout;
 	uint16_t port;

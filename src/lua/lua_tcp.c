@@ -440,7 +440,7 @@ struct lua_tcp_cbdata {
 	int error_cbref;
 	unsigned int port;
 	unsigned int flags;
-	char tag[7];
+	char tag[MEMPOOL_UID_LEN + 1];
 	struct rspamd_io_ev ev;
 	/* Sync mode: fails the operation that `close` has found pending */
 	ev_timer close_ev;
@@ -3148,9 +3148,15 @@ lua_tcp_connect_sync(lua_State *L)
 		ev_base = task->event_loop;
 		session = task->s;
 		/* Make a readable tag */
-		memcpy(cbd->tag, task->task_pool->tag.uid, sizeof(cbd->tag) - 2);
-		cbd->tag[sizeof(cbd->tag) - 2] = hexdigests[GPOINTER_TO_INT(cbd) & 0xf];
-		cbd->tag[sizeof(cbd->tag) - 1] = 0;
+		int tag_len = rspamd_log_process_id(rspamd_log_default_logger(),
+											task->task_pool->tag.uid, cbd->tag);
+
+		/* The last visible character tells connections of a task apart */
+		if (tag_len > 0) {
+			cbd->tag[tag_len - 1] = hexdigests[GPOINTER_TO_INT(cbd) & 0xf];
+		}
+
+		cbd->tag[tag_len] = '\0';
 	}
 	else {
 		h = rspamd_random_uint64_fast();

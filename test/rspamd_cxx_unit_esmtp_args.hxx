@@ -10,6 +10,7 @@
 #include "doctest/doctest.h"
 #include "libserver/task.h"
 #include "libserver/protocol.h"
+#include "libserver/mempool_vars_internal.h"
 #include "libserver/http/http_message.h"
 #include "libserver/cfg_file.h"
 #include "libmime/email_addr.h"
@@ -20,6 +21,7 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 /* Run this suite under ASan/LSan: without protocol pool destructors the
@@ -99,11 +101,14 @@ public:
 		REQUIRE(rspamd_protocol_handle_headers(task, msg.get()));
 	}
 
-	bool metadata(const char *json, bool with_message)
+	bool metadata(std::string_view data, bool with_message,
+				  const char *type = "application/json")
 	{
 		body = "--esmtp-test\r\nContent-Disposition: form-data; name=\"metadata\"\r\n"
-			   "Content-Type: application/json\r\n\r\n";
-		body += json;
+			   "Content-Type: ";
+		body += type;
+		body += "\r\n\r\n";
+		body += data;
 		if (with_message) {
 			body += "\r\n--esmtp-test\r\nContent-Disposition: form-data; name=\"message\"\r\n"
 					"Content-Type: message/rfc822\r\n\r\nSubject: test\r\n\r\nbody\r\n";
@@ -179,6 +184,71 @@ TEST_SUITE("esmtp_args")
 			CHECK(lookup(static_cast<GHashTable *>(g_ptr_array_index(rcpts.get(), 0)), "NOTIFY") == "SUCCESS");
 			CHECK(lookup(static_cast<GHashTable *>(g_ptr_array_index(rcpts.get(), 3)), "ORCPT") == "rfc822;dest@example.net");
 		}
+	}
+
+	TEST_CASE("v3 metadata that is empty")
+	{
+		using namespace rspamd_esmtp_args_test;
+		task_holder json, msgpack;
+		CHECK(json.metadata("{}", true));
+		CHECK(msgpack.metadata("\x80", true, "application/msgpack"));
+	}
+
+	TEST_CASE("v3 metadata with strings as binary data")
+	{
+		using namespace rspamd_esmtp_args_test;
+		/* The same document with `str` and with `bin` values */
+		char type = '\0';
+		SUBCASE("str")
+		{ type = '\xd9'; }
+		SUBCASE("bin")
+		{ type = '\xc4'; }
+
+		const auto value = [&](std::string_view str) {
+			return std::string{type} + static_cast<char>(str.size()) + std::string{str};
+		};
+		const auto key = [](std::string_view str) {
+			return static_cast<char>(0xa0 + str.size()) + std::string{str};
+		};
+		const std::string map{"\x80"}, array{"\x90"};
+		const auto sized = [](const std::string &start, int size) {
+			return std::string(1, static_cast<char>(start[0] + size));
+		};
+
+		auto doc = sized(map, 10);
+		doc += key("from") + value("from@example.com");
+		doc += key("rcpt") + sized(array, 2) + value("one@example.com") + value("two@example.com");
+		doc += key("ip") + value("192.0.2.1");
+		doc += key("helo") + value("helo.example.com");
+		doc += key("hostname") + value("host.example.com");
+		doc += key("queue_id") + value("queue");
+		doc += key("user") + value("user");
+		doc += key("mta") + sized(map, 1) + key("tag") + value("tag");
+		doc += key("mail_esmtp_args") + sized(map, 1) + key("SIZE") + value("100");
+		doc += key("rcpt_esmtp_args") + sized(array, 1) + sized(map, 1) + key("NOTIFY") + value("FAILURE");
+
+		task_holder holder;
+		REQUIRE(holder.metadata(doc, true, "application/msgpack"));
+		auto *task = holder.task;
+
+		REQUIRE(task->from_envelope != nullptr);
+		CHECK(std::string{task->from_envelope->addr, task->from_envelope->addr_len} == "from@example.com");
+		REQUIRE(task->rcpt_envelope != nullptr);
+		CHECK(task->rcpt_envelope->len == 2);
+		REQUIRE(task->from_addr != nullptr);
+		CHECK(std::string{rspamd_inet_address_to_string(task->from_addr)} == "192.0.2.1");
+		CHECK(std::string{task->helo} == "helo.example.com");
+		CHECK(std::string{task->hostname} == "host.example.com");
+		CHECK(std::string{task->queue_id} == "queue");
+		CHECK(std::string{task->auth_user} == "user");
+		const auto *tag = static_cast<const char *>(
+			rspamd_mempool_get_variable(task->task_pool, RSPAMD_MEMPOOL_MTA_TAG));
+		REQUIRE(tag != nullptr);
+		CHECK(std::string{tag} == "tag");
+		CHECK(lookup(task->mail_esmtp_args, "SIZE") == "100");
+		REQUIRE(task->rcpt_esmtp_args != nullptr);
+		REQUIRE(task->rcpt_esmtp_args->len == 1);
+		CHECK(lookup(static_cast<GHashTable *>(g_ptr_array_index(task->rcpt_esmtp_args, 0)), "NOTIFY") == "FAILURE");
 	}
 
 	TEST_CASE("v3 sparse arrays, null-only arrays and rejected requests are reclaimed")

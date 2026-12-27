@@ -2082,7 +2082,9 @@ rspamd_protocol_write_ucl(struct rspamd_task *task,
 
 			while ((cur = ucl_object_iterate(task->messages, &iter, true)) != NULL) {
 				if (cur->type == UCL_STRING) {
-					ucl_array_append(msg_object, ucl_object_ref(cur));
+					/* It can be one of several messages with the same key */
+					ucl_array_append(msg_object,
+									 ucl_object_fromstring(ucl_object_tostring(cur)));
 				}
 			}
 
@@ -2730,6 +2732,34 @@ rspamd_protocol_metadata_add_header(struct rspamd_task *task,
 }
 
 /*
+ * Returns a string of the metadata as a C string. Some msgpack libraries write
+ * strings as binary data, which has no terminating zero and is not returned by
+ * ucl_object_tostring
+ */
+static const char *
+rspamd_protocol_metadata_string(struct rspamd_task *task, const ucl_object_t *elt)
+{
+	const char *str = NULL;
+	size_t len = 0;
+	char *res;
+
+	if (!(elt->flags & UCL_OBJECT_BINARY)) {
+		str = ucl_object_tostring(elt);
+		return str ? str : "";
+	}
+
+	ucl_object_tolstring_safe(elt, &str, &len);
+	res = rspamd_mempool_alloc(task->task_pool, len + 1);
+
+	if (str != NULL && len > 0) {
+		memcpy(res, str, len);
+	}
+	res[len] = '\0';
+
+	return res;
+}
+
+/*
  * Handle metadata from a parsed UCL object for v3 protocol.
  * Maps structured metadata fields to task fields.
  */
@@ -2751,7 +2781,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* from */
 	elt = ucl_object_lookup(metadata, "from");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *from_str = ucl_object_tostring(elt);
+		const char *from_str = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_from_envelope(task, from_str, strlen(from_str));
 	}
 
@@ -2764,7 +2794,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 
 			while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
 				if (ucl_object_type(cur) == UCL_STRING) {
-					const char *rcpt_str = ucl_object_tostring(cur);
+					const char *rcpt_str = rspamd_protocol_metadata_string(task, cur);
 					struct rspamd_email_address *addr =
 						rspamd_email_address_from_smtp(rcpt_str, strlen(rcpt_str));
 
@@ -2789,7 +2819,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 		}
 		else if (ucl_object_type(elt) == UCL_STRING) {
 			/* Single recipient as string */
-			const char *rcpt_str = ucl_object_tostring(elt);
+			const char *rcpt_str = rspamd_protocol_metadata_string(task, elt);
 			struct rspamd_email_address *addr =
 				rspamd_email_address_from_smtp(rcpt_str, strlen(rcpt_str));
 
@@ -2810,7 +2840,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* ip */
 	elt = ucl_object_lookup(metadata, "ip");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *ip_str = ucl_object_tostring(elt);
+		const char *ip_str = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_ip(task, ip_str, strlen(ip_str), &has_ip);
 	}
 
@@ -2821,25 +2851,25 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* helo */
 	elt = ucl_object_lookup(metadata, "helo");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->helo = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->helo = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* hostname */
 	elt = ucl_object_lookup(metadata, "hostname");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->hostname = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->hostname = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* queue_id */
 	elt = ucl_object_lookup(metadata, "queue_id");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->queue_id = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->queue_id = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* user */
 	elt = ucl_object_lookup(metadata, "user");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		task->auth_user = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		task->auth_user = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 	}
 
 	/* deliver_to */
@@ -2858,7 +2888,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* settings_id */
 	elt = ucl_object_lookup(metadata, "settings_id");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *sid = ucl_object_tostring(elt);
+		const char *sid = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_settings_id(task, sid, strlen(sid));
 	}
 
@@ -2912,14 +2942,14 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* mta.tag */
 	elt = ucl_object_lookup_path(metadata, "mta.tag");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		char *mta_tag = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		char *mta_tag = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 		rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_MTA_TAG, mta_tag, NULL);
 	}
 
 	/* mta.name */
 	elt = ucl_object_lookup_path(metadata, "mta.name");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		char *mta_name = rspamd_mempool_strdup(task->task_pool, ucl_object_tostring(elt));
+		char *mta_name = rspamd_mempool_strdup(task->task_pool, rspamd_protocol_metadata_string(task, elt));
 		rspamd_mempool_set_variable(task->task_pool, RSPAMD_MEMPOOL_MTA_NAME, mta_name, NULL);
 	}
 
@@ -2930,7 +2960,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 
 		while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
 			if (ucl_object_type(cur) == UCL_STRING) {
-				const char *flag_str = ucl_object_tostring(cur);
+				const char *flag_str = rspamd_protocol_metadata_string(task, cur);
 				rspamd_protocol_handle_flag(task, flag_str, strlen(flag_str));
 			}
 		}
@@ -2947,7 +2977,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 	/* log_tag */
 	elt = ucl_object_lookup(metadata, "log_tag");
 	if (elt && ucl_object_type(elt) == UCL_STRING) {
-		const char *tag = ucl_object_tostring(elt);
+		const char *tag = rspamd_protocol_metadata_string(task, elt);
 		rspamd_protocol_set_log_tag(task, tag, strlen(tag));
 	}
 
@@ -2958,7 +2988,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 		while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
 			if (ucl_object_type(cur) == UCL_STRING) {
 				const char *key = ucl_object_key(cur);
-				const char *val = ucl_object_tostring(cur);
+				const char *val = rspamd_protocol_metadata_string(task, cur);
 				rspamd_protocol_add_mail_esmtp_arg(task,
 												   key, strlen(key), val, strlen(val));
 			}
@@ -2988,7 +3018,7 @@ rspamd_protocol_handle_metadata(struct rspamd_task *task,
 				while ((kv = ucl_object_iterate(cur, &obj_it, true)) != NULL) {
 					if (ucl_object_type(kv) == UCL_STRING) {
 						const char *key = ucl_object_key(kv);
-						const char *val = ucl_object_tostring(kv);
+						const char *val = rspamd_protocol_metadata_string(task, kv);
 						rspamd_protocol_add_rcpt_esmtp_arg(task, rcpt_idx,
 														   key, strlen(key), val, strlen(val));
 					}
@@ -3335,7 +3365,8 @@ rspamd_protocol_handle_v3_request(struct rspamd_task *task,
 			return FALSE;
 		}
 
-		task->msg.fpath = rspamd_mempool_strdup(task->task_pool, fpath);
+		task->msg.fpath = rspamd_mempool_strdup(task->task_pool,
+												rspamd_protocol_metadata_string(task, file_elt));
 
 		/* Synthesize a request header so rspamd_task_load_message's file path works */
 		rspamd_protocol_metadata_add_header(task, "file", sizeof("file") - 1,

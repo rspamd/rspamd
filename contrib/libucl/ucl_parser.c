@@ -1510,9 +1510,24 @@ ucl_parser_append_elt(struct ucl_parser *parser, ucl_hash_t *cont,
 				return false;
 			}
 
+			/*
+			 * The array needs a key of its own: `top` can leave it or be
+			 * freed before it (ucl_array_pop_first), and ucl_object_copy
+			 * keeps a key it does not own pointing where it did, so a copy
+			 * would outlive the buffer of `top` once the original is gone.
+			 */
 			nobj->key = top->key;
 			nobj->keylen = top->keylen;
 			nobj->flags |= UCL_OBJECT_MULTIVALUE;
+
+			if (ucl_copy_key_trash(nobj) == NULL) {
+				ucl_object_unref(nobj);
+				ucl_set_err(parser, UCL_EINTERNAL,
+							"cannot allocate memory for a key",
+							&parser->err);
+
+				return false;
+			}
 
 			if (!ucl_array_append(nobj, top) ||
 				!ucl_array_append(nobj, elt)) {
@@ -1956,7 +1971,7 @@ ucl_parse_key(struct ucl_parser *parser, struct ucl_chunk *chunk,
 		}
 	}
 
-	if (p >= chunk->end && got_content) {
+	if (p >= chunk->end) {
 		ucl_set_err(parser, UCL_ESYNTAX, "unfinished key", &parser->err);
 		return false;
 	}
@@ -2812,9 +2827,29 @@ ucl_parse_macro_arguments(struct ucl_parser *parser,
 			 * We have read the full body of arguments, so we need to parse and set
 			 * object from that
 			 */
+			if (parser->macro_depth >= UCL_MAX_RECURSION) {
+				ucl_set_err(parser, UCL_ENESTED, "maximum macro argument nesting limit reached",
+							&parser->err);
+				return NULL;
+			}
 			params_parser = ucl_parser_new(parser->flags);
+			if (params_parser == NULL) {
+				ucl_set_err(parser, UCL_EINTERNAL, "cannot allocate macro argument parser",
+							&parser->err);
+				return NULL;
+			}
+			/*
+			 * add_chunk counts the argument text itself, which belongs to
+			 * the current file. Only includes within it consume another level.
+			 * Bound nested argument parsers separately, even without includes.
+			 */
+			params_parser->recursion = parser->recursion - 1;
+			params_parser->macro_depth = parser->macro_depth + 1;
 			if (!ucl_parser_add_chunk(params_parser, c, args_len)) {
-				ucl_set_err(parser, UCL_ESYNTAX, "macro arguments parsing error",
+				const char *perr = ucl_parser_get_error(params_parser);
+
+				ucl_set_err(parser, UCL_ESYNTAX,
+							perr != NULL ? perr : "macro arguments parsing error",
 							&parser->err);
 			}
 			else {
@@ -3246,9 +3281,28 @@ ucl_state_machine(struct ucl_parser *parser)
 		case UCL_STATE_MACRO:
 			if (*chunk->pos == '(') {
 				macro_args = ucl_parse_macro_arguments(parser, chunk);
+				if (parser->state == UCL_STATE_ERROR) {
+					return false;
+				}
 				p = chunk->pos;
 				if (macro_args) {
-					SKIP_SPACES_COMMENTS(parser, chunk, p);
+					/*
+					 * SKIP_SPACES_COMMENTS returns on an unterminated comment,
+					 * which would leak the arguments
+					 */
+					while (p < chunk->end) {
+						if (!ucl_test_character(*p, UCL_CHARACTER_WHITESPACE_UNSAFE)) {
+							if (chunk->remain >= 2 && ucl_lex_is_comment(p[0], p[1])) {
+								if (!ucl_skip_comments(parser)) {
+									ucl_object_unref(macro_args);
+									return false;
+								}
+								p = chunk->pos;
+							}
+							break;
+						}
+						ucl_chunk_skipc(chunk, p);
+					}
 				}
 			}
 			else {
@@ -3256,6 +3310,9 @@ ucl_state_machine(struct ucl_parser *parser)
 			}
 			if (!ucl_parse_macro_value(parser, chunk, macro,
 									   &macro_start, &macro_len)) {
+				if (macro_args) {
+					ucl_object_unref(macro_args);
+				}
 				parser->prev_state = parser->state;
 				parser->state = UCL_STATE_ERROR;
 				return false;

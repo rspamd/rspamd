@@ -320,6 +320,11 @@ context("Static embed model", function()
     end)
   end)
 
+  test("The config is plain JSON without macros", function()
+    local dir = make_model_dir('.include "' .. good_dir .. '/config.json"\n')
+    assert_nil((rspamd_static_embed.load(dir)))
+  end)
+
   test("Provider helper caches loaded models", function()
     local se = require "plugins/neural/providers/static_embed"
     local m1, err = se.load_model(good_dir)

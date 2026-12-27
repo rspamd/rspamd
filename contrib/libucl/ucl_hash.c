@@ -65,7 +65,7 @@ extern const unsigned char lc_map[256];
 static inline uint32_t
 ucl_hash_func(const ucl_object_t *o)
 {
-	return (uint32_t) rspamd_cryptobox_fast_hash(o->key, o->keylen, 0xb9a1ef83c4561c95ULL);
+	return (uint32_t) rspamd_cryptobox_fast_hash(o->key, o->keylen, ucl_hash_seed());
 }
 
 static inline int
@@ -94,11 +94,10 @@ ucl_hash_caseless_func(const ucl_object_t *o)
 		} c;
 		uint32_t pp;
 	} u;
-	uint64_t h = 0xe5ae6ab1ef9f3b54ULL;
 	rspamd_cryptobox_fast_hash_state_t hst;
 
 	fp = len - leftover;
-	rspamd_cryptobox_fast_hash_init(&hst, h);
+	rspamd_cryptobox_fast_hash_init(&hst, ucl_hash_seed());
 
 	for (i = 0; i != fp; i += 4) {
 		u.c.c1 = s[i], u.c.c2 = s[i + 1], u.c.c3 = s[i + 2], u.c.c4 = s[i + 3];

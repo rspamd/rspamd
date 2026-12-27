@@ -23,6 +23,7 @@
 #include "utlist.h"
 #include "libserver/worker_util.h"
 #include "libserver/worker_activity.h"
+#include <algorithm>
 #include <limits>
 #include <cmath>
 
@@ -863,14 +864,11 @@ auto symcache_runtime::process_symbol(struct rspamd_task *task, symcache &cache,
 		 */
 		if (profile || (item->internal_flags & cache_item::bit_slow)) {
 			ev_now_update_if_cheap(task->event_loop);
-			dyn_item->start_msec = (ev_now(task->event_loop) -
-									profile_start) *
-								   1e3;
-			dyn_item->timed = 1;
+			dyn_item->set_start((ev_now(task->event_loop) - profile_start) * 1e3);
 		}
 		else {
 			dyn_item->start_msec = 0;
-			dyn_item->timed = 0;
+			dyn_item->timed = false;
 		}
 		dyn_item->async_events = 0;
 
@@ -1137,6 +1135,8 @@ struct rspamd_symcache_delayed_cbdata {
 	symcache_runtime *runtime;
 	struct rspamd_async_event *event;
 	struct ev_timer tm;
+	/* Set when `slow_status` does not belong to this timer any longer */
+	bool resumed;
 };
 
 static void
@@ -1145,7 +1145,9 @@ rspamd_symcache_delayed_item_fin(gpointer ud)
 	auto *cbd = (struct rspamd_symcache_delayed_cbdata *) ud;
 
 	cbd->event = nullptr;
-	cbd->runtime->unset_slow();
+	if (!cbd->resumed) {
+		cbd->runtime->unset_slow();
+	}
 	ev_timer_stop(cbd->task->event_loop, &cbd->tm);
 }
 
@@ -1155,13 +1157,27 @@ rspamd_symcache_delayed_item_cb(EV_P_ ev_timer *w, int what)
 	auto *cbd = (struct rspamd_symcache_delayed_cbdata *) w->data;
 
 	if (cbd->event) {
-		cbd->event = nullptr;
+		auto *task = cbd->task;
+		/*
+		 * If this event is the last one, then its removal finishes the session,
+		 * and the stage loop starts the dependents with all other rules that
+		 * wait for this timer. Otherwise, start them here: they might finish the
+		 * other events, so this one has to hold the session until they return.
+		 */
+		if (rspamd_session_events_pending(task->s) > 1) {
+			/* A slow dependent can enable its own timer */
+			cbd->runtime->unset_slow();
+			cbd->resumed = true;
+			cbd->runtime->process_item_rdeps(task, cbd->item);
+		}
 
-		/* Timer will be stopped here; `has_slow` is also reset there */
-		rspamd_session_remove_event(cbd->task->s,
-									rspamd_symcache_delayed_item_fin, cbd);
+		if (cbd->event) {
+			cbd->event = nullptr;
 
-		cbd->runtime->process_item_rdeps(cbd->task, cbd->item);
+			/* Timer will be stopped here; the task might be freed along with `cbd` */
+			rspamd_session_remove_event(task->s,
+										rspamd_symcache_delayed_item_fin, cbd);
+		}
 	}
 }
 
@@ -1266,8 +1282,10 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 	/* Use the decision recorded when the item started, not the shared bit_slow */
 	if (dyn_item->timed) {
 		ev_now_update_if_cheap(task->event_loop);
-		auto diff = ((ev_now(task->event_loop) - profile_start) * 1e3 -
-					 dyn_item->start_msec);
+		/* The wall clock might be moved back during a scan */
+		auto diff = std::max((ev_now(task->event_loop) - profile_start) * 1e3 -
+								 dyn_item->start_msec,
+							 0.0);
 
 		if (rspamd_worker_is_scanner(task->worker)) {
 			rspamd_set_counter(item->cd, diff);
@@ -1295,7 +1313,7 @@ auto symcache_runtime::finalize_item(struct rspamd_task *task, cache_dynamic_ite
 						 * is nothing to shift, but it still needs the idle timer.
 						 */
 						if (other_dyn_item->timed) {
-							other_dyn_item->start_msec += diff;
+							other_dyn_item->set_start(other_dyn_item->start_msec + diff);
 
 							msg_debug_cache_task("slow sync rule %s(%d); adjust start time for pending rule %s(%d) by %.2fms to %dms",
 												 item->symbol.c_str(), item->id,

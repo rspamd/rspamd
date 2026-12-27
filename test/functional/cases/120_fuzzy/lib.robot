@@ -308,7 +308,7 @@ Fuzzy Setup TCP
   [Arguments]  ${algorithm}
   Set Suite Variable  ${RSPAMD_FUZZY_ALGORITHM}  ${algorithm}
   Set Suite Variable  ${RSPAMD_FUZZY_SERVER_MODE}  servers
-  Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_CHECK}  tcp = "auto"; tcp_threshold = 5;
+  Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_CHECK}  tcp { auto = true; threshold = 5; }
   Rspamd Redis Setup
 
 Fuzzy Setup TCP Siphash
@@ -323,7 +323,7 @@ Fuzzy Setup TCP Encrypted
   Set Suite Variable  ${RSPAMD_FUZZY_INCLUDE}  ${RSPAMD_TESTDIR}/configs/fuzzy-encryption-key.conf
   Set Suite Variable  ${RSPAMD_FUZZY_SERVER_MODE}  servers
   Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_WORKER}  tcp = true;
-  Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_CHECK}  tcp = "auto"; tcp_threshold = 5;
+  Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_CHECK}  tcp { auto = true; threshold = 5; }
   Rspamd Redis Setup
 
 Fuzzy Setup TCP Encrypted Siphash
@@ -334,7 +334,7 @@ Fuzzy Setup TCP Explicit
   Set Suite Variable  ${RSPAMD_FUZZY_ALGORITHM}  ${algorithm}
   Set Suite Variable  ${RSPAMD_FUZZY_SERVER_MODE}  servers
   Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_WORKER}  tcp = true;
-  Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_CHECK}  tcp = "yes";
+  Set Suite Variable  ${RSPAMD_SETTINGS_FUZZY_CHECK}  tcp = yes;
   Rspamd Redis Setup
 
 Fuzzy Setup TCP Explicit Siphash

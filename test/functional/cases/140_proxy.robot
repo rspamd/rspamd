@@ -58,7 +58,62 @@ PROXY KEEPS THE METHOD OF THE CLIENT
     Should Be Equal  ${result}[2][Allow]  GET, POST
   END
 
+COMPARE SCRIPT GETS THE QUEUE ID
+  [Documentation]  Scan File sends the test name as the queue id. The script runs
+  ...  when the proxy session ends, after the client has got its reply
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File  ${MESSAGE}
+  Wait Until Keyword Succeeds  10x  0.2s
+  ...  Log Should Contain  ${PROXY_TMPDIR}  queue_id=<${TEST NAME}>
+  ${log} =  Get File  ${PROXY_TMPDIR}/rspamd.log
+  Should Match Regexp  ${log}  log_tag=<[0-9a-f]{16}> queue_id=<${TEST NAME}>
+
+CHECKV3 QUEUE ID COMES FROM THE METADATA
+  [Documentation]  The Queue-Id header is not a part of the v3 protocol, so the
+  ...  proxy uses it neither for the compare script nor for the log tag,
+  ...  which the backend gets in the metadata too
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  &{metadata} =  Create Dictionary  queue_id=v3meta
+  Scan File V3  ${MESSAGE}  Queue-Id=v3head
+  Scan File V3  ${MESSAGE}  metadata=${metadata}  Queue-Id=v3head
+  Wait Until Keyword Succeeds  10x  0.2s
+  ...  Log Should Contain  ${PROXY_TMPDIR}  queue_id=<v3meta>
+  Log Should Contain  ${SLAVE_TMPDIR}  (normal) <v3meta>;
+  Log Should Not Contain  ${PROXY_TMPDIR}  queue_id=<v3head>
+  Log Should Not Contain  ${SLAVE_TMPDIR}  (normal) <v3head>;
+
+LOG TAG OF THE CLIENT IS KEPT
+  [Documentation]  The proxy sets its own log tag only if the client has sent
+  ...  none, otherwise it uses the one of the client in its own log too.
+  ...  Scan File sends the test name as the queue id, a tag made of it would be
+  ...  cut to 6 characters
+  Set Test Variable  ${RSPAMD_PORT_NORMAL}  ${RSPAMD_PORT_PROXY}
+  Scan File  ${MESSAGE}  Log-Tag=v2keep
+  Client Log Tag Is Used  v2keep  ${TEST NAME}
+  Log Should Not Contain  ${SLAVE_TMPDIR}  (normal) <LOG TA>;
+  &{metadata} =  Create Dictionary  queue_id=v3drop  log_tag=v3keep
+  Scan File V3  ${MESSAGE}  metadata=${metadata}
+  Client Log Tag Is Used  v3keep  v3drop
+  Log Should Not Contain  ${SLAVE_TMPDIR}  (normal) <v3drop>;
+
 *** Keywords ***
+Client Log Tag Is Used
+  [Arguments]  ${tag}  ${queue_id}
+  Log Should Contain  ${SLAVE_TMPDIR}  (normal) <${tag}>;
+  Log Should Contain  ${PROXY_TMPDIR}  (rspamd_proxy) <${tag}>;
+  Wait Until Keyword Succeeds  10x  0.2s
+  ...  Log Should Contain  ${PROXY_TMPDIR}  log_tag=<${tag}> queue_id=<${queue_id}>
+
+Log Should Contain
+  [Arguments]  ${tmpdir}  ${line}
+  ${log} =  Get File  ${tmpdir}/rspamd.log
+  Should Contain  ${log}  ${line}
+
+Log Should Not Contain
+  [Arguments]  ${tmpdir}  ${line}
+  ${log} =  Get File  ${tmpdir}/rspamd.log
+  Should Not Contain  ${log}  ${line}
+
 Proxy Setup
   # Run slave & copy variables
   Set Suite Variable  ${CONFIG}  ${RSPAMD_TESTDIR}/configs/lua_test.conf

@@ -1166,7 +1166,8 @@ ucl_msgpack_consume(struct ucl_parser *parser)
 				}
 			}
 			else {
-				/* We have parsed ext, ignore it */
+				/* We have parsed ext, ignore it, but it is still an element */
+				container->e.len--;
 			}
 
 			if (ucl_msgpack_is_container_finished(container)) {
@@ -1242,6 +1243,10 @@ ucl_msgpack_consume(struct ucl_parser *parser)
 					return false;
 				}
 			}
+			else {
+				/* An ignored ext value drops the pair, but it is still counted */
+				container->e.len--;
+			}
 
 			key = NULL;
 			keylen = 0;
@@ -1276,7 +1281,7 @@ ucl_msgpack_consume(struct ucl_parser *parser)
 		/* Empty container at the end */
 		if (len != 0) {
 			ucl_create_err(&parser->err,
-						   "invalid non-empty container at the end; len=%zu",
+						   "invalid non-empty container at the end; len=%ju",
 						   (uintmax_t) len);
 
 			return false;
@@ -1289,13 +1294,9 @@ ucl_msgpack_consume(struct ucl_parser *parser)
 			return false;
 		}
 
-		if (parser->stack == NULL) {
-			ucl_create_err(&parser->err,
-						   "read assoc value when no container represented");
-			return false;
-		}
-		/* Insert to the previous level container */
-		if (!ucl_msgpack_insert_object(parser,
+		/* Insert to the previous level container, if it is not the top one */
+		if (parser->stack != NULL &&
+			!ucl_msgpack_insert_object(parser,
 									   key, keylen, parser->cur_obj)) {
 			return false;
 		}

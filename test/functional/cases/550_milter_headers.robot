@@ -84,3 +84,15 @@ KEEP ASN FIELDS AS SEPARATE OPTIONS
   ${header} =  Set Variable  ${SCAN_RESULT}[milter][add_headers][X-Spamd-Result][value]
   ${header} =  Evaluate  ' '.join($header.split())
   Should Contain  ${header}  ASN(0.00)[asn:15169,ipnet:8.8.8.0/24,country:US]
+
+CHECK REPEATED HEADERS FROM CONFIG
+  # A rule sets a reply with them twice, after another reply
+  Scan File  ${MESSAGE}  Settings={symbols_enabled = [MILTER_REPEATED_HEADERS]}
+  Expect Symbol  MILTER_REPEATED_HEADERS
+  ${headers} =  Set Variable  ${SCAN_RESULT}[milter][add_headers]
+  ${repeated} =  Create List  one  two  one  two
+  ${single} =  Create List  zero  three  three
+  Should Be Equal  ${headers}[X-Repeated]  ${repeated}
+  Should Be Equal  ${headers}[X-Single]  ${single}
+  ${objects} =  Evaluate  [hdr['value'] for hdr in $headers['X-Object']]
+  Should Be Equal  ${objects}  ${repeated}

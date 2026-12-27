@@ -273,6 +273,7 @@ struct ucl_parser {
 	enum ucl_parser_state state;
 	enum ucl_parser_state prev_state;
 	unsigned int recursion;
+	unsigned int macro_depth;
 	int flags;
 	unsigned default_priority;
 	int err_code;

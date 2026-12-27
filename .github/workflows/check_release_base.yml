@@ -1,0 +1,39 @@
+name: check_release_base
+
+# RSPAMD_RELEASE_BASE is set by hand in the "Release X.Y.Z" commit. With a stale
+# value release builds report X.Y.Z-dev and git builds drop the describe data.
+# On master it is compared with the subject of the last release commit, as the tag
+# may be pushed later.
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Compare the release base with the last release
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            release="${GITHUB_REF_NAME}"
+          else
+            release=$(git log -1 --format=%s -E --grep='^Release [0-9]+\.[0-9]+\.[0-9]+$' | cut -d' ' -f2)
+          fi
+          base=$(sed -nE 's/^set\(RSPAMD_RELEASE_BASE "(.*)"\)$/\1/p' CMakeLists.txt)
+          echo "Last release: ${release}, RSPAMD_RELEASE_BASE: ${base}"
+          if [ -z "${release}" ] || [ "${base}" != "${release}" ]; then
+            echo "::error file=CMakeLists.txt::RSPAMD_RELEASE_BASE is '${base}', but the last release is '${release}'"
+            exit 1
+          fi

@@ -524,7 +524,7 @@ using ucl_object_ptr = std::unique_ptr<ucl_object_t, ucl_object_deleter>;
 static ucl_object_ptr
 wp_parse_json_file(const std::filesystem::path &path, std::string &err)
 {
-	auto *parser = ucl_parser_new(UCL_PARSER_NO_FILEVARS);
+	auto *parser = ucl_parser_new(UCL_PARSER_NO_FILEVARS | UCL_PARSER_DISABLE_MACRO);
 
 	if (!ucl_parser_add_file(parser, path.c_str())) {
 		err = ucl_parser_get_error(parser);

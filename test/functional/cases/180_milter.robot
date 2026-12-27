@@ -31,7 +31,18 @@ COMBINED TEST
 FOLDED HEADER
   Milter Test  hdr_fold.lua
 
+COMPARE SCRIPT GETS THE QUEUE ID
+  [Documentation]  mt1.lua sends test-id as the `i` macro
+  Milter Test  mt1.lua
+  Wait Until Keyword Succeeds  10x  0.2s
+  ...  Log Should Contain  compare script: queue_id=<test-id>
+
 *** Keywords ***
+Log Should Contain
+  [Arguments]  ${line}
+  ${log} =  Get File  ${RSPAMD_TMPDIR}/rspamd.log
+  Should Contain  ${log}  ${line}
+
 Milter Test
   [Arguments]  ${mtlua}
   Skip If  not ${HAVE_MILTERTEST}  msg=miltertest not installed

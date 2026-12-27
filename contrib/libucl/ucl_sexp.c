@@ -77,6 +77,38 @@ bool ucl_parse_csexp(struct ucl_parser *parser)
 	assert(parser->chunks->begin != NULL);
 	assert(parser->chunks->remain != 0);
 
+	/*
+	 * A csexp parse never leaves frames behind: a success unwinds every
+	 * container and a failure drops them all in the parse_err cleanup
+	 * below. Frames still on the stack therefore belong to another
+	 * parser - the ucl state machine's implicit top object, whose object
+	 * the ucl parser owns as its top_obj. Continuing such a container
+	 * from csexp cannot work, so refuse rather than append to it (or
+	 * leak the frame popped for it on a later error).
+	 */
+	if (parser->stack != NULL) {
+		ucl_create_err(&parser->err,
+					   "csexp cannot continue inside a container opened "
+					   "by another parser");
+
+		return false;
+	}
+
+	/*
+	 * A csexp document carries its own root, so a second one has nowhere
+	 * to go: there is no defined way to merge it into a tree that is
+	 * already built. Saying so is better than parsing it and dropping it
+	 * on the floor, which is what happened before - the result was
+	 * discarded along with everything it allocated.
+	 */
+	if (parser->top_obj != NULL) {
+		ucl_create_err(&parser->err,
+					   "csexp documents cannot be concatenated: the parser "
+					   "already holds a top level object");
+
+		return false;
+	}
+
 	p = parser->chunks->begin;
 	end = p + parser->chunks->remain;
 
@@ -180,6 +212,12 @@ bool ucl_parse_csexp(struct ucl_parser *parser)
 			}
 			obj = ucl_object_typed_new(UCL_STRING);
 
+			if (obj == NULL) {
+				ucl_create_err(&parser->err, "no memory");
+				state = parse_err;
+				continue;
+			}
+
 			obj->value.sv = (const char *) p;
 			obj->len = len;
 			obj->flags |= UCL_OBJECT_BINARY;
@@ -195,7 +233,12 @@ bool ucl_parse_csexp(struct ucl_parser *parser)
 				continue;
 			}
 
-			ucl_array_append(parser->stack->obj, obj);
+			if (!ucl_array_append(parser->stack->obj, obj)) {
+				ucl_object_unref(obj);
+				ucl_create_err(&parser->err, "no memory");
+				state = parse_err;
+				continue;
+			}
 			p += len;
 			NEXT_STATE;
 			break;
@@ -215,9 +258,19 @@ bool ucl_parse_csexp(struct ucl_parser *parser)
 
 			if (parser->stack != NULL) {
 				if (parser->stack->obj->type == UCL_ARRAY) {
-					ucl_array_append(parser->stack->obj, st->obj);
+					if (!ucl_array_append(parser->stack->obj, st->obj)) {
+						ucl_object_unref(st->obj);
+						free(st);
+						st = NULL;
+						ucl_create_err(&parser->err, "no memory");
+						state = parse_err;
+						continue;
+					}
 				}
 				else {
+					ucl_object_unref(st->obj);
+					free(st);
+					st = NULL;
 					ucl_create_err(&parser->err, "bad container object, array "
 												 "expected");
 					state = parse_err;
@@ -231,6 +284,21 @@ bool ucl_parse_csexp(struct ucl_parser *parser)
 				depth--;
 			}
 			p++;
+
+			/*
+			 * The outermost list is closed, so the document is
+			 * complete: anything after it is a second document,
+			 * which has nowhere to go (see the top_obj check at
+			 * entry). Parsing it anyway would build a tree that
+			 * is neither returned nor freed.
+			 */
+			if (depth == 0 && p < end) {
+				ucl_create_err(&parser->err, "extra data after the "
+											 "outermost list");
+				state = parse_err;
+				continue;
+			}
+
 			NEXT_STATE;
 			break;
 
@@ -252,7 +320,13 @@ bool ucl_parse_csexp(struct ucl_parser *parser)
 		}
 	}
 
-	if (state != read_ebrace) {
+	/*
+	 * read_ebrace alone does not mean the document is complete: it is
+	 * also the state after an inner list closes, with outer lists still
+	 * open. Only a closed outermost list (depth back to zero) finishes
+	 * the document.
+	 */
+	if (state != read_ebrace || depth != 0) {
 		ucl_create_err(&parser->err, "invalid finishing state: %d", state);
 		while (parser->stack != NULL) {
 			struct ucl_stack *st_err = parser->stack;

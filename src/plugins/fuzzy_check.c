@@ -773,6 +773,7 @@ fuzzy_tcp_connection_free(struct fuzzy_tcp_connection *conn)
 	}
 
 	if (conn->write_queue) {
+		/* A failed connection might have commands that are not sent */
 		g_queue_free_full(conn->write_queue, fuzzy_tcp_write_buf_free);
 	}
 
@@ -782,6 +783,14 @@ fuzzy_tcp_connection_free(struct fuzzy_tcp_connection *conn)
 
 	if (conn->server_name) {
 		g_free(conn->server_name);
+	}
+
+	if (conn->addr) {
+		rspamd_inet_address_free(conn->addr);
+	}
+
+	if (conn->server) {
+		rspamd_upstream_unref(conn->server);
 	}
 
 	g_free(conn);
@@ -883,9 +892,10 @@ fuzzy_tcp_connect_async(struct fuzzy_rule *rule,
 	/* Create connection structure */
 	conn = fuzzy_tcp_connection_new(rule, task->event_loop);
 	conn->fd = fd;
-	conn->server = upstream;
+	/* An upstream and its addresses might be replaced when DNS is resolved again */
+	conn->server = rspamd_upstream_ref(upstream);
 	conn->server_name = g_strdup(rspamd_upstream_name(upstream));
-	conn->addr = addr;
+	conn->addr = rspamd_inet_address_copy(addr, NULL);
 	conn->connecting = TRUE;
 	conn->connect_start = rspamd_get_calendar_ticks();
 
@@ -1044,7 +1054,6 @@ fuzzy_tcp_connection_cleanup(struct fuzzy_tcp_connection *conn, const char *reas
 	GHashTableIter session_iter;
 	struct fuzzy_client_session *session;
 	struct rspamd_task *task = NULL;
-	int sessions_checked = 0;
 	unsigned int removed = 0;
 
 	if (!conn || !conn->rule || !(pending_ht = conn->rule->pending_requests)) {
@@ -1089,15 +1098,15 @@ fuzzy_tcp_connection_cleanup(struct fuzzy_tcp_connection *conn, const char *reas
 					  removed, reason ? reason : "unknown");
 	}
 
-	g_hash_table_iter_init(&session_iter, sessions_to_check);
-	while (g_hash_table_iter_next(&session_iter, (gpointer *) &session, NULL)) {
-		sessions_checked++;
-		fuzzy_check_session_is_completed(session);
+	if (task) {
+		msg_debug_task("fuzzy_tcp: check %ud sessions for completion after connection cleanup",
+					   g_hash_table_size(sessions_to_check));
 	}
 
-	if (sessions_checked > 0 && task) {
-		msg_debug_task("fuzzy_tcp: checked %d sessions for completion after connection cleanup",
-					   sessions_checked);
+	/* A completed session might be freed along with its task, do not use them after */
+	g_hash_table_iter_init(&session_iter, sessions_to_check);
+	while (g_hash_table_iter_next(&session_iter, (gpointer *) &session, NULL)) {
+		fuzzy_check_session_is_completed(session);
 	}
 
 	g_hash_table_unref(sessions_to_check);
@@ -1106,9 +1115,13 @@ fuzzy_tcp_connection_cleanup(struct fuzzy_tcp_connection *conn, const char *reas
 /**
  * Check and cleanup timed out pending requests
  * Called periodically to remove requests that waited too long for reply
+ * Returns TRUE if `cur_session` has been completed: it might be freed along with
+ * its task, so a caller must not use them any longer
  */
-static void
-fuzzy_tcp_check_pending_timeouts(struct fuzzy_rule *rule, ev_tstamp now)
+static gboolean
+fuzzy_tcp_check_pending_timeouts(struct fuzzy_rule *rule,
+								 const struct fuzzy_client_session *cur_session,
+								 ev_tstamp now)
 {
 	khash_t(fuzzy_pending_hash) * pending_ht;
 	struct fuzzy_tcp_pending_command *pending;
@@ -1116,9 +1129,10 @@ fuzzy_tcp_check_pending_timeouts(struct fuzzy_rule *rule, ev_tstamp now)
 	GHashTableIter session_iter;
 	struct fuzzy_client_session *session;
 	ev_tstamp timeout;
+	gboolean cur_completed = FALSE;
 
 	if (!rule || !(pending_ht = rule->pending_requests)) {
-		return;
+		return FALSE;
 	}
 
 	timeout = rule->io_timeout;
@@ -1164,10 +1178,16 @@ fuzzy_tcp_check_pending_timeouts(struct fuzzy_rule *rule, ev_tstamp now)
 
 	g_hash_table_iter_init(&session_iter, sessions_to_check);
 	while (g_hash_table_iter_next(&session_iter, (gpointer *) &session, NULL)) {
-		fuzzy_check_session_is_completed(session);
+		gboolean is_cur = (session == cur_session);
+
+		if (fuzzy_check_session_is_completed(session) && is_cur) {
+			cur_completed = TRUE;
+		}
 	}
 
 	g_hash_table_unref(sessions_to_check);
+
+	return cur_completed;
 }
 
 /**
@@ -3452,10 +3472,11 @@ fuzzy_io_fin(void *ud)
 	if (session->fd == -1) {
 		/* TCP session - cleanup pending requests and stop timer */
 		fuzzy_tcp_session_cleanup(session);
-		/* Stop timer */
-		if (ev_is_active(&session->timer_ev)) {
-			ev_timer_stop(session->event_loop, &session->timer_ev);
-		}
+		/*
+		 * Stop timer: it might be expired and wait for its callback, so it has to
+		 * be stopped even if it is not active
+		 */
+		ev_timer_stop(session->event_loop, &session->timer_ev);
 	}
 
 	if (session->commands) {
@@ -5491,8 +5512,7 @@ fuzzy_tcp_timer_callback(EV_P_ ev_timer *w, int revents)
 	ev_tstamp now = rspamd_get_calendar_ticks();
 
 	/* Check pending timeouts for all requests in this rule (periodic check) */
-	fuzzy_tcp_check_pending_timeouts(session->rule, now);
-	if (session->commands == NULL) {
+	if (fuzzy_tcp_check_pending_timeouts(session->rule, session, now)) {
 		return;
 	}
 

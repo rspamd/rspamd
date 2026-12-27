@@ -196,5 +196,44 @@ context("UCL manipulation", function()
     end))
   end)
 
+  test("A wrapped object has one key and one place", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('{"a":{"x":1},"list":[{"y":2}],"dst":{}}'))
+    local cfg = p:get_object_wrapped()
+
+    cfg.b = cfg:at('a')
+    cfg:at('dst').c = cfg:at('a')
+    cfg:at('list')[2] = cfg:at('a')
+    -- A table with a wrapped object in it
+    assert_equal('{"t":{"x":1}}', ucl.to_format({ t = cfg:at('a') }, 'json-compact'))
+    -- A copy does not see later changes
+    cfg:at('a').x = 3
+
+    assert_equal('{"a":{"x":3},"list":[{"y":2},{"x":1}],"dst":{"c":{"x":1}},"b":{"x":1}}',
+        cfg:tostring('json-compact'))
+  end)
+
+  test("Binary strings are converted to Lua strings", function()
+    -- {"a": "x\0yz", "b": ""} with `bin` values
+    local doc = '\130\161a\196\004x\0yz\161b\196\0'
+    local p = ucl.untrusted_parser()
+
+    assert_true(p:parse_text(doc, 'msgpack'))
+    local obj = p:get_object()
+    assert_equal('x\0yz', obj.a)
+    assert_equal('', obj.b)
+  end)
+
+  test("Nested data is converted in both directions", function()
+    for _, brackets in ipairs({ { '{"a":', '}' }, { '[', ']' } }) do
+      local depth = 60
+      local str = brackets[1]:rep(depth) .. '1' .. brackets[2]:rep(depth)
+      local p = ucl.untrusted_parser()
+
+      assert_true(p:parse_string(str))
+      assert_equal(str, ucl.to_format(p:get_object(), 'json-compact'))
+    end
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)

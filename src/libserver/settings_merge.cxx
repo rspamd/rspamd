@@ -131,6 +131,36 @@ rspamd_settings_merge_add_layer(struct rspamd_settings_merge_ctx *ctx,
 
 
 /**
+ * A value of a layer for the merged result. The values of a repeated key are a
+ * chain, and a reference to its head does not hold the others, so it is copied
+ */
+static ucl_object_t *
+share_layer_value(const ucl_object_t *obj)
+{
+	return obj->next != nullptr ? ucl_object_copy(obj) : ucl_object_ref(obj);
+}
+
+/**
+ * Calls func with each string of a list of names; anything else in it is skipped
+ */
+template<typename F>
+static void
+for_each_name(const ucl_object_t *list, F &&func)
+{
+	ucl_object_iter_t it = nullptr;
+	const ucl_object_t *cur;
+
+	while ((cur = ucl_object_iterate(list, &it, true)) != nullptr) {
+		std::size_t len;
+		const char *name;
+
+		if (ucl_object_tolstring_safe(cur, &name, &len)) {
+			func(std::string{name, len});
+		}
+	}
+}
+
+/**
  * Merge "override" fields: per-key, higher layer wins
  * Used for: actions, scores, variables
  */
@@ -153,7 +183,7 @@ merge_override_object(ucl_object_t *result, const char *key,
 				while ((cur = ucl_object_iterate(obj, &it, true)) != nullptr) {
 					/* Replace existing key or insert new */
 					ucl_object_replace_key(merged,
-										   ucl_object_ref(cur),
+										   share_layer_value(cur),
 										   ucl_object_key(cur),
 										   strlen(ucl_object_key(cur)),
 										   true);
@@ -231,10 +261,7 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 		/* symbols_enabled: explicit per-symbol enable */
 		const auto *se = ucl_object_lookup(layer.settings, "symbols_enabled");
 		if (se) {
-			ucl_object_iter_t it = nullptr;
-			const ucl_object_t *cur;
-			while ((cur = ucl_object_iterate(se, &it, true)) != nullptr) {
-				auto name = std::string(ucl_object_tostring(cur));
+			for_each_name(se, [&](const std::string &name) {
 				auto existing = resolutions.find(name);
 				if (existing == resolutions.end()) {
 					resolutions[name] = symbol_resolution{
@@ -252,16 +279,13 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 						r.is_enabled = true;
 					}
 				}
-			}
+			});
 		}
 
 		/* symbols_disabled: explicit per-symbol disable */
 		const auto *sd = ucl_object_lookup(layer.settings, "symbols_disabled");
 		if (sd) {
-			ucl_object_iter_t it = nullptr;
-			const ucl_object_t *cur;
-			while ((cur = ucl_object_iterate(sd, &it, true)) != nullptr) {
-				auto name = std::string(ucl_object_tostring(cur));
+			for_each_name(sd, [&](const std::string &name) {
 				auto existing = resolutions.find(name);
 				if (existing == resolutions.end()) {
 					resolutions[name] = symbol_resolution{
@@ -287,29 +311,23 @@ merge_symbol_controls(ucl_object_t *result, struct rspamd_config *cfg,
 						r.is_enabled = false;
 					}
 				}
-			}
+			});
 		}
 
 		/* groups_enabled: expand to per-symbol with group source */
 		const auto *ge = ucl_object_lookup(layer.settings, "groups_enabled");
 		if (ge) {
-			ucl_object_iter_t it = nullptr;
-			const ucl_object_t *cur;
-			while ((cur = ucl_object_iterate(ge, &it, true)) != nullptr) {
-				expand_group_symbols(cfg, ucl_object_tostring(cur),
-									 resolutions, layer.level, true);
-			}
+			for_each_name(ge, [&](const std::string &name) {
+				expand_group_symbols(cfg, name.c_str(), resolutions, layer.level, true);
+			});
 		}
 
 		/* groups_disabled: expand to per-symbol with group source */
 		const auto *gd = ucl_object_lookup(layer.settings, "groups_disabled");
 		if (gd) {
-			ucl_object_iter_t it = nullptr;
-			const ucl_object_t *cur;
-			while ((cur = ucl_object_iterate(gd, &it, true)) != nullptr) {
-				expand_group_symbols(cfg, ucl_object_tostring(cur),
-									 resolutions, layer.level, false);
-			}
+			for_each_name(gd, [&](const std::string &name) {
+				expand_group_symbols(cfg, name.c_str(), resolutions, layer.level, false);
+			});
 		}
 	}
 
@@ -359,7 +377,7 @@ merge_scalar_field(ucl_object_t *result, const char *key,
 	}
 
 	if (winner) {
-		ucl_object_insert_key(result, ucl_object_ref(winner),
+		ucl_object_insert_key(result, share_layer_value(winner),
 							  key, strlen(key), false);
 	}
 }
@@ -394,17 +412,14 @@ merge_array_union(ucl_object_t *result, const char *key,
 	for (const auto &layer: layers) {
 		const auto *arr = ucl_object_lookup(layer.settings, key);
 		if (arr) {
-			ucl_object_iter_t it = nullptr;
-			const ucl_object_t *cur;
-			while ((cur = ucl_object_iterate(arr, &it, true)) != nullptr) {
-				auto val = std::string(ucl_object_tostring(cur));
-				if (seen.insert(val).second) {
+			for_each_name(arr, [&](const std::string &name) {
+				if (seen.insert(name).second) {
 					if (!merged) {
 						merged = ucl_object_typed_new(UCL_ARRAY);
 					}
-					ucl_array_append(merged, ucl_object_ref(cur));
+					ucl_array_append(merged, ucl_object_fromstring(name.c_str()));
 				}
-			}
+			});
 		}
 	}
 
@@ -476,7 +491,7 @@ merge_unknown_keys(ucl_object_t *result, const std::vector<layer_entry> &layers)
 			}
 
 			/* Replace existing key or insert a new one */
-			ucl_object_replace_key(result, ucl_object_ref(cur), key, klen, true);
+			ucl_object_replace_key(result, share_layer_value(cur), key, klen, true);
 
 			msg_debug_settings("passed through custom settings key %s from layer %s",
 							   key, layer.name.c_str());
@@ -521,9 +536,11 @@ rspamd_settings_merge_finalize(struct rspamd_settings_merge_ctx *ctx)
 	/* Boolean any: whitelist */
 	merge_boolean_any(result, "whitelist", ctx->layers);
 
-	/* Array union: flags, remove_headers */
+	/* Array union: flags */
 	merge_array_union(result, "flags", ctx->layers);
-	merge_array_union(result, "remove_headers", ctx->layers);
+
+	/* Headers to remove: {"name": position}, as in a milter reply */
+	merge_override_object(result, "remove_headers", ctx->layers);
 
 	/* Messages: per-category override (treat as override object) */
 	merge_override_object(result, "messages", ctx->layers);

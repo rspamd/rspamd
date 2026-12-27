@@ -25,6 +25,7 @@
 #include "mem_pool.h"
 #include <ucl.h>
 #include <string>
+#include <utility>
 
 /* Helper to parse UCL from string */
 static ucl_object_t *
@@ -539,6 +540,120 @@ TEST_SUITE("settings_merge")
 
 		ucl_object_unref(result);
 		rspamd_config_free(cfg);
+	}
+
+	TEST_CASE("names that are not strings are skipped")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		auto *pool = cfg->cfg_pool;
+
+		auto *ctx = rspamd_settings_merge_ctx_create(pool, cfg);
+
+		auto *l1 = ucl_parse_string(R"({"symbols_enabled":[1,"A"],"groups_enabled":[1,null],"flags":[true,"skip"]})");
+		auto *l2 = ucl_parse_string(R"({"symbols_disabled":[{},"B"],"groups_disabled":[2.5,[]],"flags":7})");
+
+		rspamd_settings_merge_add_layer(ctx, RSPAMD_SETTINGS_LAYER_RULE, "rule", 0, l1);
+		rspamd_settings_merge_add_layer(ctx, RSPAMD_SETTINGS_LAYER_HTTP, "http", 0, l2);
+		ucl_object_unref(l1);
+		ucl_object_unref(l2);
+
+		auto *result = rspamd_settings_merge_finalize(ctx);
+		REQUIRE(result != nullptr);
+
+		const std::pair<const char *, const char *> expected[] = {
+			{"symbols_enabled", "A"},
+			{"symbols_disabled", "B"},
+			{"flags", "skip"},
+		};
+
+		for (const auto &[key, name]: expected) {
+			CAPTURE(key);
+			const auto *names = ucl_object_lookup(result, key);
+			REQUIRE(names != nullptr);
+			CHECK(ucl_array_size(names) == 1);
+			CHECK(ucl_array_has_string(names, name));
+		}
+
+		ucl_object_unref(result);
+		rspamd_config_free(cfg);
+	}
+
+	TEST_CASE("headers to remove are merged by name")
+	{
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		auto *pool = cfg->cfg_pool;
+
+		auto *ctx = rspamd_settings_merge_ctx_create(pool, cfg);
+
+		auto *l1 = ucl_parse_string(R"({"remove_headers":{"X-One":1,"X-Both":1}})");
+		auto *l2 = ucl_parse_string(R"({"remove_headers":{"X-Both":0,"X-Two":[1,2]}})");
+
+		rspamd_settings_merge_add_layer(ctx, RSPAMD_SETTINGS_LAYER_RULE, "rule", 0, l1);
+		rspamd_settings_merge_add_layer(ctx, RSPAMD_SETTINGS_LAYER_HTTP, "http", 0, l2);
+		ucl_object_unref(l1);
+		ucl_object_unref(l2);
+
+		auto *result = rspamd_settings_merge_finalize(ctx);
+		REQUIRE(result != nullptr);
+
+		const auto *headers = ucl_object_lookup(result, "remove_headers");
+		REQUIRE(headers != nullptr);
+		REQUIRE(ucl_object_type(headers) == UCL_OBJECT);
+		CHECK(headers->len == 3);
+		CHECK(ucl_object_toint(ucl_object_lookup(headers, "X-One")) == 1);
+		CHECK(ucl_object_toint(ucl_object_lookup(headers, "X-Both")) == 0);
+		CHECK(ucl_array_size(ucl_object_lookup(headers, "X-Two")) == 2);
+
+		ucl_object_unref(result);
+		rspamd_config_free(cfg);
+	}
+
+	TEST_CASE("repeated keys outlive their layers")
+	{
+		/* The values of a repeated key are a chain in the config syntax */
+		const auto *repeated = "flags = one; flags = two;\n"
+							   "subject = one; subject = two;\n"
+							   "custom = one; custom = two;\n"
+							   "variables { v = one; v = two; }\n";
+		const auto *other = "scores { A = 1; }\nvariables { w = one; }\n";
+
+		for (auto repeated_is_higher: {false, true}) {
+			CAPTURE(repeated_is_higher);
+			auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+			/* The layers are released together with their pool */
+			auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "merge", 0);
+
+			auto *ctx = rspamd_settings_merge_ctx_create(pool, cfg);
+			auto *l1 = ucl_parse_string(repeated_is_higher ? other : repeated);
+			auto *l2 = ucl_parse_string(repeated_is_higher ? repeated : other);
+
+			rspamd_settings_merge_add_layer(ctx, RSPAMD_SETTINGS_LAYER_RULE, "rule", 0, l1);
+			rspamd_settings_merge_add_layer(ctx, RSPAMD_SETTINGS_LAYER_HTTP, "http", 0, l2);
+			ucl_object_unref(l1);
+			ucl_object_unref(l2);
+
+			auto *result = rspamd_settings_merge_finalize(ctx);
+			REQUIRE(result != nullptr);
+			rspamd_mempool_delete(pool);
+
+			for (const auto *path: {"flags", "subject", "custom", "variables.v"}) {
+				CAPTURE(path);
+				const auto *values = ucl_object_lookup_path(result, path);
+				REQUIRE(values != nullptr);
+
+				ucl_object_iter_t it = nullptr;
+				const ucl_object_t *cur;
+				std::string all;
+				while ((cur = ucl_object_iterate(values, &it, true)) != nullptr) {
+					all += ucl_object_tostring(cur);
+					all += ' ';
+				}
+				CHECK(all == "one two ");
+			}
+
+			ucl_object_unref(result);
+			rspamd_config_free(cfg);
+		}
 	}
 }
 

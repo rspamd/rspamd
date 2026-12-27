@@ -1270,6 +1270,7 @@ static bool
 ucl_include_file_single(const unsigned char *data, size_t len,
 						struct ucl_parser *parser, struct ucl_include_params *params)
 {
+	const char *prefix = params->prefix;
 	bool res;
 	struct ucl_chunk *chunk, *outer;
 	unsigned char *buf = NULL;
@@ -1392,21 +1393,22 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 	prev_state = parser->state;
 	parser->state = UCL_STATE_INIT;
 
-	if (params->use_prefix && params->prefix == NULL) {
+	if (params->use_prefix && prefix == NULL) {
 		/* Auto generate a key name based on the included filename */
-		params->prefix = basename(realbuf);
-		ext = strrchr(params->prefix, '.');
+		char *gen = basename(realbuf);
+		prefix = gen;
+		ext = strrchr(gen, '.');
 		if (ext != NULL && (strcmp(ext, ".conf") == 0 || strcmp(ext, ".ucl") == 0)) {
 			/* Strip off .conf or .ucl */
 			*ext = '\0';
 		}
 	}
-	if (params->prefix != NULL) {
+	if (prefix != NULL) {
 		/* This is a prefixed include */
 		container = parser->stack->obj->value.ov;
 
 		old_obj = __DECONST(ucl_object_t *, ucl_hash_search(container,
-															params->prefix, strlen(params->prefix)));
+															prefix, strlen(prefix)));
 
 		if (strcasecmp(params->target, "array") == 0) {
 			if (old_obj == NULL) {
@@ -1414,8 +1416,8 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 				old_obj = ucl_object_new_full(UCL_ARRAY, params->priority);
 				nest_obj = ucl_object_new_full(UCL_OBJECT, params->priority);
 				if (old_obj != NULL) {
-					old_obj->key = params->prefix;
-					old_obj->keylen = strlen(params->prefix);
+					old_obj->key = prefix;
+					old_obj->keylen = strlen(prefix);
 				}
 
 				if (old_obj == NULL || nest_obj == NULL ||
@@ -1544,8 +1546,8 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 				/* Create an object with key: prefix */
 				nest_obj = ucl_object_new_full(UCL_OBJECT, params->priority);
 				if (nest_obj != NULL) {
-					nest_obj->key = params->prefix;
-					nest_obj->keylen = strlen(params->prefix);
+					nest_obj->key = prefix;
+					nest_obj->keylen = strlen(prefix);
 				}
 
 				if (nest_obj == NULL || ucl_copy_key_trash(nest_obj) == NULL) {
@@ -1584,7 +1586,7 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 					/* The key is not an object */
 					ucl_create_err(&parser->err,
 								   "Conflicting type for key: %s, asked %s, has %s",
-								   params->prefix, params->target,
+								   prefix, params->target,
 								   ucl_object_type_to_string(ucl_object_type(old_obj)));
 					if (buf) {
 						ucl_munmap(buf, buflen);
@@ -1635,7 +1637,7 @@ ucl_include_file_single(const unsigned char *data, size_t len,
 
 	if (res) {
 		/* Stop nesting the include, take 1 level off the stack */
-		if (params->prefix != NULL && nest_obj != NULL) {
+		if (prefix != NULL && nest_obj != NULL) {
 			ucl_parser_pop_container(parser, st);
 		}
 
@@ -2253,6 +2255,7 @@ bool ucl_inherit_handler(const unsigned char *data, size_t len,
 {
 	const ucl_object_t *parent, *cur;
 	ucl_object_t *target, *copy;
+	struct ucl_stack *st;
 	ucl_object_iter_t it = NULL;
 	bool replace = false;
 	struct ucl_parser *parser = ud;
@@ -2276,6 +2279,23 @@ bool ucl_inherit_handler(const unsigned char *data, size_t len,
 
 	if (args && (cur = ucl_object_lookup(args, "replace")) != NULL) {
 		replace = ucl_object_toboolean(cur);
+	}
+
+	/*
+	 * An object that encloses the target holds the target itself, and with
+	 * it everything copied there before, so each such inherit doubles the
+	 * size of the tree: a few hundred bytes of input could exhaust the
+	 * memory. So does replacing the values of the target by its own copies.
+	 * Inheriting the target itself without replacing is a no-op, as no key
+	 * is copied over an existing one.
+	 */
+	for (st = parser->stack; st != NULL; st = st->next) {
+		if (st->obj == parent && (st != parser->stack || replace)) {
+			ucl_create_err(&parser->err,
+						   "Unable to inherit object %.*s into itself",
+						   (int) len, data);
+			return false;
+		}
 	}
 
 	while ((cur = ucl_object_iterate(parent, &it, true))) {
@@ -2852,7 +2872,8 @@ ucl_object_insert_key_common(ucl_object_t *top, ucl_object_t *elt,
 			else if (found->type == UCL_OBJECT && elt->type == UCL_OBJECT) {
 				/* Mix two hashes */
 				while ((cur = ucl_object_iterate(elt, &it, true)) != NULL) {
-					tmp = ucl_object_ref(cur);
+					/* A reference to the head does not hold the rest of a chain */
+					tmp = cur->next != NULL ? ucl_object_copy(cur) : ucl_object_ref(cur);
 					if (!ucl_object_insert_key_common(found, tmp, cur->key,
 													  cur->keylen, copy_key, true, false)) {
 						ucl_object_unref(tmp);
@@ -4114,6 +4135,10 @@ ucl_object_copy_internal(const ucl_object_t *other, bool allow_array)
 	size_t sz = sizeof(*new), alloc_len;
 
 	if (other->type == UCL_USERDATA) {
+		/* There is no callback to duplicate an owned userdata payload. */
+		if (((const struct ucl_object_userdata *) other)->dtor != NULL) {
+			return NULL;
+		}
 		sz = sizeof(struct ucl_object_userdata);
 	}
 	new = UCL_ALLOC(sz);
@@ -4135,19 +4160,14 @@ ucl_object_copy_internal(const ucl_object_t *other, bool allow_array)
 			new->len = 0;
 		}
 
-		/* deep copy of values stored */
-		if (other->trash_stack[UCL_TRASH_KEY] != NULL) {
-			if (other->key == (const char *) other->trash_stack[UCL_TRASH_KEY]) {
-				if (ucl_size_add(other->keylen, 1, &alloc_len)) {
-					new->trash_stack[UCL_TRASH_KEY] = UCL_ALLOC(alloc_len);
-				}
-				if (new->trash_stack[UCL_TRASH_KEY] == NULL) {
-					goto fail;
-				}
-				memcpy(new->trash_stack[UCL_TRASH_KEY], other->trash_stack[UCL_TRASH_KEY], other->keylen);
-				new->trash_stack[UCL_TRASH_KEY][other->keylen] = '\0';
-				new->key = new->trash_stack[UCL_TRASH_KEY];
-			}
+		/*
+		 * deep copy of values stored. The key is copied even when the
+		 * source does not own it: it may live in another object of the
+		 * source tree or in the parser input, neither of which the copy
+		 * keeps alive.
+		 */
+		if (other->key != NULL && ucl_copy_key_trash(new) == NULL) {
+			goto fail;
 		}
 		if (other->trash_stack[UCL_TRASH_VALUE] != NULL) {
 			if (new->type == UCL_STRING) {
@@ -4198,7 +4218,8 @@ ucl_object_copy_internal(const ucl_object_t *other, bool allow_array)
 				goto fail;
 			}
 		}
-		else if (allow_array && other->next != NULL) {
+
+		if (allow_array && other->next != NULL) {
 			LL_FOREACH(other->next, cur)
 			{
 				ucl_object_t *cp = ucl_object_copy_internal(cur, false);

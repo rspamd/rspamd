@@ -804,10 +804,11 @@ def Shared_Body_Mapping(process, addr, port):
         BuiltIn().skip("needs /proc/<pid>/maps")
 
     def segments():
+        # All anonymous segments have the same name, the inode tells them apart
         found = set()
         for proc in psutil.Process(process.pid).children(recursive=True):
             with open("/proc/%d/maps" % proc.pid) as f:
-                found.update(re.findall(r"(/memfd:rhm|/dev/shm/rhm\.\S+)", f.read()))
+                found.update(re.findall(r"(\d+)\s+(/memfd:rhm|/dev/shm/rhm\.\S+)", f.read()))
         return found
 
     before = segments()
@@ -817,7 +818,7 @@ def Shared_Body_Mapping(process, addr, port):
         for _ in range(50):
             found = segments() - before
             if found:
-                return sorted(found)
+                return sorted(name for _, name in found)
             time.sleep(0.1)
     return []
 

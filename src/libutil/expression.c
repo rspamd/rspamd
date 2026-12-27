@@ -867,9 +867,9 @@ rspamd_parse_expression(const char *line, gsize len,
 	e->subr = subr;
 	e->evals = 0;
 	e->next_resort = ottery_rand_range(MAX_RESORT_EVALS) + MIN_RESORT_EVALS;
-	e->log_id = g_malloc0(RSPAMD_LOG_ID_LEN + 1);
+	e->log_id = g_malloc0(MEMPOOL_UID_LEN);
 	uint64_t h = rspamd_cryptobox_fast_hash(line, len, 0xdeadbabe);
-	rspamd_snprintf(e->log_id, RSPAMD_LOG_ID_LEN + 1, "%xL", h);
+	rspamd_snprintf(e->log_id, MEMPOOL_UID_LEN, "%xL", h);
 	msg_debug_expression("start to parse expression '%*s'", (int) len, line);
 
 	/* Shunting-yard algorithm */
