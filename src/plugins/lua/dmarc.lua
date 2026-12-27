@@ -73,7 +73,9 @@ end
 local function maybe_force_action(task, disposition)
   if disposition then
     local force_action = settings.actions[disposition]
-    if force_action then
+    -- Nothing to force for "no action": it has no threshold, so as the least
+    -- action it would be selected even if the score is enough for reject
+    if force_action and force_action ~= 'no action' and force_action ~= 'no_action' then
       -- Set least action
       task:set_pre_result(force_action, 'Action set by DMARC', N, nil, nil, 'least')
     end
@@ -284,6 +286,7 @@ local function dmarc_validate_policy(task, policy, hdrfromdom, dmarc_esld)
       task:insert_result(settings.symbols['dnsfail'], 1.0, policy.domain ..
         ' : ' .. 'SPF/DKIM temp error', policy.dmarc_policy)
       publish_result(task, 'temperror')
+      maybe_force_action(task, 'dnsfail')
     else
       -- We can now check the failed policy and maybe send report data elt
       if policy.dmarc_policy == 'quarantine' or policy.dmarc_policy == 'reject' then
@@ -299,6 +302,7 @@ local function dmarc_validate_policy(task, policy, hdrfromdom, dmarc_esld)
       else
         task:insert_result(settings.symbols['softfail'], 1.0,
           failure_options(reason, policy.dmarc_policy))
+        maybe_force_action(task, 'softfail')
       end
     end
   end
@@ -576,10 +580,12 @@ local function dmarc_callback(task)
                 err ~= 'no records with this name') then
             policy_target.err = lookup_domain .. ' : ' .. err
             policy_target.symbol = settings.symbols['dnsfail']
+            policy_target.disposition = 'dnsfail'
             policy_target.result = 'temperror'
           else
             policy_target.err = lookup_domain
             policy_target.symbol = settings.symbols['na']
+            policy_target.disposition = 'na'
             policy_target.result = 'no_record'
           end
         else
@@ -593,6 +599,7 @@ local function dmarc_callback(task)
                 -- We have a fatal parsing error, give up
                 policy_target.err = lookup_domain .. ' : ' .. results_or_err
                 policy_target.symbol = settings.symbols['badpolicy']
+                policy_target.disposition = 'badpolicy'
                 policy_target.result = 'permerror'
                 policy_target.fatal = true
                 seen_invalid = true
@@ -602,6 +609,7 @@ local function dmarc_callback(task)
                 policy_target.err = lookup_domain .. ' : ' ..
                     'Multiple policies defined in DNS'
                 policy_target.symbol = settings.symbols['badpolicy']
+                policy_target.disposition = 'badpolicy'
                 policy_target.result = 'permerror'
                 policy_target.fatal = true
                 seen_invalid = true
@@ -617,6 +625,7 @@ local function dmarc_callback(task)
           if not has_valid_policy and not seen_invalid then
             policy_target.err = lookup_domain .. ':' .. ' no valid DMARC record'
             policy_target.symbol = settings.symbols['na']
+            policy_target.disposition = 'na'
             policy_target.result = 'no_record'
           end
         end
