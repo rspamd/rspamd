@@ -519,6 +519,45 @@ rspamd_http_drop_header(struct rspamd_http_connection_private *priv)
 	}
 }
 
+/*
+ * If a reply comes before the whole request is sent, the rest of the request is
+ * not sent at all. The server still waits for it and would take the next
+ * request for the end of the body
+ */
+static gboolean
+rspamd_http_connection_may_be_kept(const struct rspamd_http_connection *conn)
+{
+	const struct rspamd_http_connection_private *priv = conn->priv;
+
+	return (conn->opts & RSPAMD_HTTP_CLIENT_KEEP_ALIVE) &&
+		   !(priv->flags & RSPAMD_HTTP_CONN_FLAG_EARLY_RESPONSE) &&
+		   priv->wr_pos >= priv->wr_total;
+}
+
+/*
+ * If a message was completed since `completed` was noted, it was given to its
+ * owner, who is done with this exchange. So what follows the message, valid or
+ * not, is not an error of that request. Such a connection is not one to reuse
+ */
+static gboolean
+rspamd_http_connection_drop_leftover(struct rspamd_http_connection *conn,
+									 unsigned int completed,
+									 gboolean parsed)
+{
+	struct rspamd_http_connection_private *priv = conn->priv;
+
+	if (priv->completed == completed ||
+		(parsed && !(priv->flags & RSPAMD_HTTP_CONN_FLAG_UNSOLICITED))) {
+		return FALSE;
+	}
+
+	msg_info("got %s after the end of a message, close the connection",
+			 parsed ? "data" : "garbage");
+	rspamd_http_context_drop_keepalive(priv->ctx, conn);
+
+	return TRUE;
+}
+
 static int
 rspamd_http_on_headers_complete(http_parser *parser)
 {
@@ -563,7 +602,7 @@ rspamd_http_on_headers_complete(http_parser *parser)
 		priv->completed++;
 		ret = conn->finish_handler(conn, msg);
 
-		if (conn->opts & RSPAMD_HTTP_CLIENT_KEEP_ALIVE) {
+		if (rspamd_http_connection_may_be_kept(conn)) {
 			rspamd_http_context_push_keepalive(conn->priv->ctx, conn,
 											   msg, conn->priv->ctx->event_loop);
 
@@ -1079,7 +1118,7 @@ rspamd_http_on_message_complete(http_parser *parser)
 		priv->completed++;
 		ret = conn->finish_handler(conn, priv->msg);
 
-		if (conn->opts & RSPAMD_HTTP_CLIENT_KEEP_ALIVE) {
+		if (rspamd_http_connection_may_be_kept(conn)) {
 			rspamd_http_context_push_keepalive(conn->priv->ctx, conn,
 											   priv->msg, conn->priv->ctx->event_loop);
 
@@ -1223,12 +1262,18 @@ rspamd_http_write_helper(struct rspamd_http_connection *conn)
 				read_res = rspamd_http_try_read(conn->fd, conn, priv, pbuf, &d);
 
 				if (read_res > 0) {
+					const unsigned int completed = priv->completed;
+
 					msg_debug("got early server response (%z bytes) during write, processing",
 							  read_res);
+					priv->flags &= ~RSPAMD_HTTP_CONN_FLAG_UNSOLICITED;
 
-					if (http_parser_execute(&priv->parser, &priv->parser_cb,
-											d, read_res) != (size_t) read_res ||
-						priv->parser.http_errno != 0) {
+					gboolean parsed = http_parser_execute(&priv->parser, &priv->parser_cb,
+														  d, read_res) == (size_t) read_res &&
+									  priv->parser.http_errno == 0;
+
+					if (!rspamd_http_connection_drop_leftover(conn, completed, parsed) &&
+						!parsed) {
 						err = g_error_new(HTTP_ERROR, 400,
 										  "HTTP parser error on early response: %s",
 										  http_errno_description(priv->parser.http_errno));
@@ -1448,15 +1493,7 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 			if (http_parser_execute(&priv->parser, &priv->parser_cb,
 									d, r) != (size_t) r ||
 				priv->parser.http_errno != 0) {
-				if (priv->completed != completed) {
-					/*
-					 * The message was read and given to its owner, who is
-					 * done with this exchange: what follows the message is
-					 * not an error of that request. Such a connection is
-					 * not one to reuse
-					 */
-					msg_info("got garbage after the end of a message, close the connection");
-					rspamd_http_context_drop_keepalive(priv->ctx, conn);
+				if (rspamd_http_connection_drop_leftover(conn, completed, FALSE)) {
 					REF_RELEASE(pbuf);
 					rspamd_http_connection_unref(conn);
 
@@ -1509,6 +1546,13 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 				return;
 			}
 
+			if (rspamd_http_connection_drop_leftover(conn, completed, TRUE)) {
+				REF_RELEASE(pbuf);
+				rspamd_http_connection_unref(conn);
+
+				return;
+			}
+
 			/*
 			 * SSL_read returns at most the room left in our buffer and keeps
 			 * the rest of the TLS record decrypted inside OpenSSL: the socket
@@ -1516,17 +1560,6 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 			 * callbacks can finish or reset the connection and replace its
 			 * read buffer, stop then.
 			 */
-			if (priv->completed != completed &&
-				(priv->flags & RSPAMD_HTTP_CONN_FLAG_UNSOLICITED)) {
-				/* Bytes of something else after the message, in the same read */
-				msg_info("got data after the end of a message, close the connection");
-				rspamd_http_context_drop_keepalive(priv->ctx, conn);
-				REF_RELEASE(pbuf);
-				rspamd_http_connection_unref(conn);
-
-				return;
-			}
-
 			if (priv->ssl && !conn->finished && !IS_CONN_RESETED(priv) &&
 				priv->buf == pbuf && priv->msg != NULL &&
 				rspamd_ssl_pending(priv->ssl) > 0) {
@@ -1592,9 +1625,20 @@ rspamd_http_event_handler(int fd, short what, gpointer ud)
 			r = rspamd_http_try_read(fd, conn, priv, pbuf, &d);
 
 			if (r > 0) {
-				if (http_parser_execute(&priv->parser, &priv->parser_cb,
-										d, r) != (size_t) r ||
-					priv->parser.http_errno != 0) {
+				priv->flags &= ~RSPAMD_HTTP_CONN_FLAG_UNSOLICITED;
+
+				gboolean parsed = http_parser_execute(&priv->parser, &priv->parser_cb,
+													  d, r) == (size_t) r &&
+								  priv->parser.http_errno == 0;
+
+				if (rspamd_http_connection_drop_leftover(conn, completed, parsed)) {
+					REF_RELEASE(pbuf);
+					rspamd_http_connection_unref(conn);
+
+					return;
+				}
+
+				if (!parsed) {
 					err = g_error_new(HTTP_ERROR, 400,
 									  "HTTP parser error: %s",
 									  http_errno_description(priv->parser.http_errno));
@@ -1686,6 +1730,40 @@ rspamd_http_parser_reset(struct rspamd_http_connection *conn)
 	priv->parser_cb.on_message_complete = rspamd_http_on_message_complete;
 }
 
+/* What a request may set for itself and must not leave for the next one */
+static void
+rspamd_http_connection_set_defaults(struct rspamd_http_connection *conn)
+{
+	struct rspamd_http_connection_private *priv = conn->priv;
+	const struct rspamd_http_context *ctx = priv->ctx;
+
+	priv->connect_timeout = ctx->config.connect_timeout;
+	priv->ssl_timeout = ctx->config.ssl_timeout;
+	priv->write_timeout = ctx->config.write_timeout;
+	priv->read_timeout = ctx->config.read_timeout;
+	priv->ka_ttl_override = 0;
+	priv->ka_idle_override = 0;
+	priv->ka_max_reuse_override = 0;
+	conn->max_size = 0;
+
+	if (priv->peer_key) {
+		rspamd_pubkey_unref(priv->peer_key);
+		priv->peer_key = NULL;
+	}
+
+	if (priv->local_key) {
+		rspamd_keypair_unref(priv->local_key);
+		priv->local_key = NULL;
+	}
+
+	if (conn->type == RSPAMD_HTTP_CLIENT && ctx->client_kp) {
+		priv->local_key = rspamd_keypair_ref(ctx->client_kp);
+	}
+
+	priv->flags &= ~(RSPAMD_HTTP_CONN_FLAG_UNSOLICITED | RSPAMD_HTTP_CONN_FLAG_INTERIM |
+					 RSPAMD_HTTP_CONN_FLAG_ENCRYPTED);
+}
+
 static struct rspamd_http_connection *
 rspamd_http_connection_new_common(struct rspamd_http_context *ctx,
 								  int fd,
@@ -1720,17 +1798,10 @@ rspamd_http_connection_new_common(struct rspamd_http_context *ctx,
 	priv = g_malloc0(sizeof(struct rspamd_http_connection_private));
 	conn->priv = priv;
 	priv->ctx = ctx;
-	/* Initialize staged timeouts and keepalive telemetry */
-	priv->connect_timeout = ctx->config.connect_timeout;
-	priv->ssl_timeout = ctx->config.ssl_timeout;
-	priv->write_timeout = ctx->config.write_timeout;
-	priv->read_timeout = ctx->config.read_timeout;
+	/* Initialize keepalive telemetry */
 	priv->created_ts = (ctx->event_loop ? ev_now(ctx->event_loop) : rspamd_get_ticks(FALSE));
 	priv->last_used_ts = 0;
 	priv->reuse_count = 0;
-	priv->ka_ttl_override = 0;
-	priv->ka_idle_override = 0;
-	priv->ka_max_reuse_override = 0;
 	priv->first_write_done = false;
 	priv->flags = priv_flags;
 
@@ -1739,11 +1810,9 @@ rspamd_http_connection_new_common(struct rspamd_http_context *ctx,
 	}
 	else {
 		priv->cache = ctx->client_kp_cache;
-		if (ctx->client_kp) {
-			priv->local_key = rspamd_keypair_ref(ctx->client_kp);
-		}
 	}
 
+	rspamd_http_connection_set_defaults(conn);
 	rspamd_http_parser_reset(conn);
 	priv->parser.data = conn;
 
@@ -1850,6 +1919,33 @@ rspamd_http_connection_new_client(struct rspamd_http_context *ctx,
 }
 
 struct rspamd_http_connection *
+rspamd_http_connection_reuse_keepalive(struct rspamd_http_context *ctx,
+									   rspamd_http_body_handler_t body_handler,
+									   rspamd_http_error_handler_t error_handler,
+									   rspamd_http_finish_handler_t finish_handler,
+									   const rspamd_inet_addr_t *addr,
+									   const char *host,
+									   unsigned int ssl_flags)
+{
+	struct rspamd_http_connection *conn;
+
+	conn = rspamd_http_context_check_keepalive(ctx, addr, host, ssl_flags);
+
+	if (conn == NULL) {
+		return NULL;
+	}
+
+	/* The pool is shared, so the user before may be of another kind */
+	conn->body_handler = body_handler;
+	conn->error_handler = error_handler;
+	conn->finish_handler = finish_handler;
+
+	rspamd_http_connection_set_defaults(conn);
+
+	return conn;
+}
+
+struct rspamd_http_connection *
 rspamd_http_connection_new_client_keepalive(struct rspamd_http_context *ctx,
 											rspamd_http_body_handler_t body_handler,
 											rspamd_http_error_handler_t error_handler,
@@ -1874,27 +1970,11 @@ rspamd_http_connection_new_client_keepalive(struct rspamd_http_context *ctx,
 		}
 	}
 
-	conn = rspamd_http_context_check_keepalive(ctx, addr, host, ssl_flags);
+	conn = rspamd_http_connection_reuse_keepalive(ctx, body_handler,
+												  error_handler, finish_handler,
+												  addr, host, ssl_flags);
 
 	if (conn) {
-		struct rspamd_http_connection_private *priv = conn->priv;
-
-		/*
-		 * What the request before set for itself does not go on to this
-		 * one: its limits, its timeouts, the key of its peer
-		 */
-		if (priv->peer_key) {
-			rspamd_pubkey_unref(priv->peer_key);
-			priv->peer_key = NULL;
-		}
-
-		priv->connect_timeout = 0;
-		priv->ssl_timeout = 0;
-		priv->write_timeout = 0;
-		priv->read_timeout = 0;
-		priv->flags &= ~(RSPAMD_HTTP_CONN_FLAG_UNSOLICITED | RSPAMD_HTTP_CONN_FLAG_INTERIM);
-		conn->max_size = 0;
-
 		return conn;
 	}
 
@@ -3333,7 +3413,13 @@ void rspamd_http_connection_set_key(struct rspamd_http_connection *conn,
 	struct rspamd_http_connection_private *priv = conn->priv;
 
 	g_assert(key != NULL);
-	priv->local_key = rspamd_keypair_ref(key);
+	key = rspamd_keypair_ref(key);
+
+	if (priv->local_key) {
+		rspamd_keypair_unref(priv->local_key);
+	}
+
+	priv->local_key = key;
 }
 
 void rspamd_http_connection_own_socket(struct rspamd_http_connection *conn)
@@ -3593,6 +3679,10 @@ gboolean rspamd_http_connection_keepalive_is_valid(struct rspamd_http_connection
 	double ttl = (priv->ka_ttl_override > 0 ? priv->ka_ttl_override : default_ttl);
 	unsigned int max_reuse = (priv->ka_max_reuse_override > 0 ? priv->ka_max_reuse_override : default_max_reuse);
 
+	if (priv->ssl && rspamd_ssl_pending(priv->ssl) > 0) {
+		/* Something after the last reply, it is not in the socket any more */
+		return FALSE;
+	}
 	if (ttl > 0 && now_ts - priv->created_ts > ttl) {
 		return FALSE;
 	}

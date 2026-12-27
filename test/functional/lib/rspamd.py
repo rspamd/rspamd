@@ -823,6 +823,21 @@ def Shared_Body_Mapping(process, addr, port):
     return []
 
 
+def Worker_Open_Files(tmpdir, worker):
+    """Return the number of open descriptors of each process of this kind that
+    has written to the log. A crashed worker and the one started instead of it
+    are two processes, the first one has no descriptors."""
+    with open("%s/rspamd.log" % tmpdir, encoding="utf-8", errors="replace") as f:
+        pids = set(re.findall(r"#(\d+)\(%s\)" % re.escape(worker), f.read()))
+    found = {}
+    for pid in pids:
+        try:
+            found[pid] = psutil.Process(int(pid)).num_fds()
+        except psutil.Error:
+            found[pid] = 0
+    return found
+
+
 def Scan_File_V3(filename, metadata=None, **headers):
     """Send a /checkv3 multipart request and set ${SCAN_RESULT}."""
     addr = BuiltIn().get_variable_value("${RSPAMD_LOCAL_ADDR}")

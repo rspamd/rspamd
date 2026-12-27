@@ -95,6 +95,9 @@ class MainHandler(tornado.web.RequestHandler):
         elif path == '/settings':
             self.set_header("Content-Type", "application/json")
             self.write("{\"actions\": { \"reject\": 1.0}, \"symbols\": { \"EXTERNAL_SETTINGS\": 1.0 }}")
+        elif path == '/ping':
+            # A backend of rspamd_proxy, see 141_proxy_keepalive.robot
+            self.write("pong\r\n")
         else:
             raise tornado.web.HTTPError(404)
 
@@ -133,6 +136,16 @@ class MainHandler(tornado.web.RequestHandler):
         elif path == '/settings':
             self.set_header("Content-Type", "application/json")
             self.write("{\"actions\": { \"reject\": 1.0}, \"symbols\": { \"EXTERNAL_SETTINGS\": 1.0 }}")
+        elif path == '/checkv2':
+            # A backend of rspamd_proxy that lets the proxy keep the connection,
+            # Rspamd itself never does that. The client port tells connections
+            # apart. See 141_proxy_keepalive.robot
+            client_port = self.request.connection.context.address[1]
+            print(f"dummy_http.py: {self.request.headers.get('Settings-ID')} "
+                  f"got a message from port {client_port}", file=sys.stderr, flush=True)
+            self.set_header("Connection", "keep-alive")
+            self.set_header("Content-Type", "application/json")
+            self.write('{"action": "no action", "score": 0.0, "required_score": 15.0, "symbols": {}}')
         else:
             raise tornado.web.HTTPError(404)
 
