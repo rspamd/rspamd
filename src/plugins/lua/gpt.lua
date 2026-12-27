@@ -28,10 +28,13 @@ if confighelp then
   # Your key to access the API
   api_key = "xxx";
   # Model name
-  model = "gpt-5-mini"; # or parallel model requests [ "gpt-5-mini", "gpt-4o-mini" ];
+  model = "gpt-6.1-terra"; # or parallel model requests [ "gpt-6.1-terra", "gpt-4o-mini" ];
   # Per-model parameters
   model_parameters = {
-    "gpt-5-mini" = {
+    "gpt-6.1-terra" = {
+    max_completion_tokens = 1000,
+},
+  "gpt-5-mini" = {
       max_completion_tokens = 1000,
     },
     "gpt-5-nano" = {
@@ -175,9 +178,12 @@ local categories_map = {}
 local settings = {
   type = 'openai',
   api_key = nil,
-  model = 'gpt-5-mini', -- or parallel model requests: [ 'gpt-5-mini', 'gpt-4o-mini' ],
+  model = 'gpt-6.1-terra', -- or parallel model requests: [ 'gpt-6.1-terra', 'gpt-4o-mini' ],
   reply_trim_mode = 'replies',
   model_parameters = {
+    ["gpt-6.1-terra"] = {
+      max_completion_tokens = 1000,
+    },
     ["gpt-5-mini"] = {
       max_completion_tokens = 1000,
     },
