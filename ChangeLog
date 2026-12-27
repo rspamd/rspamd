@@ -1,3 +1,75 @@
+4.3.5: 27 Dec 2026
+
+  ** Incompatible changes **
+  * [CritFix] controller: Do not give password-less access (secure_ip or no password set) to browser pages of other sites: a browser needs a page of the controller opened by an IP address, localhost, the machine name or a name from allowed_origins or neighbours; commands that change data need POST if there is no Password header; allowed_origins, if set, limits CORS
+  * [CritFix] controller: Do not trust a forged X-Forwarded-For: all addresses in all X-Forwarded-For lines must be in secure_ip for access without a password, and a request with the Forwarded header always needs one
+  * [Fix] controller: Require the enable password to sign with DKIM and ARC, train neural networks, learn statistics or read server files in a scan, and to dump dynconf (the read-only password was enough)
+  * [Fix] controller: Refuse file and shm sources in query arguments of custom commands
+  * [Fix] controller: Reply with 422 and not 204 when a message cannot be learned (too few or too many tokens, or refused by learn conditions)
+  * [Fix] selectors: Accept only string, double, int, int64 and bool types in pool_var (other types crashed the process)
+  * [Fix] Do not unpack 7z archives in rspamd_archive.unpack and refuse unknown formats (132 bytes could hang a worker for good); packing 7z still works
+  * [Rework] WebUI: Remove inline scripts, handlers and styles for a strict Content-Security-Policy, and use POST to reset history and to delete fuzzy hashes
+
+  ** Features **
+  * [Feature] controller: Send Content-Security-Policy, X-Frame-Options, X-Content-Type-Options and Referrer-Policy, with the frame_ancestors and content_security_policy options
+  * [Feature] proxy: Pass the queue id to the compare script as the third argument, and call the script for /checkv3 (its results were always empty)
+  * [Feature] proxy: Use a valid log tag sent by the client for the whole proxy session, set log_tag in /checkv3 metadata, and build a changed /checkv3 body once for each log tag type
+  * [Feature] proxy: Keep request bodies in anonymous shared memory when neither the default upstream nor a mirror may read them by name (a full /dev/shm killed workers with SIGBUS)
+  * [Feature] pdf: Add the max_message_text_size (16 MB), pdf_message_timeout (twice pdf_process_timeout) and max_message_memory (256 MB) limits for all PDF files of a message
+  * [Feature] Add the html_tag:has_anchor_parent() Lua method
+
+  ** Bug fixes **
+  * [CritFix] fuzzy_check: Fix use after free in learning and deleting by the controller (two silent storages or a client that disconnected early crashed it), and make the reply from the results of all storages
+  * [Fix] fuzzy_check: Do not use a TCP session after its completion, keep the upstream and the address of a TCP connection, and free commands that were not sent
+  * [Fix] fuzzy_check: Report storages that are inactive or not resolved as failed in learning, contact each storage once in learning from Lua, and do not pass 401, 407 and 429 of a storage to the client
+  * [Fix] proxy: Fix a crash on replies of mirrors with keepalive and a leak of one socket per mirror and request with keepalive of the upstream, and use all hosts of a mirror
+  * [Fix] http: Do not mix up requests of different users on a kept connection (early replies, expired timers, encryption state, keys and limits of the previous user)
+  * [Fix] http: Fix use after free when a router closes a connection, a read past the end of a query that ends with `=`, and a truncated inner head of an encrypted reply
+  * [Fix] symcache: Do not use a freed task in the slow rule timer (self-scan proxy in milter mode), and do not take symbols started after 65 seconds for slow rules
+  * [Fix] symcache: Initialise the last profile time and the symbols count
+  * [Fix] upstream: Do not add a revived upstream to the active list twice, and do not skip the next upstream when a failed one is removed during a sequential selection
+  * [Fix] Do not reuse the netmask of the previous element in lists of IP addresses (`fd00::/8, 1.2.3.4` matched 1.0.0.0/8), and treat an address with an invalid mask as a single address (`127.0.0.1/` matched all IPv4)
+  * [Fix] maps: Do not lose or misread entries on the border of two 1 MB reads, and parse the last line of a map with no newline
+  * [Fix] maps: Hide credentials of map URLs in logs, /maps, /plugins/maps and /plugins/dynconf/dump
+  * [Fix] multimap: Keep map ids the same when rules share a map
+  * [Fix] archives: Do not let libarchive list the files of a 7z archive, and limit the size of 7z headers for an archive and for a message (a tiny attachment could hang a worker for good)
+  * [Fix] archives: Read 7z headers as 7-Zip does: repeated and unknown sections, multi-byte ids, eight byte numbers, broken or empty start headers, digests per folder and more than 8192 folders (a sender could hide file names)
+  * [Fix] archives: Mark a 7z archive as unreadable when some of its names are not read, there is data but no header, or it follows other data
+  * [Fix] archives: Avoid repeated scans of 7z name lists and folders and of RAR 5 quick open caches, and fix overflows in 7z stream and digest counts
+  * [Fix] dkim: Check the key type before a public key is decoded, and refuse ECDSA keys with explicit curve parameters
+  * [Fix] dkim: Take the result from the end of a DKIM_TRACE option in whitelist and reputation, use only valid signatures for the reputation whitelist, and put a From domain with `%` into key_table entries as it is
+  * [Fix] smime: Read signed content without decoding certificates, CRLs and signer infos (content was not scanned if one of them was not known)
+  * [Fix] html: Do not read CSS percentage image sizes as pixels
+  * [Fix] html: Join links to a base URL with an IPv6 address correctly, and use only the scheme and host of a base with a path over 2048 bytes
+  * [Fix] html: Read links, base URLs, CSS declarations, button labels and parents of images in fewer passes, and use less memory for links over max_urls
+  * [Fix] url: Read a token with many possible URL starts once, do not keep false candidates in memory, and do not read a port past the end of the text
+  * [Fix] unicode: Normalise the text around rows of more than 30 combining marks, and mark URLs and links with such rows as obscured
+  * [Fix] pdf: Read content streams, object streams, nested strings, page trees, fonts and actions once, and check the time limit while drawing text and searching for URLs
+  * [Fix] pdf: Find text after unclosed or deeply nested brackets, and tell objects with large numbers apart
+  * [Fix] lua_fuzzy: Check attachments with a bad extension for every fuzzy rule, also when their type is not in mime_types
+  * [Fix] rules: Compare whole addresses in HEADER_RCONFIRM_MISMATCH, and do not take a recipient for a Lua pattern in SRS detection of aliases
+  * [Fix] Avoid repeated scans of message data in mime_types, lua_cta, neural, lua_fuzzy, text:lines(), CHECK_MID, RATWARE_MS_HASH, BOGUS_ENCRYPTED_AND_TEXT, has_only_html_part and URL suspect rules
+  * [Fix] Use seeded hash functions for headers, query and ESMTP arguments, milter macros, Content-Id values, HTML and UCL keys, and DKIM and SPF caches
+  * [Fix] ucl: Fix copies and merges of repeated keys, inheriting an enclosing object, prefixes of globbed includes, nested includes in macro arguments, and csexp input with several documents
+  * [Fix] ucl: Read msgpack that is empty or has extension types (`rspamc --msgpack` without metadata was refused), and accept binary strings in msgpack metadata
+  * [Fix] lua: Copy a wrapped UCL object that gets another key, convert binary UCL strings with their length, reserve stack for nested UCL data, and release the networks of a radix map once
+  * [Fix] settings: Merge layers with values that are not strings and keep all values of repeated keys
+  * [Fix] milter: Keep all values of repeated headers in a reply
+  * [Fix] controller: Fix a crash on fuzzy learning, fuzzy hashes and selectors for a GTUBE message (also in `rspamadm mime extract -o oneline`)
+  * [Fix] controller: Escape the text of errors in JSON replies, do not escape strings in plugin replies twice, limit the reason phrase to 1024 bytes, and name the wrong field of a query
+  * [Fix] controller: Use the documented I/O timeout of 60 seconds (it was 60000), and limit the number of results of a map query
+  * [Fix] controller: Allow a scan with options on a neighbour from the web interface
+  * [Fix] history_redis: Limit the stored size of subjects, Message-IDs, addresses and recipient lists, and send errors as text
+  * [Fix] roll_history: Clear the Message-ID in the row of a task without a message
+  * [Fix] WebUI: Do not render data from messages and servers as HTML (a crafted Message-ID could run a script in the session of whoever learned the message)
+  * [Fix] WebUI: Keep unsaved changes when a password is needed, tell why a request is refused with 403, and enable the scan buttons after a refused scan
+  * [Fix] WebUI: Copy and delist only fuzzy hashes in scan results, and limit the height of table cells
+  * [Fix] rspamc: Send POST for stat_reset and fuzzy_delhash, and treat 422 as a reply to a learn command
+  * [Fix] logger: Apply max_tag_len to every log tag (the error buffer, lua_redis, lua_tcp, ssl and expressions cut it to 6 or 7 characters)
+  * [Fix] mime: Do not log broken encodings as errors (one message could push all others out of the errors list)
+  * [Fix] static_embed: Read the config of a model as plain JSON without macros
+  * [Fix] cmake: Set the release base to the current release (4.3.2 to 4.3.4 builds reported a -dev version)
+
 4.3.4: 19 Dec 2026
 
   ** Incompatible changes **
