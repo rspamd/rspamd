@@ -182,6 +182,21 @@ struct rspamd_http_connection *rspamd_http_connection_new_client_keepalive(
 	const char *host);
 
 /**
+ * Takes an idle connection to the address from the keepalive pool and prepares
+ * it for a new request. The reference that the pool had goes to the caller.
+ * @param ssl_flags RSPAMD_HTTP_KEEPALIVE_* flags of the connection
+ * @return connection or NULL if there is nothing to reuse
+ */
+struct rspamd_http_connection *rspamd_http_connection_reuse_keepalive(
+	struct rspamd_http_context *ctx,
+	rspamd_http_body_handler_t body_handler,
+	rspamd_http_error_handler_t error_handler,
+	rspamd_http_finish_handler_t finish_handler,
+	const rspamd_inet_addr_t *addr,
+	const char *host,
+	unsigned int ssl_flags);
+
+/**
  * Creates an ordinary connection using the address specified (if proxy is not set)
  * @param ctx
  * @param body_handler
