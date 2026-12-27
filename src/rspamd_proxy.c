@@ -1531,13 +1531,9 @@ proxy_backend_close_connection(struct rspamd_proxy_backend_connection *conn)
 		}
 
 		if (conn->backend_conn) {
+			/* It owns the socket and closes it when it is freed */
 			rspamd_http_connection_reset(conn->backend_conn);
 			rspamd_http_connection_unref(conn->backend_conn);
-
-			if (!(conn->s && (conn->s->flags & RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE))) {
-				/* Only close socket if we're not using keepalive */
-				close(conn->backend_sock);
-			}
 		}
 
 		conn->flags |= RSPAMD_BACKEND_CLOSED;
@@ -2624,8 +2620,6 @@ proxy_backend_mirror_finish_handler(struct rspamd_http_connection *conn,
 	struct rspamd_proxy_backend_connection *bk_conn = conn->ud;
 	struct rspamd_proxy_session *session;
 	const rspamd_ftok_t *orig_ct;
-	const rspamd_ftok_t *conn_hdr;
-	gboolean is_keepalive = FALSE;
 
 	session = bk_conn->s;
 
@@ -2645,37 +2639,19 @@ proxy_backend_mirror_finish_handler(struct rspamd_http_connection *conn,
 					 bk_conn->name, msg->code);
 	rspamd_upstream_ok(bk_conn->up);
 
-	/* Check if we can use keepalive */
-	conn_hdr = rspamd_http_message_find_header(msg, "Connection");
-	if (conn_hdr) {
-		if (rspamd_substring_search_caseless(conn_hdr->begin, conn_hdr->len,
-											 "keep-alive", 10) != -1) {
-			is_keepalive = TRUE;
-		}
+	if (conn->opts & RSPAMD_HTTP_CLIENT_KEEP_ALIVE) {
+		/*
+		 * After this handler the HTTP library either puts the connection into
+		 * the keepalive pool or closes it, as the reply says. It needs the
+		 * reply for that, so there is no reset here
+		 */
+		bk_conn->flags |= RSPAMD_BACKEND_CLOSED;
+		rspamd_http_connection_unref(conn);
+	}
+	else {
+		proxy_backend_close_connection(bk_conn);
 	}
 
-	if (is_keepalive && (session->flags & RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE) &&
-		bk_conn->up && session->ctx->http_ctx) {
-		/* Store connection in keepalive pool */
-		const char *up_name = rspamd_upstream_name(bk_conn->up);
-		if (up_name) {
-			rspamd_http_context_prepare_keepalive(session->ctx->http_ctx,
-												  conn, rspamd_upstream_addr_cur(bk_conn->up),
-												  up_name, FALSE);
-			rspamd_http_context_push_keepalive(session->ctx->http_ctx,
-											   conn, msg, session->ctx->event_loop);
-
-			msg_debug_session("pushed mirror connection to %s to keepalive pool",
-							  bk_conn->name);
-
-			/* Mark connection as closed without actually closing it */
-			bk_conn->flags |= RSPAMD_BACKEND_CLOSED;
-			REF_RELEASE(bk_conn->s);
-			return 0;
-		}
-	}
-
-	proxy_backend_close_connection(bk_conn);
 	REF_RELEASE(bk_conn->s);
 
 	return 0;
@@ -2690,7 +2666,6 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 	struct rspamd_proxy_backend_connection *bk_conn;
 	struct rspamd_http_message *msg;
 	GError *err = NULL;
-	const rspamd_inet_addr_t *keepalive_addr;
 
 	coin = rspamd_random_double();
 
@@ -2701,186 +2676,6 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			/* No luck */
 			continue;
 		}
-
-		/* Check if we can use keepalive for this mirror */
-		if (m->keepalive && session->ctx->http_ctx) {
-			const char *up_name = NULL;
-			unsigned int port = 0;
-
-			/* Try to find a keepalive connection */
-			if (m->u) {
-				struct upstream *up = rspamd_upstream_get(m->u,
-														  RSPAMD_UPSTREAM_ROUND_ROBIN, NULL, 0);
-				if (up) {
-					up_name = rspamd_upstream_name(up);
-					port = rspamd_inet_address_get_port(rspamd_upstream_addr_cur(up));
-				}
-			}
-
-			if (up_name) {
-				keepalive_addr = rspamd_http_context_has_keepalive(
-					session->ctx->http_ctx, up_name, port, m->ssl);
-
-				if (keepalive_addr) {
-					/* We found a keepalive connection, use it */
-					struct rspamd_http_connection *conn;
-
-					/*
-					 * If this upstream may not receive a shared body then the
-					 * mapped file has to be forwarded inline, which is only
-					 * possible within the configured message size limit.
-					 * Checked before anything is checked out of the keepalive
-					 * pool, so that skipping the mirror is free.
-					 */
-					if (session->fname &&
-						!rspamd_proxy_upstream_allows_shm(session, m->local,
-														  keepalive_addr) &&
-						!proxy_inline_body_fits(session, session->map_len)) {
-						msg_warn_session("skip mirror %s: cannot forward a %uz "
-										 "bytes file inline, the limit is %uz bytes",
-										 m->name, session->map_len,
-										 session->ctx->cfg->max_message);
-
-						continue;
-					}
-
-					conn = rspamd_http_context_check_keepalive(
-						session->ctx->http_ctx,
-						(rspamd_inet_addr_t *) keepalive_addr,
-						up_name,
-						m->ssl);
-
-					if (conn) {
-						/* We have a keepalive connection, set it up */
-						bk_conn = rspamd_mempool_alloc0(session->pool, sizeof(*bk_conn));
-						bk_conn->s = session;
-						bk_conn->name = m->name;
-						bk_conn->timeout = m->timeout;
-
-						if (m->follow_master) {
-							bk_conn->flags |= RSPAMD_BACKEND_FOLLOW_MASTER;
-							bk_conn->timeout = session->ctx->timeout;
-						}
-
-						bk_conn->parser_from_ref = m->parser_from_ref;
-						bk_conn->parser_to_ref = m->parser_to_ref;
-						bk_conn->backend_conn = conn;
-						bk_conn->backend_sock = conn->fd;
-
-						msg = proxy_copy_client_message(session, m->log_tag_type, &err);
-
-						if (msg == NULL) {
-							msg_err_session("cannot copy message to send to a mirror %s: %e",
-											m->name, err);
-							if (err) {
-								g_error_free(err);
-							}
-							/* Taken from the pool for nothing: it is ours to close */
-							rspamd_http_connection_unref(conn);
-							bk_conn->backend_conn = NULL;
-							continue;
-						}
-
-						if (up_name) {
-							rspamd_http_message_remove_header(msg, "Host");
-							rspamd_http_message_add_header(msg, "Host", up_name);
-						}
-						rspamd_http_message_remove_header(msg, "Connection");
-						rspamd_http_message_add_header(msg, "Connection", "keep-alive");
-
-						if (msg->url->len == 0) {
-							msg->url = rspamd_fstring_append(msg->url, "/check", strlen("/check"));
-						}
-
-						if (m->settings_id != NULL) {
-							rspamd_http_message_remove_header(msg, "Settings-ID");
-							rspamd_http_message_add_header(msg, "Settings-ID", m->settings_id);
-						}
-
-						/* Add extra headers if specified */
-						if (m->extra_headers != NULL) {
-							ucl_object_iter_t it = NULL;
-							const ucl_object_t *cur;
-							const char *key, *value;
-
-							while ((cur = ucl_object_iterate(m->extra_headers, &it, true)) != NULL) {
-								key = ucl_object_key(cur);
-								value = ucl_object_tostring(cur);
-
-								if (key != NULL && value != NULL) {
-									rspamd_http_message_remove_header(msg, key);
-									rspamd_http_message_add_header(msg, key, value);
-								}
-							}
-						}
-
-						/* Add log tag based on mirror's configuration */
-						rspamd_proxy_add_log_tag(msg, session, m->log_tag_type);
-
-						/* Add/overwrite IP header with the actual client IP */
-						proxy_add_client_ip_header(msg, session);
-
-						/* Set handlers for the connection */
-						conn->error_handler = proxy_backend_mirror_error_handler;
-						conn->finish_handler = proxy_backend_mirror_finish_handler;
-						conn->ud = bk_conn;
-
-						if (m->key) {
-							msg->peer_key = rspamd_pubkey_ref(m->key);
-						}
-
-						if (rspamd_proxy_upstream_allows_shm(session, m->local,
-															 keepalive_addr)) {
-							if (session->fname) {
-								rspamd_http_message_add_header(msg, "File", session->fname);
-							}
-
-							rspamd_http_connection_write_message_shared(conn,
-																		msg, up_name,
-																		NULL, bk_conn,
-																		bk_conn->timeout);
-						}
-						else {
-							if (session->fname) {
-								rspamd_http_message_drop_shared_body(msg);
-								rspamd_http_message_set_body(msg, session->map, session->map_len);
-							}
-
-							if (m->compress) {
-								proxy_request_compress(msg);
-
-								if (session->client_milter_conn) {
-									rspamd_http_message_add_header(msg, "Content-Type",
-																   "application/octet-stream");
-								}
-							}
-							else {
-								if (session->client_milter_conn) {
-									rspamd_http_message_add_header(msg, "Content-Type",
-																   "text/plain");
-								}
-							}
-
-							rspamd_http_connection_write_message(conn,
-																 msg, up_name, NULL, bk_conn,
-																 bk_conn->timeout);
-						}
-
-						g_ptr_array_add(session->mirror_conns, bk_conn);
-						REF_RETAIN(session);
-						msg_info_session("send request to %s (using keepalive)", m->name);
-
-						/*
-						 * We have found the existing keepalive connection, so we can
-						 * process another mirror
-						 */
-						continue;
-					}
-				}
-			}
-		}
-
-		/* Non-keepalive connection */
 
 		bk_conn = rspamd_mempool_alloc0(session->pool,
 										sizeof(*bk_conn));
@@ -2925,13 +2720,58 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			continue;
 		}
 
-		bk_conn->backend_sock = rspamd_inet_address_connect(up_addr,
-															SOCK_STREAM, TRUE);
+		const char *up_name = rspamd_upstream_name(bk_conn->up);
+		unsigned int ssl_flags = m->ssl ? RSPAMD_HTTP_KEEPALIVE_SSL : 0;
 
-		if (bk_conn->backend_sock == -1) {
-			msg_err_session("cannot connect upstream for %s", m->name);
-			rspamd_upstream_fail(bk_conn->up, TRUE, strerror(errno));
-			continue;
+		if (m->keepalive && up_addr) {
+			bk_conn->backend_conn = rspamd_http_connection_reuse_keepalive(
+				session->ctx->http_ctx,
+				NULL,
+				proxy_backend_mirror_error_handler,
+				proxy_backend_mirror_finish_handler,
+				up_addr, up_name, ssl_flags);
+		}
+
+		gboolean reused = bk_conn->backend_conn != NULL;
+
+		if (reused) {
+			bk_conn->backend_sock = bk_conn->backend_conn->fd;
+		}
+		else {
+			bk_conn->backend_sock = rspamd_inet_address_connect(up_addr,
+																SOCK_STREAM, TRUE);
+
+			if (bk_conn->backend_sock == -1) {
+				msg_err_session("cannot connect upstream for %s", m->name);
+				rspamd_upstream_fail(bk_conn->up, TRUE, strerror(errno));
+				continue;
+			}
+
+			unsigned int http_opts = RSPAMD_HTTP_CLIENT_SIMPLE;
+
+			if (m->ssl) {
+				http_opts |= RSPAMD_HTTP_CLIENT_SSL;
+			}
+
+			if (m->keepalive) {
+				http_opts |= RSPAMD_HTTP_CLIENT_KEEP_ALIVE;
+			}
+
+			bk_conn->backend_conn = rspamd_http_connection_new_client_socket(
+				session->ctx->http_ctx,
+				NULL,
+				proxy_backend_mirror_error_handler,
+				proxy_backend_mirror_finish_handler,
+				http_opts,
+				bk_conn->backend_sock);
+			/* The last reference may be the one of the keepalive pool */
+			rspamd_http_connection_own_socket(bk_conn->backend_conn);
+
+			if (m->keepalive) {
+				rspamd_http_context_prepare_keepalive(session->ctx->http_ctx,
+													  bk_conn->backend_conn,
+													  up_addr, up_name, ssl_flags);
+			}
 		}
 
 		msg = proxy_copy_client_message(session, m->log_tag_type, &err);
@@ -2939,17 +2779,14 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 		if (msg == NULL) {
 			msg_err_session("cannot copy message to send to a mirror %s: %e",
 							m->name, err);
-			if (err) {
-				g_error_free(err);
-			}
+			g_clear_error(&err);
 			/* Selection happened but no request will be sent: retire the
 			 * inflight counter so P2C scoring isn't skewed by abandoned
 			 * picks. */
 			rspamd_upstream_release(bk_conn->up);
+			rspamd_http_connection_unref(bk_conn->backend_conn);
 			continue;
 		}
-
-		const char *up_name = rspamd_upstream_name(bk_conn->up);
 
 		if (up_name) {
 			rspamd_http_message_remove_header(msg, "Host");
@@ -2991,29 +2828,9 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 		/* Add/overwrite IP header with the actual client IP */
 		proxy_add_client_ip_header(msg, session);
 
-		unsigned int http_opts = RSPAMD_HTTP_CLIENT_SIMPLE;
-
-		if (m->ssl) {
-			http_opts |= RSPAMD_HTTP_CLIENT_SSL;
-		}
-
-		bk_conn->backend_conn = rspamd_http_connection_new_client_socket(
-			session->ctx->http_ctx,
-			NULL,
-			proxy_backend_mirror_error_handler,
-			proxy_backend_mirror_finish_handler,
-			http_opts,
-			bk_conn->backend_sock);
-
-		if (bk_conn->backend_conn &&
-			(session->flags & RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE)) {
-			/*
-			 * With keepalive nobody closes the socket by hand: the
-			 * connection may be in the pool, which only drops its
-			 * reference. The connection closes it when it is freed
-			 */
-			rspamd_http_connection_own_socket(bk_conn->backend_conn);
-		}
+		/* The error handler, which releases the session, may be called by a write */
+		g_ptr_array_add(session->mirror_conns, bk_conn);
+		REF_RETAIN(session);
 
 		if (m->key) {
 			msg->peer_key = rspamd_pubkey_ref(m->key);
@@ -3026,7 +2843,7 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			}
 
 			rspamd_http_connection_write_message_shared(bk_conn->backend_conn,
-														msg, rspamd_upstream_name(bk_conn->up), NULL, bk_conn,
+														msg, up_name, NULL, bk_conn,
 														bk_conn->timeout);
 		}
 		else {
@@ -3051,13 +2868,12 @@ proxy_open_mirror_connections(struct rspamd_proxy_session *session)
 			}
 
 			rspamd_http_connection_write_message(bk_conn->backend_conn,
-												 msg, rspamd_upstream_name(bk_conn->up), NULL, bk_conn,
+												 msg, up_name, NULL, bk_conn,
 												 bk_conn->timeout);
 		}
 
-		g_ptr_array_add(session->mirror_conns, bk_conn);
-		REF_RETAIN(session);
-		msg_info_session("send request to %s", m->name);
+		msg_info_session("send request to %s%s", m->name,
+						 reused ? " (using keepalive)" : "");
 	}
 }
 
@@ -3786,6 +3602,8 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 			 * inflight counter so P2C scoring isn't skewed by abandoned
 			 * picks. */
 			rspamd_upstream_release(session->master_conn->up);
+			/* There is no connection to own it yet */
+			close(session->master_conn->backend_sock);
 			goto err; /* No fallback here */
 		}
 
@@ -3814,11 +3632,7 @@ proxy_send_master_message(struct rspamd_proxy_session *session)
 			http_opts,
 			session->master_conn->backend_sock);
 
-		if (session->master_conn->backend_conn &&
-			(session->flags & RSPAMD_PROXY_SESSION_FLAG_USE_KEEPALIVE)) {
-			/* See the mirror connections: nobody else closes this socket */
-			rspamd_http_connection_own_socket(session->master_conn->backend_conn);
-		}
+		rspamd_http_connection_own_socket(session->master_conn->backend_conn);
 
 		session->master_conn->flags &= ~RSPAMD_BACKEND_CLOSED;
 		session->master_conn->parser_from_ref = backend->parser_from_ref;
