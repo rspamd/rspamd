@@ -1455,16 +1455,15 @@ if opts then
           "LEGITIMATE patterns to recognize:\n" ..
           "- Verification emails with time-limited codes are NORMAL and legitimate\n" ..
           "- Transactional emails (receipts, confirmations, password resets) from services\n" ..
-          "- 'Verify email' or 'confirmation code' is NOT automatically phishing\n" ..
-          "- Emails from frequent/known senders (see context) are more trustworthy\n\n" ..
+          "- 'Verify email' or 'confirmation code' is NOT automatically phishing\n\n" ..
           "Flag as SPAM/PHISHING only with MULTIPLE red flags:\n" ..
           "- Urgent threats or fear tactics (account closure, legal action)\n" ..
           "- Domain impersonation or suspicious lookalikes\n" ..
           "- Requests for passwords, SSN, credit card numbers\n" ..
           "- Mismatched URLs pointing to different domains than sender\n" ..
           "- Poor grammar/spelling in supposedly professional emails\n\n" ..
-          "IMPORTANT: If sender is 'frequent' or 'known', reduce phishing probability " ..
-          "unless there are strong contradictory signals.\n\n" ..
+          "Sender frequency describes mailbox history for the From address.\n" ..
+          "Use independent evidence to assess sender trust.\n\n" ..
           "Output ONLY 3 lines:\n" ..
           "1. Numeric score (0.00-1.00)\n" ..
           "2. One-sentence reason citing the strongest indicator\n" ..
@@ -1475,16 +1474,15 @@ if opts then
           "LEGITIMATE patterns to recognize:\n" ..
           "- Verification emails with time-limited codes are NORMAL and legitimate\n" ..
           "- Transactional emails (receipts, confirmations, password resets) from services\n" ..
-          "- 'Verify email' or 'confirmation code' is NOT automatically phishing\n" ..
-          "- Emails from frequent/known senders (see context) are more trustworthy\n\n" ..
+          "- 'Verify email' or 'confirmation code' is NOT automatically phishing\n\n" ..
           "Flag as SPAM/PHISHING only with MULTIPLE red flags:\n" ..
           "- Urgent threats or fear tactics (account closure, legal action)\n" ..
           "- Domain impersonation or suspicious lookalikes\n" ..
           "- Requests for passwords, SSN, credit card numbers\n" ..
           "- Mismatched URLs pointing to different domains than sender\n" ..
           "- Poor grammar/spelling in supposedly professional emails\n\n" ..
-          "IMPORTANT: If sender is 'frequent' or 'known', reduce phishing probability " ..
-          "unless there are strong contradictory signals.\n\n" ..
+          "Sender frequency describes mailbox history for the From address.\n" ..
+          "Use independent evidence to assess sender trust.\n\n" ..
           "DO NOT include any additional text or explanation, output 2 lines ONLY:\n" ..
           "1. Numeric score (0.00-1.00)\n" ..
           "2. One-sentence reason citing the strongest indicator"
