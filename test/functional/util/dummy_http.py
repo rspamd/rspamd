@@ -20,6 +20,9 @@ class MainHandler(tornado.web.RequestHandler):
     MAP_EXPIRING_ETAG = '"map-expiring-v1"'
     MAP_EXPIRING_TTL = 3
 
+    # /error_once: only the first POST fails, see 340_gpt.robot
+    error_once_failed = False
+
     def compute_etag(self):
         # Tornado adds an ETag to every reply on its own and answers 304 when
         # it matches; this map must have no validators at all
@@ -110,7 +113,10 @@ class MainHandler(tornado.web.RequestHandler):
         elif path == '/error_403':
             # Return a 403 HTTP error
             raise tornado.web.HTTPError(403)
-        elif path == '/request':
+        elif path == '/error_once' and not MainHandler.error_once_failed:
+            MainHandler.error_once_failed = True
+            raise tornado.web.HTTPError(403)
+        elif path in ('/request', '/error_once'):
             # Return a string 'hello post'
             self.set_header("Content-Type", "text/plain")
             self.write("hello post")

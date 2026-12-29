@@ -785,7 +785,12 @@ local function insert_results(task, result, sel_part)
 
   local cache_key = redis_cache_key(sel_part)
   if cache_context and cache_key then
-    lua_cache.cache_set(task, cache_key, result, cache_context)
+    if result.model then
+      lua_cache.cache_set(task, cache_key, result, cache_context)
+    else
+      -- No model gave a verdict, so the next scan has to ask again
+      lua_cache.cache_del(task, cache_key, cache_context)
+    end
   end
 
   -- Update long-term user/domain context after classification
@@ -870,7 +875,6 @@ local function check_consensus_and_insert_results(task, results, sel_part)
         model = models_str,
       },
       sel_part)
-    task:insert_result('GPT_UNCERTAIN', 1.0)
   end
 end
 
@@ -893,7 +897,6 @@ local function check_llm_cached(task, content, sel_part, context_snippet)
   end, function(_, err, data)
     if err then
       rspamd_logger.errx(task, 'cannot get cache: %s', err)
-      check_llm_uncached(task, content, sel_part)
     end
 
     if data then
@@ -930,6 +933,7 @@ local function openai_check(task, content, sel_part, context_snippet)
       lua_util.debugm(N, task, "%s: got reply: %s", model, body)
       if code ~= 200 then
         rspamd_logger.errx(task, 'bad reply: %s', body)
+        check_consensus_and_insert_results(task, results, sel_part)
         return
       end
 
@@ -1077,6 +1081,7 @@ local function ollama_check(task, content, sel_part, context_snippet)
       lua_util.debugm(N, task, "%s: got reply: %s", model, body)
       if code ~= 200 then
         rspamd_logger.errx(task, 'bad reply: %s', body)
+        check_consensus_and_insert_results(task, results, sel_part)
         return
       end
 
