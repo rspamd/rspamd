@@ -731,6 +731,15 @@ static const unsigned int max_domain_bytes = 253 * 4;
 static const unsigned int max_dns_label = 63;
 static const unsigned int max_email_user = 64;
 
+/* An encoded comma or semicolon, they separate recipients in a link as well */
+static inline bool
+rspamd_mailto_encoded_separator(const char *p, gsize len)
+{
+	return len > 2 && p[0] == '%' &&
+		   ((p[1] == '2' && (p[2] == 'C' || p[2] == 'c')) ||
+			(p[1] == '3' && (p[2] == 'B' || p[2] == 'b')));
+}
+
 static int
 rspamd_mailto_parse(struct http_parser_url *u,
 					const char *str, gsize len,
@@ -857,6 +866,15 @@ rspamd_mailto_parse(struct http_parser_url *u,
 				SET_U(u, UF_HOST);
 				st = parse_suffix_question;
 			}
+			else if (t == ',' || t == ';' || t == '#' ||
+					 ((parse_flags & RSPAMD_URL_PARSE_HREF) && rspamd_mailto_encoded_separator(p, last - p))) {
+				/* Another recipient or a fragment, the first address is complete */
+				if (p - c > 0) {
+					SET_U(u, UF_HOST);
+					ret = 0;
+				}
+				goto out;
+			}
 			else if (!is_domain(t) && t != '.' && t != '_') {
 				goto out;
 			}
@@ -904,6 +922,10 @@ rspamd_mailto_parse(struct http_parser_url *u,
 			SET_U(u, UF_HOST);
 			ret = 0;
 		}
+	}
+	else if (st == parse_suffix_question && (parse_flags & RSPAMD_URL_PARSE_HREF)) {
+		/* The query is empty, the address is complete; in a text it is a question mark */
+		ret = 0;
 	}
 	else if (st == parse_query) {
 		if (p - c > 0) {

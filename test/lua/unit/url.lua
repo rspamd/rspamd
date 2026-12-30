@@ -492,7 +492,7 @@ context("URL email canonicalisation and dedup", function()
   local cfg = rspamd_util.config_from_ucl(test_helper.default_config(),
       "INIT_URL,INIT_LIBS,INIT_SYMCACHE,INIT_VALIDATE,INIT_PRELOAD_MAPS")
 
-  local function emails_of(mime_type, body)
+  local function emails_of(mime_type, body, raw)
     local msg = string.format(
         "From: s@example.org\r\nTo: r@example.org\r\nSubject: t\r\n" ..
         "MIME-Version: 1.0\r\nContent-Type: %s\r\n\r\n%s\r\n", mime_type, body)
@@ -501,8 +501,22 @@ context("URL email canonicalisation and dedup", function()
     assert(task:process_message(), "failed to process message")
     local out = {}
     for _, u in ipairs(task:get_emails() or {}) do
-      out[#out + 1] = u:get_text()
+      out[#out + 1] = raw and u or u:get_text()
     end
+    return out
+  end
+
+  local function addresses_of(mime_type, body)
+    local out, seen = {}, {}
+    for _, u in ipairs(emails_of(mime_type, body, true)) do
+      local addr = tostring(u)
+      -- An address in a query is also found by the scan of that query
+      if not seen[addr] then
+        seen[addr] = true
+        out[#out + 1] = addr
+      end
+    end
+    table.sort(out)
     return out
   end
 
@@ -534,6 +548,26 @@ context("URL email canonicalisation and dedup", function()
       assert_equal("mailto:addr@example.com", em[1]:match('^[^?]+'))
     end
   end)
+
+  -- Links that mail clients open and that gave no address
+  local mailto_hrefs = {
+    { "mailto:addr@example.com,other@example.org", "addr@example.com" },
+    { "mailto:addr@example.com;other@example.org?subject=a", "addr@example.com" },
+    { "mailto:addr@example.com#fragment", "addr@example.com" },
+    { "mailto:addr@example.com?subject=a,b;c#d", "addr@example.com" },
+    { "mailto:addr@example.com?", "addr@example.com" },
+    { "mailto:addr@example.com%2Cother@example.org", "addr@example.com" },
+    { "mailto:addr@example.com%3b%20other@example.org?subject=a", "addr@example.com" },
+    { "mailto:addr@,other@example.org" },
+  }
+
+  for _, case in ipairs(mailto_hrefs) do
+    test("mailto href: " .. case[1], function()
+      local em = addresses_of("text/html",
+          string.format('<html><body><a href="%s">x</a></body></html>', case[1]))
+      assert_equal(case[2] or '', table.concat(em, ' '))
+    end)
+  end
 
   test("distinct emails are not over-deduped", function()
     local em = emails_of("text/plain", "a@example.com and b@example.org")
