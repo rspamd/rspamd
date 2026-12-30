@@ -524,6 +524,17 @@ context("URL email canonicalisation and dedup", function()
     assert_equal("mailto:addr@example.com", em[1])
   end)
 
+  -- A link with a long query was rejected as a whole, so no rule saw its address
+  test("mailto href with a long query", function()
+    for _, len in ipairs({ 1, 250, 300, 319, 1000, 40000 }) do
+      local em = emails_of("text/html", string.format(
+          '<html><body><a href="mailto:addr@example.com?subject=%s">x</a></body></html>',
+          string.rep('a', len)))
+      assert_equal(1, #em, string.format("no email with a query of %s characters", len))
+      assert_equal("mailto:addr@example.com", em[1]:match('^[^?]+'))
+    end
+  end)
+
   test("distinct emails are not over-deduped", function()
     local em = emails_of("text/plain", "a@example.com and b@example.org")
     assert_equal(2, #em, "expected two distinct emails, got " .. #em)

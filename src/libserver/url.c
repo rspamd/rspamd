@@ -762,7 +762,13 @@ rspamd_mailto_parse(struct http_parser_url *u,
 	while (p < last) {
 		t = *p;
 
-		if (p - str > max_email_user + max_domain_length + 1) {
+		/*
+		 * The text scanner looks for an end from every match, so it must not go
+		 * far. A whole link is read once: the user and the domain have limits of
+		 * their own, and a long query must not hide the address
+		 */
+		if ((parse_flags & RSPAMD_URL_PARSE_CHECK) &&
+			p - str > max_email_user + max_domain_length + 1) {
 			goto out;
 		}
 
