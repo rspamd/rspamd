@@ -740,6 +740,38 @@ rspamd_mailto_encoded_separator(const char *p, gsize len)
 			(p[1] == '3' && (p[2] == 'B' || p[2] == 'b')));
 }
 
+/*
+ * Length of the name (with `=`) if a parameter of a mailto query is a recipient,
+ * the name can be percent encoded
+ */
+static gsize
+rspamd_mailto_recipient_param(const char *p, gsize len)
+{
+	char name[4];
+	gsize i = 0, n = 0;
+
+	while (i < len && n < sizeof(name)) {
+		char t = p[i++];
+
+		if (t == '=') {
+			if ((n == 2 && (memcmp(name, "to", 2) == 0 || memcmp(name, "cc", 2) == 0)) ||
+				(n == 3 && memcmp(name, "bcc", 3) == 0)) {
+				return i;
+			}
+			break;
+		}
+
+		if (t == '%' && len - i >= 2 && g_ascii_isxdigit(p[i]) && g_ascii_isxdigit(p[i + 1])) {
+			t = (char) (g_ascii_xdigit_value(p[i]) * 16 + g_ascii_xdigit_value(p[i + 1]));
+			i += 2;
+		}
+
+		name[n++] = g_ascii_tolower(t);
+	}
+
+	return 0;
+}
+
 static int
 rspamd_mailto_parse(struct http_parser_url *u,
 					const char *str, gsize len,
@@ -749,6 +781,8 @@ rspamd_mailto_parse(struct http_parser_url *u,
 	const char *p = str, *c = str, *last = str + len;
 	char t;
 	int ret = 1;
+	gsize param_len;
+	bool in_query = false; /* The recipient is a parameter of the query */
 	enum {
 		parse_mailto,
 		parse_slash,
@@ -757,6 +791,8 @@ rspamd_mailto_parse(struct http_parser_url *u,
 		parse_prefix_question,
 		parse_destination,
 		parse_equal,
+		parse_bad_address,
+		parse_skip_param,
 		parse_user,
 		parse_at,
 		parse_domain,
@@ -823,8 +859,22 @@ rspamd_mailto_parse(struct http_parser_url *u,
 			}
 			break;
 		case parse_prefix_question:
-			if (t == 't') {
-				/* XXX: accept only to= */
+			if (parse_flags & RSPAMD_URL_PARSE_HREF) {
+				/* Start of a parameter: use the first one that has a recipient */
+				param_len = rspamd_mailto_recipient_param(p, last - p);
+
+				if (param_len > 0) {
+					p += param_len;
+					c = p;
+					in_query = true;
+					st = parse_user;
+				}
+				else {
+					st = parse_skip_param;
+				}
+			}
+			else if (t == 't') {
+				/* In a text other addresses are found by their `@` */
 				st = parse_destination;
 			}
 			else {
@@ -841,19 +891,30 @@ rspamd_mailto_parse(struct http_parser_url *u,
 			c = p;
 			st = parse_user;
 			break;
+		case parse_bad_address:
+			if (!in_query) {
+				goto out;
+			}
+			/* Another parameter of the query can have a valid one */
+			if (u != NULL) {
+				u->field_set &= ~((1 << UF_USERINFO) | (1 << UF_HOST));
+			}
+			st = parse_skip_param;
+			break;
+		case parse_skip_param:
+			if (t == '&') {
+				st = parse_prefix_question;
+			}
+			p++;
+			break;
 		case parse_user:
-			if (t == '@') {
-				if (p - c == 0) {
-					goto out;
-				}
+			if (t == '@' && p - c > 0) {
 				SET_U(u, UF_USERINFO);
 				st = parse_at;
 			}
-			else if (!is_mailsafe(t)) {
-				goto out;
-			}
-			else if (p - c > max_email_user) {
-				goto out;
+			else if (t == '@' || !is_mailsafe(t) || p - c > max_email_user) {
+				st = parse_bad_address;
+				continue;
 			}
 			p++;
 			break;
@@ -862,7 +923,13 @@ rspamd_mailto_parse(struct http_parser_url *u,
 			st = parse_domain;
 			break;
 		case parse_domain:
-			if (t == '?') {
+			if (in_query && p - c == 0 &&
+				(!is_domain(t) || rspamd_mailto_encoded_separator(p, last - p))) {
+				st = parse_bad_address;
+				continue;
+			}
+			else if (t == '?' || (t == '&' && in_query)) {
+				/* The rest of the query follows */
 				SET_U(u, UF_HOST);
 				st = parse_suffix_question;
 			}
@@ -875,11 +942,9 @@ rspamd_mailto_parse(struct http_parser_url *u,
 				}
 				goto out;
 			}
-			else if (!is_domain(t) && t != '.' && t != '_') {
-				goto out;
-			}
-			else if (p - c > max_domain_length) {
-				goto out;
+			else if ((!is_domain(t) && t != '.' && t != '_') || p - c > max_domain_length) {
+				st = parse_bad_address;
+				continue;
 			}
 			p++;
 			break;
