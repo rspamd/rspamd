@@ -28,6 +28,9 @@
 #include <string>
 #include <cstdint>
 #include <unistd.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <atomic>
 #include <chrono>
@@ -36,6 +39,10 @@
 #include "libserver/worker_activity.h"
 #include "lua/lua_common.h"
 #include "libserver/worker_util.h"
+
+extern "C" {
+#include "libserver/logger/logger_private.h"
+}
 
 
 namespace {
@@ -336,6 +343,171 @@ TEST_SUITE("worker_activity")
 		rspamd_worker_activity_read(f.slot, &out);
 		CHECK(out.phase == RSPAMD_WORKER_PHASE_MAP);
 		CHECK(std::string(out.name) == "child");
+	}
+
+	/* What a process has logged, how it died, and whether its worker is dead as well */
+	struct crash_result {
+		std::string log;
+		int status = 0;
+		bool worker_died = false;
+	};
+
+	/* A page that cannot be read or written */
+	static auto bad_page() -> void *
+	{
+		return mmap(nullptr, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	}
+
+	/* Crashes a main process with one worker (or a bad pointer to it); it logs by `log_fn` */
+	static auto crash_main_process(decltype(rspamd_logger_funcs::log) log_fn, int *log_fd,
+								   bool bad_worker = false) -> crash_result
+	{
+		crash_result res;
+		int out[2], alive[2];
+
+		REQUIRE(pipe(out) == 0);
+		REQUIRE(pipe(alive) == 0);
+		const auto pid = fork();
+		REQUIRE(pid != -1);
+
+		if (pid == 0) {
+			struct rspamd_main srv{};
+			struct rspamd_worker worker{};
+			struct rspamd_logger_s logger{};
+			struct rlimit no_core{};
+
+			setrlimit(RLIMIT_CORE, &no_core);
+			close(out[0]);
+			close(alive[0]);
+			/* A crash that never ends is an error, not a hang of the test */
+			alarm(30);
+			/* The test runner has its own handler, the worker must not inherit it */
+			signal(SIGTERM, SIG_DFL);
+			worker.pid = fork();
+
+			if (worker.pid == -1) {
+				/* It would be kill(-1) */
+				_exit(1);
+			}
+
+			if (worker.pid == 0) {
+				close(out[1]);
+				alarm(30);
+				pause();
+				_exit(0);
+			}
+
+			close(alive[1]);
+			*log_fd = out[1];
+			logger.log_level = G_LOG_LEVEL_DEBUG;
+			logger.process_type = "main";
+			logger.pid = getpid();
+			logger.ops.log = log_fn;
+			rspamd_log_set_default_logger(&logger);
+			srv.pid = getpid();
+			srv.workers = g_hash_table_new(g_direct_hash, g_direct_equal);
+			g_hash_table_insert(srv.workers, GSIZE_TO_POINTER(worker.pid),
+								bad_worker ? bad_page() : &worker);
+			rspamd_set_crash_handler(&srv);
+			raise(SIGSEGV);
+			_exit(0);
+		}
+
+		close(out[1]);
+		close(alive[1]);
+
+		char buf[4096];
+		ssize_t r;
+
+		/* Do not collect gigabytes of repeated reports */
+		while (res.log.size() < 1024 * 1024 && (r = read(out[0], buf, sizeof(buf))) > 0) {
+			res.log.append(buf, r);
+		}
+
+		if (res.log.size() >= 1024 * 1024) {
+			kill(pid, SIGKILL);
+		}
+
+		close(out[0]);
+		REQUIRE(waitpid(pid, &res.status, 0) == pid);
+
+		/* The other end is closed when the worker is dead */
+		struct pollfd pfd{
+			alive[0], POLLIN, 0};
+		res.worker_died = poll(&pfd, 1, 5000) == 1;
+		close(alive[0]);
+
+		return res;
+	}
+
+	static int crash_log_fd = -1;
+
+	static bool crash_log_line(const char *, const char *, const char *, int,
+							   const char *message, gsize mlen, rspamd_logger_t *, gpointer)
+	{
+		return write(crash_log_fd, message, mlen) > 0 && write(crash_log_fd, "\n", 1) > 0;
+	}
+
+	TEST_CASE("crash is reported once and kills with the same signal")
+	{
+		const auto res = crash_main_process(crash_log_line, &crash_log_fd);
+
+		const std::string first = "caught fatal signal", last = "please see Rspamd FAQ";
+		CHECK(res.log.find(first) == 0);
+		CHECK(res.log.rfind(first) == 0);
+		CHECK(res.log.find(last) != std::string::npos);
+		CHECK(WIFSIGNALED(res.status));
+		CHECK(WTERMSIG(res.status) == SIGSEGV);
+		CHECK(res.worker_died);
+	}
+
+	TEST_CASE("crash of the crash report is not reported again")
+	{
+		/* As if the heap was broken: whatever the report does ends in abort() */
+		const auto res = crash_main_process([](const char *, const char *, const char *, int,
+											   const char *, gsize, rspamd_logger_t *, gpointer) -> bool {
+			if (write(crash_log_fd, "x", 1) == 1) {
+				abort();
+			}
+			return false;
+		},
+											&crash_log_fd);
+
+		CHECK(res.log == "x");
+		CHECK(WIFSIGNALED(res.status));
+		CHECK(WTERMSIG(res.status) == SIGABRT);
+		CHECK(res.worker_died);
+	}
+
+	TEST_CASE("crash of the crash report by the same signal")
+	{
+		/* The handler must be entered again, otherwise the worker is not stopped */
+		const auto res = crash_main_process([](const char *, const char *, const char *, int,
+											   const char *, gsize, rspamd_logger_t *, gpointer) -> bool {
+			if (write(crash_log_fd, "x", 1) == 1) {
+				*(volatile char *) bad_page() = 1;
+			}
+			return false;
+		},
+											&crash_log_fd);
+
+		CHECK(res.log == "x");
+		CHECK(WIFSIGNALED(res.status));
+		/* Darwin has SIGBUS for that */
+		CHECK((WTERMSIG(res.status) == SIGSEGV || WTERMSIG(res.status) == SIGBUS));
+		CHECK(res.worker_died);
+	}
+
+	TEST_CASE("crash after the crash report does not lose or repeat it")
+	{
+		const auto res = crash_main_process(crash_log_line, &crash_log_fd, true);
+
+		const std::string first = "caught fatal signal", last = "please see Rspamd FAQ";
+		CHECK(res.log.find(first) == 0);
+		CHECK(res.log.rfind(first) == 0);
+		CHECK(res.log.find(last) != std::string::npos);
+		CHECK(WIFSIGNALED(res.status));
+		CHECK((WTERMSIG(res.status) == SIGSEGV || WTERMSIG(res.status) == SIGBUS));
 	}
 
 	TEST_CASE("cross-process reader sees coherent snapshots")

@@ -2546,6 +2546,15 @@ rspamd_crash_lua_start(void)
 	return TRUE;
 }
 
+/*
+ * The report of a crash may crash as well, e.g. abort() in malloc() of a broken
+ * heap, and that enters the handler again. A step that has been started is not
+ * repeated, so there are two more entries at most
+ */
+static volatile sig_atomic_t crash_stage = 0;
+#define CRASH_STAGE_REPORT 1
+#define CRASH_STAGE_PROPAGATE 2
+
 static void
 rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 {
@@ -2585,6 +2594,22 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 		return;
 	}
 
+	if (crash_stage >= CRASH_STAGE_REPORT) {
+		goto propagate;
+	}
+
+	crash_stage = CRASH_STAGE_REPORT;
+
+	/*
+	 * This signal is blocked now, and a fault with a blocked signal kills at
+	 * once: let it come here again, the workers must be stopped in any case
+	 */
+	sigset_t set;
+
+	sigemptyset(&set);
+	sigaddset(&set, sig);
+	sigprocmask(SIG_UNBLOCK, &set, NULL);
+
 	if (aborted_by_main) {
 		msg_err("worker was aborted by the main process (SIGABRT) after lost heartbeats, "
 				"pid: %P; the trace below shows where it was stuck",
@@ -2612,7 +2637,10 @@ rspamd_crash_sig_handler(int sig, siginfo_t *info, void *ctx)
 				"fill a bug report");
 	}
 
-	if (saved_main) {
+propagate:
+	if (saved_main && crash_stage < CRASH_STAGE_PROPAGATE) {
+		crash_stage = CRASH_STAGE_PROPAGATE;
+
 		if (pid == saved_main->pid) {
 			/*
 			 * Main process has crashed, propagate crash further to trigger
