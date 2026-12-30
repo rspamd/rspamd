@@ -51,7 +51,7 @@ local function set_env(opts, env)
   if opts.env then
     for _, fname in ipairs(opts.env) do
       for kv in assert(io.open(fname)):lines() do
-        if not kv:match('%s*#.*') then
+        if not kv:match('^%s*#') then
           local k, v = kv:match('([^=%s]+)%s*=%s*(.+)')
 
           if k and v then
@@ -65,7 +65,7 @@ local function set_env(opts, env)
   end
 
   if opts.lua_env then
-    for _, fname in ipairs(opts.env) do
+    for _, fname in ipairs(opts.lua_env) do
       local ret, res_or_err = pcall(loadfile(fname))
 
       if not ret then
@@ -110,13 +110,13 @@ local function handler(args)
     if opts.inplace then
       local nfile = string.format('%s.new', fname)
       local out = assert(io.open(nfile, 'w'))
-      out:write(content)
+      out:write(res)
       out:close()
       os.rename(nfile, fname)
     elseif opts.suffix then
-      local nfile = string.format('%s.%s', opts.suffix)
+      local nfile = string.format('%s.%s', fname, opts.suffix)
       local out = assert(io.open(nfile, 'w'))
-      out:write(content)
+      out:write(res)
       out:close()
     else
       io.write(res)
