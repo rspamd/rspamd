@@ -18,7 +18,7 @@
 #include "libserver/http/http_connection.h"
 #include "libserver/http/http_private.h"
 #include "libserver/cfg_file.h"
-#include "rspamdclient.h"
+#include "rspamdclient.hxx"
 #include "unix-std.h"
 
 #include <vector>
@@ -326,8 +326,9 @@ struct rspamc_command {
 	gboolean is_controller;
 	gboolean is_privileged;
 	gboolean need_input;
-	/* See rspamd_client_command_flags */
-	unsigned int flags = RSPAMD_CLIENT_COMMAND_DEFAULT;
+	/* See rspamd::client::request_v2 */
+	bool learn = false;
+	bool post = false;
 
 	void (*command_output_func)(FILE *, ucl_object_t *obj);
 };
@@ -350,7 +351,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
-		.flags = RSPAMD_CLIENT_COMMAND_LEARN,
+		.learn = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_LEARN_HAM,
@@ -360,7 +361,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
-		.flags = RSPAMD_CLIENT_COMMAND_LEARN,
+		.learn = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_LEARN_CLASS,
@@ -370,7 +371,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = TRUE,
-		.flags = RSPAMD_CLIENT_COMMAND_LEARN,
+		.learn = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_NEURAL_LEARN,
@@ -410,7 +411,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = FALSE,
-		.flags = RSPAMD_CLIENT_COMMAND_POST,
+		.post = true,
 		.command_output_func = nullptr},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_STAT,
@@ -430,7 +431,7 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_controller = TRUE,
 		.is_privileged = TRUE,
 		.need_input = FALSE,
-		.flags = RSPAMD_CLIENT_COMMAND_POST,
+		.post = true,
 		.command_output_func = rspamc_stat_output},
 	rspamc_command{
 		.cmd = RSPAMC_COMMAND_COUNTERS,
@@ -468,11 +469,6 @@ static const constexpr auto rspamc_commands = rspamd::array_of(
 		.is_privileged = TRUE,
 		.need_input = FALSE,
 		.command_output_func = nullptr});
-
-struct rspamc_callback_data {
-	struct rspamc_command cmd;
-	std::string filename;
-};
 
 template<typename T>
 static constexpr auto emphasis_argument(const T &arg) -> auto
@@ -760,25 +756,9 @@ read_cmd_line(int *argc, char ***argv)
 }
 
 static auto
-add_client_header(GQueue *opts, const char *hn, const char *hv) -> void
+add_client_header(rspamd::client::header_list &opts, std::string_view hn, std::string_view hv) -> void
 {
-	g_assert(hn != nullptr);
-	g_assert(hv != nullptr);
-	auto *nhdr = g_new(rspamd_http_client_header, 1);
-	nhdr->name = g_strdup(hn);
-	nhdr->value = g_strdup(hv);
-	g_queue_push_tail(opts, (void *) nhdr);
-}
-
-static auto
-add_client_header(GQueue *opts, std::string_view hn, std::string_view hv) -> void
-{
-	auto *nhdr = g_new(rspamd_http_client_header, 1);
-	nhdr->name = g_new(char, hn.size() + 1);
-	rspamd_strlcpy(nhdr->name, hn.data(), hn.size() + 1);
-	nhdr->value = g_new(char, hv.size() + 1);
-	rspamd_strlcpy(nhdr->value, hv.data(), hv.size() + 1);
-	g_queue_push_tail(opts, (void *) nhdr);
+	opts.emplace_back(hn, hv);
 }
 
 static auto
@@ -914,7 +894,7 @@ print_commands_list()
 }
 
 static void
-add_options(GQueue *opts)
+add_options(rspamd::client::header_list &opts)
 {
 	std::string flagbuf;
 
@@ -1832,22 +1812,25 @@ rspamc_output_headers(FILE *out, struct rspamd_http_message *msg)
 }
 
 static void
-rspamc_mime_output(FILE *out, ucl_object_t *result, GString *input,
-				   double time, GError *err)
+rspamc_mime_output(FILE *out, ucl_object_t *result, std::string_view input,
+				   double time, std::string_view error)
 {
 	const char *action = "no action", *line_end = "\r\n", *p;
 	double score = 0.0, required_score = 0.0;
 	gboolean is_spam = FALSE;
 	auto nl_type = RSPAMD_TASK_NEWLINES_CRLF;
 
-	auto headers_pos = rspamd_string_find_eoh(input, nullptr);
+	GString tmp;
+	tmp.str = const_cast<char *>(input.data());
+	tmp.len = input.size();
+	auto headers_pos = rspamd_string_find_eoh(&tmp, nullptr);
 
 	if (headers_pos == -1) {
 		rspamc_print(stderr, "cannot find end of headers position");
 		return;
 	}
 
-	p = input->str + headers_pos;
+	p = input.data() + headers_pos;
 
 	if (headers_pos > 1 && *(p - 1) == '\n') {
 		if (headers_pos > 2 && *(p - 2) == '\r') {
@@ -2012,8 +1995,6 @@ rspamc_mime_output(FILE *out, ucl_object_t *result, GString *input,
 						   json_header_encoded, line_end);
 			g_free(json_header_encoded);
 		}
-
-		ucl_object_unref(result);
 	}
 	else {
 		fmt::format_to(std::back_inserter(added_headers), "X-Spam-Scanner: {}{}",
@@ -2021,30 +2002,31 @@ rspamc_mime_output(FILE *out, ucl_object_t *result, GString *input,
 		fmt::format_to(std::back_inserter(added_headers), "X-Spam-Scan-Time: {:.3f}{}",
 					   time, line_end);
 		fmt::format_to(std::back_inserter(added_headers), "X-Spam-Error: {}{}",
-					   err->message, line_end);
+					   error, line_end);
 	}
 
 	/* Write message */
 	/* Original headers */
-	rspamc_print(out, "{}", std::string_view{input->str, (std::size_t) headers_pos});
+	rspamc_print(out, "{}", input.substr(0, headers_pos));
 	/* Added headers */
 	rspamc_print(out, "{}", added_headers);
-	/* Message body */
-	rspamc_print(out, "{}", input->str + headers_pos);
+	/* Message body, up to the first zero byte */
+	auto message_body = input.substr(headers_pos);
+	rspamc_print(out, "{}", message_body.substr(0, message_body.find('\0')));
 }
 
 static void
 rspamc_client_execute_cmd(const struct rspamc_command &cmd, ucl_object_t *result,
-						  GString *input, double time, GError *err)
+						  std::optional<std::string_view> input, double time, std::string_view error)
 {
 	char **eargv;
 	int eargc, infd, outfd, errfd;
 	GError *exec_err = nullptr;
 	GPid cld;
 
-	if (!g_shell_parse_argv(execute, &eargc, &eargv, &err)) {
-		rspamc_print(stderr, "Cannot execute {}: {}", execute, err->message);
-		g_error_free(err);
+	if (!g_shell_parse_argv(execute, &eargc, &eargv, &exec_err)) {
+		rspamc_print(stderr, "Cannot execute {}: {}", execute, exec_err->message);
+		g_error_free(exec_err);
 
 		return;
 	}
@@ -2063,7 +2045,7 @@ rspamc_client_execute_cmd(const struct rspamc_command &cmd, ucl_object_t *result
 		auto *out = fdopen(infd, "w");
 
 		if (cmd.cmd == RSPAMC_COMMAND_SYMBOLS && mime_output && input) {
-			rspamc_mime_output(out, result, input, time, err);
+			rspamc_mime_output(out, result, *input, time, error);
 		}
 		else if (result) {
 			if (ucl_reply || cmd.command_output_func == nullptr) {
@@ -2083,11 +2065,9 @@ rspamc_client_execute_cmd(const struct rspamc_command &cmd, ucl_object_t *result
 			else {
 				cmd.command_output_func(out, result);
 			}
-
-			ucl_object_unref(result);
 		}
 		else {
-			rspamc_print(out, "{}\n", err->message);
+			rspamc_print(out, "{}\n", error);
 		}
 
 		fflush(out);
@@ -2098,49 +2078,36 @@ rspamc_client_execute_cmd(const struct rspamc_command &cmd, ucl_object_t *result
 }
 
 static void
-rspamc_client_cb(struct rspamd_client_connection *conn,
-				 struct rspamd_http_message *msg,
-				 const char *name, ucl_object_t *result, GString *input,
-				 gpointer ud, double start_time, double send_time,
-				 const char *body, gsize bodylen,
-				 GError *err)
+rspamc_client_cb(const struct rspamc_command &cmd, const std::string &filename,
+				 const rspamd::client::response &resp)
 {
-	struct rspamc_callback_data *cbdata = (struct rspamc_callback_data *) ud;
 	FILE *out = stdout;
 	double finish = rspamd_get_ticks(FALSE), diff;
+	auto *result = resp.result ? resp.result->get() : nullptr;
+	auto error = resp.result ? std::string_view{} : resp.result.error().error_message;
+	const auto &body = resp.body;
 
-	auto &cmd = cbdata->cmd;
-
-	if (send_time > 0) {
-		diff = finish - send_time;
+	if (resp.send_time > 0) {
+		diff = finish - resp.send_time;
 	}
 	else {
-		diff = finish - start_time;
+		diff = finish - resp.start_time;
 	}
 
 	if (execute) {
 		/* Pass all to the external command */
-		rspamc_client_execute_cmd(cmd, result, input, diff, err);
+		rspamc_client_execute_cmd(cmd, result, resp.input, diff, error);
 	}
 	else {
 
-		if (cmd.cmd == RSPAMC_COMMAND_SYMBOLS && mime_output && input) {
-			if (body) {
-				GString tmp;
-
-				tmp.str = (char *) body;
-				tmp.len = bodylen;
-				rspamc_mime_output(out, result, &tmp, diff, err);
-			}
-			else {
-				rspamc_mime_output(out, result, input, diff, err);
-			}
+		if (cmd.cmd == RSPAMC_COMMAND_SYMBOLS && mime_output && resp.input) {
+			rspamc_mime_output(out, result, body ? *body : *resp.input, diff, error);
 		}
 		else {
 			if (cmd.need_input && !json) {
 				if (!compact && !humanreport) {
 					rspamc_print(out, "Results for file: {} ({:.3} seconds)\n",
-								 emphasis_argument(cbdata->filename), diff);
+								 emphasis_argument(filename), diff);
 				}
 			}
 			else {
@@ -2151,13 +2118,13 @@ rspamc_client_cb(struct rspamd_client_connection *conn,
 			}
 
 			if (result != nullptr) {
-				if (headers && msg != nullptr) {
-					rspamc_output_headers(out, msg);
+				if (headers && resp.msg != nullptr) {
+					rspamc_output_headers(out, resp.msg);
 				}
 				if (ucl_reply || cmd.command_output_func == nullptr) {
 					if (cmd.need_input) {
 						ucl_object_insert_key(result,
-											  ucl_object_fromstring(cbdata->filename.c_str()),
+											  ucl_object_fromstring(filename.c_str()),
 											  "filename", 0,
 											  false);
 					}
@@ -2190,7 +2157,7 @@ rspamc_client_cb(struct rspamd_client_connection *conn,
 						/* Save body to file */
 						FILE *body_file = fopen(output_body, "wb");
 						if (body_file) {
-							if (fwrite(body, 1, bodylen, body_file) != bodylen) {
+							if (fwrite(body->data(), 1, body->size(), body_file) != body->size()) {
 								rspamc_print(stderr, "Failed to write body to file {}: {}\n",
 											 output_body, strerror(errno));
 							}
@@ -2206,24 +2173,27 @@ rspamc_client_cb(struct rspamd_client_connection *conn,
 					}
 					else {
 						/* Print to stdout */
-						rspamc_print(out, "\nNew body:\n{}\n",
-									 std::string_view{body, bodylen});
+						rspamc_print(out, "\nNew body:\n{}\n", *body);
 					}
 				}
-
-				ucl_object_unref(result);
 			}
-			else if (err != nullptr) {
-				rspamc_print(out, "{}\n", err->message);
+			else {
+				rspamc_print(out, "{}\n", error);
 
-				if (json && msg != nullptr) {
+				if (json && resp.msg != nullptr) {
 					gsize rawlen;
 
-					auto *raw_body = rspamd_http_message_get_body(msg, &rawlen);
+					auto *raw_body = rspamd_http_message_get_body(resp.msg, &rawlen);
 
 					if (raw_body) {
 						/* We can also output the resulting json */
-						rspamc_print(out, "{}\n", std::string_view{raw_body, (std::size_t) (rawlen - bodylen)});
+						auto raw_json = std::string_view{raw_body, rawlen};
+
+						/* A decompressed body may be longer than all that was received */
+						if (body && body->size() <= rawlen) {
+							raw_json.remove_suffix(body->size());
+						}
+						rspamc_print(out, "{}\n", raw_json);
 					}
 				}
 			}
@@ -2233,22 +2203,17 @@ rspamc_client_cb(struct rspamd_client_connection *conn,
 		fflush(out);
 	}
 
-	rspamd_client_destroy(conn);
-	delete cbdata;
-
-	if (err) {
+	if (!resp.result) {
 		retcode = EXIT_FAILURE;
 	}
 }
 
 static void
-rspamc_process_input(struct ev_loop *ev_base, const struct rspamc_command &cmd,
-					 FILE *in, const std::string &name, GQueue *attrs)
+rspamc_process_input(const struct rspamc_command &cmd,
+					 FILE *in, const std::string &name, const rspamd::client::header_list &attrs)
 {
-	struct rspamd_client_connection *conn;
 	const char *p;
 	uint16_t port;
-	GError *err = nullptr;
 	std::string hostbuf;
 	std::string path_override;
 
@@ -2314,12 +2279,12 @@ rspamc_process_input(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 		}
 	}
 
-	conn = rspamd_client_init(http_ctx, ev_base, hostbuf.c_str(), port, timeout, pubkey);
+	auto conn = rspamd::client::connect(http_ctx, hostbuf.c_str(), port, timeout, pubkey);
 
 	if (conn != nullptr) {
-		auto *cbdata = new rspamc_callback_data;
-		cbdata->cmd = cmd;
-		cbdata->filename = name;
+		auto cb = [cmd, name](const rspamd::client::response &resp) {
+			rspamc_client_cb(cmd, name, resp);
+		};
 
 		if (protocol_v3 && cmd.need_input &&
 			(cmd.cmd == RSPAMC_COMMAND_SYMBOLS || cmd.cmd == RSPAMC_COMMAND_CHECK)) {
@@ -2440,31 +2405,29 @@ rspamc_process_input(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 				}
 			}
 
-			rspamd_client_command_v3(conn, "checkv3", metadata, in,
-									 rspamc_client_cb, cbdata, compressed,
-									 msgpack_mode,
-									 cbdata->filename.c_str(), &err);
+			/* A message that cannot be sent is skipped without a word, here and below */
+			rspamd::client::send(std::move(conn),
+								 rspamd::client::request_v3{
+									 .path = "checkv3",
+									 .metadata = metadata,
+									 .in = in,
+									 .compressed = bool(compressed),
+									 .msgpack = bool(msgpack_mode)},
+								 std::move(cb));
 			ucl_object_unref(metadata);
 		}
-		else if (cmd.need_input) {
-			const char *path = path_override.empty() ? cmd.path : path_override.c_str();
-			rspamd_client_command(conn, path, attrs, in, rspamc_client_cb,
-								  cbdata, compressed, dictionary, cbdata->filename.c_str(),
-								  cmd.flags, &err);
-		}
 		else {
-			const char *path = path_override.empty() ? cmd.path : path_override.c_str();
-			rspamd_client_command(conn,
-								  path,
-								  attrs,
-								  nullptr,
-								  rspamc_client_cb,
-								  cbdata,
-								  compressed,
-								  dictionary,
-								  cbdata->filename.c_str(),
-								  cmd.flags,
-								  &err);
+			rspamd::client::send(std::move(conn),
+								 rspamd::client::request_v2{
+									 .path = path_override.empty() ? std::string_view{cmd.path} : path_override,
+									 .headers = attrs,
+									 .in = cmd.need_input ? in : nullptr,
+									 .filename = name.c_str(),
+									 .compressed = bool(compressed),
+									 .dictionary = dictionary,
+									 .learn = cmd.learn,
+									 .post = cmd.post},
+								 std::move(cb));
 		}
 	}
 	else {
@@ -2508,7 +2471,7 @@ rspamd_dirent_size(DIR *dirp)
 
 static void
 rspamc_process_dir(struct ev_loop *ev_base, const struct rspamc_command &cmd,
-				   const std::string &name, GQueue *attrs)
+				   const std::string &name, const rspamd::client::header_list &attrs)
 {
 	static auto cur_req = 0;
 	auto *d = opendir(name.c_str());
@@ -2596,7 +2559,7 @@ rspamc_process_dir(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 					continue;
 				}
 
-				rspamc_process_input(ev_base, cmd, in, fpath, attrs);
+				rspamc_process_input(cmd, in, fpath, attrs);
 				cur_req++;
 				fclose(in);
 
@@ -2618,28 +2581,13 @@ rspamc_process_dir(struct ev_loop *ev_base, const struct rspamc_command &cmd,
 }
 
 
-static void
-rspamc_kwattr_free(gpointer p)
-{
-	struct rspamd_http_client_header *h = (struct rspamd_http_client_header *) p;
-
-	g_free(h->value);
-	g_free(h->name);
-	g_free(h);
-}
-
 /* Fetch /controller/neural/config once per run and populate neural_cfg_loaded
  * and neural_rule_requires_scan map. */
-static void rspamc_neural_config_cb(struct rspamd_client_connection *conn,
-									struct rspamd_http_message *msg,
-									const char *name, ucl_object_t *result, GString *input,
-									gpointer ud, double start_time, double send_time,
-									const char *body, gsize bodylen,
-									GError *err)
+static void rspamc_neural_config_cb(const rspamd::client::response &resp)
 {
 	/* Populate map: data.rules[rule].requires_scan */
-	if (result != nullptr) {
-		const auto *data = ucl_object_lookup(result, "data");
+	if (resp.result) {
+		const auto *data = ucl_object_lookup(resp.result->get(), "data");
 		if (data && ucl_object_type(data) == UCL_OBJECT) {
 			const auto *rules = ucl_object_lookup(data, "rules");
 			if (rules && ucl_object_type(rules) == UCL_OBJECT) {
@@ -2657,30 +2605,26 @@ static void rspamc_neural_config_cb(struct rspamd_client_connection *conn,
 				neural_cfg_loaded = true;
 			}
 		}
-		ucl_object_unref(result);
 	}
-	else if (err) {
+	else {
 		/* Do not fail the whole run if config not available;
 		 * fall back to scan-based learning (requires_scan=true default) */
 		neural_cfg_loaded = false;
 		if (!json && !compact) {
 			rspamc_print(stderr, "Note: could not fetch neural config ({}); "
 								 "using scan-based learning\n",
-						 err->message);
+						 resp.result.error().error_message);
 		}
 	}
-
-	rspamd_client_destroy(conn);
 }
 
 static void
-rspamc_fetch_neural_config(struct ev_loop *ev_base, GQueue *attrs)
+rspamc_fetch_neural_config(const rspamd::client::header_list &attrs)
 {
 	/* Build connection to controller port */
 	const char *p;
 	uint16_t port;
 	std::string hostbuf;
-	GError *err = nullptr;
 
 	if (connect_str[0] == '[') {
 		p = strrchr(connect_str, ']');
@@ -2726,26 +2670,24 @@ rspamc_fetch_neural_config(struct ev_loop *ev_base, GQueue *attrs)
 		port = DEFAULT_CONTROL_PORT;
 	}
 
-	auto *conn = rspamd_client_init(http_ctx, ev_base, hostbuf.c_str(), port, timeout, pubkey);
+	auto conn = rspamd::client::connect(http_ctx, hostbuf.c_str(), port, timeout, pubkey);
 	if (conn != nullptr) {
 		/* Minimal headers; reuse attrs so users can pass Password, etc. */
-		rspamd_client_command(conn,
-							  "/plugins/neural/config",
-							  attrs,
-							  nullptr,
-							  rspamc_neural_config_cb,
-							  nullptr,
-							  compressed,
-							  dictionary,
-							  "neural_config",
-							  RSPAMD_CLIENT_COMMAND_DEFAULT,
-							  &err);
+		rspamd::client::send(std::move(conn),
+							 rspamd::client::request_v2{
+								 .path = "/plugins/neural/config",
+								 .headers = attrs,
+								 .in = nullptr,
+								 .filename = "neural_config",
+								 .compressed = bool(compressed),
+								 .dictionary = dictionary},
+							 rspamc_neural_config_cb);
 	}
 }
 
 int main(int argc, char **argv, char **env)
 {
-	auto *kwattrs = g_queue_new();
+	rspamd::client::header_list kwattrs;
 
 	std::locale::global(std::locale(""));
 	read_cmd_line(&argc, &argv);
@@ -2862,7 +2804,7 @@ int main(int argc, char **argv, char **env)
 
 	/* Preload neural config once if we are going to use neural_learn */
 	if (cmd.cmd == RSPAMC_COMMAND_NEURAL_LEARN && !neural_cfg_loaded) {
-		rspamc_fetch_neural_config(event_loop, kwattrs);
+		rspamc_fetch_neural_config(kwattrs);
 		/* Drive loop once to complete config request */
 		ev_loop(event_loop, 0);
 	}
@@ -2870,10 +2812,10 @@ int main(int argc, char **argv, char **env)
 	if (start_argc == argc && files_list == nullptr) {
 		/* Do command without input or with stdin */
 		if (empty_input) {
-			rspamc_process_input(event_loop, cmd, nullptr, "empty", kwattrs);
+			rspamc_process_input(cmd, nullptr, "empty", kwattrs);
 		}
 		else {
-			rspamc_process_input(event_loop, cmd, in, "stdin", kwattrs);
+			rspamc_process_input(cmd, in, "stdin", kwattrs);
 		}
 	}
 	else {
@@ -2929,7 +2871,7 @@ int main(int argc, char **argv, char **env)
 						rspamc_print(stderr, "cannot open file {}\n", file);
 						exit(EXIT_FAILURE);
 					}
-					rspamc_process_input(event_loop, cmd, in, file.c_str(), kwattrs);
+					rspamc_process_input(cmd, in, file.c_str(), kwattrs);
 					cur_req++;
 					fclose(in);
 				}
@@ -2942,13 +2884,11 @@ int main(int argc, char **argv, char **env)
 		}
 
 		if (cmd.cmd == RSPAMC_COMMAND_FUZZY_DELHASH) {
-			rspamc_process_input(event_loop, cmd, nullptr, "hashes", kwattrs);
+			rspamc_process_input(cmd, nullptr, "hashes", kwattrs);
 		}
 	}
 
 	ev_loop(event_loop, 0);
-
-	g_queue_free_full(kwattrs, rspamc_kwattr_free);
 
 	/* Wait for children processes */
 	auto ret = 0;

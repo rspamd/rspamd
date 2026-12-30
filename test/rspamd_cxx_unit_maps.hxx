@@ -27,12 +27,14 @@
 #include <vector>
 #include <utility>
 #include <string>
+#include <string_view>
 #include <cstring>
 
 #include "rspamd.h"
 #include "libcryptobox/cryptobox.h"
 #include "libserver/cfg_file.h"
 #include "libserver/maps/map_helpers.h"
+#include "libserver/maps/map_kv_parser.hxx"
 #include "libserver/maps/map_private.h"
 #include "contrib/libev/ev.h"
 
@@ -741,6 +743,59 @@ TEST_SUITE("rspamd_maps")
 		}
 	}
 
+	TEST_CASE("key/value map with unusual lines")
+	{
+		using namespace std::string_literals;
+
+		const std::vector<std::pair<std::string, kv_entries>> cases{
+			{"", {}},
+			{" \t\f\r\n# only a comment", {}},
+			/* A backslash protects '#' in a plain key only */
+			{"a#b c", {"a => default"}},
+			{"a\\#b c", {"a\\#b => c"}},
+			{"\\#a b", {"\\#a => b"}},
+			{"/a#b/ c", {"/a#b/ => c"}},
+			{"/a/\\#b c", {"/a/\\ => default"}},
+			{"a b\\#c", {"a => b\\"}},
+			{"\"a#b\"#c", {"a#b => default"}},
+			/* Quotes and slashes hold everything up to the closing one */
+			{"\"a\r\nb\" c", {"a\r\nb => c"}},
+			{"/a\nb/ c", {"/a\nb/ => c"}},
+			{"\" a \" b", {"a => b"}},
+			{"\" \" b", {" => b"}},
+			{"\"a\\\\\" b", {"a\\\\ => b"}},
+			{"\"a\"b", {"a => b"}},
+			{"/a/b/c d", {"/a/b/c => d"}},
+			{"/", {"/ => default"}},
+			/* Nothing after the quote: not an entry */
+			{"a b\n\"", {"a => b"}},
+			/* CR is a line end as well */
+			{"a\rb c\rd", {"a => default", "b => c", "d => default"}},
+			/* A key ends on \f, but only spaces and tabs are skipped before a value */
+			{"a\fb", {"a => b"}},
+			{"a \f\nb", {"a => ", "b => default"}},
+			{"a \f#b", {"a => "}},
+			/* \v is not a space */
+			{"\va\vb \v", {"\va\vb => \v"}},
+			/* A zero byte ends a string, but not a line */
+			{"a\0b c\0d\ne"s, {"a => c", "e => default"}},
+			{"\"a \0b\" c \0d"s, {"a => c"}},
+			{"\0"s, {" => default"}},
+			{"a \0"s, {"a => "}},
+		};
+
+		for (const auto &c: cases) {
+			const auto &text = c.first;
+			CAPTURE(text);
+			CHECK(parse_kv_pieces(text, {}) == c.second);
+
+			for (std::size_t i = 0; i <= text.size(); i++) {
+				CAPTURE(i);
+				CHECK(parse_kv_pieces(text, {i}) == c.second);
+			}
+		}
+	}
+
 	TEST_CASE("key/value map is not read past its end")
 	{
 		const auto page_size = (std::size_t) sysconf(_SC_PAGESIZE);
@@ -776,6 +831,126 @@ TEST_SUITE("rspamd_maps")
 		}
 
 		munmap(pages, page_size * 2);
+	}
+
+	TEST_CASE("key/value map from several backends")
+	{
+		kv_entries res;
+		struct rspamd_map map{};
+		map.name = (char *) "test";
+		/* All backends of a map are parsed with the same data */
+		struct map_cb_data cbd{};
+		cbd.map = &map;
+		cbd.cur_data = &res;
+
+		for (std::string text: {"a 1\n# no line end", "b 2\nc 3\n"}) {
+			auto *end = rspamd_parse_kv_list(text.data(), (int) text.size(), &cbd,
+											 insert_kv_entry, "default", TRUE);
+			const bool all_parsed = end == text.data() + text.size();
+			CHECK(all_parsed);
+		}
+
+		/* The comment ends with its backend, so "b" is not a part of it */
+		CHECK(res == kv_entries{"a => 1", "b => 2", "c => 3"});
+	}
+
+	TEST_CASE("key/value map with nothing to parse")
+	{
+		kv_entries res;
+		struct rspamd_map map{};
+		map.name = (char *) "test";
+		struct map_cb_data cbd{};
+		cbd.map = &map;
+		cbd.cur_data = &res;
+
+		char text[] = "key value\n";
+		const std::vector<std::pair<char *, int>> cases{{nullptr, 0}, {text, 0}, {text, -1}};
+
+		for (const auto &c: cases) {
+			for (const bool final: {false, true}) {
+				const bool not_moved = rspamd_parse_kv_list(c.first, c.second, &cbd, insert_kv_entry,
+															"default", final) == c.first;
+				CHECK(not_moved);
+			}
+		}
+
+		CHECK(res.empty());
+	}
+
+	TEST_CASE("key/value parser: a missing value is not an empty one")
+	{
+		const auto parse_line = [](std::string_view line) {
+			auto entry = rspamd::maps::kv_parser{line, true, false}.next();
+			REQUIRE(entry.has_value());
+			CHECK(entry->key == "key");
+			return entry->value;
+		};
+
+		CHECK_FALSE(parse_line("key").has_value());
+		CHECK_FALSE(parse_line("key \t \n").has_value());
+		CHECK_FALSE(parse_line("key #").has_value());
+		CHECK(parse_line("key \f") == "");
+		CHECK(parse_line(std::string_view{"key \0", 5}) == "");
+		CHECK(parse_line("key value") == "value");
+	}
+
+	TEST_CASE("key/value parser: an incomplete entry is not consumed")
+	{
+		/* What is parsed and what is left in a text that is not the end of a map */
+		struct test_case {
+			std::string_view parsed;
+			std::string_view rest;
+			bool in_comment;
+		};
+		const std::vector<test_case> cases{
+			{"", "", false},
+			{"a b\n", "", false},
+			{"a b\r", "", false},
+			{"a b\n \t", "", false},
+			{"a b\n", "key", false},
+			{"a b\n  ", "key", false},
+			{"a b\n", "key ", false},
+			{"a b\n", "key value", false},
+			{"a b\n", "\"", false},
+			{"a b\n", "\"quoted # \n key", false},
+			{"a b\n", "\"quoted key\\", false},
+			{"a b\n", "\"quoted key\"", false},
+			{"a b\n", "/re", false},
+			{"a b\n", "/re\\", false},
+			{"a b\n", "/re/i", false},
+			{"a b#", "", true},
+			{"a b\n# comment", "", true},
+			{"a b\n# comment\n", "", false},
+		};
+
+		for (const auto &c: cases) {
+			const auto text = std::string{c.parsed} + std::string{c.rest};
+			CAPTURE(text);
+			rspamd::maps::kv_parser parser{text, false, false};
+
+			if (!c.parsed.empty()) {
+				const auto entry = parser.next();
+				REQUIRE(entry.has_value());
+				CHECK(entry->key == "a");
+			}
+
+			CHECK_FALSE(parser.next().has_value());
+			CHECK(parser.consumed() == c.parsed.size());
+			CHECK(parser.in_comment() == c.in_comment);
+		}
+	}
+
+	TEST_CASE("key/value parser: text that starts inside of a comment")
+	{
+		rspamd::maps::kv_parser parser{"\"comment\" # /\r\nkey value\r\n", true, true};
+
+		const auto entry = parser.next();
+		REQUIRE(entry.has_value());
+		CHECK(entry->key == "key");
+		CHECK(entry->value == "value");
+		/* CR LF is one line end */
+		CHECK(parser.line_number() == 1);
+		CHECK_FALSE(parser.next().has_value());
 	}
 
 	/* Loads a key/value map from a file with the reader that is used in production */

@@ -1,5 +1,5 @@
 # Librspamdclient
-SET(LIBRSPAMDCLIENTSRC			rspamdclient.c)
+SET(LIBRSPAMDCLIENTSRC			rspamdclient.cxx client_protocol.cxx)
 
 # rspamc
 SET(RSPAMCSRC rspamc.cxx ${CMAKE_SOURCE_DIR}/src/sanitizer_conf.c)
