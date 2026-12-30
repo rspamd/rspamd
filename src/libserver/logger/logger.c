@@ -1068,6 +1068,80 @@ gsize rspamd_log_line_need_escape(const unsigned char *src, gsize srclen)
 	return n;
 }
 
+/*
+ * The character after the backslash in a JSON escape ('u' means a hex code), or
+ * 0 if a character is written as is. The length and the output are both made
+ * from it, so they always agree
+ */
+static inline char
+rspamd_log_json_escape_char(unsigned char c)
+{
+	switch (c) {
+	case '"':
+	case '\\':
+		return (char) c;
+	case '\b':
+		return 'b';
+	case '\f':
+		return 'f';
+	case '\n':
+		return 'n';
+	case '\r':
+		return 'r';
+	case '\t':
+		return 't';
+	default:
+		return c < 0x20 ? 'u' : 0;
+	}
+}
+
+gsize rspamd_log_line_json_len(const char *src, gsize srclen)
+{
+	gsize len = srclen;
+
+	for (gsize i = 0; i < srclen; i++) {
+		char esc = rspamd_log_json_escape_char((unsigned char) src[i]);
+
+		if (esc == 'u') {
+			/* One byte becomes six */
+			len += 5;
+		}
+		else if (esc != 0) {
+			len++;
+		}
+	}
+
+	return len;
+}
+
+char *
+rspamd_log_line_json_escape(const char *src, gsize srclen, char *dst)
+{
+	static const char hexdigests[] = "0123456789ABCDEF";
+
+	for (gsize i = 0; i < srclen; i++) {
+		unsigned char c = (unsigned char) src[i];
+		char esc = rspamd_log_json_escape_char(c);
+
+		if (esc == 0) {
+			*dst++ = (char) c;
+			continue;
+		}
+
+		*dst++ = '\\';
+		*dst++ = esc;
+
+		if (esc == 'u') {
+			*dst++ = '0';
+			*dst++ = '0';
+			*dst++ = hexdigests[c >> 4];
+			*dst++ = hexdigests[c & 0xf];
+		}
+	}
+
+	return dst;
+}
+
 const char *
 rspamd_get_log_severity_string(int level_flags)
 {
@@ -1202,100 +1276,25 @@ void rspamd_log_fill_iov(struct rspamd_logger_iov_ctx *iov_ctx,
 							function);
 		iov_ctx->iov[0].iov_base = tmpbuf;
 		iov_ctx->iov[0].iov_len = r;
-		/* TODO: is it possible to have other 'bad' symbols here? */
-		if (rspamd_memcspn(message, mlen, "\"\\\r\n\b\t\v", 6) == mlen) {
+
+		gsize escaped_len = rspamd_log_line_json_len(message, mlen);
+
+		if (escaped_len == mlen) {
 			iov_ctx->iov[1].iov_base = (void *) message;
 			iov_ctx->iov[1].iov_len = mlen;
 		}
 		else {
-			/* We need to do JSON escaping of the quotes */
-			const char *p, *end = message + mlen;
-			long escaped_len;
-
-			for (p = message, escaped_len = 0; p < end; p++, escaped_len++) {
-				switch (*p) {
-				case '\v':
-				case '\0':
-					escaped_len += 5;
-					break;
-				case '\\':
-				case '"':
-				case '\n':
-				case '\r':
-				case '\b':
-				case '\t':
-					escaped_len++;
-					break;
-				default:
-					break;
-				}
-			}
-
-
 			struct rspamd_logger_iov_thrash_stack *thrash_stack_elt = g_malloc(
 				sizeof(struct rspamd_logger_iov_thrash_stack) +
 				escaped_len);
 
 			char *dst = ((char *) thrash_stack_elt) + sizeof(struct rspamd_logger_iov_thrash_stack);
-			char *d;
 
 			thrash_stack_elt->prev = iov_ctx->thrash_stack;
 			iov_ctx->thrash_stack = thrash_stack_elt;
 
-			for (p = message, d = dst; p < end; p++, d++) {
-				switch (*p) {
-				case '\n':
-					*d++ = '\\';
-					*d = 'n';
-					break;
-				case '\r':
-					*d++ = '\\';
-					*d = 'r';
-					break;
-				case '\b':
-					*d++ = '\\';
-					*d = 'b';
-					break;
-				case '\t':
-					*d++ = '\\';
-					*d = 't';
-					break;
-				case '\f':
-					*d++ = '\\';
-					*d = 'f';
-					break;
-				case '\0':
-					*d++ = '\\';
-					*d++ = 'u';
-					*d++ = '0';
-					*d++ = '0';
-					*d++ = '0';
-					*d = '0';
-					break;
-				case '\v':
-					*d++ = '\\';
-					*d++ = 'u';
-					*d++ = '0';
-					*d++ = '0';
-					*d++ = '0';
-					*d = 'B';
-					break;
-				case '\\':
-					*d++ = '\\';
-					*d = '\\';
-					break;
-				case '"':
-					*d++ = '\\';
-					*d = '"';
-					break;
-				default:
-					*d = *p;
-					break;
-				}
-			}
-
 			iov_ctx->iov[1].iov_base = dst;
-			iov_ctx->iov[1].iov_len = d - dst;
+			iov_ctx->iov[1].iov_len = rspamd_log_line_json_escape(message, mlen, dst) - dst;
 		}
 		iov_ctx->iov[2].iov_base = (void *) "\"}\n";
 		iov_ctx->iov[2].iov_len = sizeof("\"}\n") - 1;

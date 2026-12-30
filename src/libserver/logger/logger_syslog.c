@@ -103,7 +103,9 @@ bool rspamd_log_syslog_log(const char *module, const char *id,
 
 	if (log_json) {
 		long now = rspamd_get_calendar_ticks();
-		if (rspamd_memcspn(message, mlen, "\"\\\r\n\b\t\v", 6) == mlen) {
+		gsize escaped_len = rspamd_log_line_json_len(message, mlen);
+
+		if (escaped_len == mlen) {
 			/* Fast path */
 			syslog(syslog_level, "{\"ts\": %ld, "
 								 "\"pid\": %d, "
@@ -124,86 +126,9 @@ bool rspamd_log_syslog_log(const char *module, const char *id,
 		}
 		else {
 			/* Escaped version */
-			/* We need to do JSON escaping of the quotes */
-			const char *p, *end = message + mlen;
-			long escaped_len;
-
-			for (p = message, escaped_len = 0; p < end; p++, escaped_len++) {
-				switch (*p) {
-				case '\v':
-				case '\0':
-					escaped_len += 5;
-					break;
-				case '\\':
-				case '"':
-				case '\n':
-				case '\r':
-				case '\b':
-				case '\t':
-					escaped_len++;
-					break;
-				default:
-					break;
-				}
-			}
-
-
 			char *dst = g_malloc(escaped_len + 1);
-			char *d;
 
-			for (p = message, d = dst; p < end; p++, d++) {
-				switch (*p) {
-				case '\n':
-					*d++ = '\\';
-					*d = 'n';
-					break;
-				case '\r':
-					*d++ = '\\';
-					*d = 'r';
-					break;
-				case '\b':
-					*d++ = '\\';
-					*d = 'b';
-					break;
-				case '\t':
-					*d++ = '\\';
-					*d = 't';
-					break;
-				case '\f':
-					*d++ = '\\';
-					*d = 'f';
-					break;
-				case '\0':
-					*d++ = '\\';
-					*d++ = 'u';
-					*d++ = '0';
-					*d++ = '0';
-					*d++ = '0';
-					*d = '0';
-					break;
-				case '\v':
-					*d++ = '\\';
-					*d++ = 'u';
-					*d++ = '0';
-					*d++ = '0';
-					*d++ = '0';
-					*d = 'B';
-					break;
-				case '\\':
-					*d++ = '\\';
-					*d = '\\';
-					break;
-				case '"':
-					*d++ = '\\';
-					*d = '"';
-					break;
-				default:
-					*d = *p;
-					break;
-				}
-			}
-
-			*d = '\0';
+			*rspamd_log_line_json_escape(message, mlen, dst) = '\0';
 
 			syslog(syslog_level, "{\"ts\": %ld, "
 								 "\"pid\": %d, "

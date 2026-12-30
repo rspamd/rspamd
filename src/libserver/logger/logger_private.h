@@ -168,11 +168,27 @@ char *rspamd_log_line_hex_escape(const unsigned char *src, gsize srclen,
  * @return number of characters to be escaped
  */
 gsize rspamd_log_line_need_escape(const unsigned char *src, gsize srclen);
+/**
+ * Returns the length of a log line escaped for a JSON string, it is equal to
+ * `srclen` if there is nothing to escape
+ * @param src
+ * @param srclen
+ * @return length without the terminating zero
+ */
+gsize rspamd_log_line_json_len(const char *src, gsize srclen);
+/**
+ * Escapes a log line for a JSON string
+ * @param src
+ * @param srclen
+ * @param dst buffer of at least `rspamd_log_line_json_len` bytes, no zero is added
+ * @return end of the escaped line
+ */
+char *rspamd_log_line_json_escape(const char *src, gsize srclen, char *dst);
 
 static const struct rspamd_logger_funcs file_log_funcs = {
 	.init = rspamd_log_file_init,
-	.dtor = rspamd_log_file_dtor,
 	.reload = rspamd_log_file_reload,
+	.dtor = rspamd_log_file_dtor,
 	.log = rspamd_log_file_log,
 	.on_fork = rspamd_log_file_on_fork,
 };
@@ -195,8 +211,8 @@ bool rspamd_log_syslog_log(const char *module, const char *id,
 
 static const struct rspamd_logger_funcs syslog_log_funcs = {
 	.init = rspamd_log_syslog_init,
-	.dtor = rspamd_log_syslog_dtor,
 	.reload = rspamd_log_syslog_reload,
+	.dtor = rspamd_log_syslog_dtor,
 	.log = rspamd_log_syslog_log,
 	.on_fork = NULL,
 };
@@ -219,8 +235,8 @@ bool rspamd_log_console_log(const char *module, const char *id,
 
 static const struct rspamd_logger_funcs console_log_funcs = {
 	.init = rspamd_log_console_init,
-	.dtor = rspamd_log_console_dtor,
 	.reload = rspamd_log_console_reload,
+	.dtor = rspamd_log_console_dtor,
 	.log = rspamd_log_console_log,
 	.on_fork = NULL,
 };

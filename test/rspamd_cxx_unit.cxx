@@ -76,6 +76,7 @@
 #include "rspamd_cxx_unit_ucl_objects.hxx"
 #include "rspamd_cxx_unit_tld_lookup.hxx"
 #include "rspamd_cxx_unit_lru_hash.hxx"
+#include "rspamd_cxx_unit_logger.hxx"
 #include "rspamd_cxx_unit_str_hash.hxx"
 #include "rspamd_cxx_unit_dkim_cache.hxx"
 #include "rspamd_cxx_unit_spf.hxx"
