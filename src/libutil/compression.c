@@ -15,6 +15,7 @@
  */
 #include "config.h"
 #include "compression.h"
+#include "libcryptobox/cryptobox.h"
 
 GQuark
 rspamd_decompress_quark(void)
@@ -75,6 +76,15 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 
 		return NULL;
 	}
+	else if (max_out == 0) {
+		/*
+		 * Nothing has checked this number, and an allocation that fails is
+		 * fatal, so it is merely a hint: the buffer grows if it is true
+		 */
+		const gsize max_unchecked = 256 * 1024 * 1024;
+
+		outlen = MIN(outlen, max_unchecked);
+	}
 
 	body = rspamd_fstring_sized_new(outlen);
 	zout.dst = body->str;
@@ -92,12 +102,7 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 			g_set_error(err, rspamd_decompress_quark(),
 						RSPAMD_DECOMPRESS_ERROR_DATA,
 						"decompression error: %s", ZSTD_getErrorName(r));
-			rspamd_fstring_free(body);
-			if (own_stream != NULL) {
-				ZSTD_freeDStream(own_stream);
-			}
-
-			return NULL;
+			goto fail;
 		}
 
 		if (zin.pos == zin.size && r == 0) {
@@ -112,12 +117,7 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 							RSPAMD_DECOMPRESS_ERROR_TOO_LARGE,
 							"decompressed size exceeds limit %" G_GSIZE_FORMAT,
 							max_out);
-				rspamd_fstring_free(body);
-				if (own_stream != NULL) {
-					ZSTD_freeDStream(own_stream);
-				}
-
-				return NULL;
+				goto fail;
 			}
 
 			body = rspamd_fstring_grow(body, zout.size + 1);
@@ -138,12 +138,7 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 				g_set_error(err, rspamd_decompress_quark(),
 							RSPAMD_DECOMPRESS_ERROR_TRUNCATED,
 							"truncated zstd input: the frame is incomplete");
-				rspamd_fstring_free(body);
-				if (own_stream != NULL) {
-					ZSTD_freeDStream(own_stream);
-				}
-
-				return NULL;
+				goto fail;
 			}
 
 			break;
@@ -157,6 +152,20 @@ rspamd_zstd_decompress_impl(ZSTD_DStream *zstream,
 	}
 
 	return body;
+
+fail:
+	if (complete) {
+		/* Zstd can leave data after `zout.pos` as well, thus the whole buffer */
+		rspamd_explicit_memzero(body->str, body->allocated);
+	}
+
+	rspamd_fstring_free(body);
+
+	if (own_stream != NULL) {
+		ZSTD_freeDStream(own_stream);
+	}
+
+	return NULL;
 }
 
 rspamd_fstring_t *

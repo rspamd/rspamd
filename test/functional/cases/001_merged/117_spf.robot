@@ -64,6 +64,13 @@ SPF MACRO KEEPS RIGHT HAND PARTS
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO REVERSED IN UPPER CASE
+  [Documentation]  RFC 7208 7.1: `r` is a letter of the grammar, so its case does not matter
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@a.b.macrorev.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF NA NA
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
   ...  IP=8.8.8.8  From=x@za
@@ -166,6 +173,13 @@ SPF PASS INCLUDE
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO WITH ADJACENT DELIMITERS
+  [Documentation]  A run of delimiters separates two parts and belongs to none of them
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=one--two@delimrun.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF PTRS
   Scan File  /dev/null
   ...  IP=88.99.142.95  From=foo@crazyspf.cacophony.za.org
@@ -206,11 +220,26 @@ SPF UPPERCASE
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO WITH MANY PARTS
+  [Documentation]  RFC 7208 7.3: up to 127 parts must be told apart, also with a delimiter at the end
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16-17-18-19-20-21-22-23-24-25-26-27-28-29-30-31-32-33-34-35-36-37-38-39-40-41-42-43-44-45-46-47-48-49-50-51-52-53-54-55-56-57-58-59-60-61-62-63-64-65-66-67-68-69-70-71-72-73-74-75-76-77-78-79-80-81-82-83-84-85-86-87-88-89-90-91-92-93-94-95-96-97-98-99-100-101-102-103-104-105-106-107-108-109-110-111-112-113-114-115-116-117-118-119-120-121-122-123-124-125-126-127-@manyparts.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF PLUSALL
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
   ...  IP=8.8.8.8  From=x@plusall.com
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_PLUSALL
+
+SPF UNFINISHED MACRO
+  [Documentation]  a:%{d}%{o is not a:%{d}, whose address is the one checked
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@macroend.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
 
 SPF PERMFAIL MULTIPLE RECORDS
   [Documentation]  RFC 7208 4.5: more than one SPF record yields permerror. An
@@ -243,6 +272,13 @@ SPF ALLOW MIXED CASE VERSION
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_ALLOW
   Do Not Expect Symbol  R_SPF_NA
+
+SPF MACRO WITH A HUGE NUMBER OF PARTS
+  [Documentation]  More parts than there are means all of them, 2^32 + 1 is not 1
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@hugeparts.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
 
 SPF PERMFAIL MULTIPLE RECORDS MIXED CASE
   [Documentation]  A caseless match is what makes the one-record limit hold: a
@@ -315,6 +351,20 @@ SPF FAIL UNRESOLVEABLE EXISTS
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_FAIL
   Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF MACRO GIVES A NAME THAT IS TOO LONG
+  [Documentation]  RFC 7208 7.3: a name of more than 253 characters loses its first labels
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@longname.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF NAME OF THE MAXIMUM LENGTH AND A DOT
+  [Documentation]  The dot at the end does not count, so a name of 253 characters stays whole
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@longdot.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
 
 SPF ALLOW DNS REQUESTS AT LIMIT
   [Documentation]  Exactly max_dns_requests DNS elements (30 by default) are
@@ -394,6 +444,14 @@ SPF COLON IN REDIRECT
   Expect Symbol  R_SPF_ALLOW
   Do Not Expect Symbol  R_SPF_FAIL
 
+SPF COLON IN REDIRECT AND EQUALS SIGN IN MACRO VALUE
+  [Documentation]  The domain starts after the first separator, not in the local part
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x=y@redireq.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_PERMFAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
 SPF DUAL PREFIX IPV4
   [Documentation]  a/24//64 gives a length to each family
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
@@ -447,10 +505,41 @@ SPF PREFIX LENGTH DOES NOT WRAP
   Expect Symbol  R_SPF_FAIL
   Do Not Expect Symbol  R_SPF_ALLOW
 
+SPF PREFIX LENGTH AFTER A COLON IS OF IP4
+  [Documentation]  a:/24 has no domain, and its length is that of IPv4
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=192.0.2.99  From=x@maskcolon.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF PREFIX LENGTH AFTER A COLON IS NOT OF IP6
+  [Documentation]  a:/24 leaves IPv6 exact
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:d00::1  From=x@maskcolon.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
 SPF PREFIX LENGTH WITH GARBAGE
   [Documentation]  A term with a malformed length is not used
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
   ...  IP=192.0.2.99  From=x@maskjunk.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF PREFIX LENGTH OF IP4 DOES NOT WRAP
+  [Documentation]  ip4:8.8.8.0/4294967320 is not a /24
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@ipwrap.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF PREFIX LENGTH OF IP6 IS DIGITS ONLY
+  [Documentation]  ip6:2001:db8::/-18446744073709551584 is not a /32
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@ipwrap.org.org.za
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_FAIL
   Do Not Expect Symbol  R_SPF_ALLOW
@@ -508,6 +597,13 @@ SPF MACRO VALUE IS NOT A PREFIX LENGTH
   ...  Settings=${SETTINGS_SPF}
   Do Not Expect Symbol  R_SPF_ALLOW
 
+SPF MACRO WITH SEVERAL DELIMITERS
+  [Documentation]  RFC 7208 7.3: the value is split at any of the delimiters given
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=foo-bar+zip+quux@delims.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
 SPF VERSION MUST BE EXACT
   [Documentation]  v=spf10 is no SPF record
   Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
@@ -538,3 +634,63 @@ SPF REDIRECT WITHOUT A MATCH
   ...  IP=9.9.9.9  From=x@redirmid.org.org.za
   ...  Settings=${SETTINGS_SPF}
   Expect Symbol  R_SPF_FAIL
+
+SPF INCLUDED RECORD IS ABOUT ITS OWN DOMAIN
+  [Documentation]  `a` without a domain means the domain of the included record
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=192.0.2.52  From=x@incown.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF INCLUDED RECORD IS NOT ABOUT THE DOMAIN OF THE SENDER
+  [Documentation]  The address of the domain that has the include does not match
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=192.0.2.51  From=x@incown.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF MACROS OF DOMAINS IN AN INCLUDED RECORD
+  [Documentation]  %{d} is the domain of the included record, %{o} is that of the sender
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@incown.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF MACRO OF THE HELO
+  [Documentation]  %{h} is what the client has sent
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@helomacro.org.org.za  Helo=mx.example.net
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF IP4 NETWORK THAT IS TOO WIDE
+  [Documentation]  A network of less than 8 bits is not used
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@widenet.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF IP6 NETWORK THAT IS TOO WIDE
+  [Documentation]  A network of less than 8 bits is not used
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=2001:db8::1  From=x@widenet.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_ALLOW
+
+SPF WIDEST NETWORK
+  [Documentation]  A network of 8 bits is used
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=9.9.9.9  From=x@widenet.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_ALLOW
+
+SPF REDIRECT IS IGNORED BESIDE ALL
+  [Documentation]  RFC 7208 6.1: the domain has no record, that would give a permerror
+  Scan File  ${RSPAMD_TESTDIR}/messages/dmarc/bad_dkim1.eml
+  ...  IP=8.8.8.8  From=x@redirall.org.org.za
+  ...  Settings=${SETTINGS_SPF}
+  Expect Symbol  R_SPF_FAIL
+  Do Not Expect Symbol  R_SPF_PERMFAIL

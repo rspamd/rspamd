@@ -273,10 +273,7 @@ struct fuzzy_session {
 	struct rspamd_fuzzy_storage_ctx *ctx;
 
 	struct rspamd_fuzzy_shingle_cmd cmd; /* Can handle both shingles and non-shingles */
-	union {
-		struct rspamd_fuzzy_encrypted_reply v1;
-		struct rspamd_fuzzy_encrypted_reply_v2 v2;
-	} reply;
+	union rspamd_fuzzy_reply_buf reply;
 	struct fuzzy_key_stat *ip_stat;
 
 	enum rspamd_fuzzy_epoch epoch;

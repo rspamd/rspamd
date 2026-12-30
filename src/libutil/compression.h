@@ -64,7 +64,8 @@ rspamd_fstring_t *rspamd_zstd_decompress_bounded(ZSTD_DStream *zstream,
 /**
  * Same as rspamd_zstd_decompress_bounded, but input that ends before its last
  * frame is complete is an error (RSPAMD_DECOMPRESS_ERROR_TRUNCATED) instead
- * of partial output: for data that must be whole, such as maps
+ * of partial output: for data that must be whole, such as maps. They can also
+ * be secret, so the partial output is wiped on any error.
  */
 rspamd_fstring_t *rspamd_zstd_decompress_complete(ZSTD_DStream *zstream,
 												  const void *in, gsize inlen,

@@ -420,6 +420,71 @@ context("Archive detection", function()
     assert_equal(0, #res.names)
   end)
 
+  test("What is known of a gzip file is told", function()
+    local function gz(flags, optional)
+      return '\31\139\8' .. string.char(flags) .. '\0\0\0\0\0\3' .. optional ..
+          '\3\0' .. string.rep('\0', 8)
+    end
+    local function check(res, names, flag)
+      assert_equal('gz', res.type)
+      assert_equal(names, sorted(res.names))
+      for _, f in ipairs({ 'encrypted', 'unreadable', 'obfuscated' }) do
+        assert_equal(f == flag, res[f], f)
+      end
+    end
+    local as_file = 'attachment; filename="doc.txt.gz"'
+
+    -- The name in the header, that of the attachment, and none of them
+    check(look(gz(8, 'evil.exe\0'), nil, as_file), 'evil.exe')
+    check(look(gz(0, ''), nil, as_file), 'doc.txt')
+    check(look(gz(0, '')), '')
+    -- Bit 5 is for encryption
+    check(look(gz(32 + 8, 'evil.exe\0'), nil, as_file), 'evil.exe', 'encrypted')
+    -- The data ends in the name; the name of the attachment does not hide that
+    check(look(gz(8, 'evil.exe\0'):sub(1, 14), nil, as_file), '', 'unreadable')
+    -- U+202E turns the rest of the name
+    check(look(gz(8, 'doc\226\128\174fdp.exe\0')), 'doc\226\128\174fdp.exe', 'obfuscated')
+  end)
+
+  test("An encrypted 7z file with a plain header is told", function()
+    local header = '\1\4' .. '\7\11\1\0' .. '\1\36\6\241\7\1\2\0\0' .. '\12\9\0' .. '\0' ..
+        '\5\1' .. sz_names({ 'evil.exe' }) .. '\0\0'
+    local res = look('7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+      rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header)
+    assert_equal('evil.exe', sorted(res.names))
+    assert_true(res.encrypted)
+    assert_false(res.unreadable)
+  end)
+
+  test("Files of all archives in a message have one limit", function()
+    local function sz_many(n)
+      local body = '\0' .. string.rep('a\0\0\0', n)
+      local header = '\1\5\240' .. rspamd_util.pack('<I4', n) .. '\17\240' ..
+          rspamd_util.pack('<I4', #body) .. body .. '\0\0'
+
+      return '7z\188\175\39\28\0\4' .. '\0\0\0\0' .. rspamd_util.pack('<I8', 0) ..
+          rspamd_util.pack('<I8', #header) .. '\0\0\0\0' .. header
+    end
+    local msg = { "Subject: archives", "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="b1"', "" }
+
+    for _, blob in ipairs({ sz_many(99990), sz_many(20), '\31\139\8\8\0\0\0\0\0\3evil.exe\0\3\0' }) do
+      msg[#msg + 1] = "--b1\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n"
+      msg[#msg + 1] = tostring(rspamd_util.encode_base64(blob, 76))
+    end
+
+    msg[#msg + 1] = "--b1--\r\n"
+    local _, task = rspamd_task.load_from_string(table.concat(msg, "\r\n"), rspamd_config)
+    task:process_message()
+    local res = {}
+
+    for _, arch in ipairs(task:get_archives()) do
+      res[#res + 1] = string.format('%s %d %s', arch:get_type(), #arch:get_files(), arch:is_truncated())
+    end
+
+    task:destroy()
+    assert_equal('7z 99990 false|7z 10 true|gz 0 true', table.concat(res, '|'))
+  end)
+
   test("The number of digests in a 7z file is not cut to 32 bits", function()
     -- A folder of 2^32 + 1 files and a digest of one
     local header = '\1\4' .. '\7\11\1\0' .. '\1\1\0' .. '\12\1\0' ..

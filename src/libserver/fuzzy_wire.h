@@ -156,6 +156,12 @@ RSPAMD_PACKED(rspamd_fuzzy_encrypted_reply_v2)
 
 static const unsigned char fuzzy_encrypted_magic[4] = {'r', 's', 'f', 'e'};
 
+/* Large enough for any reply, both layouts have the encryption header first */
+union rspamd_fuzzy_reply_buf {
+	struct rspamd_fuzzy_encrypted_reply v1;
+	struct rspamd_fuzzy_encrypted_reply_v2 v2;
+};
+
 /*
  * Extensions are a sequence of TLV entries appended to a fuzzy command.
  *
@@ -204,6 +210,126 @@ struct rspamd_fuzzy_cmd_extension {
  */
 gboolean rspamd_fuzzy_extensions_from_wire(const unsigned char *buf, gsize buflen,
 										   struct rspamd_fuzzy_cmd_extension **res);
+
+/* Result of decoding of a packet */
+enum rspamd_fuzzy_wire_status {
+	RSPAMD_FUZZY_WIRE_OK = 0,
+	RSPAMD_FUZZY_WIRE_TRUNCATED,
+	RSPAMD_FUZZY_WIRE_BAD_MAC,        /* Wrong key or a damaged packet */
+	RSPAMD_FUZZY_WIRE_BAD_COMMAND,    /* Unknown version or wrong size for it */
+	RSPAMD_FUZZY_WIRE_BAD_EXTENSIONS, /* See rspamd_fuzzy_extensions_from_wire */
+};
+
+const char *rspamd_fuzzy_wire_strerror(enum rspamd_fuzzy_wire_status status);
+
+/**
+ * Find the encryption header of a command
+ *
+ * @return NULL if the command is not encrypted
+ */
+const struct rspamd_fuzzy_encrypted_req_hdr *
+rspamd_fuzzy_cmd_encryption_hdr(const unsigned char *buf, gsize len);
+
+/**
+ * Decode a command received by a storage
+ *
+ * @param buf the whole packet, an encrypted one is decrypted in place
+ * @param nm shared secret for the keys from the encryption header, NULL if the
+ *           command has no such header
+ * @param cmd shingles are set only if the command has them
+ * @param epoch what the client is able to understand in the reply
+ * @param extensions as in rspamd_fuzzy_extensions_from_wire
+ */
+enum rspamd_fuzzy_wire_status
+rspamd_fuzzy_cmd_from_wire(unsigned char *buf, gsize len, const unsigned char *nm,
+						   struct rspamd_fuzzy_shingle_cmd *cmd,
+						   enum rspamd_fuzzy_epoch *epoch,
+						   struct rspamd_fuzzy_cmd_extension **extensions);
+
+/**
+ * Encrypt a filled reply in place with a new nonce
+ */
+void rspamd_fuzzy_reply_encrypt(union rspamd_fuzzy_reply_buf *reply,
+								enum rspamd_fuzzy_epoch epoch,
+								const unsigned char *nm);
+
+/**
+ * Part of a reply that is sent to a client of the given epoch
+ */
+const unsigned char *rspamd_fuzzy_reply_to_wire(const union rspamd_fuzzy_reply_buf *reply,
+												enum rspamd_fuzzy_epoch epoch,
+												gboolean encrypted,
+												gsize *len);
+
+/* A reply received by a client, the same for all layouts */
+struct rspamd_fuzzy_decoded_reply {
+	struct rspamd_fuzzy_reply rep; /* The main flag */
+	struct rspamd_fuzzy_flag_entry extra_flags[RSPAMD_FUZZY_MAX_EXTRA_FLAGS];
+	unsigned int n_extra_flags;
+	gboolean is_v2;
+};
+
+/**
+ * Size of the reply at the start of a buffer. Replies have no mark of their
+ * layout, so it is the longest one that fits.
+ *
+ * @return 0 if the buffer is too short for any reply
+ */
+gsize rspamd_fuzzy_reply_wire_size(gsize len, gboolean encrypted);
+
+/**
+ * Decode the reply at the start of a buffer
+ *
+ * @param nm shared secret with the storage, NULL if replies are not encrypted
+ */
+enum rspamd_fuzzy_wire_status
+rspamd_fuzzy_reply_from_wire(const unsigned char *buf, gsize len,
+							 const unsigned char *nm,
+							 struct rspamd_fuzzy_decoded_reply *reply);
+
+/*
+ * Over TCP each packet has its length in front of it: 2 bytes, little endian
+ */
+#define RSPAMD_FUZZY_TCP_MAX_FRAME 8192
+
+struct rspamd_fuzzy_frame_reader {
+	gsize max_len; /* The longest frame that is allowed */
+	gsize start;   /* The received bytes that are not taken yet */
+	gsize end;
+	unsigned char buf[sizeof(uint16_t) + RSPAMD_FUZZY_TCP_MAX_FRAME];
+};
+
+enum rspamd_fuzzy_frame_status {
+	RSPAMD_FUZZY_FRAME_READY,
+	RSPAMD_FUZZY_FRAME_WANT_MORE,
+	RSPAMD_FUZZY_FRAME_BAD_LENGTH, /* The stream cannot be used any more */
+};
+
+/**
+ * @param max_len not more than RSPAMD_FUZZY_TCP_MAX_FRAME
+ */
+void rspamd_fuzzy_frame_reader_init(struct rspamd_fuzzy_frame_reader *reader, gsize max_len);
+
+/**
+ * Get the place for the next read; it invalidates the frames taken before.
+ * There is always some space once all the complete frames are taken.
+ */
+unsigned char *rspamd_fuzzy_frame_reader_space(struct rspamd_fuzzy_frame_reader *reader,
+											   gsize *space);
+
+/**
+ * Add the bytes that have been read there
+ */
+void rspamd_fuzzy_frame_reader_add(struct rspamd_fuzzy_frame_reader *reader, gsize len);
+
+/**
+ * Take the next frame without its length bytes
+ *
+ * @param len length of the frame, also set for a bad one
+ */
+enum rspamd_fuzzy_frame_status
+rspamd_fuzzy_frame_reader_next(struct rspamd_fuzzy_frame_reader *reader,
+							   unsigned char **frame, gsize *len);
 
 /*
  * RSPAMD_FUZZY_EXT_SENDER_FACTS payload: a big endian uint32 describing the

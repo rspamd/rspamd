@@ -22,6 +22,8 @@ SET(LIBRSPAMDUTILSRC
 				${CMAKE_CURRENT_SOURCE_DIR}/multipattern.c
 				${CMAKE_CURRENT_SOURCE_DIR}/cxx/ip_prefix.cxx
 				${CMAKE_CURRENT_SOURCE_DIR}/cxx/utf8_util.cxx
+		${CMAKE_CURRENT_SOURCE_DIR}/cxx/header_fold.cxx
+		${CMAKE_CURRENT_SOURCE_DIR}/cxx/regexp_escape.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/cxx/smtputf8_syntax.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/cxx/rspamd-simdutf.cxx
 		${CMAKE_CURRENT_SOURCE_DIR}/cxx/util_tests.cxx
