@@ -229,6 +229,43 @@ context("URL check functions", function()
     end)
   end
 
+  -- Dot segments in a url are removed as in a browser: text and path
+  cases = {
+    { "http://example.com/foo/bar/..", "http://example.com/foo/", "foo/" },
+    { "http://example.com/foo/..", "http://example.com/" },
+    { "http://example.com/..", "http://example.com/" },
+    { "http://example.com/./.", "http://example.com/" },
+    { "http://example.com/../evil", "http://example.com/evil", "evil" },
+    { "http://example.com/a/../evil", "http://example.com/evil", "evil" },
+    { "http://example.com:8080/a/%2E%2e/evil", "http://example.com:8080/evil", "evil" },
+    { "http://example.com/a//../evil", "http://example.com/a/evil", "a/evil" },
+    { "http://example.com/a/..?q=/../x#/../f", "http://example.com/?q=/../x#/../f" },
+    { "http://[2001:db8::1]//a/../evil", "http://[2001:db8::1]/evil", "evil" },
+    { "http://example.com/foo./bar", "http://example.com/foo./bar", "foo./bar" },
+    { "http://example.com/a.../b", "http://example.com/a.../b", "a.../b" },
+    { "http://example.com/.well-known/x", "http://example.com/.well-known/x", ".well-known/x" },
+    -- An encoded slash is a slash for us, and for some servers
+    { "http://example.com/a%2f..%2fevil", "http://example.com/evil", "evil" },
+    -- The unicode normalisation makes two dots of U+2025 and removes U+200B
+    { "http://example.com/a/\226\128\165/b", "http://example.com/b", "b" },
+    { "http://example.com/a/%E2%80%8B/b", "http://example.com/a/b", "a/b" },
+  }
+
+  for _, c in ipairs(cases) do
+    test("Dot segments " .. c[1], function()
+      local u = url.create(pool, c[1])
+      assert_not_nil(u)
+      assert_equal(c[2], u:get_text())
+      assert_equal(c[3], u:get_path())
+    end)
+  end
+
+  test("A zero width space in a removed segment is not forgotten", function()
+    local u = url.create(pool, "http://example.com/a\226\128\139/../login")
+    assert_equal("login", u:get_path())
+    assert_true(u:get_flags().zw_spaces)
+  end)
+
   -- Slashes between the host (or the port) and what follows them
   cases = {
     { "http://example.com//path", "http://example.com/path" },
@@ -266,7 +303,7 @@ context("URL check functions", function()
     { "/./.foo", "/.foo" },
     { "/foo/.", "/foo/" },
     { "/foo/./", "/foo/" },
-    { "/foo/bar/..", "/foo" },
+    { "/foo/bar/..", "/foo/" },
     { "/foo/bar/../", "/foo/" },
     { "/foo/..bar", "/foo/..bar" },
     { "/foo/bar/../ton", "/foo/ton" },
@@ -280,9 +317,9 @@ context("URL check functions", function()
     { "/", "/" },
     { "/a/b", "/a/b" },
     { "/a/b/", "/a/b/" },
-    { "..", "/" },
+    { "..", ".." },
     { "/../", "/" },
-    { "../", "/" },
+    { "../", "../" },
     { "///foo", "/foo" },
   }
 

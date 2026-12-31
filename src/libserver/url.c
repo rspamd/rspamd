@@ -3492,8 +3492,8 @@ rspamd_url_parse(struct rspamd_url *uri,
 		rspamd_url_shift(uri, unquoted_len, UF_PATH);
 		rspamd_url_normalise_field(pool, uri, UF_PATH, raw_zw);
 		/* We now normalize path */
-		rspamd_normalize_path_inplace(rspamd_url_data_unsafe(uri),
-									  uri->datalen, &unquoted_len);
+		unquoted_len = rspamd_normalize_url_path_inplace(rspamd_url_data_unsafe(uri),
+														 uri->datalen);
 		rspamd_url_shift(uri, unquoted_len, UF_PATH);
 	}
 
