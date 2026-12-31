@@ -3199,6 +3199,31 @@ rspamd_url_idna_host(rspamd_mempool_t *pool, struct rspamd_url *uri)
 	return rc;
 }
 
+/*
+ * Decodes a path or a fragment. In contrast to `rspamd_url_decode`, which is for
+ * the arguments of a query, a plus is just a plus, and a `%` that starts no
+ * valid escape is left as is, both like in a browser
+ */
+static gsize
+rspamd_url_decode_percent(char *dst, const char *src, gsize size)
+{
+	const char *end = src + size;
+	char *d = dst;
+
+	while (src < end) {
+		if (*src == '%' && end - src > 2 &&
+			g_ascii_isxdigit(src[1]) && g_ascii_isxdigit(src[2])) {
+			*d++ = (char) (g_ascii_xdigit_value(src[1]) * 16 + g_ascii_xdigit_value(src[2]));
+			src += 3;
+		}
+		else {
+			*d++ = *src++;
+		}
+	}
+
+	return d - dst;
+}
+
 enum uri_errno
 rspamd_url_parse(struct rspamd_url *uri,
 				 char *uristring, gsize len,
@@ -3486,8 +3511,8 @@ rspamd_url_parse(struct rspamd_url *uri,
 	if (uri->datalen) {
 		raw_zw = rspamd_url_part_has_zw_spaces(rspamd_url_data_unsafe(uri),
 											   uri->datalen);
-		unquoted_len = rspamd_url_decode(rspamd_url_data_unsafe(uri),
-										 rspamd_url_data_unsafe(uri), uri->datalen);
+		unquoted_len = rspamd_url_decode_percent(rspamd_url_data_unsafe(uri),
+												 rspamd_url_data_unsafe(uri), uri->datalen);
 
 		rspamd_url_shift(uri, unquoted_len, UF_PATH);
 		rspamd_url_normalise_field(pool, uri, UF_PATH, raw_zw);
@@ -3511,9 +3536,9 @@ rspamd_url_parse(struct rspamd_url *uri,
 	if (uri->fragmentlen) {
 		raw_zw = rspamd_url_part_has_zw_spaces(rspamd_url_fragment_unsafe(uri),
 											   uri->fragmentlen);
-		unquoted_len = rspamd_url_decode(rspamd_url_fragment_unsafe(uri),
-										 rspamd_url_fragment_unsafe(uri),
-										 uri->fragmentlen);
+		unquoted_len = rspamd_url_decode_percent(rspamd_url_fragment_unsafe(uri),
+												 rspamd_url_fragment_unsafe(uri),
+												 uri->fragmentlen);
 
 		rspamd_url_shift(uri, unquoted_len, UF_FRAGMENT);
 		rspamd_url_normalise_field(pool, uri, UF_FRAGMENT, raw_zw);

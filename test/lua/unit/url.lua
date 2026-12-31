@@ -260,6 +260,37 @@ context("URL check functions", function()
     end)
   end
 
+  -- Escapes in a path and in a fragment: text, path, fragment
+  cases = {
+    { "https://example.com/+AbCdEf", "https://example.com/+AbCdEf", "+AbCdEf" },
+    { "http://example.com/a+b%2Bc%20d", "http://example.com/a+b+c d", "a+b+c d" },
+    { "http://example.com/ab%4zcd", "http://example.com/ab%4zcd", "ab%4zcd" },
+    { "http://example.com/a%2/b", "http://example.com/a%2/b", "a%2/b" },
+    { "http://example.com/a%%41", "http://example.com/a%A", "a%A" },
+    { "http://example.com/100%", "http://example.com/100%", "100%" },
+    { "http://example.com/100%2", "http://example.com/100%2", "100%2" },
+    { "http://example.com/%2541", "http://example.com/%41", "%41" },
+    { "http://example.com/x#user+tag@example.org", "http://example.com/x#user+tag@example.org", "x",
+      "user+tag@example.org" },
+    { "http://example.com/x#100%", "http://example.com/x#100%", "x", "100%" },
+    -- A plus in a query is a space
+    { "http://example.com/x?a+b", "http://example.com/x?a b", "x" },
+  }
+
+  for _, c in ipairs(cases) do
+    test("Escapes " .. c[1], function()
+      local u = url.create(pool, c[1])
+      assert_not_nil(u)
+      assert_equal(c[2], u:get_text())
+      assert_equal(c[3], u:get_path())
+      assert_equal(c[4], u:get_fragment())
+    end)
+  end
+
+  test("A plus in a path stays in a request", function()
+    assert_equal("https://example.com/+AbCdEf", url.create(pool, "https://example.com/+AbCdEf"):to_http())
+  end)
+
   test("A zero width space in a removed segment is not forgotten", function()
     local u = url.create(pool, "http://example.com/a\226\128\139/../login")
     assert_equal("login", u:get_path())
