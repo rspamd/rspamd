@@ -2128,7 +2128,7 @@ rspamd_string_find_eoh(GString *input, goffset *body_start)
 				 * double end of line
 				 */
 				if (p + 1 < end && p[1] == '\n') {
-					p++;
+					p += 2;
 					state = got_lf;
 				}
 				else {
