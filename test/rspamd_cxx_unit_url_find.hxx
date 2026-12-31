@@ -33,6 +33,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -298,6 +299,35 @@ TEST_SUITE("url_find")
 							   url_find_collect_cb, &first);
 		REQUIRE(first.size() == 1);
 		CHECK(first[0].url == expected[1]);
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("an encoded url has the port and the brackets of its host")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "url_find", 0);
+		url_find_ensure_scanner(pool);
+
+		const std::vector<std::pair<std::string, std::string>> cases{
+			/* Nothing to encode */
+			{"http://example.com:8443/a", "http://example.com:8443/a"},
+			{"http://example.com/a%20b", "http://example.com/a%20b"},
+			{"http://example.com:8443/a%20b?q#f", "http://example.com:8443/a%20b?q#f"},
+			{"http://1.2.3.4:65535/a%20b", "http://1.2.3.4:65535/a%20b"},
+			{"http://[2001:db8::1]/a%20b", "http://[2001:db8::1]/a%20b"},
+			{"http://user@[2001:db8::1]:81/a%20b", "http://user@[2001:db8::1]:81/a%20b"},
+		};
+
+		for (const auto &[in, expected]: cases) {
+			struct rspamd_url url;
+			std::string buf = in;
+			gsize len = 0;
+
+			CAPTURE(in);
+			REQUIRE(rspamd_url_parse(&url, buf.data(), buf.size(), pool, RSPAMD_URL_PARSE_TEXT, nullptr) == URI_ERRNO_OK);
+			const auto *encoded = rspamd_url_encode(&url, &len, pool);
+			CHECK(std::string_view{encoded, len} == expected);
+		}
 
 		rspamd_mempool_delete(pool);
 	}

@@ -5815,8 +5815,24 @@ rspamd_url_encode(struct rspamd_url *url, gsize *pdlen,
 		*d++ = '@';
 	}
 
+	/* An address of IPv6 is stored without its brackets */
+	const gboolean in_brackets = url->hostlen > 0 && url->hostshift > 0 &&
+								 url->string[url->hostshift - 1] == '[';
+
+	if (in_brackets) {
+		*d++ = '[';
+	}
+
 	ENCODE_URL_COMPONENT(rspamd_url_host_unsafe(url), url->hostlen,
 						 RSPAMD_URL_FLAGS_HOSTSAFE);
+
+	if (in_brackets) {
+		*d++ = ']';
+	}
+
+	if ((url->flags & RSPAMD_URL_FLAG_HAS_PORT) && url->ext) {
+		d += rspamd_snprintf((char *) d, dend - d, ":%ud", (unsigned int) url->ext->port);
+	}
 
 	if (url->datalen > 0) {
 		*d++ = '/';
