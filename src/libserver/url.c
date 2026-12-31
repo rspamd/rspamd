@@ -3399,60 +3399,57 @@ rspamd_url_parse(struct rspamd_url *uri,
 	}
 
 	/*
-	 * Remove extra slashes between host and path.
+	 * Remove extra slashes between host (or port) and what follows them.
 	 * URLs like https://example.com//path should be normalized to https://example.com/path
-	 * The slashes between host end and path start are not part of either component,
-	 * so we need to handle them explicitly here.
+	 * These slashes are not part of any component, so we need to handle them
+	 * explicitly here.
 	 */
+	unsigned int host_end = uri->hostshift + uri->hostlen;
+	unsigned int after_slashes = uri->urllen;
+
 	if (uri->datalen > 0) {
-		/* Calculate where host ends: hostshift + hostlen */
-		unsigned int host_end = uri->hostshift + uri->hostlen;
-		/* Path starts at datashift */
-		unsigned int path_start = uri->datashift;
+		after_slashes = uri->datashift;
+	}
+	else if (uri->querylen > 0) {
+		after_slashes = uri->queryshift - 1;
+	}
+	else {
+		if (uri->fragmentlen > 0) {
+			after_slashes = uri->fragmentshift - 1;
+		}
+		/* An empty query or an empty fragment has no offset */
+		while (after_slashes > host_end &&
+			   (uri->string[after_slashes - 1] == '?' || uri->string[after_slashes - 1] == '#')) {
+			after_slashes--;
+		}
+	}
 
-		/*
-		 * Between host_end and path_start we should have exactly one slash.
-		 * Any additional slashes (or backslashes) need to be removed.
-		 * Expected structure: "...host/" + "path..." where datashift points to 'p'
-		 * If we have "...host//" + "path...", the extra '/' needs removal.
-		 */
-		if (path_start > host_end + 1) {
-			/* Check if the gap contains only slashes */
-			unsigned int gap_start = host_end;
-			unsigned int gap_len = path_start - host_end;
-			gboolean all_slashes = TRUE;
+	unsigned int slashes = after_slashes;
 
-			for (unsigned int i = 0; i < gap_len; i++) {
-				char c = uri->string[gap_start + i];
-				if (c != '/' && c != '\\') {
-					all_slashes = FALSE;
-					break;
-				}
-			}
+	while (slashes > host_end &&
+		   (uri->string[slashes - 1] == '/' || uri->string[slashes - 1] == '\\')) {
+		slashes--;
+	}
 
-			if (all_slashes && gap_len > 1) {
-				/* Remove extra slashes, keep only one */
-				unsigned int extra_slashes = gap_len - 1;
-				unsigned int remain = uri->urllen - path_start;
+	if (after_slashes > slashes + 1) {
+		/* Keep only one slash and shift everything after it backward */
+		unsigned int extra_slashes = after_slashes - slashes - 1;
 
-				/* Shift path and everything after it backward */
-				memmove(uri->string + host_end + 1,
-						uri->string + path_start,
-						remain);
+		memmove(uri->string + slashes + 1,
+				uri->string + after_slashes,
+				uri->urllen - after_slashes);
+		uri->urllen -= extra_slashes;
+		uri->string[uri->urllen] = '\0';
 
-				/* Null terminate */
-				uri->urllen -= extra_slashes;
-				uri->string[uri->urllen] = '\0';
-
-				/* Adjust all offsets that come after host */
-				uri->datashift -= extra_slashes;
-				if (uri->querylen > 0) {
-					uri->queryshift -= extra_slashes;
-				}
-				if (uri->fragmentlen > 0) {
-					uri->fragmentshift -= extra_slashes;
-				}
-			}
+		/* Adjust all offsets that come after host */
+		if (uri->datalen > 0) {
+			uri->datashift -= extra_slashes;
+		}
+		if (uri->querylen > 0) {
+			uri->queryshift -= extra_slashes;
+		}
+		if (uri->fragmentlen > 0) {
+			uri->fragmentshift -= extra_slashes;
 		}
 	}
 

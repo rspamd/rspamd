@@ -229,6 +229,37 @@ context("URL check functions", function()
     end)
   end
 
+  -- Slashes between the host (or the port) and what follows them
+  cases = {
+    { "http://example.com//path", "http://example.com/path" },
+    { "http://example.com/\\\\/path?q=//#//f", "http://example.com/path?q=//#//f" },
+    { "http://example.com:8080//path", "http://example.com:8080/path" },
+    { "http://example.com:8080///path//x?q=1#f", "http://example.com:8080/path/x?q=1#f" },
+    { "http://user:pw@example.com:8080//path", "http://user:pw@example.com:8080/path" },
+    { "http://[2001:db8::1]:8080//path", "http://[2001:db8::1]:8080/path" },
+    { "http://example.com//", "http://example.com/" },
+    { "http://example.com:8080//?q=1", "http://example.com:8080/?q=1" },
+    { "http://example.com///#f", "http://example.com/#f" },
+    { "http://example.com?q=1", "http://example.com?q=1" },
+    -- With an empty query or fragment
+    { "http://example.com//?", "http://example.com/?" },
+    { "http://example.com:8080//#", "http://example.com:8080/#" },
+    { "http://example.com//?#f", "http://example.com/?#f" },
+  }
+
+  for _, c in ipairs(cases) do
+    test("Extra slashes " .. c[1], function()
+      local u = url.create(pool, c[1])
+      assert_not_nil(u)
+      assert_equal(c[2], u:get_text())
+      -- The parts must be the same as in the clean url
+      local clean = url.create(pool, c[2])
+      for _, method in ipairs({ 'get_path', 'get_query', 'get_fragment', 'get_host', 'get_port' }) do
+        assert_equal(clean[method](clean), u[method](u), method)
+      end
+    end)
+  end
+
   cases = {
     { "/././foo", "/foo" },
     { "/a/b/c/./../../g", "/a/g" },
