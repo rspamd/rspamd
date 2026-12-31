@@ -507,6 +507,17 @@ rspamd_config.BROKEN_HEADERS = {
   description = 'Headers structure is likely broken'
 }
 
+-- Not in the headers group: BROKEN_HEADERS could use up its score limit there,
+-- and that symbol loses its weight if a message looks like a mailing list one
+rspamd_config.BROKEN_MIME = {
+  callback = function(task)
+    return task:has_flag('broken_mime')
+  end,
+  score = 8.0,
+  group = 'mime',
+  description = 'Line breaks in headers of the message or of its part are ambiguous (bare CR)'
+}
+
 rspamd_config.BROKEN_CONTENT_TYPE = {
   callback = function(task)
     return fun.any(function(p)

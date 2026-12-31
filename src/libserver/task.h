@@ -107,6 +107,8 @@ enum rspamd_task_stage {
 #define RSPAMD_TASK_FLAG_LEARN_AUTO (1u << 14u)
 #define RSPAMD_TASK_FLAG_LEARN_CLASS (1u << 25u)
 #define RSPAMD_TASK_FLAG_BROKEN_HEADERS (1u << 15u)
+/* Headers of the message or of its MIME part have a bare CR */
+#define RSPAMD_TASK_FLAG_BROKEN_MIME (1u << 16u)
 /* Removed RSPAMD_TASK_FLAG_HAS_SPAM_TOKENS and RSPAMD_TASK_FLAG_HAS_HAM_TOKENS - not needed in multi-class */
 #define RSPAMD_TASK_FLAG_EMPTY (1u << 18u)
 #define RSPAMD_TASK_FLAG_PROFILE (1u << 19u)

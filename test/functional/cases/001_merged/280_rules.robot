@@ -410,6 +410,18 @@ OBSOLETE FROM RETAINS ANOMALY SCORE
     Remove File  ${file}
   END
 
+BARE CR IN HEADERS
+  FOR  ${eol}  IN  \r\r\n  \r\r\r\n  \r
+    ${file} =  Set Variable  ${RSPAMD_TMPDIR}/bare-cr.eml
+    Create File  ${file}  From : a@example.org\r\nSubject: test${eol}X-Pad: y\r\n\r\nbody\r\n
+    Scan File  ${file}
+    ...  Settings={symbols_enabled = [BROKEN_HEADERS, BROKEN_MIME]}
+    Expect Symbol With Score  BROKEN_HEADERS  8.0
+    # It is not under the score limit of the headers group.
+    Expect Symbol With Score  BROKEN_MIME  8.0
+    Remove File  ${file}
+  END
+
 PHISH_SENDER_D
   Scan File  ${RSPAMD_TESTDIR}/messages/phish_sender4.eml
   ...  Settings={symbols_enabled = [BROKEN_HEADERS]}

@@ -2123,16 +2123,22 @@ rspamd_string_find_eoh(GString *input, goffset *body_start)
 		case got_cr:
 			if (*p == '\r') {
 				/*
-				 * Double \r\r, so need to check the current char
-				 * if it is '\n', then we have \r\r\n sequence, that is NOT
+				 * Double \r\r, so need to check what follows all CRs:
+				 * if it is '\n', then we have \r\r+\n sequence, that is NOT
 				 * double end of line
 				 */
-				if (p + 1 < end && p[1] == '\n') {
-					p += 2;
+				const char *lf = p + 1;
+
+				while (lf < end && *lf == '\r') {
+					lf++;
+				}
+
+				if (lf < end && *lf == '\n') {
+					p = lf + 1;
 					state = got_lf;
 				}
 				else {
-					/* We have \r\r[^\n] */
+					/* We have \r\r+[^\n] */
 					if (body_start) {
 						*body_start = p - input->str + 1;
 					}

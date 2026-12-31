@@ -186,6 +186,7 @@ struct rspamd_mime_parser_runtime {
 	gboolean extra_limit_reached;
 	gboolean boundary_limit_reached;
 	gboolean nesting_limit_reached;
+	gboolean has_lf; /* set in the root, see rspamd_mime_check_bare_cr */
 };
 
 static enum rspamd_mime_parse_error
@@ -1251,6 +1252,49 @@ rspamd_mime_headers_process_step(struct rspamd_task *task,
 }
 
 /*
+ * Readers do not agree on a CR that is not followed by LF: it is a line break,
+ * a piece of the next one (\r\r\n) or a usual character. In headers that decides
+ * what they are and where they end, so whatever is chosen here, other readers
+ * can show what has not been scanned: such a message is flagged. If there is no
+ * LF in the whole message, then CR is its line break and nothing is ambiguous.
+ */
+static void
+rspamd_mime_check_bare_cr(struct rspamd_task *task,
+						  struct rspamd_mime_parser_runtime *st,
+						  const char *p, const char *hdrs_end, const char *end)
+{
+	if (!st->root->has_lf) {
+		return;
+	}
+
+	while (p < hdrs_end && (p = memchr(p, '\r', hdrs_end - p)) != NULL) {
+		if (p + 1 == end || p[1] != '\n') {
+			msg_debug_mime("bare CR in headers at offset %uz",
+						   (gsize) (p - st->start));
+			task->flags |= RSPAMD_TASK_FLAG_BROKEN_MIME;
+			break;
+		}
+
+		p += 2;
+	}
+}
+
+static goffset
+rspamd_mime_find_eoh(struct rspamd_task *task,
+					 struct rspamd_mime_parser_runtime *st,
+					 GString *str, goffset *body_start)
+{
+	goffset hdr_pos = rspamd_string_find_eoh(str, body_start);
+
+	/* The empty line is checked too; if there is none, all lines are headers */
+	rspamd_mime_check_bare_cr(task, st, str->str,
+							  str->str + (hdr_pos == -1 ? (goffset) str->len : *body_start),
+							  str->str + str->len);
+
+	return hdr_pos;
+}
+
+/*
  * Whether the decoded data of a part is binary: more than 1/32 of its first
  * `limit` bytes are control characters that text does not use. 8bit bytes do
  * not count, so text in any charset passes, valid or not
@@ -1605,8 +1649,18 @@ rspamd_mime_process_multipart_node(struct rspamd_task *task,
 			}
 		}
 	}
+	else if (is_finished) {
+		hdr_pos = rspamd_mime_find_eoh(task, st, &str, &body_pos);
+	}
 	else {
 		hdr_pos = rspamd_string_find_eoh(&str, &body_pos);
+	}
+
+	/* A leftover is likely a text after a line that looks like a delimiter */
+	if (is_finished) {
+		/* The end of the delimiter line, and the empty line if it ends no headers */
+		rspamd_mime_check_bare_cr(task, st, start > st->start ? start - 1 : start,
+								  start + empty_hdrs_len, end);
 	}
 
 	npart = rspamd_mempool_alloc0(task->task_pool,
@@ -2942,7 +2996,7 @@ rspamd_mime_parse_message(struct rspamd_task *task,
 		str.str = (char *) p;
 		str.len = len;
 
-		hdr_pos = rspamd_string_find_eoh(&str, &body_pos);
+		hdr_pos = rspamd_mime_find_eoh(task, st, &str, &body_pos);
 
 		if (hdr_pos > 0 && hdr_pos < str.len) {
 			MESSAGE_FIELD(task, raw_headers_content).begin = str.str;
@@ -3028,7 +3082,7 @@ rspamd_mime_parse_message(struct rspamd_task *task,
 		str.str = (char *) part->parsed_data.begin;
 		str.len = part->parsed_data.len;
 
-		hdr_pos = rspamd_string_find_eoh(&str, &body_pos);
+		hdr_pos = rspamd_mime_find_eoh(task, nst, &str, &body_pos);
 		npart->raw_headers = rspamd_mime_parser_new_headers(task);
 		npart->headers_order = NULL;
 
@@ -3283,6 +3337,7 @@ rspamd_mime_parse_task(struct rspamd_task *task, GError **err)
 	}
 
 	st->start = task->msg.begin;
+	st->has_lf = memchr(task->msg.begin, '\n', task->msg.len) != NULL;
 	ret = rspamd_mime_parse_message(task, NULL, st, err);
 	rspamd_mime_parse_stack_free(st);
 

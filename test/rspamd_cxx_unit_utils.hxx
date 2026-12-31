@@ -701,6 +701,9 @@ TEST_SUITE("rspamd_utils")
 			{"A: 1\r\r\nB: 2\r\n", "\r\n"},
 			{"A: 1\r\r\nB: 2\r\r\n", "\r\r\n"},
 			{"A: 1\r\r\n B\r\n", "\r\n"},
+			/* So is any number of CRs before LF */
+			{"A: 1\r\r\r\nB: 2\r\n", "\r\n"},
+			{"A: 1\r\r\r\r\nB: 2\r\r\r\n", "\r\r\r\n"},
 			/* \r\r is two of them */
 			{"A: 1\r", "\r"},
 			{"A: 1\r\r\nB: 2\r", "\r"},

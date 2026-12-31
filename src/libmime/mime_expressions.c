@@ -2425,6 +2425,8 @@ rspamd_has_flag_expr(struct rspamd_task *task,
 	TASK_GET_FLAG(flag_str, "greylisted", RSPAMD_TASK_FLAG_GREYLISTED);
 	TASK_GET_FLAG(flag_str, "broken_headers",
 				  RSPAMD_TASK_FLAG_BROKEN_HEADERS);
+	TASK_GET_FLAG(flag_str, "broken_mime",
+				  RSPAMD_TASK_FLAG_BROKEN_MIME);
 	TASK_GET_FLAG(flag_str, "skip_process",
 				  RSPAMD_TASK_FLAG_SKIP_PROCESS);
 	TASK_GET_PROTOCOL_FLAG(flag_str, "milter",
