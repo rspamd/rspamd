@@ -65,7 +65,7 @@ local function register_settings_cb(from_postload)
       end
 
       -- Enabled map
-      if s.symbols_enabled and policy ~= 'implicit_allow' then
+      if (s.symbols_enabled or s.groups_enabled) and policy ~= 'implicit_allow' then
         -- Remove all symbols from set.symbols aside of explicit_disable symbols
         set.symbols = lua_util.list_to_hash(explicit_symbols)
       else
