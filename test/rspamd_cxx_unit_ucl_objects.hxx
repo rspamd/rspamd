@@ -276,6 +276,29 @@ TEST_SUITE("ucl objects")
 		CHECK(ucl_object_lua_import_escape(L.get(), -1) == nullptr);
 		CHECK(lua_gettop(L.get()) == 1);
 	}
+
+	TEST_CASE("the table of a repeated key is imported as its first value with the others")
+	{
+		std::unique_ptr<lua_State, decltype(&lua_close)> L{luaL_newstate(), lua_close};
+		luaopen_ucl(L.get());
+		lua_settop(L.get(), 0);
+
+		/* As in a settings rule with two `apply` blocks */
+		const auto conf = parse_ucl("apply { whitelist = true } apply { scores { B = 1 } }", 0);
+		REQUIRE(conf);
+		ucl_object_push_lua(L.get(), ucl_object_lookup(conf.get(), "apply"), true);
+
+		for (auto import: {ucl_object_lua_import, ucl_object_lua_import_escape}) {
+			const ucl_obj_ptr obj{import(L.get(), -1)};
+			REQUIRE(obj);
+			CHECK(ucl_object_type(obj.get()) == UCL_OBJECT);
+			CHECK(ucl_object_lookup(obj.get(), "whitelist") != nullptr);
+			REQUIRE(obj->next != nullptr);
+			CHECK(ucl_object_lookup(obj->next, "scores") != nullptr);
+			CHECK(obj->next->next == nullptr);
+			CHECK(lua_gettop(L.get()) == 1);
+		}
+	}
 }
 
 #endif

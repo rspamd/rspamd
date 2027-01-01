@@ -321,5 +321,90 @@ context("UCL manipulation", function()
     assert_true(err == e)
   end)
 
+  test("All values of a repeated key are imported, with the key", function()
+    local function parse(s)
+      -- No flags, as the default ones make a plain array of a repeated key
+      local p = ucl.parser(0)
+      assert_true(p:parse_string(s))
+      return p:get_object(), p:get_object_wrapped()
+    end
+    local function json(t)
+      return ucl.to_format(t, 'json-compact')
+    end
+
+    local o, w = parse('a = 1; a = 2; a = 3')
+    assert_equal('[1,2,3]', json(o.a))
+    assert_equal('[[1,2,3],4]', json({ o.a, 4 }))
+    assert_equal('{"x":[1,2,3]}', json({ x = o.a }))
+    -- The same for a wrapped object
+    assert_equal('[[1,2,3],4]', json({ w:at('a'), 4 }))
+    assert_equal('{"x":[1,2,3]}', json({ x = w:at('a') }))
+
+    w = select(2, parse('a = 1; a = 2; b = 3; list = [0]'))
+    w.b = w:at('a')
+    w.c = w:at('a')
+    w:at('list')[2] = w:at('a')
+    assert_rspamd_table_eq_sorted({
+      actual = parse(w:tostring('config')),
+      expect = { a = { 1, 2 }, b = { 1, 2 }, c = { 1, 2 }, list = { 0, { 1, 2 } } },
+    })
+
+    -- Each value is written with the key escaped
+    local key = 'x = 1; y'
+    o = parse(ucl.to_format(parse('{"x = 1; y": true, "x = 1; y": false}'), 'config'))
+    assert_nil(o.x)
+    assert_nil(o.y)
+    assert_true(o[key][1])
+    assert_false(o[key][2])
+
+    assert_equal('{"a":[{"b":1},{"c":2}]}', json((parse('a { b = 1 } a { c = 2 }'))))
+    assert_equal('{"x":1}', json({ [true] = { 1 }, x = 1 }))
+  end)
+
+  test("A value of a repeated key is one value when iterated", function()
+    local p = ucl.parser(0)
+    assert_true(p:parse_string('a = 1; a = x; a = 3; o { k = 1; k = 2 } o { m = 3 } list = [0]'))
+    local w = p:get_object_wrapped()
+
+    for _, name in ipairs({ 'pairs', 'ipairs' }) do
+      local wrapped, plain = {}, {}
+      local a = w:at('a')
+      for _, v in a[name](a) do
+        wrapped[#wrapped + 1] = v
+        plain[#plain + 1] = v:unwrap()
+      end
+      assert_equal('[1,"x",3]', ucl.to_format(wrapped, 'json-compact'))
+      assert_rspamd_table_eq({ actual = plain, expect = { 1, 'x', 3 } })
+    end
+
+    local list = w:at('list')
+    for _, v in w:at('a'):ipairs() do
+      list[list:len() + 1] = v
+    end
+    assert_equal('[0,1,"x",3]', list:tostring())
+
+    -- But a key inside of an object has all its values
+    local seen = {}
+    for k, v in w:at('o'):pairs() do
+      seen[k] = v
+    end
+    assert_equal('[1,2]', ucl.to_format(seen.k, 'json-compact'))
+    assert_equal(3, seen.m:unwrap())
+  end)
+
+  test("The table of a repeated key stays one when it is stored", function()
+    local p = ucl.parser(0)
+    assert_true(p:parse_string('s { n = 1 } s { n = 2 }'))
+    local o, w = p:get_object(), p:get_object_wrapped()
+    w.x = o.s
+    w.y = w:at('s')
+    assert_equal('object', w:at('x'):type())
+    assert_equal('object', w:at('y'):type())
+
+    local conf = w:tostring('config'):gsub('%s+', ' ')
+    assert_not_nil(conf:find('x { n = 1; } x { n = 2; }', 1, true))
+    assert_not_nil(conf:find('y { n = 1; } y { n = 2; }', 1, true))
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)

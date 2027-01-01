@@ -3284,6 +3284,15 @@ bool ucl_object_iter_chk_excpn(ucl_object_iter_t it)
 	return (rit->flags == UCL_ITERATE_FLAG_EXCEPTION);
 }
 
+bool ucl_object_iter_is_implicit(ucl_object_iter_t it)
+{
+	struct ucl_object_safe_iter *rit = UCL_SAFE_ITER(it);
+
+	UCL_SAFE_ITER_CHECK(rit);
+
+	return (rit->flags == UCL_ITERATE_FLAG_IMPLICIT);
+}
+
 ucl_object_iter_t
 ucl_object_iterate_reset(ucl_object_iter_t it, const ucl_object_t *obj)
 {
