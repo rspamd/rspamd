@@ -559,5 +559,19 @@ context("UCL manipulation", function()
     assert_nil(next(threads))
   end)
 
+  test("Tables of get_object() have a string form", function()
+    -- No flags, to have a repeated key and not an array
+    local p = ucl.parser(0)
+    assert_true(p:parse_string('a = 1; a = 2; b = [3]'))
+    local o = p:get_object()
+
+    assert_equal('[1,2]', tostring(o.a))
+    assert_equal('[3]', tostring(o.b))
+    o.a = nil
+    assert_equal('{"b":[3]}', tostring(o))
+    o.o = o
+    assert_not_nil(tostring(o):find('^table: '))
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)

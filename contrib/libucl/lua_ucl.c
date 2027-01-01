@@ -2277,15 +2277,42 @@ lua_ucl_object_mt(lua_State *L)
 	lua_pop(L, 1);
 }
 
+/* These are plain tables and not wrapped objects */
+static int
+lua_ucl_table_tostring(lua_State *L)
+{
+	ucl_object_t *obj;
+	enum ucl_emitter format = UCL_EMIT_JSON_COMPACT;
+
+	luaL_checktype(L, 1, LUA_TTABLE);
+
+	if (lua_type(L, 2) == LUA_TSTRING) {
+		format = lua_ucl_str_to_emit_type(lua_tostring(L, 2));
+	}
+
+	obj = lua_ucl_import_to_emit(L, 1);
+
+	if (obj == NULL) {
+		/* It contains itself */
+		lua_pushfstring(L, "table: %p", lua_topointer(L, 1));
+		return 1;
+	}
+
+	lua_ucl_to_string(L, obj, format);
+	ucl_object_unref(obj);
+
+	return 1;
+}
+
 static void
 lua_ucl_types_mt(lua_State *L)
 {
 	luaL_newmetatable(L, UCL_OBJECT_TYPE_META);
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "__tostring");
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "tostring");
 
 	lua_pushstring(L, UCL_OBJECT_TYPE_META);
@@ -2295,10 +2322,10 @@ lua_ucl_types_mt(lua_State *L)
 
 	luaL_newmetatable(L, UCL_ARRAY_TYPE_META);
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "__tostring");
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "tostring");
 
 	lua_pushstring(L, UCL_ARRAY_TYPE_META);
@@ -2308,10 +2335,10 @@ lua_ucl_types_mt(lua_State *L)
 
 	luaL_newmetatable(L, UCL_IMPL_ARRAY_TYPE_META);
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "__tostring");
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "tostring");
 
 	lua_pushstring(L, UCL_IMPL_ARRAY_TYPE_META);
