@@ -89,8 +89,8 @@ TEST_SUITE("http_error")
 		CHECK(to_json("say \"hi\"") == R"({"error":"say \"hi\""})");
 		CHECK(to_json("a\\") == R"({"error":"a\\"})");
 		CHECK(to_json("a\r\n\tb") == R"({"error":"a\r\n\tb"})");
-		CHECK(to_json(std::string("a\0b", 3)) == R"({"error":"a\uFFFDb"})");
-		CHECK(to_json("a\x01\x7f") == R"({"error":"a\uFFFD\uFFFD"})");
+		CHECK(to_json(std::string("a\0b", 3)) == R"({"error":"a\u0000b"})");
+		CHECK(to_json("a\x01\x7f") == R"({"error":"a\u0001\u007F"})");
 		/* Not UTF-8 */
 		CHECK(to_json("a\xff"
 					  "b") == "{\"error\":\"a\xef\xbf\xbd"

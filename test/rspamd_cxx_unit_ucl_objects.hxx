@@ -30,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 /*
  * What rspamd relies on in the trees that the embedded libucl builds: who owns
@@ -339,6 +340,42 @@ TEST_SUITE("ucl objects")
 		CHECK(std::string_view{err.msg}.find("cannot store reference") != std::string_view::npos);
 
 		std::filesystem::remove(path);
+	}
+
+	TEST_CASE("control characters survive a round trip")
+	{
+		using namespace std::string_literals;
+
+		const std::pair<std::string, int> values[] = {
+			{"a\0b\001\033\037\177c"s, 0},
+			/* Long enough for a heredoc */
+			{std::string(100, 'x') + "\nand a NUL \0 in the second line"s, 0},
+			{"x\0y"s, UCL_OBJECT_SQUOTED},
+		};
+
+		for (auto how: {UCL_EMIT_JSON, UCL_EMIT_JSON_COMPACT, UCL_EMIT_CONFIG, UCL_EMIT_YAML}) {
+			ucl_obj_ptr obj{ucl_object_typed_new(UCL_ARRAY)};
+
+			for (const auto &[str, flags]: values) {
+				auto *elt = ucl_object_fromlstring(str.data(), str.size());
+				elt->flags |= flags;
+				ucl_array_append(obj.get(), elt);
+			}
+
+			std::unique_ptr<unsigned char, decltype(&free)> out{ucl_object_emit(obj.get(), how), free};
+			CAPTURE(out.get());
+			/* YAML has no brackets around the array on the top, so put it under a key */
+			const auto parsed = parse_ucl("a: "s + reinterpret_cast<const char *>(out.get()), 0);
+			REQUIRE(parsed);
+			const auto *arr = ucl_object_lookup(parsed.get(), "a");
+			REQUIRE(ucl_array_size(arr) == std::size(values));
+
+			for (unsigned int i = 0; i < std::size(values); i++) {
+				std::size_t len;
+				const auto *str = ucl_object_tolstring(ucl_array_find_index(arr, i), &len);
+				CHECK(std::string(str, len) == values[i].first);
+			}
+		}
 	}
 }
 

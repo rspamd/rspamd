@@ -82,6 +82,7 @@ void ucl_elt_string_write_json(const char *str, size_t size,
 {
 	const char *p = str, *c = str;
 	size_t len = 0;
+	char esc[sizeof("\\uXXXX")];
 	const struct ucl_emitter_functions *func = ctx->func;
 
 	func->ucl_emitter_append_character('"', 1, func->ud);
@@ -122,8 +123,10 @@ void ucl_elt_string_write_json(const char *str, size_t size,
 				func->ucl_emitter_append_len("\\\"", 2, func->ud);
 				break;
 			default:
-				/* Emit unicode unknown character */
-				func->ucl_emitter_append_len("\\uFFFD", 6, func->ud);
+				/* A control character, including NUL */
+				snprintf(esc, sizeof(esc), "\\u%04X",
+						 (unsigned int) (unsigned char) *p);
+				func->ucl_emitter_append_len(esc, sizeof(esc) - 1, func->ud);
 				break;
 			}
 			len = 0;
@@ -155,8 +158,14 @@ void ucl_elt_string_write_squoted(const char *str, size_t size,
 	 * The squoted parser treats \' as an escape sequence, but there is no
 	 * way to escape a literal backslash in squoted strings (the parser's
 	 * default case for \<other> preserves both characters). Fall back to
-	 * double-quoted output to avoid roundtrip corruption.
+	 * double-quoted output to avoid roundtrip corruption. A NUL has no
+	 * escape there either, and would end the output for its readers.
 	 */
+	if (size > 0 && memchr(str, '\0', size) != NULL) {
+		ucl_elt_string_write_json(str, size, ctx);
+		return;
+	}
+
 	{
 		const char *scan = str;
 		size_t remaining = size;
@@ -203,8 +212,14 @@ void ucl_elt_string_write_multiline(const char *str, size_t size,
 
 	/*
 	 * If the string contains "\nEOD\n", the heredoc would be prematurely
-	 * closed on re-parse.  Fall back to JSON-style escaping in that case.
+	 * closed on re-parse.  Fall back to JSON-style escaping in that case, and
+	 * for a NUL, which would end the output for those who read it as a C string.
 	 */
+	if (size > 0 && memchr(str, '\0', size) != NULL) {
+		ucl_elt_string_write_json(str, size, ctx);
+		return;
+	}
+
 	if (size >= 4) {
 		const char *found = str;
 		const char *send = str + size - 4;
