@@ -406,5 +406,61 @@ context("UCL manipulation", function()
     assert_not_nil(conf:find('y { n = 1; } y { n = 2; }', 1, true))
   end)
 
+  test("Parsers and objects are released once", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = 1'))
+    local o = p:get_object_wrapped()
+    p:__gc()
+    p:__gc()
+    assert_equal('{"a":1}', o:tostring())
+    assert_nil(p:get_object())
+    assert_nil(p:get_object_wrapped())
+    assert_false(p:parse_string('a = 1'))
+    assert_false(p:validate({}))
+    assert_false(pcall(p.get_limits, p))
+
+    local ref = rawget(o, 0)
+    local gc = getmetatable(ref).__gc
+    gc(ref)
+    gc(ref)
+    assert_nil(o:tostring())
+    assert_nil(o:unwrap())
+    assert_equal(0, o:len())
+    assert_false(pcall(o.pairs, o))
+    assert_false(o:validate(o))
+
+    p = ucl.parser()
+    assert_true(p:parse_string('[1, 2]'))
+    local f, it, s = p:get_object_wrapped():pairs()
+    getmetatable(it).__gc(it)
+    getmetatable(it).__gc(it)
+    assert_nil(f(it, s))
+  end)
+
+  test("A parser can be released while its object is converted", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('{"a": [' .. ('{"b": 1},'):rep(20000) .. '1]}'))
+
+    local done = false
+    local function finalizer()
+      if not done then
+        done = true
+        p:__gc()
+      end
+    end
+
+    if newproxy then
+      getmetatable(newproxy(true)).__gc = finalizer -- luacheck: ignore
+    else
+      setmetatable({}, { __gc = finalizer })
+    end
+
+    local o = p:get_object()
+    assert_equal(20001, #o.a)
+    assert_equal(1, o.a[20000].b)
+    collectgarbage()
+    assert_true(done)
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)

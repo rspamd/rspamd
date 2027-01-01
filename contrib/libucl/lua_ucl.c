@@ -1156,7 +1156,11 @@ lua_ucl_userdata_gc(lua_State *L)
 	if (lua_isuserdata(L, 1)) {
 		pobj = (ucl_object_t **) lua_touserdata(L, 1);
 		if (pobj && *pobj) {
-			ucl_object_unref(*pobj);
+			ucl_object_t *obj = *pobj;
+
+			/* It can be called explicitly too, so do not leave a stale pointer */
+			*pobj = NULL;
+			ucl_object_unref(obj);
 		}
 	}
 
@@ -1461,7 +1465,7 @@ lua_ucl_parser_get_object(lua_State *L)
 	int ret = 1;
 
 	parser = lua_ucl_parser_get(L, 1);
-	obj = ucl_parser_get_object(parser);
+	obj = parser != NULL ? ucl_parser_get_object(parser) : NULL;
 
 	if (obj != NULL) {
 		/* Releases our reference even if the conversion raises an error */
@@ -1490,7 +1494,7 @@ lua_ucl_parser_get_object_wrapped(lua_State *L)
 	int ret = 1;
 
 	parser = lua_ucl_parser_get(L, 1);
-	obj = ucl_parser_get_object(parser);
+	obj = parser != NULL ? ucl_parser_get_object(parser) : NULL;
 
 	if (obj != NULL) {
 		ucl_object_push_lua_unwrapped(L, obj);
@@ -1584,6 +1588,8 @@ lua_ucl_parser_gc(lua_State *L)
 	struct ucl_parser *parser;
 
 	parser = lua_ucl_parser_get(L, 1);
+	/* It can be called explicitly too, so do not leave a stale pointer */
+	*((struct ucl_parser **) lua_touserdata(L, 1)) = NULL;
 	ucl_parser_free(parser);
 
 	return 0;
@@ -1783,6 +1789,7 @@ lua_ucl_iter_gc(lua_State *L)
 	ucl_object_iter_t it;
 
 	it = *((ucl_object_iter_t *) lua_touserdata(L, 1));
+	*((ucl_object_iter_t *) lua_touserdata(L, 1)) = NULL;
 
 	if (it) {
 		ucl_object_iterate_free(it);
@@ -2041,7 +2048,7 @@ lua_ucl_object_iter(lua_State *L)
 	const ucl_object_t *cur;
 
 	it = *((ucl_object_iter_t *) lua_touserdata(L, 1));
-	cur = ucl_object_iterate_safe(it, true);
+	cur = it != NULL ? ucl_object_iterate_safe(it, true) : NULL;
 
 	if (cur) {
 		if (ucl_object_key(cur)) {
@@ -2115,7 +2122,7 @@ lua_ucl_len(lua_State *L)
 	ucl_object_t *obj;
 
 	obj = lua_ucl_object_get(L, 1);
-	lua_pushinteger(L, obj->len);
+	lua_pushinteger(L, obj != NULL ? obj->len : 0);
 
 	return 1;
 }
