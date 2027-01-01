@@ -529,5 +529,35 @@ context("UCL manipulation", function()
     assert_equal('[null,null]', ucl.to_format({ other, again.null }, 'json-compact'))
   end)
 
+  test("A function outlives the coroutine it was imported in", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('{}'))
+    local o = p:get_object_wrapped()
+
+    local threads = setmetatable({}, { __mode = 'k' })
+
+    local function import()
+      local co = coroutine.create(function()
+        o.fn = function()
+          return 'res'
+        end
+      end)
+      threads[co] = true
+      assert_true(coroutine.resume(co))
+    end
+
+    import()
+    collectgarbage()
+    collectgarbage()
+    assert_not_nil(next(threads))
+    assert_equal('{"fn":"res"}', o:tostring())
+
+    -- And not longer than it is needed
+    o.fn = nil
+    collectgarbage()
+    collectgarbage()
+    assert_nil(next(threads))
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)

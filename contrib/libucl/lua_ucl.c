@@ -215,6 +215,8 @@ lua_ucl_userdata_dtor(void *ud)
 	struct ucl_lua_funcdata *fd = (struct ucl_lua_funcdata *) ud;
 
 	luaL_unref(fd->L, LUA_REGISTRYINDEX, fd->idx);
+	/* The last use of it */
+	luaL_unref(fd->L, LUA_REGISTRYINDEX, fd->thread_idx);
 	if (fd->ret != NULL) {
 		free(fd->ret);
 	}
@@ -804,6 +806,15 @@ ucl_object_lua_fromelt(lua_State *L, int idx, struct lua_ucl_import_state *st)
 					fd->L = L;
 					fd->ret = NULL;
 					fd->idx = luaL_ref(L, LUA_REGISTRYINDEX);
+					fd->thread_idx = LUA_NOREF;
+
+					/* A coroutine can be collected before the object */
+					if (lua_pushthread(L)) {
+						lua_pop(L, 1);
+					}
+					else {
+						fd->thread_idx = luaL_ref(L, LUA_REGISTRYINDEX);
+					}
 
 					obj = ucl_object_new_userdata(lua_ucl_userdata_dtor,
 												  lua_ucl_userdata_emitter, (void *) fd);
