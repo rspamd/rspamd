@@ -106,6 +106,7 @@ struct lua_ucl_import_state {
 	ucl_string_flags_t flags;
 	unsigned int depth;
 	bool failed; /* too deep or out of stack, the import returns NULL */
+	int err_ref; /* the error to raise if it failed because of one */
 };
 
 static int ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags,
@@ -584,6 +585,27 @@ ucl_object_lua_fromtable(lua_State *L, int idx, struct lua_ucl_import_state *st)
 	return top;
 }
 
+/*
+ * Calls the metamethod on the top of the stack with the value at `idx`, and
+ * leaves what it returns, or the error, in its place
+ */
+static bool
+ucl_object_lua_call_metamethod(lua_State *L, int idx, struct lua_ucl_import_state *st)
+{
+	lua_pushvalue(L, idx);
+
+	if (lua_pcall(L, 1, 1, 0) == 0) {
+		return true;
+	}
+
+	/* Raised again once the objects are released */
+	st->failed = true;
+	lua_pushvalue(L, -1);
+	st->err_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+
+	return false;
+}
+
 /**
  * Get a single element from lua to object obj
  * @param L
@@ -661,9 +683,11 @@ ucl_object_lua_fromelt(lua_State *L, int idx, struct lua_ucl_import_state *st)
 				}
 			}
 		}
-		else if (luaL_callmeta(L, idx, "__tostring")) {
-			str = lua_tolstring(L, -1, &sz);
-			obj = str ? ucl_object_fromlstring(str, sz) : ucl_object_typed_new(UCL_NULL);
+		else if (luaL_getmetafield(L, idx, "__tostring")) {
+			if (ucl_object_lua_call_metamethod(L, idx, st)) {
+				str = lua_tolstring(L, -1, &sz);
+				obj = str ? ucl_object_fromlstring(str, sz) : ucl_object_typed_new(UCL_NULL);
+			}
 			lua_pop(L, 1);
 		}
 		else {
@@ -675,13 +699,19 @@ ucl_object_lua_fromelt(lua_State *L, int idx, struct lua_ucl_import_state *st)
 	case LUA_TTHREAD:
 		if (luaL_getmetafield(L, idx, "__gen_ucl")) {
 			if (lua_isfunction(L, -1)) {
-				lua_settop(L, 3); /* gen, obj, func */
-				lua_insert(L, 1); /* func, gen, obj */
-				lua_insert(L, 2); /* func, obj, gen */
-				lua_call(L, 2, 1);
-				obj = ucl_object_lua_fromelt(L, 1, st);
+				/* What it returns can have the same metamethod again */
+				if (st->depth >= LUA_UCL_MAX_DEPTH ||
+					!lua_checkstack(L, LUA_UCL_STACK_PER_LEVEL)) {
+					st->failed = true;
+				}
+				else if (ucl_object_lua_call_metamethod(L, idx, st)) {
+					st->depth++;
+					obj = ucl_object_lua_fromelt(L, lua_gettop(L), st);
+					st->depth--;
+				}
 			}
-			lua_pop(L, 2);
+			/* Either the metamethod or what replaced it */
+			lua_pop(L, 1);
 		}
 		else {
 			if (type == LUA_TTABLE) {
@@ -728,13 +758,23 @@ ucl_object_lua_fromelt(lua_State *L, int idx, struct lua_ucl_import_state *st)
 static ucl_object_t *
 ucl_object_lua_import_common(lua_State *L, int idx, ucl_string_flags_t flags)
 {
-	struct lua_ucl_import_state st = {flags, 0, false};
+	ucl_object_t *obj;
+	struct lua_ucl_import_state st = {flags, 0, false, LUA_NOREF};
 
 	if (lua_type(L, idx) == LUA_TTABLE) {
-		return ucl_object_lua_fromtable(L, idx, &st);
+		obj = ucl_object_lua_fromtable(L, idx, &st);
+	}
+	else {
+		obj = ucl_object_lua_fromelt(L, idx, &st);
 	}
 
-	return ucl_object_lua_fromelt(L, idx, &st);
+	if (st.err_ref != LUA_NOREF) {
+		lua_rawgeti(L, LUA_REGISTRYINDEX, st.err_ref);
+		luaL_unref(L, LUA_REGISTRYINDEX, st.err_ref);
+		lua_error(L);
+	}
+
+	return obj;
 }
 
 /**

@@ -290,5 +290,36 @@ context("UCL manipulation", function()
     assert_equal('{"a":1}', o:tostring())
   end)
 
+  test("__gen_ucl gives the value to convert", function()
+    local function gen(f)
+      return setmetatable({}, { __gen_ucl = f })
+    end
+    local function json(t)
+      return ucl.to_format(t, 'json-compact')
+    end
+
+    local x = gen(function(t)
+      assert_equal('table', type(t))
+      return { 'g' }
+    end)
+    assert_equal('[["g"],["g"],1]', json({ x, x, 1 }))
+    assert_equal('{"a":{"b":["g"]}}', json({ a = { b = x } }))
+    assert_equal('[["g"]]', json({ gen(function()
+      return x
+    end) }))
+    assert_equal('[1]', json({ gen(true), 1 }))
+    -- One that returns itself is stopped by the limit
+    assert_nil(json({ gen(function(t)
+      return t
+    end) }))
+
+    local e = {}
+    local ok, err = pcall(json, { { 1 }, gen(function()
+      error(e)
+    end) })
+    assert_false(ok)
+    assert_true(err == e)
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)
