@@ -211,6 +211,11 @@ lua_ucl_userdata_emitter(void *ud)
 {
 	struct ucl_lua_funcdata *fd = (struct ucl_lua_funcdata *) ud;
 	const char *out = "";
+	int top = lua_gettop(fd->L);
+
+	if (!lua_checkstack(fd->L, LUA_MINSTACK)) {
+		return NULL;
+	}
 
 	lua_rawgeti(fd->L, LUA_REGISTRYINDEX, fd->idx);
 
@@ -225,7 +230,8 @@ lua_ucl_userdata_emitter(void *ud)
 		fd->ret = strdup(out);
 	}
 
-	lua_settop(fd->L, 0);
+	/* The caller can have its values there */
+	lua_settop(fd->L, top);
 
 	return fd->ret;
 }

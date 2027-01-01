@@ -299,6 +299,21 @@ TEST_SUITE("ucl objects")
 			CHECK(lua_gettop(L.get()) == 1);
 		}
 	}
+
+	TEST_CASE("a function is emitted without a change of the Lua stack")
+	{
+		std::unique_ptr<lua_State, decltype(&lua_close)> L{luaL_newstate(), lua_close};
+		REQUIRE(luaL_dostring(L.get(), "return {function() return 'res' end}") == 0);
+		const ucl_obj_ptr obj{ucl_object_lua_import(L.get(), 1)};
+		REQUIRE(obj);
+		lua_pushinteger(L.get(), 42);
+
+		std::unique_ptr<unsigned char, decltype(&free)> out{
+			ucl_object_emit(obj.get(), UCL_EMIT_JSON_COMPACT), free};
+		CHECK(std::string_view{reinterpret_cast<const char *>(out.get())} == "[\"res\"]");
+		REQUIRE(lua_gettop(L.get()) == 2);
+		CHECK(lua_tointeger(L.get(), 2) == 42);
+	}
 }
 
 #endif
