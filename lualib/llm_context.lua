@@ -222,6 +222,11 @@ local function safe_array(arr)
   return arr
 end
 
+-- Senders are counted by the header address, bulk mailers use a new envelope address for each message
+local function get_sender_addr(task)
+  return (((task:get_from('mime') or EMPTY)[1] or EMPTY)['addr'] or ''):lower()
+end
+
 local function build_message_summary(task, sel_part, opts)
   local model_cfg = { max_tokens = 256 }
   local content_tbl
@@ -294,7 +299,8 @@ local function ensure_defaults(ctx)
   ctx.top_senders = safe_array(ctx.top_senders)
   ctx.flagged_phrases = safe_array(ctx.flagged_phrases)
   ctx.last_spam_labels = safe_array(ctx.last_spam_labels)
-  ctx.sender_counts = ctx.sender_counts or {}
+  -- An empty table is stored as an array, and an array does not store the string keys added to it
+  if not next(ctx.sender_counts or EMPTY) then ctx.sender_counts = {} end
   return ctx
 end
 
@@ -351,8 +357,8 @@ local function format_context_prompt(ctx, task)
   -- Check if current sender is known
   local sender_frequency = 'new'
   if task then
-    local from = ((task:get_from('smtp') or EMPTY)[1] or EMPTY)['addr']
-    if from and ctx.sender_counts and ctx.sender_counts[from] then
+    local from = get_sender_addr(task)
+    if ctx.sender_counts and ctx.sender_counts[from] then
       local count = ctx.sender_counts[from]
       if count >= 10 then
         sender_frequency = 'frequent'
@@ -463,7 +469,7 @@ function M.update_after_classification(task, redis_params, opts, result, sel_par
     local msg = build_message_summary(task, sel_part, opts)
     if msg then
       table.insert(ctx.recent_messages, 1, msg)
-      local sender = msg.from or ''
+      local sender = get_sender_addr(task)
       if sender ~= '' then
         ctx.sender_counts[sender] = (ctx.sender_counts[sender] or 0) + 1
       end
