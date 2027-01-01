@@ -314,6 +314,32 @@ TEST_SUITE("ucl objects")
 		REQUIRE(lua_gettop(L.get()) == 2);
 		CHECK(lua_tointeger(L.get(), 2) == 42);
 	}
+
+	TEST_CASE("external references of a schema are kept in an object")
+	{
+		char path[] = "/tmp/rspamd-ucl-schema-XXXXXX";
+		const auto fd = mkstemp(path);
+		REQUIRE(fd != -1);
+		close(fd);
+		std::ofstream{path} << R"({"type": "integer"})";
+
+		const auto schema = parse_ucl("{\"$ref\": \"" + std::string{path} + "#\"}", 0);
+		const auto value = parse_ucl("{\"v\": 1}", 0);
+		const auto *elt = ucl_object_lookup(value.get(), "v");
+		struct ucl_schema_error err;
+
+		const auto refs = parse_ucl("{}", 0);
+		CHECK(ucl_object_validate_root_ext(schema.get(), elt, schema.get(), refs.get(), &err));
+		CHECK(ucl_object_lookup(refs.get(), path) != nullptr);
+
+		/* It cannot be stored there */
+		const auto arr = parse_ucl("[1]", 0);
+		CHECK(!ucl_object_validate_root_ext(schema.get(), elt, schema.get(), arr.get(), &err));
+		CHECK(err.code == UCL_SCHEMA_INTERNAL_ERROR);
+		CHECK(std::string_view{err.msg}.find("cannot store reference") != std::string_view::npos);
+
+		std::filesystem::remove(path);
+	}
 }
 
 #endif
