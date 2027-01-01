@@ -19,14 +19,19 @@ local default_hash_size = 16384 -- 2^14; must be power of 2
 local default_seed = 0xBEEF1234
 local default_bigram_seed = 0xDEAD5678
 
--- Fast modular reduction for power-of-2 sizes
+-- caseless_hash_fast returns a fraction in [0, 1), so scale it by the
+-- bucket count instead of flooring it (which always gave bucket 1)
 local function hash_to_bucket(hash_val, size)
-  -- Lua 5.1/LuaJIT: use math.fmod since we can't do bitwise AND
-  -- hash_val from caseless_hash_fast is a double, take absolute value
-  if hash_val < 0 then
-    hash_val = -hash_val
+  local bucket = math.floor(hash_val * size) + 1
+  if bucket > size then
+    bucket = size
   end
-  return (math.floor(hash_val) % size) + 1
+  return bucket
+end
+
+-- Sign trick: the separately seeded fraction picks +1 or -1
+local function hash_sign(hash_val)
+  return (hash_val < 0.5) and 1.0 or -1.0
 end
 
 -- Extract words from all relevant text parts
@@ -80,7 +85,7 @@ local function build_hash_vector(words, hash_size, seed, bigram_seed)
     local bucket = hash_to_bucket(h, hash_size)
     -- Use sign trick to reduce collisions: hash determines +1 or -1
     local sign_h = rspamd_util.caseless_hash_fast(words[i], seed + 1)
-    local sign = (math.floor(sign_h) % 2 == 0) and 1.0 or -1.0
+    local sign = hash_sign(sign_h)
     vec[bucket] = vec[bucket] + sign
   end
 
@@ -90,7 +95,7 @@ local function build_hash_vector(words, hash_size, seed, bigram_seed)
     local h = rspamd_util.caseless_hash_fast(bigram, bigram_seed)
     local bucket = hash_to_bucket(h, hash_size)
     local sign_h = rspamd_util.caseless_hash_fast(bigram, bigram_seed + 1)
-    local sign = (math.floor(sign_h) % 2 == 0) and 1.0 or -1.0
+    local sign = hash_sign(sign_h)
     vec[bucket] = vec[bucket] + sign
   end
 
