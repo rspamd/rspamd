@@ -88,6 +88,8 @@ func = "huh";
 #define NULL_META "ucl.null.meta"
 #define ITER_META "ucl.object.iter"
 #define OBJECT_META "ucl.object.meta"
+/* The userdata inside of a wrapped object */
+#define OBJECT_REF_META "ucl.object.ref"
 #define UCL_OBJECT_TYPE_META "ucl.type.object"
 #define UCL_ARRAY_TYPE_META "ucl.type.array"
 #define UCL_IMPL_ARRAY_TYPE_META "ucl.type.impl_array"
@@ -121,6 +123,7 @@ static ucl_object_t *ucl_object_lua_fromtable(lua_State *L, int idx,
 static ucl_object_t *ucl_object_lua_fromelt(lua_State *L, int idx,
 											struct lua_ucl_import_state *st);
 static ucl_object_t *lua_ucl_object_get(lua_State *L, int index);
+static bool lua_ucl_is_wrapped(lua_State *L, int index, ucl_object_t **pobj);
 static int lua_ucl_type(lua_State *L);
 static int lua_ucl_pairs(lua_State *L);
 static int lua_ucl_ipairs(lua_State *L);
@@ -131,13 +134,25 @@ static int lua_ucl_object_tostring(lua_State *L);
 static int lua_ucl_object_unwrap(lua_State *L);
 static int lua_ucl_object_validate(lua_State *L);
 
-static void *ucl_null;
-
 struct rspamd_compat_lua_text {
 	const char *start;
 	unsigned int len;
 	unsigned int flags;
 };
+
+static bool
+lua_ucl_has_metatable(lua_State *L, int idx, const char *name)
+{
+	bool ret = false;
+
+	if (lua_getmetatable(L, idx)) {
+		luaL_getmetatable(L, name);
+		ret = lua_rawequal(L, -1, -2);
+		lua_pop(L, 2);
+	}
+
+	return ret;
+}
 
 static bool
 lua_ucl_is_text(lua_State *L, int idx)
@@ -718,7 +733,7 @@ ucl_object_lua_fromelt(lua_State *L, int idx, struct lua_ucl_import_state *st)
 		obj = ucl_object_frombool(lua_toboolean(L, idx));
 		break;
 	case LUA_TUSERDATA:
-		if (lua_topointer(L, idx) == ucl_null) {
+		if (lua_ucl_has_metatable(L, idx, NULL_META)) {
 			obj = ucl_object_typed_new(UCL_NULL);
 		}
 		else if (lua_ucl_is_text(L, idx)) {
@@ -770,24 +785,15 @@ ucl_object_lua_fromelt(lua_State *L, int idx, struct lua_ucl_import_state *st)
 		}
 		else {
 			if (type == LUA_TTABLE) {
-				lua_rawgeti(L, idx, 0);
+				if (lua_ucl_is_wrapped(L, idx, &obj)) {
+					/* It has its own key and place, so it cannot be shared */
+					obj = obj != NULL ? ucl_object_copy(obj) : ucl_object_typed_new(UCL_NULL);
 
-				if (lua_type(L, -1) == LUA_TUSERDATA) {
-					/* It is a cloaked ucl object */
-					obj = lua_ucl_object_get(L, idx);
-
-					if (obj) {
-						/* It has its own key and place, so it cannot be shared */
-						obj = ucl_object_copy(obj);
-						lua_pop(L, 1);
-
-						return st->under_key ? obj : lua_ucl_values_to_array(obj);
+					if (!st->under_key) {
+						obj = lua_ucl_values_to_array(obj);
 					}
 				}
-
-				lua_pop(L, 1);
-
-				if (obj == NULL) {
+				else {
 					obj = ucl_object_lua_fromtable(L, idx, st);
 				}
 			}
@@ -816,7 +822,7 @@ ucl_object_lua_import_common(lua_State *L, int idx, ucl_string_flags_t flags)
 	ucl_object_t *obj;
 	struct lua_ucl_import_state st = {flags, 0, false, LUA_NOREF, true};
 
-	if (lua_type(L, idx) == LUA_TTABLE) {
+	if (lua_type(L, idx) == LUA_TTABLE && !lua_ucl_is_wrapped(L, idx, NULL)) {
 		obj = ucl_object_lua_fromtable(L, idx, &st);
 	}
 	else {
@@ -1122,23 +1128,41 @@ lua_ucl_parser_get_limits(lua_State *L)
 	return 1;
 }
 
-static ucl_object_t *
-lua_ucl_object_get(lua_State *L, int index)
+/*
+ * Tells if there is an object made by ucl_object_push_lua_unwrapped at `index`.
+ * It is stored to `pobj` if it is given, NULL if it has been released already
+ */
+static bool
+lua_ucl_is_wrapped(lua_State *L, int index, ucl_object_t **pobj)
 {
+	bool ret = false;
+
 	if (lua_istable(L, index)) {
-		ucl_object_t *res = NULL;
 		lua_rawgeti(L, index, 0);
 
-		if (lua_isuserdata(L, -1)) {
-			res = *((ucl_object_t **) lua_touserdata(L, -1));
+		if (lua_type(L, -1) == LUA_TUSERDATA &&
+			lua_ucl_has_metatable(L, -1, OBJECT_REF_META)) {
+			ret = true;
+
+			if (pobj != NULL) {
+				*pobj = *((ucl_object_t **) lua_touserdata(L, -1));
+			}
 		}
 
 		lua_pop(L, 1);
-
-		return res;
 	}
 
-	return NULL;
+	return ret;
+}
+
+static ucl_object_t *
+lua_ucl_object_get(lua_State *L, int index)
+{
+	ucl_object_t *res = NULL;
+
+	lua_ucl_is_wrapped(L, index, &res);
+
+	return res;
 }
 
 /**
@@ -1153,7 +1177,7 @@ lua_ucl_userdata_gc(lua_State *L)
 {
 	ucl_object_t **pobj;
 
-	if (lua_isuserdata(L, 1)) {
+	if (lua_type(L, 1) == LUA_TUSERDATA && lua_ucl_has_metatable(L, 1, OBJECT_REF_META)) {
 		pobj = (ucl_object_t **) lua_touserdata(L, 1);
 		if (pobj && *pobj) {
 			ucl_object_t *obj = *pobj;
@@ -1178,9 +1202,7 @@ lua_ucl_push_ref(lua_State *L, const ucl_object_t *obj)
 
 	/* Set a metatable on the userdata to ensure __gc is called.
 	 * We use userdata __gc for all Lua versions for consistent behavior. */
-	lua_newtable(L);
-	lua_pushcfunction(L, lua_ucl_userdata_gc);
-	lua_setfield(L, -2, "__gc");
+	luaL_getmetatable(L, OBJECT_REF_META);
 	lua_setmetatable(L, -2);
 }
 
@@ -1411,7 +1433,7 @@ lua_ucl_parser_parse_text(lua_State *L)
 
 	parser = lua_ucl_parser_get(L, 1);
 
-	if (lua_type(L, 2) == LUA_TUSERDATA) {
+	if (lua_type(L, 2) == LUA_TUSERDATA && lua_ucl_is_text(L, 2)) {
 		t = lua_touserdata(L, 2);
 	}
 	else if (lua_type(L, 2) == LUA_TSTRING) {
@@ -1426,7 +1448,7 @@ lua_ucl_parser_parse_text(lua_State *L)
 		t = &st_t;
 	}
 	else {
-		return luaL_error(L, "invalid argument as input, expected userdata or a string");
+		return luaL_error(L, "invalid argument as input, expected a text or a string");
 	}
 
 	if (lua_type(L, 3) == LUA_TSTRING) {
@@ -1785,7 +1807,7 @@ lua_ucl_iter_gc(lua_State *L)
 {
 	ucl_object_iter_t it;
 
-	it = *((ucl_object_iter_t *) lua_touserdata(L, 1));
+	it = *((ucl_object_iter_t *) luaL_checkudata(L, 1, ITER_META));
 	*((ucl_object_iter_t *) lua_touserdata(L, 1)) = NULL;
 
 	if (it) {
@@ -2044,7 +2066,7 @@ lua_ucl_object_iter(lua_State *L)
 	ucl_object_iter_t it;
 	const ucl_object_t *cur;
 
-	it = *((ucl_object_iter_t *) lua_touserdata(L, 1));
+	it = *((ucl_object_iter_t *) luaL_checkudata(L, 1, ITER_META));
 	cur = it != NULL ? ucl_object_iterate_safe(it, true) : NULL;
 
 	if (cur) {
@@ -2217,7 +2239,7 @@ lua_ucl_object_mt(lua_State *L)
 	lua_pushcfunction(L, lua_ucl_len);
 	lua_setfield(L, -2, "__len");
 
-	/* Note: We use userdata __gc (set in ucl_object_push_lua_unwrapped) for all
+	/* Note: We use userdata __gc (set in lua_ucl_push_ref) for all
 	 * Lua versions instead of table __gc, as table __gc can cause issues with
 	 * GC ordering when UCL objects reference each other or config objects. */
 	lua_pushcfunction(L, lua_ucl_object_tostring);
@@ -2225,6 +2247,12 @@ lua_ucl_object_mt(lua_State *L)
 
 	lua_pushstring(L, OBJECT_META);
 	lua_setfield(L, -2, "class");
+
+	lua_pop(L, 1);
+
+	luaL_newmetatable(L, OBJECT_REF_META);
+	lua_pushcfunction(L, lua_ucl_userdata_gc);
+	lua_setfield(L, -2, "__gc");
 
 	lua_pop(L, 1);
 
@@ -2471,7 +2499,7 @@ int luaopen_ucl(lua_State *L)
 	lua_pushcfunction(L, lua_ucl_to_format);
 	lua_setfield(L, -2, "to_format");
 
-	ucl_null = lua_newuserdata(L, 0);
+	lua_newuserdata(L, 0);
 	luaL_getmetatable(L, NULL_META);
 	lua_setmetatable(L, -2);
 

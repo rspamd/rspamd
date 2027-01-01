@@ -493,5 +493,41 @@ context("UCL manipulation", function()
     assert_not_nil(err:find('cannot open file', 1, true))
   end)
 
+  test("Objects of other types are not taken for wrapped ones or for texts", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = [1, {b = c}]'))
+    local o = p:get_object_wrapped()
+    local str = '{"a":[1,{"b":"c"}]}'
+
+    assert_equal(str, ucl.to_format(o, 'json-compact'))
+    assert_equal('[' .. str .. ',' .. str .. ']', ucl.to_format({ o, o }, 'json-compact'))
+    assert_equal('{"x":' .. str .. '}', ucl.to_format({ x = o }, 'json-compact'))
+    assert_equal('[null,1]', ucl.to_format({ p, 1 }, 'json-compact'))
+    assert_false(pcall(p.parse_text, p, io.stdout))
+    -- Nothing but our own userdata makes a wrapped object
+    assert_not_nil(ucl.to_format({ [0] = io.stdout, x = 1 }, 'json-compact'):find('"x":1', 1, true))
+    assert_nil(o.tostring({ [0] = io.stdout }))
+    assert_false(pcall(o.pairs, { [0] = p }))
+
+    local f, it = o:pairs()
+    assert_false(pcall(f))
+    assert_false(pcall(f, io.stdout, 1))
+    assert_false(pcall(getmetatable(it).__gc, {}))
+
+    local ref = rawget(o, 0)
+    getmetatable(ref).__gc(ref)
+    assert_equal('[null]', ucl.to_format({ o }, 'json-compact'))
+  end)
+
+  test("ucl.null of any copy of the module is null", function()
+    local other = ucl.null
+    package.loaded.ucl = nil
+    local again = require "ucl"
+    package.loaded.ucl = ucl
+    -- The objects converted later have the one from there
+    debug.getregistry()['ucl.null'] = other
+    assert_equal('[null,null]', ucl.to_format({ other, again.null }, 'json-compact'))
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)
