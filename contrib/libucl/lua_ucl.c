@@ -197,14 +197,16 @@ ucl_object_lua_check_depth(lua_State *L, unsigned int depth)
 /**
  * Push a single element of an object to lua
  * @param L
- * @param key
  * @param obj
  */
 static void
-ucl_object_lua_push_element(lua_State *L, const char *key,
-							const ucl_object_t *obj, int flags, unsigned int depth)
+ucl_object_lua_push_element(lua_State *L, const ucl_object_t *obj, int flags,
+							unsigned int depth)
 {
-	lua_pushstring(L, key);
+	size_t keylen;
+	const char *key = ucl_object_keyl(obj, &keylen);
+
+	lua_pushlstring(L, key, keylen);
 	ucl_object_push_lua_common(L, obj, flags | LUA_UCL_ALLOW_ARRAY, depth);
 	lua_settable(L, -3);
 }
@@ -276,7 +278,7 @@ ucl_object_lua_push_object(lua_State *L, const ucl_object_t *obj,
 	it = NULL;
 
 	while ((cur = ucl_object_iterate(obj, &it, true)) != NULL) {
-		ucl_object_lua_push_element(L, ucl_object_key(cur), cur, flags, depth + 1);
+		ucl_object_lua_push_element(L, cur, flags, depth + 1);
 	}
 
 	luaL_getmetatable(L, UCL_OBJECT_TYPE_META);

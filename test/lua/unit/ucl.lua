@@ -573,5 +573,14 @@ context("UCL manipulation", function()
     assert_not_nil(tostring(o):find('^table: '))
   end)
 
+  test("A key with a NUL is not cut", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string(ucl.to_format({ ['a\0b'] = 1, ['a\0c'] = 2, a = 3 }, 'json-compact')))
+    local o = p:get_object()
+    assert_equal(1, o['a\0b'])
+    assert_equal(2, o['a\0c'])
+    assert_equal(3, o.a)
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)
