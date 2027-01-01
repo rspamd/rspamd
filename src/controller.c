@@ -4848,7 +4848,7 @@ lua_csession_send_ucl(lua_State *L)
 	/* The strings are escaped once, when JSON is written */
 	ucl_object_t *obj = ucl_object_lua_import(L, 2);
 
-	if (c) {
+	if (c && obj) {
 		rspamd_controller_send_ucl(c, obj);
 	}
 	else {

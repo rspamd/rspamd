@@ -235,5 +235,60 @@ context("UCL manipulation", function()
     end
   end)
 
+  test("Everything that the parser accepts by default is converted", function()
+    local function roundtrip(s)
+      -- No flags, to have repeated keys and not arrays
+      local p = ucl.parser(0)
+      assert_true(p:parse_string(s))
+      return ucl.to_format(p:get_object(), 'json-compact')
+    end
+
+    local s = ('['):rep(1024) .. (']'):rep(1024)
+    assert_equal(s, roundtrip(s))
+    s = ('{"a":'):rep(1023) .. '{}' .. ('}'):rep(1023)
+    assert_equal(s, roundtrip(s))
+    -- Each level of these is an object and the values of its key
+    assert_not_nil(roundtrip(('a {'):rep(1000) .. 'a = 1;' .. ('} a = 2;'):rep(999) .. '}'))
+  end)
+
+  test("Both conversions have the same limit of depth", function()
+    for _, leaf in ipairs({ '', '1' }) do
+      local s = ('['):rep(2048) .. leaf .. (']'):rep(2048)
+      local p = ucl.untrusted_parser({ max_depth = 0 })
+      assert_true(p:parse_string(s))
+      assert_equal(s, ucl.to_format(p:get_object(), 'json-compact'))
+
+      p = ucl.untrusted_parser({ max_depth = 0 })
+      assert_true(p:parse_string('[' .. s .. ']'))
+      assert_false(pcall(p.get_object, p))
+    end
+
+    local p = ucl.untrusted_parser({ max_depth = 0 })
+    assert_true(p:parse_string(('['):rep(100000) .. (']'):rep(100000)))
+    local ok, err = pcall(p.get_object, p)
+    assert_false(ok)
+    assert_not_nil(tostring(err):find('nested too deep', 1, true))
+    assert_not_nil(p:get_object_wrapped())
+  end)
+
+  test("A table that contains itself is not converted", function()
+    local t1, t2, t3 = {}, { 1, 2 }, {}
+    t1.a = t1
+    t2[3] = t2
+    t3.a = { b = { 1, { c = t3 } }, d = 'x' }
+
+    for _, t in ipairs({ t1, t2, t3 }) do
+      assert_nil(ucl.to_format(t, 'json-compact'))
+    end
+
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = 1'))
+    local o = p:get_object_wrapped()
+    assert_false(pcall(function()
+      o.a = t1
+    end))
+    assert_equal('{"a":1}', o:tostring())
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)

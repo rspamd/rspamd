@@ -21,6 +21,7 @@
 #include "doctest/doctest.h"
 
 #include "ucl.h"
+#include "lua_ucl.h"
 
 #include <unistd.h>
 
@@ -264,6 +265,16 @@ TEST_SUITE("ucl objects")
 		CHECK(parse_ucl("(3:abc)", UCL_PARSER_SAFE_FLAGS, UCL_PARSE_CSEXP));
 		CHECK_FALSE(parse_ucl("(3:abc)(3:def)", UCL_PARSER_SAFE_FLAGS, UCL_PARSE_CSEXP));
 		CHECK_FALSE(parse_ucl("((3:abc)", UCL_PARSER_SAFE_FLAGS, UCL_PARSE_CSEXP));
+	}
+
+	TEST_CASE("a table that contains itself is not imported")
+	{
+		std::unique_ptr<lua_State, decltype(&lua_close)> L{luaL_newstate(), lua_close};
+		REQUIRE(luaL_dostring(L.get(), "local t = {1, 2}; t[3] = {a = {b = t}}; return t") == 0);
+
+		CHECK(ucl_object_lua_import(L.get(), 1) == nullptr);
+		CHECK(ucl_object_lua_import_escape(L.get(), -1) == nullptr);
+		CHECK(lua_gettop(L.get()) == 1);
 	}
 }
 
