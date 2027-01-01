@@ -377,6 +377,37 @@ TEST_SUITE("ucl objects")
 			}
 		}
 	}
+
+	TEST_CASE("surrogate pairs in JSON strings")
+	{
+		const std::pair<std::string, std::string> cases[] = {
+			{R"(\ud83d\ude00)", "\xF0\x9F\x98\x80"},
+			{R"(a\uD800\uDC00b\udbff\udfff)", "a\xF0\x90\x80\x80"
+											  "b\xF4\x8F\xBF\xBF"},
+			{R"(\uffff\ud83d\ude00\n)", "\xEF\xBF\xBF\xF0\x9F\x98\x80\n"},
+			/* A half without the other one is left as it was */
+			{R"(\ud83d)", "\xED\xA0\xBD"},
+			{R"(\ud83dx)", "\xED\xA0\xBDx"},
+			{R"(\ud83d\n12345)", "\xED\xA0\xBD\n12345"},
+			{R"(\ud83d\ud83d)", "\xED\xA0\xBD\xED\xA0\xBD"},
+			{R"(\ude00\ud83d)", "\xED\xB8\x80\xED\xA0\xBD"},
+			{R"(\ud83d\u0041)", "\xED\xA0\xBD"
+								"A"},
+		};
+
+		for (const auto &[in, expected]: cases) {
+			CAPTURE(in);
+			const auto obj = parse_ucl("{\"" + in + "\": \"" + in + "\"}", 0);
+			REQUIRE(obj);
+			ucl_object_iter_t it = nullptr;
+			const auto *elt = ucl_object_iterate(obj.get(), &it, true);
+			std::size_t klen, vlen;
+			const auto *key = ucl_object_keyl(elt, &klen);
+			const auto *val = ucl_object_tolstring(elt, &vlen);
+			CHECK(std::string(key, klen) == expected);
+			CHECK(std::string(val, vlen) == expected);
+		}
+	}
 }
 
 #endif
