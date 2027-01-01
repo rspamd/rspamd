@@ -1545,7 +1545,7 @@ lua_ucl_parser_validate(lua_State *L)
 				lua_pushboolean(L, false);
 				lua_pushfstring(L, "cannot parse schema file \"%s\": "
 								   "%s",
-								schema_file, ucl_parser_get_error(parser));
+								schema_file, ucl_parser_get_error(schema_parser));
 				ucl_parser_free(schema_parser);
 
 				return 2;
@@ -1747,7 +1747,6 @@ lua_ucl_object_validate(lua_State *L)
 
 				if (ext_refs) {
 					ucl_object_push_lua_unwrapped(L, ext_refs);
-					ucl_object_unref(ext_refs);
 				}
 			}
 			else {
@@ -1756,7 +1755,6 @@ lua_ucl_object_validate(lua_State *L)
 
 				if (ext_refs) {
 					ucl_object_push_lua_unwrapped(L, ext_refs);
-					ucl_object_unref(ext_refs);
 				}
 			}
 		}
@@ -1767,7 +1765,6 @@ lua_ucl_object_validate(lua_State *L)
 
 			if (ext_refs) {
 				ucl_object_push_lua_unwrapped(L, ext_refs);
-				ucl_object_unref(ext_refs);
 			}
 		}
 	}

@@ -462,5 +462,36 @@ context("UCL manipulation", function()
     assert_true(done)
   end)
 
+  test("validate() returns one more reference to the external refs", function()
+    local function wrap(s)
+      local p = ucl.parser()
+      assert_true(p:parse_string(s))
+      return p:get_object_wrapped()
+    end
+
+    local obj, refs = wrap('{"a": 1}'), wrap('{"b": 2}')
+    local function check(expect, ...)
+      local res, _, out = obj:validate(...)
+      assert_equal(expect, res)
+      assert_equal('{"b":2}', out:tostring())
+      out = nil -- luacheck: ignore
+      collectgarbage()
+      collectgarbage()
+      assert_equal('{"b":2}', refs:tostring())
+    end
+
+    check(true, wrap('{"type": "object"}'), refs)
+    check(false, wrap('{"type": "array"}'), refs)
+    check(false, wrap('{"type": "object"}'), '#/none', refs)
+  end)
+
+  test("validate() tells why a schema file cannot be parsed", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = 1'))
+    local res, err = p:validate('/nonexistent/schema.json')
+    assert_false(res)
+    assert_not_nil(err:find('cannot open file', 1, true))
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)
