@@ -974,10 +974,18 @@ local function collect_features_async(task, rule, profile_or_set, phase, cb)
   local vectors = {}
   local metas = {}
   local remaining = 0
+  local n_expected = 0 -- provider slots that must deliver a vector
+  local n_filled = 0 -- provider slots that did
 
   local function maybe_finish()
     remaining = remaining - 1
     if remaining == 0 then
+      if n_filled < n_expected then
+        -- A provider failed (HTTP 4xx/5xx, timeout): a partial fused vector would
+        -- poison training with mixed dimensions. Skip the sample entirely.
+        cb(nil, { providers = build_providers_meta(metas) or metas, total_dim = 0, digest = providers_config_digest(providers_cfg, rule) })
+        return
+      end
       -- Fuse. `vectors` is sparse — a provider that failed (or was never
       -- registered) leaves its slot nil — so iterate the slot RANGE, never
       -- ipairs(): ipairs stops at the first hole and would silently drop
@@ -1018,6 +1026,7 @@ local function collect_features_async(task, rule, profile_or_set, phase, cb)
       maybe_finish()
       return
     end
+    n_expected = n_expected + 1
     prov.collect_async(task, {
       profile = profile_or_set,
       set = profile_or_set,
@@ -1027,6 +1036,7 @@ local function collect_features_async(task, rule, profile_or_set, phase, cb)
       phase = phase,
     }, function(vec, meta)
       if vec then
+        n_filled = n_filled + 1
         metas[i] = meta or { name = pcfg.name or pcfg.type, type = pcfg.type, dim = #vec, weight = pcfg.weight or 1.0 }
         vectors[i] = vec
       end
@@ -1068,10 +1078,12 @@ local function collect_features_async(task, rule, profile_or_set, phase, cb)
     local prov = get_provider('metatokens')
 
     if prov and prov.collect_async then
+      n_expected = n_expected + 1
       local meta_index = #providers_cfg + 1 -- Metatokens always come after providers
       prov.collect_async(task, { profile = profile_or_set, set = profile_or_set, weight = meta_weight, phase = phase },
         function(vec, meta)
           if vec then
+            n_filled = n_filled + 1
             metas[meta_index] = meta
             vectors[meta_index] = vec
           end
