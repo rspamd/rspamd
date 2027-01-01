@@ -691,6 +691,39 @@ TEST_SUITE("rspamd_utils")
 		CHECK(mismatches == 0);
 	}
 
+	TEST_CASE("rspamd_string_find_eoh with several CRs in a line break")
+	{
+		struct {
+			std::string headers;
+			std::string separator;
+		} cases[] = {
+			/* \r\r\n is one line break */
+			{"A: 1\r\r\nB: 2\r\n", "\r\n"},
+			{"A: 1\r\r\nB: 2\r\r\n", "\r\r\n"},
+			{"A: 1\r\r\n B\r\n", "\r\n"},
+			/* So is any number of CRs before LF */
+			{"A: 1\r\r\r\nB: 2\r\n", "\r\n"},
+			{"A: 1\r\r\r\r\nB: 2\r\r\r\n", "\r\r\r\n"},
+			/* \r\r is two of them */
+			{"A: 1\r", "\r"},
+			{"A: 1\r\r\nB: 2\r", "\r"},
+		};
+
+		for (const auto &c: cases) {
+			auto input = c.headers + c.separator + "body";
+			CAPTURE(input);
+			GString str{input.data(), input.size(), input.size()};
+			goffset body = -1;
+
+			CHECK(rspamd_string_find_eoh(&str, &body) == c.headers.size());
+			CHECK(body == c.headers.size() + c.separator.size());
+		}
+
+		std::string no_body = "A: 1\r\r\nB: 2\r\r\n";
+		GString str{no_body.data(), no_body.size(), no_body.size()};
+		CHECK(rspamd_string_find_eoh(&str, nullptr) == -1);
+	}
+
 	TEST_CASE("rspamd_str_regexp_escape stops at the given length")
 	{
 		/* The rest of the buffer is not a part of the pattern */

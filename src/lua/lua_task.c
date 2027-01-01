@@ -1249,6 +1249,7 @@ LUA_FUNCTION_DEF(task, get_size);
  * - `learn_spam`: learn message as spam
  * - `learn_ham`: learn message as ham
  * - `broken_headers`: header data is broken for a message
+ * - `broken_mime`: headers of a message or of a MIME part have a bare CR (e.g. `\r\r\n`)
  * @param {string} flag to set
  * @param {boolean} set set or clear flag (default is set)
 @example
@@ -1287,6 +1288,7 @@ LUA_FUNCTION_DEF(task, set_flag);
  * - `learn_spam`: learn message as spam
  * - `learn_ham`: learn message as ham
  * - `broken_headers`: header data is broken for a message
+ * - `broken_mime`: headers of a message or of a MIME part have a bare CR (e.g. `\r\r\n`)
  * - `read_only`: the client has used the read-only password of the controller,
  *   so a plugin must not sign, train or do anything else that needs the enable
  *   password; this flag cannot be set from Lua
@@ -1308,6 +1310,7 @@ LUA_FUNCTION_DEF(task, has_flag);
  * - `learn_spam`: learn message as spam
  * - `learn_ham`: learn message as ham
  * - `broken_headers`: header data is broken for a message
+ * - `broken_mime`: headers of a message or of a MIME part have a bare CR (e.g. `\r\r\n`)
  * - `milter`: task is initiated by milter connection
  * @return {array of strings} table with all flags as strings
  */
@@ -6624,6 +6627,8 @@ lua_task_set_flag(lua_State *L)
 		LUA_TASK_SET_FLAG(flag, "learn_ham", RSPAMD_TASK_FLAG_LEARN_HAM, set);
 		LUA_TASK_SET_FLAG(flag, "broken_headers",
 						  RSPAMD_TASK_FLAG_BROKEN_HEADERS, set);
+		LUA_TASK_SET_FLAG(flag, "broken_mime",
+						  RSPAMD_TASK_FLAG_BROKEN_MIME, set);
 		LUA_TASK_SET_FLAG(flag, "greylisted", RSPAMD_TASK_FLAG_GREYLISTED, set);
 		LUA_TASK_SET_FLAG(flag, "skip_process", RSPAMD_TASK_FLAG_SKIP_PROCESS, set);
 		LUA_TASK_SET_FLAG(flag, "message_rewrite", RSPAMD_TASK_FLAG_MESSAGE_REWRITE, set);
@@ -6657,6 +6662,8 @@ lua_task_has_flag(lua_State *L)
 		LUA_TASK_GET_FLAG(flag, "greylisted", RSPAMD_TASK_FLAG_GREYLISTED);
 		LUA_TASK_GET_FLAG(flag, "broken_headers",
 						  RSPAMD_TASK_FLAG_BROKEN_HEADERS);
+		LUA_TASK_GET_FLAG(flag, "broken_mime",
+						  RSPAMD_TASK_FLAG_BROKEN_MIME);
 		LUA_TASK_GET_FLAG(flag, "skip_process",
 						  RSPAMD_TASK_FLAG_SKIP_PROCESS);
 		LUA_TASK_GET_FLAG(flag, "bad_unicode",
@@ -6724,6 +6731,10 @@ lua_task_get_flags(lua_State *L)
 					break;
 				case RSPAMD_TASK_FLAG_BROKEN_HEADERS:
 					lua_pushstring(L, "broken_headers");
+					lua_rawseti(L, -2, idx++);
+					break;
+				case RSPAMD_TASK_FLAG_BROKEN_MIME:
+					lua_pushstring(L, "broken_mime");
 					lua_rawseti(L, -2, idx++);
 					break;
 				case RSPAMD_TASK_FLAG_LEARN_SPAM:
