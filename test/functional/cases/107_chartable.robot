@@ -58,6 +58,17 @@ Multipart language state does not leak into subject
   Expect Symbol With Option  TEST_LANGUAGE  en
   Do Not Expect Symbol  R_MIXED_CHARSET
 
+Metatokens name the header that is scored
+  Scan File  ${RSPAMD_TESTDIR}/messages/chartable_meta_subject.eml
+  ...  Settings=${SETTINGS_CHARTABLE}
+  Expect Symbol With Exact Options  R_MIXED_CHARSET  subject
+  Scan File  ${RSPAMD_TESTDIR}/messages/chartable_meta_from_name.eml
+  ...  Settings=${SETTINGS_CHARTABLE}
+  Expect Symbol With Exact Options  R_MIXED_CHARSET  from_name
+  Scan File  ${RSPAMD_TESTDIR}/messages/chartable_meta_subject_from_name.eml
+  ...  Settings=${SETTINGS_CHARTABLE}
+  Expect Symbol With Exact Options  R_MIXED_CHARSET  subject  from_name
+
 Cyrillic first mixed script is detected
   Scan File  ${RSPAMD_TESTDIR}/messages/chartable_cyrillic_first.eml
   ...  Settings=${SETTINGS_CHARTABLE}

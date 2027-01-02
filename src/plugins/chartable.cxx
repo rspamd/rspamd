@@ -780,13 +780,24 @@ chartable_symbol_callback(struct rspamd_task *task,
 	if (task->meta_words.a && kv_size(task->meta_words) > 0) {
 		rspamd_word_t *w;
 		double cur_score = 0;
+		bool bad_subject = false, bad_from_name = false;
 		gsize arlen = kv_size(task->meta_words);
 
 		for (i = 0; i < arlen; i++) {
 			w = &kv_A(task->meta_words, i);
-			cur_score += rspamd_chartable_process_word_utf(task, w, FALSE,
-														   nullptr, chartable_module_ctx, ignore_meta_diacritics)
-							 .badness;
+			const auto badness = rspamd_chartable_process_word_utf(task, w, FALSE,
+																   nullptr, chartable_module_ctx, ignore_meta_diacritics)
+									 .badness;
+			cur_score += badness;
+
+			if (badness > 0) {
+				if (w->flags & RSPAMD_STAT_TOKEN_FLAG_FROM_NAME) {
+					bad_from_name = true;
+				}
+				else {
+					bad_subject = true;
+				}
+			}
 		}
 
 		cur_score /= (double) (arlen + 1);
@@ -803,8 +814,15 @@ chartable_symbol_callback(struct rspamd_task *task,
 				}
 			}
 
-			rspamd_task_insert_result(task, chartable_module_ctx->symbol,
-									  cur_score, "subject");
+			auto *sres = rspamd_task_insert_result(task, chartable_module_ctx->symbol,
+												   cur_score, nullptr);
+
+			if (bad_subject) {
+				rspamd_task_add_result_option(task, sres, "subject", sizeof("subject") - 1);
+			}
+			if (bad_from_name) {
+				rspamd_task_add_result_option(task, sres, "from_name", sizeof("from_name") - 1);
+			}
 		}
 	}
 

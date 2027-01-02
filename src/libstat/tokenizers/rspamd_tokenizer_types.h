@@ -66,6 +66,7 @@ typedef struct rspamd_ftok_unicode {
 #define RSPAMD_WORD_FLAG_CONFUSABLE_CANDIDATE (1u << 16u)
 #define RSPAMD_WORD_FLAG_INVISIBLE (1u << 17u)
 #define RSPAMD_WORD_FLAG_MIXED_NUMBERS (1u << 18u)
+#define RSPAMD_WORD_FLAG_FROM_NAME (1u << 19u)
 
 /**
  * Word structure
