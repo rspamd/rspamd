@@ -373,11 +373,40 @@ void ucl_object_free(ucl_object_t *obj)
 	ucl_object_free_internal(obj, true);
 }
 
+/* The second half of a surrogate pair escaped at `p`, or 0 if there is none */
+static int
+ucl_low_surrogate(const char *p)
+{
+	int i, val = 0;
+
+	if (p[0] != '\\' || p[1] != 'u') {
+		return 0;
+	}
+
+	for (i = 2; i < 6; i++) {
+		val <<= 4;
+		if (p[i] >= '0' && p[i] <= '9') {
+			val += p[i] - '0';
+		}
+		else if (p[i] >= 'a' && p[i] <= 'f') {
+			val += p[i] - 'a' + 10;
+		}
+		else if (p[i] >= 'A' && p[i] <= 'F') {
+			val += p[i] - 'A' + 10;
+		}
+		else {
+			return 0;
+		}
+	}
+
+	return val >= 0xDC00 && val <= 0xDFFF ? val : 0;
+}
+
 size_t
 ucl_unescape_json_string(char *str, size_t len)
 {
 	char *t = str, *h = str;
-	int i, uval;
+	int i, uval, low;
 
 	if (len <= 1) {
 		return len;
@@ -443,6 +472,17 @@ ucl_unescape_json_string(char *str, size_t len)
 						}
 					}
 
+					/*
+					 * A character above U+FFFF is a pair of escapes. `len`
+					 * counts one character more than there is from `h`.
+					 */
+					if (uval >= 0xD800 && uval < 0xDC00 && len > 10 &&
+						(low = ucl_low_surrogate(h + 4)) != 0) {
+						uval = 0x10000 + ((uval - 0xD800) << 10) + (low - 0xDC00);
+						h += 6;
+						len -= 6;
+					}
+
 					/* Encode */
 					if (uval < 0x80) {
 						t[0] = (char) uval;
@@ -459,16 +499,13 @@ ucl_unescape_json_string(char *str, size_t len)
 						t[2] = 0x80 + ((uval & 0x003F));
 						t += 3;
 					}
-#if 0
-					/* It's not actually supported now */
-					else if(uval <= 0x10FFFF) {
+					else if (uval <= 0x10FFFF) {
 						t[0] = 0xF0 + ((uval & 0x1C0000) >> 18);
 						t[1] = 0x80 + ((uval & 0x03F000) >> 12);
 						t[2] = 0x80 + ((uval & 0x000FC0) >> 6);
 						t[3] = 0x80 + ((uval & 0x00003F));
 						t += 4;
 					}
-#endif
 					else {
 						*t++ = '?';
 					}
@@ -3282,6 +3319,15 @@ bool ucl_object_iter_chk_excpn(ucl_object_iter_t it)
 	UCL_SAFE_ITER_CHECK(rit);
 
 	return (rit->flags == UCL_ITERATE_FLAG_EXCEPTION);
+}
+
+bool ucl_object_iter_is_implicit(ucl_object_iter_t it)
+{
+	struct ucl_object_safe_iter *rit = UCL_SAFE_ITER(it);
+
+	UCL_SAFE_ITER_CHECK(rit);
+
+	return (rit->flags == UCL_ITERATE_FLAG_IMPLICIT);
 }
 
 ucl_object_iter_t

@@ -942,6 +942,15 @@ UCL_EXTERN ucl_object_iter_t ucl_object_iterate_new(const ucl_object_t *obj)
 UCL_EXTERN bool ucl_object_iter_chk_excpn(ucl_object_iter_t it);
 
 /**
+ * Check if the last object returned by ucl_object_iterate_safe() is one of the
+ * values of the iterated object itself, if it is a repeated key, and not
+ * an element of an array or of an object
+ * @param iter opaque iterator
+ * @return true if it is one of the values
+ */
+UCL_EXTERN bool ucl_object_iter_is_implicit(ucl_object_iter_t it);
+
+/**
  * Reset initialized iterator to a new object
  * @param obj new object to iterate
  * @return modified iterator object

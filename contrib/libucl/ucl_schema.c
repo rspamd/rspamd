@@ -922,7 +922,16 @@ ucl_schema_resolve_ref(const ucl_object_t *root, const char *ref,
 			url_obj = ucl_parser_get_object(parser);
 			ucl_parser_free(parser);
 			ext_obj = url_obj;
-			ucl_object_insert_key(ext_ref, url_obj, p, 0, true);
+
+			/* The caller can give something else than an object */
+			if (!ucl_object_insert_key(ext_ref, url_obj, p, 0, true)) {
+				ucl_schema_create_error(err, UCL_SCHEMA_INTERNAL_ERROR, root,
+										"cannot store reference %s", p);
+				ucl_object_unref(url_obj);
+				free(url_copy);
+
+				return NULL;
+			}
 		}
 
 		free(url_copy);

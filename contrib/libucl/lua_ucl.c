@@ -88,16 +88,42 @@ func = "huh";
 #define NULL_META "ucl.null.meta"
 #define ITER_META "ucl.object.iter"
 #define OBJECT_META "ucl.object.meta"
+/* The userdata inside of a wrapped object */
+#define OBJECT_REF_META "ucl.object.ref"
 #define UCL_OBJECT_TYPE_META "ucl.type.object"
 #define UCL_ARRAY_TYPE_META "ucl.type.array"
 #define UCL_IMPL_ARRAY_TYPE_META "ucl.type.impl_array"
 
-static int ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags);
-static int ucl_object_lua_push_scalar(lua_State *L, const ucl_object_t *obj, int flags);
-static int ucl_object_push_lua_common(lua_State *L, const ucl_object_t *obj, int flags);
-static ucl_object_t *ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags);
-static ucl_object_t *ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags);
+/* Lua stack slots for one level of nesting, with some to spare */
+#define LUA_UCL_STACK_PER_LEVEL 8
+
+/*
+ * The most nested tables that either conversion handles. The values of a
+ * repeated key are in a table of their own, so a document nested as deep as the
+ * parser allows by default takes up to two tables for each of its levels.
+ */
+#define LUA_UCL_MAX_DEPTH (2 * UCL_MAX_NESTING)
+
+struct lua_ucl_import_state {
+	ucl_string_flags_t flags;
+	unsigned int depth;
+	bool failed; /* too deep or out of stack, the import returns NULL */
+	int err_ref; /* the error to raise if it failed because of one */
+	bool under_key; /* the next value is that of a key, which can have many */
+};
+
+static int ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags,
+									 unsigned int depth);
+static int ucl_object_lua_push_scalar(lua_State *L, const ucl_object_t *obj, int flags,
+									  unsigned int depth);
+static int ucl_object_push_lua_common(lua_State *L, const ucl_object_t *obj, int flags,
+									  unsigned int depth);
+static ucl_object_t *ucl_object_lua_fromtable(lua_State *L, int idx,
+											  struct lua_ucl_import_state *st);
+static ucl_object_t *ucl_object_lua_fromelt(lua_State *L, int idx,
+											struct lua_ucl_import_state *st);
 static ucl_object_t *lua_ucl_object_get(lua_State *L, int index);
+static bool lua_ucl_is_wrapped(lua_State *L, int index, ucl_object_t **pobj);
 static int lua_ucl_type(lua_State *L);
 static int lua_ucl_pairs(lua_State *L);
 static int lua_ucl_ipairs(lua_State *L);
@@ -108,13 +134,25 @@ static int lua_ucl_object_tostring(lua_State *L);
 static int lua_ucl_object_unwrap(lua_State *L);
 static int lua_ucl_object_validate(lua_State *L);
 
-static void *ucl_null;
-
 struct rspamd_compat_lua_text {
 	const char *start;
 	unsigned int len;
 	unsigned int flags;
 };
+
+static bool
+lua_ucl_has_metatable(lua_State *L, int idx, const char *name)
+{
+	bool ret = false;
+
+	if (lua_getmetatable(L, idx)) {
+		luaL_getmetatable(L, name);
+		ret = lua_rawequal(L, -1, -2);
+		lua_pop(L, 2);
+	}
+
+	return ret;
+}
 
 static bool
 lua_ucl_is_text(lua_State *L, int idx)
@@ -140,21 +178,36 @@ enum lua_ucl_push_flags {
 	LUA_UCL_CONVERT_NIL = (1u << 1u),
 };
 
-/* Lua stack slots for one level of nesting, with some to spare */
-#define LUA_UCL_STACK_PER_LEVEL 8
+/*
+ * Check that one more table can be made inside of `depth` others. The Lua stack
+ * can have a million slots, and the C stack would overflow before that if the
+ * parser had no limit.
+ */
+static void
+ucl_object_lua_check_depth(lua_State *L, unsigned int depth)
+{
+	if (depth >= LUA_UCL_MAX_DEPTH) {
+		luaL_error(L, "ucl object is nested too deep");
+	}
+
+	/* Each level of nesting has its table, a key and a value on the stack */
+	luaL_checkstack(L, LUA_UCL_STACK_PER_LEVEL, "ucl object is nested too deep");
+}
 
 /**
  * Push a single element of an object to lua
  * @param L
- * @param key
  * @param obj
  */
 static void
-ucl_object_lua_push_element(lua_State *L, const char *key,
-							const ucl_object_t *obj, int flags)
+ucl_object_lua_push_element(lua_State *L, const ucl_object_t *obj, int flags,
+							unsigned int depth)
 {
-	lua_pushstring(L, key);
-	ucl_object_push_lua_common(L, obj, flags | LUA_UCL_ALLOW_ARRAY);
+	size_t keylen;
+	const char *key = ucl_object_keyl(obj, &keylen);
+
+	lua_pushlstring(L, key, keylen);
+	ucl_object_push_lua_common(L, obj, flags | LUA_UCL_ALLOW_ARRAY, depth);
 	lua_settable(L, -3);
 }
 
@@ -164,6 +217,8 @@ lua_ucl_userdata_dtor(void *ud)
 	struct ucl_lua_funcdata *fd = (struct ucl_lua_funcdata *) ud;
 
 	luaL_unref(fd->L, LUA_REGISTRYINDEX, fd->idx);
+	/* The last use of it */
+	luaL_unref(fd->L, LUA_REGISTRYINDEX, fd->thread_idx);
 	if (fd->ret != NULL) {
 		free(fd->ret);
 	}
@@ -175,6 +230,11 @@ lua_ucl_userdata_emitter(void *ud)
 {
 	struct ucl_lua_funcdata *fd = (struct ucl_lua_funcdata *) ud;
 	const char *out = "";
+	int top = lua_gettop(fd->L);
+
+	if (!lua_checkstack(fd->L, LUA_MINSTACK)) {
+		return NULL;
+	}
 
 	lua_rawgeti(fd->L, LUA_REGISTRYINDEX, fd->idx);
 
@@ -189,7 +249,8 @@ lua_ucl_userdata_emitter(void *ud)
 		fd->ret = strdup(out);
 	}
 
-	lua_settop(fd->L, 0);
+	/* The caller can have its values there */
+	lua_settop(fd->L, top);
 
 	return fd->ret;
 }
@@ -202,23 +263,22 @@ lua_ucl_userdata_emitter(void *ud)
  */
 static int
 ucl_object_lua_push_object(lua_State *L, const ucl_object_t *obj,
-						   int flags)
+						   int flags, unsigned int depth)
 {
 	const ucl_object_t *cur;
 	ucl_object_iter_t it = NULL;
 
 	if ((flags & LUA_UCL_ALLOW_ARRAY) && obj->next != NULL) {
 		/* Actually we need to push this as an array */
-		return ucl_object_lua_push_array(L, obj, flags);
+		return ucl_object_lua_push_array(L, obj, flags, depth);
 	}
 
-	/* Each level of nesting has its table, a key and a value on the stack */
-	luaL_checkstack(L, LUA_UCL_STACK_PER_LEVEL, "too deep UCL object");
+	ucl_object_lua_check_depth(L, depth);
 	lua_createtable(L, 0, obj->len);
 	it = NULL;
 
 	while ((cur = ucl_object_iterate(obj, &it, true)) != NULL) {
-		ucl_object_lua_push_element(L, ucl_object_key(cur), cur, flags);
+		ucl_object_lua_push_element(L, cur, flags, depth + 1);
 	}
 
 	luaL_getmetatable(L, UCL_OBJECT_TYPE_META);
@@ -235,13 +295,14 @@ ucl_object_lua_push_object(lua_State *L, const ucl_object_t *obj,
  * @return
  */
 static int
-ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags)
+ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags,
+						  unsigned int depth)
 {
 	const ucl_object_t *cur;
 	ucl_object_iter_t it = NULL;
 	int i = 1, nelt = 0;
 
-	luaL_checkstack(L, LUA_UCL_STACK_PER_LEVEL, "too deep UCL array");
+	ucl_object_lua_check_depth(L, depth);
 
 	if (!(flags & LUA_UCL_ALLOW_ARRAY) || obj->next == NULL) {
 		/*
@@ -252,7 +313,8 @@ ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags)
 		lua_createtable(L, nelt, 0);
 
 		while ((cur = ucl_object_iterate(obj, &it, true))) {
-			ucl_object_push_lua_common(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY));
+			ucl_object_push_lua_common(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY),
+									   depth + 1);
 			lua_rawseti(L, -2, i);
 			i++;
 		}
@@ -271,7 +333,8 @@ ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags)
 
 		LL_FOREACH(obj, cur)
 		{
-			ucl_object_push_lua_common(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY));
+			ucl_object_push_lua_common(L, cur, (flags & ~LUA_UCL_ALLOW_ARRAY),
+									   depth + 1);
 			lua_rawseti(L, -2, i);
 			i++;
 		}
@@ -288,7 +351,7 @@ ucl_object_lua_push_array(lua_State *L, const ucl_object_t *obj, int flags)
  */
 static int
 ucl_object_lua_push_scalar(lua_State *L, const ucl_object_t *obj,
-						   int flags)
+						   int flags, unsigned int depth)
 {
 	struct ucl_lua_funcdata *fd;
 	const char *str = NULL;
@@ -296,7 +359,7 @@ ucl_object_lua_push_scalar(lua_State *L, const ucl_object_t *obj,
 
 	if ((flags & LUA_UCL_ALLOW_ARRAY) && obj->next != NULL) {
 		/* Actually we need to push this as an array */
-		return ucl_object_lua_push_array(L, obj, flags);
+		return ucl_object_lua_push_array(L, obj, flags, depth);
 	}
 
 	switch (obj->type) {
@@ -340,15 +403,16 @@ ucl_object_lua_push_scalar(lua_State *L, const ucl_object_t *obj,
 }
 
 static int
-ucl_object_push_lua_common(lua_State *L, const ucl_object_t *obj, int flags)
+ucl_object_push_lua_common(lua_State *L, const ucl_object_t *obj, int flags,
+						   unsigned int depth)
 {
 	switch (obj->type) {
 	case UCL_OBJECT:
-		return ucl_object_lua_push_object(L, obj, flags);
+		return ucl_object_lua_push_object(L, obj, flags, depth);
 	case UCL_ARRAY:
-		return ucl_object_lua_push_array(L, obj, flags);
+		return ucl_object_lua_push_array(L, obj, flags, depth);
 	default:
-		return ucl_object_lua_push_scalar(L, obj, flags);
+		return ucl_object_lua_push_scalar(L, obj, flags, depth);
 	}
 }
 
@@ -365,43 +429,100 @@ ucl_object_push_lua_common(lua_State *L, const ucl_object_t *obj, int flags)
  * @param {lua_State} L lua state pointer
  * @param {ucl_object_t} obj object to push
  * @param {bool} allow_array expand implicit arrays (should be true for all but partial arrays)
- * @return {int} `1` if an object is pushed to lua
+ * @return {int} `1` if an object is pushed to lua, raises a lua error if it is nested too deep
  */
 int ucl_object_push_lua(lua_State *L, const ucl_object_t *obj, bool allow_array)
 {
 	return ucl_object_push_lua_common(L, obj,
-									  allow_array ? LUA_UCL_ALLOW_ARRAY : LUA_UCL_DEFAULT_FLAGS);
+									  allow_array ? LUA_UCL_ALLOW_ARRAY : LUA_UCL_DEFAULT_FLAGS, 0);
 }
 
 int ucl_object_push_lua_filter_nil(lua_State *L, const ucl_object_t *obj, bool allow_array)
 {
 	return ucl_object_push_lua_common(L, obj,
-									  allow_array ? (LUA_UCL_ALLOW_ARRAY | LUA_UCL_CONVERT_NIL) : (LUA_UCL_DEFAULT_FLAGS | LUA_UCL_CONVERT_NIL));
+									  allow_array ? (LUA_UCL_ALLOW_ARRAY | LUA_UCL_CONVERT_NIL) : (LUA_UCL_DEFAULT_FLAGS | LUA_UCL_CONVERT_NIL), 0);
+}
+
+/*
+ * Puts all values of a repeated key into `top`. Each of them needs its own copy
+ * of the key
+ */
+static void
+lua_ucl_insert_values(ucl_object_t *top, ucl_object_t *obj, const char *key,
+					  size_t keylen, bool replace)
+{
+	ucl_object_t *cur;
+
+	while (obj != NULL) {
+		cur = obj;
+		obj = cur->next;
+		cur->next = NULL;
+		cur->prev = cur;
+
+		if (!(replace ? ucl_object_replace_key(top, cur, key, keylen, true) : ucl_object_insert_key(top, cur, key, keylen, true))) {
+			ucl_object_unref(cur);
+		}
+
+		replace = false;
+	}
+}
+
+/* Without a key there is nothing to repeat, so many values become an array */
+static ucl_object_t *
+lua_ucl_values_to_array(ucl_object_t *obj)
+{
+	ucl_object_t *top, *cur;
+
+	if (obj == NULL || obj->next == NULL) {
+		return obj;
+	}
+
+	top = ucl_object_typed_new(UCL_ARRAY);
+
+	while (obj != NULL) {
+		cur = obj;
+		obj = cur->next;
+		cur->next = NULL;
+		cur->prev = cur;
+		ucl_array_append(top, cur);
+	}
+
+	return top;
 }
 
 /**
  * Parse lua table into object top
  * @param L
- * @param top
  * @param idx
+ * @param st
+ * @return NULL with `st->failed` set if the table is nested too deep, as the
+ * one that contains itself is
  */
 static ucl_object_t *
-ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags)
+ucl_object_lua_fromtable(lua_State *L, int idx, struct lua_ucl_import_state *st)
 {
-	ucl_object_t *obj, *top = NULL, *cur;
+	ucl_object_t *obj, *top = NULL;
 	size_t keylen;
 	const char *k;
 	bool is_array = true, is_implicit = false, found_mt = false;
+	bool under_key = st->under_key;
 	size_t max = 0, nelts = 0;
 
-	if (idx < 0) {
-		/* For negative indicies we want to invert them */
-		idx = lua_gettop(L) + idx + 1;
+	st->under_key = false;
+
+	if (st->depth >= LUA_UCL_MAX_DEPTH ||
+		!lua_checkstack(L, LUA_UCL_STACK_PER_LEVEL)) {
+		/* Not an error, as the callers hold objects that it would leak */
+		st->failed = true;
+
+		return NULL;
 	}
 
-	if (!lua_checkstack(L, LUA_UCL_STACK_PER_LEVEL)) {
-		/* Not an error, as the callers hold objects that it would leak */
-		return NULL;
+	st->depth++;
+
+	if (idx < 0 && idx > LUA_REGISTRYINDEX) {
+		/* For negative indicies we want to invert them, but not upvalues */
+		idx = lua_gettop(L) + idx + 1;
 	}
 
 	/* First, we check from metatable */
@@ -426,7 +547,7 @@ ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags)
 			}
 			else if (strcmp(classname, UCL_IMPL_ARRAY_TYPE_META) == 0) {
 				is_array = true;
-				is_implicit = true;
+				is_implicit = under_key;
 				found_mt = true;
 #if LUA_VERSION_NUM >= 502
 				max = lua_rawlen(L, idx);
@@ -471,8 +592,6 @@ ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags)
 
 	/* Table iterate */
 	if (is_array) {
-		int i;
-
 		if (!is_implicit) {
 			top = ucl_object_typed_new(UCL_ARRAY);
 			ucl_object_reserve(top, nelts);
@@ -481,11 +600,11 @@ ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags)
 			top = NULL;
 		}
 
-		for (i = 1; i <= max; i++) {
+		for (size_t i = 1; i <= max && !st->failed; i++) {
 			lua_pushinteger(L, i);
 			lua_gettable(L, idx);
 
-			obj = ucl_object_lua_fromelt(L, lua_gettop(L), flags);
+			obj = ucl_object_lua_fromelt(L, lua_gettop(L), st);
 
 			if (obj != NULL) {
 				if (is_implicit) {
@@ -507,24 +626,58 @@ ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags)
 			/* copy key to avoid modifications */
 			lua_pushvalue(L, -2);
 			k = lua_tolstring(L, -1, &keylen);
-			obj = ucl_object_lua_fromelt(L, lua_gettop(L) - 1, flags);
 
-			if (obj != NULL) {
-				ucl_object_insert_key(top, obj, k, keylen, true);
-
-				DL_FOREACH(obj, cur)
-				{
-					if (cur->keylen == 0) {
-						cur->keylen = obj->keylen;
-						cur->key = obj->key;
-					}
-				}
+			if (k == NULL) {
+				/* Neither a string nor a number */
+				lua_pop(L, 2);
+				continue;
 			}
+
+			st->under_key = true;
+			obj = ucl_object_lua_fromelt(L, lua_gettop(L) - 1, st);
+			st->under_key = false;
+			lua_ucl_insert_values(top, obj, k, keylen, false);
 			lua_pop(L, 2);
+
+			if (st->failed) {
+				lua_pop(L, 1);
+				break;
+			}
 		}
 	}
 
+	st->depth--;
+
+	if (st->failed) {
+		if (top != NULL) {
+			ucl_object_unref(top);
+		}
+
+		return NULL;
+	}
+
 	return top;
+}
+
+/*
+ * Calls the metamethod on the top of the stack with the value at `idx`, and
+ * leaves what it returns, or the error, in its place
+ */
+static bool
+ucl_object_lua_call_metamethod(lua_State *L, int idx, struct lua_ucl_import_state *st)
+{
+	lua_pushvalue(L, idx);
+
+	if (lua_pcall(L, 1, 1, 0) == 0) {
+		return true;
+	}
+
+	/* Raised again once the objects are released */
+	st->failed = true;
+	lua_pushvalue(L, -1);
+	st->err_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+
+	return false;
 }
 
 /**
@@ -534,7 +687,7 @@ ucl_object_lua_fromtable(lua_State *L, int idx, ucl_string_flags_t flags)
  * @param idx
  */
 static ucl_object_t *
-ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
+ucl_object_lua_fromelt(lua_State *L, int idx, struct lua_ucl_import_state *st)
 {
 	int type;
 	double num;
@@ -542,6 +695,10 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 	struct ucl_lua_funcdata *fd;
 	const char *str;
 	size_t sz;
+
+	if (idx < 0 && idx > LUA_REGISTRYINDEX) {
+		idx = lua_gettop(L) + idx + 1;
+	}
 
 	type = lua_type(L, idx);
 
@@ -555,10 +712,10 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 			 * which is totally broken...
 			 */
 			if (sz > 0) {
-				obj = ucl_object_fromstring_common(str, sz, flags);
+				obj = ucl_object_fromstring_common(str, sz, st->flags);
 			}
 			else {
-				obj = ucl_object_fromstring_common("", sz, flags);
+				obj = ucl_object_fromstring_common("", sz, st->flags);
 			}
 		}
 		else {
@@ -580,7 +737,7 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 		obj = ucl_object_frombool(lua_toboolean(L, idx));
 		break;
 	case LUA_TUSERDATA:
-		if (lua_topointer(L, idx) == ucl_null) {
+		if (lua_ucl_has_metatable(L, idx, NULL_META)) {
 			obj = ucl_object_typed_new(UCL_NULL);
 		}
 		else if (lua_ucl_is_text(L, idx)) {
@@ -600,9 +757,11 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 				}
 			}
 		}
-		else if (luaL_callmeta(L, idx, "__tostring")) {
-			str = lua_tolstring(L, -1, &sz);
-			obj = str ? ucl_object_fromlstring(str, sz) : ucl_object_typed_new(UCL_NULL);
+		else if (luaL_getmetafield(L, idx, "__tostring")) {
+			if (ucl_object_lua_call_metamethod(L, idx, st)) {
+				str = lua_tolstring(L, -1, &sz);
+				obj = str ? ucl_object_fromlstring(str, sz) : ucl_object_typed_new(UCL_NULL);
+			}
 			lua_pop(L, 1);
 		}
 		else {
@@ -614,35 +773,32 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 	case LUA_TTHREAD:
 		if (luaL_getmetafield(L, idx, "__gen_ucl")) {
 			if (lua_isfunction(L, -1)) {
-				lua_settop(L, 3); /* gen, obj, func */
-				lua_insert(L, 1); /* func, gen, obj */
-				lua_insert(L, 2); /* func, obj, gen */
-				lua_call(L, 2, 1);
-				obj = ucl_object_lua_fromelt(L, 1, flags);
+				/* What it returns can have the same metamethod again */
+				if (st->depth >= LUA_UCL_MAX_DEPTH ||
+					!lua_checkstack(L, LUA_UCL_STACK_PER_LEVEL)) {
+					st->failed = true;
+				}
+				else if (ucl_object_lua_call_metamethod(L, idx, st)) {
+					st->depth++;
+					obj = ucl_object_lua_fromelt(L, lua_gettop(L), st);
+					st->depth--;
+				}
 			}
-			lua_pop(L, 2);
+			/* Either the metamethod or what replaced it */
+			lua_pop(L, 1);
 		}
 		else {
 			if (type == LUA_TTABLE) {
-				lua_rawgeti(L, idx, 0);
+				if (lua_ucl_is_wrapped(L, idx, &obj)) {
+					/* It has its own key and place, so it cannot be shared */
+					obj = obj != NULL ? ucl_object_copy(obj) : ucl_object_typed_new(UCL_NULL);
 
-				if (lua_type(L, -1) == LUA_TUSERDATA) {
-					/* It is a cloaked ucl object */
-					obj = lua_ucl_object_get(L, idx);
-
-					if (obj) {
-						/* It has its own key and place, so it cannot be shared */
-						obj = ucl_object_copy(obj);
-						lua_pop(L, 1);
-
-						return obj;
+					if (!st->under_key) {
+						obj = lua_ucl_values_to_array(obj);
 					}
 				}
-
-				lua_pop(L, 1);
-
-				if (obj == NULL) {
-					obj = ucl_object_lua_fromtable(L, idx, flags);
+				else {
+					obj = ucl_object_lua_fromtable(L, idx, st);
 				}
 			}
 			else if (type == LUA_TFUNCTION) {
@@ -652,6 +808,15 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 					fd->L = L;
 					fd->ret = NULL;
 					fd->idx = luaL_ref(L, LUA_REGISTRYINDEX);
+					fd->thread_idx = LUA_NOREF;
+
+					/* A coroutine can be collected before the object */
+					if (lua_pushthread(L)) {
+						lua_pop(L, 1);
+					}
+					else {
+						fd->thread_idx = luaL_ref(L, LUA_REGISTRYINDEX);
+					}
 
 					obj = ucl_object_new_userdata(lua_ucl_userdata_dtor,
 												  lua_ucl_userdata_emitter, (void *) fd);
@@ -664,32 +829,42 @@ ucl_object_lua_fromelt(lua_State *L, int idx, ucl_string_flags_t flags)
 	return obj;
 }
 
+static ucl_object_t *
+ucl_object_lua_import_common(lua_State *L, int idx, ucl_string_flags_t flags)
+{
+	ucl_object_t *obj;
+	struct lua_ucl_import_state st = {flags, 0, false, LUA_NOREF, true};
+
+	if (lua_type(L, idx) == LUA_TTABLE && !lua_ucl_is_wrapped(L, idx, NULL)) {
+		obj = ucl_object_lua_fromtable(L, idx, &st);
+	}
+	else {
+		obj = ucl_object_lua_fromelt(L, idx, &st);
+	}
+
+	if (st.err_ref != LUA_NOREF) {
+		lua_rawgeti(L, LUA_REGISTRYINDEX, st.err_ref);
+		luaL_unref(L, LUA_REGISTRYINDEX, st.err_ref);
+		lua_error(L);
+	}
+
+	return obj;
+}
+
 /**
  * @function ucl_object_lua_import(L, idx)
  * Extracts ucl object from lua variable at `idx` position,
  * @see ucl_object_push_lua for conversion definitions
  * @param {lua_state} L lua state machine pointer
  * @param {int} idx index where the source variable is placed
- * @return {ucl_object_t} new ucl object extracted from lua variable. Reference count of this object is 1,
- * this object thus needs to be unref'ed after usage.
+ * @return {ucl_object_t} new ucl object extracted from lua variable, or NULL if it is nested too deep. Reference count of this object is 1,
+ * this object thus needs to be unref'ed after usage. The table of a repeated key gives the first value linked with the others, so that
+ * the callers can look up keys in it.
  */
 ucl_object_t *
 ucl_object_lua_import(lua_State *L, int idx)
 {
-	ucl_object_t *obj;
-	int t;
-
-	t = lua_type(L, idx);
-	switch (t) {
-	case LUA_TTABLE:
-		obj = ucl_object_lua_fromtable(L, idx, UCL_STRING_RAW);
-		break;
-	default:
-		obj = ucl_object_lua_fromelt(L, idx, UCL_STRING_RAW);
-		break;
-	}
-
-	return obj;
+	return ucl_object_lua_import_common(L, idx, UCL_STRING_RAW);
 }
 
 /**
@@ -698,26 +873,20 @@ ucl_object_lua_import(lua_State *L, int idx)
  * @see ucl_object_push_lua for conversion definitions
  * @param {lua_state} L lua state machine pointer
  * @param {int} idx index where the source variable is placed
- * @return {ucl_object_t} new ucl object extracted from lua variable. Reference count of this object is 1,
+ * @return {ucl_object_t} new ucl object extracted from lua variable, or NULL if it is nested too deep. Reference count of this object is 1,
  * this object thus needs to be unref'ed after usage.
  */
 ucl_object_t *
 ucl_object_lua_import_escape(lua_State *L, int idx)
 {
-	ucl_object_t *obj;
-	int t;
+	return ucl_object_lua_import_common(L, idx, UCL_STRING_ESCAPE);
+}
 
-	t = lua_type(L, idx);
-	switch (t) {
-	case LUA_TTABLE:
-		obj = ucl_object_lua_fromtable(L, idx, UCL_STRING_ESCAPE);
-		break;
-	default:
-		obj = ucl_object_lua_fromelt(L, idx, UCL_STRING_ESCAPE);
-		break;
-	}
-
-	return obj;
+/* Gets a value to emit, where only the first one of a repeated key would be seen */
+static ucl_object_t *
+lua_ucl_import_to_emit(lua_State *L, int idx)
+{
+	return lua_ucl_values_to_array(ucl_object_lua_import(L, idx));
 }
 
 static int
@@ -972,23 +1141,41 @@ lua_ucl_parser_get_limits(lua_State *L)
 	return 1;
 }
 
-static ucl_object_t *
-lua_ucl_object_get(lua_State *L, int index)
+/*
+ * Tells if there is an object made by ucl_object_push_lua_unwrapped at `index`.
+ * It is stored to `pobj` if it is given, NULL if it has been released already
+ */
+static bool
+lua_ucl_is_wrapped(lua_State *L, int index, ucl_object_t **pobj)
 {
+	bool ret = false;
+
 	if (lua_istable(L, index)) {
-		ucl_object_t *res = NULL;
 		lua_rawgeti(L, index, 0);
 
-		if (lua_isuserdata(L, -1)) {
-			res = *((ucl_object_t **) lua_touserdata(L, -1));
+		if (lua_type(L, -1) == LUA_TUSERDATA &&
+			lua_ucl_has_metatable(L, -1, OBJECT_REF_META)) {
+			ret = true;
+
+			if (pobj != NULL) {
+				*pobj = *((ucl_object_t **) lua_touserdata(L, -1));
+			}
 		}
 
 		lua_pop(L, 1);
-
-		return res;
 	}
 
-	return NULL;
+	return ret;
+}
+
+static ucl_object_t *
+lua_ucl_object_get(lua_State *L, int index)
+{
+	ucl_object_t *res = NULL;
+
+	lua_ucl_is_wrapped(L, index, &res);
+
+	return res;
 }
 
 /**
@@ -1003,35 +1190,43 @@ lua_ucl_userdata_gc(lua_State *L)
 {
 	ucl_object_t **pobj;
 
-	if (lua_isuserdata(L, 1)) {
+	if (lua_type(L, 1) == LUA_TUSERDATA && lua_ucl_has_metatable(L, 1, OBJECT_REF_META)) {
 		pobj = (ucl_object_t **) lua_touserdata(L, 1);
 		if (pobj && *pobj) {
-			ucl_object_unref(*pobj);
+			ucl_object_t *obj = *pobj;
+
+			/* It can be called explicitly too, so do not leave a stale pointer */
+			*pobj = NULL;
+			ucl_object_unref(obj);
 		}
 	}
 
 	return 0;
 }
 
-void ucl_object_push_lua_unwrapped(lua_State *L, const ucl_object_t *obj)
+/* Pushes a userdata that holds one more reference to `obj` until it is collected */
+static void
+lua_ucl_push_ref(lua_State *L, const ucl_object_t *obj)
 {
 	ucl_object_t **pobj;
 
-	/* We create a plain lua table with the following elements:
-	 * [0] - ucl object as userdata
-	 * ["method"] - methods
-	 */
-	lua_createtable(L, 1, 9);
 	pobj = lua_newuserdata(L, sizeof(*pobj));
 	*pobj = ucl_object_ref(obj);
 
 	/* Set a metatable on the userdata to ensure __gc is called.
 	 * We use userdata __gc for all Lua versions for consistent behavior. */
-	lua_newtable(L);
-	lua_pushcfunction(L, lua_ucl_userdata_gc);
-	lua_setfield(L, -2, "__gc");
+	luaL_getmetatable(L, OBJECT_REF_META);
 	lua_setmetatable(L, -2);
+}
 
+void ucl_object_push_lua_unwrapped(lua_State *L, const ucl_object_t *obj)
+{
+	/* We create a plain lua table with the following elements:
+	 * [0] - ucl object as userdata
+	 * ["method"] - methods
+	 */
+	lua_createtable(L, 1, 9);
+	lua_ucl_push_ref(L, obj);
 	lua_rawseti(L, -2, 0);
 
 	lua_pushcfunction(L, lua_ucl_index);
@@ -1251,7 +1446,7 @@ lua_ucl_parser_parse_text(lua_State *L)
 
 	parser = lua_ucl_parser_get(L, 1);
 
-	if (lua_type(L, 2) == LUA_TUSERDATA) {
+	if (lua_type(L, 2) == LUA_TUSERDATA && lua_ucl_is_text(L, 2)) {
 		t = lua_touserdata(L, 2);
 	}
 	else if (lua_type(L, 2) == LUA_TSTRING) {
@@ -1266,7 +1461,7 @@ lua_ucl_parser_parse_text(lua_State *L)
 		t = &st_t;
 	}
 	else {
-		return luaL_error(L, "invalid argument as input, expected userdata or a string");
+		return luaL_error(L, "invalid argument as input, expected a text or a string");
 	}
 
 	if (lua_type(L, 3) == LUA_TSTRING) {
@@ -1305,12 +1500,13 @@ lua_ucl_parser_get_object(lua_State *L)
 	int ret = 1;
 
 	parser = lua_ucl_parser_get(L, 1);
-	obj = ucl_parser_get_object(parser);
+	obj = parser != NULL ? ucl_parser_get_object(parser) : NULL;
 
 	if (obj != NULL) {
-		ret = ucl_object_push_lua(L, obj, false);
-		/* no need to keep reference */
+		/* Releases our reference even if the conversion raises an error */
+		lua_ucl_push_ref(L, obj);
 		ucl_object_unref(obj);
+		ret = ucl_object_push_lua(L, obj, false);
 	}
 	else {
 		lua_pushnil(L);
@@ -1333,7 +1529,7 @@ lua_ucl_parser_get_object_wrapped(lua_State *L)
 	int ret = 1;
 
 	parser = lua_ucl_parser_get(L, 1);
-	obj = ucl_parser_get_object(parser);
+	obj = parser != NULL ? ucl_parser_get_object(parser) : NULL;
 
 	if (obj != NULL) {
 		ucl_object_push_lua_unwrapped(L, obj);
@@ -1384,7 +1580,7 @@ lua_ucl_parser_validate(lua_State *L)
 				lua_pushboolean(L, false);
 				lua_pushfstring(L, "cannot parse schema file \"%s\": "
 								   "%s",
-								schema_file, ucl_parser_get_error(parser));
+								schema_file, ucl_parser_get_error(schema_parser));
 				ucl_parser_free(schema_parser);
 
 				return 2;
@@ -1427,6 +1623,8 @@ lua_ucl_parser_gc(lua_State *L)
 	struct ucl_parser *parser;
 
 	parser = lua_ucl_parser_get(L, 1);
+	/* It can be called explicitly too, so do not leave a stale pointer */
+	*((struct ucl_parser **) lua_touserdata(L, 1)) = NULL;
 	ucl_parser_free(parser);
 
 	return 0;
@@ -1513,7 +1711,7 @@ lua_ucl_object_tostring(lua_State *L)
 		lua_pushnil(L);
 	}
 	else {
-		ucl_object_lua_push_scalar(L, obj, 0);
+		ucl_object_lua_push_scalar(L, obj, 0, 0);
 	}
 
 	return 1;
@@ -1584,7 +1782,6 @@ lua_ucl_object_validate(lua_State *L)
 
 				if (ext_refs) {
 					ucl_object_push_lua_unwrapped(L, ext_refs);
-					ucl_object_unref(ext_refs);
 				}
 			}
 			else {
@@ -1593,7 +1790,6 @@ lua_ucl_object_validate(lua_State *L)
 
 				if (ext_refs) {
 					ucl_object_push_lua_unwrapped(L, ext_refs);
-					ucl_object_unref(ext_refs);
 				}
 			}
 		}
@@ -1604,7 +1800,6 @@ lua_ucl_object_validate(lua_State *L)
 
 			if (ext_refs) {
 				ucl_object_push_lua_unwrapped(L, ext_refs);
-				ucl_object_unref(ext_refs);
 			}
 		}
 	}
@@ -1625,7 +1820,8 @@ lua_ucl_iter_gc(lua_State *L)
 {
 	ucl_object_iter_t it;
 
-	it = *((ucl_object_iter_t *) lua_touserdata(L, 1));
+	it = *((ucl_object_iter_t *) luaL_checkudata(L, 1, ITER_META));
+	*((ucl_object_iter_t *) lua_touserdata(L, 1)) = NULL;
 
 	if (it) {
 		ucl_object_iterate_free(it);
@@ -1693,7 +1889,8 @@ lua_ucl_index(lua_State *L)
 
 /*
  * Gets a value to put into a container. An object has one key and one place, so
- * a wrapped object that has them already is copied and not shared
+ * a wrapped object that has them already is copied and not shared. If it is the
+ * value of a repeated key, then all the values are copied
  */
 static ucl_object_t *
 lua_ucl_import_value(lua_State *L, int idx)
@@ -1701,7 +1898,14 @@ lua_ucl_import_value(lua_State *L, int idx)
 	ucl_object_t *obj = lua_ucl_object_get(L, idx);
 
 	if (obj == NULL) {
-		return ucl_object_lua_import(L, idx);
+		obj = ucl_object_lua_import(L, idx);
+
+		if (obj == NULL && lua_istable(L, idx)) {
+			/* Without an error it would be taken for nil */
+			luaL_error(L, "table is nested too deep");
+		}
+
+		return obj;
 	}
 
 	obj = ucl_object_copy(obj);
@@ -1729,7 +1933,7 @@ lua_ucl_newindex(lua_State *L)
 
 			if (ucl_object_lookup_len(obj, key, keylen) != NULL) {
 				if (value_obj != NULL) {
-					ucl_object_replace_key(obj, value_obj, key, keylen, true);
+					lua_ucl_insert_values(obj, value_obj, key, keylen, true);
 				}
 				else {
 					/* Delete key */
@@ -1738,7 +1942,7 @@ lua_ucl_newindex(lua_State *L)
 			}
 			else {
 				if (value_obj != NULL) {
-					ucl_object_insert_key(obj, value_obj, key, keylen, true);
+					lua_ucl_insert_values(obj, value_obj, key, keylen, false);
 				}
 				/* Do nothing if value_obj is null, like Lua does */
 			}
@@ -1753,7 +1957,7 @@ lua_ucl_newindex(lua_State *L)
 			if (idx == 1 && obj->len == 0 && obj->value.ov == NULL) {
 				/* UCL preallocate arrays, but it is not a requirement once av is NULL */
 				obj->type = UCL_ARRAY;
-				ucl_object_t *value_obj = lua_ucl_import_value(L, 3);
+				ucl_object_t *value_obj = lua_ucl_values_to_array(lua_ucl_import_value(L, 3));
 
 				if (value_obj == NULL) {
 					return luaL_error(L, "invalid value type: %s", lua_typename(L, lua_type(L, 3)));
@@ -1774,7 +1978,7 @@ lua_ucl_newindex(lua_State *L)
 		if (key_type == LUA_TNUMBER) {
 			lua_Integer idx = lua_tointeger(L, 2);
 
-			ucl_object_t *value_obj = lua_ucl_import_value(L, 3);
+			ucl_object_t *value_obj = lua_ucl_values_to_array(lua_ucl_import_value(L, 3));
 
 			if (value_obj == NULL) {
 				return luaL_error(L, "invalid value type: %s", lua_typename(L, lua_type(L, 3)));
@@ -1823,7 +2027,7 @@ lua_ucl_newindex(lua_State *L)
 			ucl_object_t *value_obj = lua_ucl_import_value(L, 3);
 
 			if (value_obj) {
-				ucl_object_insert_key(obj, value_obj, key, keylen, true);
+				lua_ucl_insert_values(obj, value_obj, key, keylen, false);
 			}
 			else {
 				return luaL_error(L, "invalid value type: %s", lua_typename(L, lua_type(L, 3)));
@@ -1852,14 +2056,31 @@ lua_ucl_type(lua_State *L)
 	return 1;
 }
 
+/* A copy of one value of a repeated key, without those after it */
+static ucl_object_t *
+lua_ucl_copy_one(const ucl_object_t *obj)
+{
+	ucl_object_t one;
+
+	if (obj->type == UCL_USERDATA) {
+		/* It is larger, and cannot be copied if it is a function */
+		return NULL;
+	}
+
+	one = *obj;
+	one.next = NULL;
+
+	return ucl_object_copy(&one);
+}
+
 static int
 lua_ucl_object_iter(lua_State *L)
 {
 	ucl_object_iter_t it;
 	const ucl_object_t *cur;
 
-	it = *((ucl_object_iter_t *) lua_touserdata(L, 1));
-	cur = ucl_object_iterate_safe(it, true);
+	it = *((ucl_object_iter_t *) luaL_checkudata(L, 1, ITER_META));
+	cur = it != NULL ? ucl_object_iterate_safe(it, true) : NULL;
 
 	if (cur) {
 		if (ucl_object_key(cur)) {
@@ -1882,7 +2103,16 @@ lua_ucl_object_iter(lua_State *L)
 				lua_pushnumber(L, -1);
 			}
 		}
-		ucl_object_push_lua_unwrapped(L, cur);
+
+		ucl_object_t *one = NULL;
+
+		if (cur->next != NULL && ucl_object_iter_is_implicit(it)) {
+			/* All the values are iterated, so each of them is on its own */
+			one = lua_ucl_copy_one(cur);
+		}
+
+		ucl_object_push_lua_unwrapped(L, one != NULL ? one : cur);
+		ucl_object_unref(one);
 
 		return 2;
 	}
@@ -1924,7 +2154,7 @@ lua_ucl_len(lua_State *L)
 	ucl_object_t *obj;
 
 	obj = lua_ucl_object_get(L, 1);
-	lua_pushinteger(L, obj->len);
+	lua_pushinteger(L, obj != NULL ? obj->len : 0);
 
 	return 1;
 }
@@ -2022,7 +2252,7 @@ lua_ucl_object_mt(lua_State *L)
 	lua_pushcfunction(L, lua_ucl_len);
 	lua_setfield(L, -2, "__len");
 
-	/* Note: We use userdata __gc (set in ucl_object_push_lua_unwrapped) for all
+	/* Note: We use userdata __gc (set in lua_ucl_push_ref) for all
 	 * Lua versions instead of table __gc, as table __gc can cause issues with
 	 * GC ordering when UCL objects reference each other or config objects. */
 	lua_pushcfunction(L, lua_ucl_object_tostring);
@@ -2030,6 +2260,12 @@ lua_ucl_object_mt(lua_State *L)
 
 	lua_pushstring(L, OBJECT_META);
 	lua_setfield(L, -2, "class");
+
+	lua_pop(L, 1);
+
+	luaL_newmetatable(L, OBJECT_REF_META);
+	lua_pushcfunction(L, lua_ucl_userdata_gc);
+	lua_setfield(L, -2, "__gc");
 
 	lua_pop(L, 1);
 
@@ -2043,15 +2279,42 @@ lua_ucl_object_mt(lua_State *L)
 	lua_pop(L, 1);
 }
 
+/* These are plain tables and not wrapped objects */
+static int
+lua_ucl_table_tostring(lua_State *L)
+{
+	ucl_object_t *obj;
+	enum ucl_emitter format = UCL_EMIT_JSON_COMPACT;
+
+	luaL_checktype(L, 1, LUA_TTABLE);
+
+	if (lua_type(L, 2) == LUA_TSTRING) {
+		format = lua_ucl_str_to_emit_type(lua_tostring(L, 2));
+	}
+
+	obj = lua_ucl_import_to_emit(L, 1);
+
+	if (obj == NULL) {
+		/* It contains itself */
+		lua_pushfstring(L, "table: %p", lua_topointer(L, 1));
+		return 1;
+	}
+
+	lua_ucl_to_string(L, obj, format);
+	ucl_object_unref(obj);
+
+	return 1;
+}
+
 static void
 lua_ucl_types_mt(lua_State *L)
 {
 	luaL_newmetatable(L, UCL_OBJECT_TYPE_META);
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "__tostring");
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "tostring");
 
 	lua_pushstring(L, UCL_OBJECT_TYPE_META);
@@ -2061,10 +2324,10 @@ lua_ucl_types_mt(lua_State *L)
 
 	luaL_newmetatable(L, UCL_ARRAY_TYPE_META);
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "__tostring");
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "tostring");
 
 	lua_pushstring(L, UCL_ARRAY_TYPE_META);
@@ -2074,10 +2337,10 @@ lua_ucl_types_mt(lua_State *L)
 
 	luaL_newmetatable(L, UCL_IMPL_ARRAY_TYPE_META);
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "__tostring");
 
-	lua_pushcfunction(L, lua_ucl_object_tostring);
+	lua_pushcfunction(L, lua_ucl_table_tostring);
 	lua_setfield(L, -2, "tostring");
 
 	lua_pushstring(L, UCL_IMPL_ARRAY_TYPE_META);
@@ -2098,7 +2361,7 @@ lua_ucl_to_json(lua_State *L)
 		}
 	}
 
-	obj = ucl_object_lua_import(L, 1);
+	obj = lua_ucl_import_to_emit(L, 1);
 	if (obj != NULL) {
 		lua_ucl_to_string(L, obj, format);
 		ucl_object_unref(obj);
@@ -2115,7 +2378,7 @@ lua_ucl_to_config(lua_State *L)
 {
 	ucl_object_t *obj;
 
-	obj = ucl_object_lua_import(L, 1);
+	obj = lua_ucl_import_to_emit(L, 1);
 	if (obj != NULL) {
 		lua_ucl_to_string(L, obj, UCL_EMIT_CONFIG);
 		ucl_object_unref(obj);
@@ -2206,7 +2469,7 @@ lua_ucl_to_format(lua_State *L)
 		}
 	}
 
-	obj = ucl_object_lua_import(L, 1);
+	obj = lua_ucl_import_to_emit(L, 1);
 
 	if (obj != NULL) {
 
@@ -2276,7 +2539,7 @@ int luaopen_ucl(lua_State *L)
 	lua_pushcfunction(L, lua_ucl_to_format);
 	lua_setfield(L, -2, "to_format");
 
-	ucl_null = lua_newuserdata(L, 0);
+	lua_newuserdata(L, 0);
 	luaL_getmetatable(L, NULL_META);
 	lua_setmetatable(L, -2);
 

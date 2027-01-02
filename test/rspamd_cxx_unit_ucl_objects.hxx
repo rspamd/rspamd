@@ -21,6 +21,7 @@
 #include "doctest/doctest.h"
 
 #include "ucl.h"
+#include "lua_ucl.h"
 
 #include <unistd.h>
 
@@ -29,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 /*
  * What rspamd relies on in the trees that the embedded libucl builds: who owns
@@ -264,6 +266,147 @@ TEST_SUITE("ucl objects")
 		CHECK(parse_ucl("(3:abc)", UCL_PARSER_SAFE_FLAGS, UCL_PARSE_CSEXP));
 		CHECK_FALSE(parse_ucl("(3:abc)(3:def)", UCL_PARSER_SAFE_FLAGS, UCL_PARSE_CSEXP));
 		CHECK_FALSE(parse_ucl("((3:abc)", UCL_PARSER_SAFE_FLAGS, UCL_PARSE_CSEXP));
+	}
+
+	TEST_CASE("a table that contains itself is not imported")
+	{
+		std::unique_ptr<lua_State, decltype(&lua_close)> L{luaL_newstate(), lua_close};
+		REQUIRE(luaL_dostring(L.get(), "local t = {1, 2}; t[3] = {a = {b = t}}; return t") == 0);
+
+		CHECK(ucl_object_lua_import(L.get(), 1) == nullptr);
+		CHECK(ucl_object_lua_import_escape(L.get(), -1) == nullptr);
+		CHECK(lua_gettop(L.get()) == 1);
+	}
+
+	TEST_CASE("the table of a repeated key is imported as its first value with the others")
+	{
+		std::unique_ptr<lua_State, decltype(&lua_close)> L{luaL_newstate(), lua_close};
+		luaopen_ucl(L.get());
+		lua_settop(L.get(), 0);
+
+		/* As in a settings rule with two `apply` blocks */
+		const auto conf = parse_ucl("apply { whitelist = true } apply { scores { B = 1 } }", 0);
+		REQUIRE(conf);
+		ucl_object_push_lua(L.get(), ucl_object_lookup(conf.get(), "apply"), true);
+
+		for (auto import: {ucl_object_lua_import, ucl_object_lua_import_escape}) {
+			const ucl_obj_ptr obj{import(L.get(), -1)};
+			REQUIRE(obj);
+			CHECK(ucl_object_type(obj.get()) == UCL_OBJECT);
+			CHECK(ucl_object_lookup(obj.get(), "whitelist") != nullptr);
+			REQUIRE(obj->next != nullptr);
+			CHECK(ucl_object_lookup(obj->next, "scores") != nullptr);
+			CHECK(obj->next->next == nullptr);
+			CHECK(lua_gettop(L.get()) == 1);
+		}
+	}
+
+	TEST_CASE("a function is emitted without a change of the Lua stack")
+	{
+		std::unique_ptr<lua_State, decltype(&lua_close)> L{luaL_newstate(), lua_close};
+		REQUIRE(luaL_dostring(L.get(), "return {function() return 'res' end}") == 0);
+		const ucl_obj_ptr obj{ucl_object_lua_import(L.get(), 1)};
+		REQUIRE(obj);
+		lua_pushinteger(L.get(), 42);
+
+		std::unique_ptr<unsigned char, decltype(&free)> out{
+			ucl_object_emit(obj.get(), UCL_EMIT_JSON_COMPACT), free};
+		CHECK(std::string_view{reinterpret_cast<const char *>(out.get())} == "[\"res\"]");
+		REQUIRE(lua_gettop(L.get()) == 2);
+		CHECK(lua_tointeger(L.get(), 2) == 42);
+	}
+
+	TEST_CASE("external references of a schema are kept in an object")
+	{
+		char path[] = "/tmp/rspamd-ucl-schema-XXXXXX";
+		const auto fd = mkstemp(path);
+		REQUIRE(fd != -1);
+		close(fd);
+		std::ofstream{path} << R"({"type": "integer"})";
+
+		const auto schema = parse_ucl("{\"$ref\": \"" + std::string{path} + "#\"}", 0);
+		const auto value = parse_ucl("{\"v\": 1}", 0);
+		const auto *elt = ucl_object_lookup(value.get(), "v");
+		struct ucl_schema_error err;
+
+		const auto refs = parse_ucl("{}", 0);
+		CHECK(ucl_object_validate_root_ext(schema.get(), elt, schema.get(), refs.get(), &err));
+		CHECK(ucl_object_lookup(refs.get(), path) != nullptr);
+
+		/* It cannot be stored there */
+		const auto arr = parse_ucl("[1]", 0);
+		CHECK(!ucl_object_validate_root_ext(schema.get(), elt, schema.get(), arr.get(), &err));
+		CHECK(err.code == UCL_SCHEMA_INTERNAL_ERROR);
+		CHECK(std::string_view{err.msg}.find("cannot store reference") != std::string_view::npos);
+
+		std::filesystem::remove(path);
+	}
+
+	TEST_CASE("control characters survive a round trip")
+	{
+		using namespace std::string_literals;
+
+		const std::pair<std::string, int> values[] = {
+			{"a\0b\001\033\037\177c"s, 0},
+			/* Long enough for a heredoc */
+			{std::string(100, 'x') + "\nand a NUL \0 in the second line"s, 0},
+			{"x\0y"s, UCL_OBJECT_SQUOTED},
+		};
+
+		for (auto how: {UCL_EMIT_JSON, UCL_EMIT_JSON_COMPACT, UCL_EMIT_CONFIG, UCL_EMIT_YAML}) {
+			ucl_obj_ptr obj{ucl_object_typed_new(UCL_ARRAY)};
+
+			for (const auto &[str, flags]: values) {
+				auto *elt = ucl_object_fromlstring(str.data(), str.size());
+				elt->flags |= flags;
+				ucl_array_append(obj.get(), elt);
+			}
+
+			std::unique_ptr<unsigned char, decltype(&free)> out{ucl_object_emit(obj.get(), how), free};
+			CAPTURE(out.get());
+			/* YAML has no brackets around the array on the top, so put it under a key */
+			const auto parsed = parse_ucl("a: "s + reinterpret_cast<const char *>(out.get()), 0);
+			REQUIRE(parsed);
+			const auto *arr = ucl_object_lookup(parsed.get(), "a");
+			REQUIRE(ucl_array_size(arr) == std::size(values));
+
+			for (unsigned int i = 0; i < std::size(values); i++) {
+				std::size_t len;
+				const auto *str = ucl_object_tolstring(ucl_array_find_index(arr, i), &len);
+				CHECK(std::string(str, len) == values[i].first);
+			}
+		}
+	}
+
+	TEST_CASE("surrogate pairs in JSON strings")
+	{
+		const std::pair<std::string, std::string> cases[] = {
+			{R"(\ud83d\ude00)", "\xF0\x9F\x98\x80"},
+			{R"(a\uD800\uDC00b\udbff\udfff)", "a\xF0\x90\x80\x80"
+											  "b\xF4\x8F\xBF\xBF"},
+			{R"(\uffff\ud83d\ude00\n)", "\xEF\xBF\xBF\xF0\x9F\x98\x80\n"},
+			/* A half without the other one is left as it was */
+			{R"(\ud83d)", "\xED\xA0\xBD"},
+			{R"(\ud83dx)", "\xED\xA0\xBDx"},
+			{R"(\ud83d\n12345)", "\xED\xA0\xBD\n12345"},
+			{R"(\ud83d\ud83d)", "\xED\xA0\xBD\xED\xA0\xBD"},
+			{R"(\ude00\ud83d)", "\xED\xB8\x80\xED\xA0\xBD"},
+			{R"(\ud83d\u0041)", "\xED\xA0\xBD"
+								"A"},
+		};
+
+		for (const auto &[in, expected]: cases) {
+			CAPTURE(in);
+			const auto obj = parse_ucl("{\"" + in + "\": \"" + in + "\"}", 0);
+			REQUIRE(obj);
+			ucl_object_iter_t it = nullptr;
+			const auto *elt = ucl_object_iterate(obj.get(), &it, true);
+			std::size_t klen, vlen;
+			const auto *key = ucl_object_keyl(elt, &klen);
+			const auto *val = ucl_object_tolstring(elt, &vlen);
+			CHECK(std::string(key, klen) == expected);
+			CHECK(std::string(val, vlen) == expected);
+		}
 	}
 }
 

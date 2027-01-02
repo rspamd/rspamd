@@ -60,6 +60,7 @@ struct ucl_lua_funcdata {
 	lua_State *L;
 	int idx;
 	char *ret;
+	int thread_idx; /* keeps `L` alive, LUA_NOREF if it is the main thread */
 };
 
 /**

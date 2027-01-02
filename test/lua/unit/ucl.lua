@@ -235,5 +235,352 @@ context("UCL manipulation", function()
     end
   end)
 
+  test("Everything that the parser accepts by default is converted", function()
+    local function roundtrip(s)
+      -- No flags, to have repeated keys and not arrays
+      local p = ucl.parser(0)
+      assert_true(p:parse_string(s))
+      return ucl.to_format(p:get_object(), 'json-compact')
+    end
+
+    local s = ('['):rep(1024) .. (']'):rep(1024)
+    assert_equal(s, roundtrip(s))
+    s = ('{"a":'):rep(1023) .. '{}' .. ('}'):rep(1023)
+    assert_equal(s, roundtrip(s))
+    -- Each level of these is an object and the values of its key
+    assert_not_nil(roundtrip(('a {'):rep(1000) .. 'a = 1;' .. ('} a = 2;'):rep(999) .. '}'))
+  end)
+
+  test("Both conversions have the same limit of depth", function()
+    for _, leaf in ipairs({ '', '1' }) do
+      local s = ('['):rep(2048) .. leaf .. (']'):rep(2048)
+      local p = ucl.untrusted_parser({ max_depth = 0 })
+      assert_true(p:parse_string(s))
+      assert_equal(s, ucl.to_format(p:get_object(), 'json-compact'))
+
+      p = ucl.untrusted_parser({ max_depth = 0 })
+      assert_true(p:parse_string('[' .. s .. ']'))
+      assert_false(pcall(p.get_object, p))
+    end
+
+    local p = ucl.untrusted_parser({ max_depth = 0 })
+    assert_true(p:parse_string(('['):rep(100000) .. (']'):rep(100000)))
+    local ok, err = pcall(p.get_object, p)
+    assert_false(ok)
+    assert_not_nil(tostring(err):find('nested too deep', 1, true))
+    assert_not_nil(p:get_object_wrapped())
+  end)
+
+  test("A table that contains itself is not converted", function()
+    local t1, t2, t3 = {}, { 1, 2 }, {}
+    t1.a = t1
+    t2[3] = t2
+    t3.a = { b = { 1, { c = t3 } }, d = 'x' }
+
+    for _, t in ipairs({ t1, t2, t3 }) do
+      assert_nil(ucl.to_format(t, 'json-compact'))
+    end
+
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = 1'))
+    local o = p:get_object_wrapped()
+    assert_false(pcall(function()
+      o.a = t1
+    end))
+    assert_equal('{"a":1}', o:tostring())
+  end)
+
+  test("__gen_ucl gives the value to convert", function()
+    local function gen(f)
+      return setmetatable({}, { __gen_ucl = f })
+    end
+    local function json(t)
+      return ucl.to_format(t, 'json-compact')
+    end
+
+    local x = gen(function(t)
+      assert_equal('table', type(t))
+      return { 'g' }
+    end)
+    assert_equal('[["g"],["g"],1]', json({ x, x, 1 }))
+    assert_equal('{"a":{"b":["g"]}}', json({ a = { b = x } }))
+    assert_equal('[["g"]]', json({ gen(function()
+      return x
+    end) }))
+    assert_equal('[1]', json({ gen(true), 1 }))
+    -- One that returns itself is stopped by the limit
+    assert_nil(json({ gen(function(t)
+      return t
+    end) }))
+
+    local e = {}
+    local ok, err = pcall(json, { { 1 }, gen(function()
+      error(e)
+    end) })
+    assert_false(ok)
+    assert_true(err == e)
+  end)
+
+  test("All values of a repeated key are imported, with the key", function()
+    local function parse(s)
+      -- No flags, as the default ones make a plain array of a repeated key
+      local p = ucl.parser(0)
+      assert_true(p:parse_string(s))
+      return p:get_object(), p:get_object_wrapped()
+    end
+    local function json(t)
+      return ucl.to_format(t, 'json-compact')
+    end
+
+    local o, w = parse('a = 1; a = 2; a = 3')
+    assert_equal('[1,2,3]', json(o.a))
+    assert_equal('[[1,2,3],4]', json({ o.a, 4 }))
+    assert_equal('{"x":[1,2,3]}', json({ x = o.a }))
+    -- The same for a wrapped object
+    assert_equal('[[1,2,3],4]', json({ w:at('a'), 4 }))
+    assert_equal('{"x":[1,2,3]}', json({ x = w:at('a') }))
+
+    w = select(2, parse('a = 1; a = 2; b = 3; list = [0]'))
+    w.b = w:at('a')
+    w.c = w:at('a')
+    w:at('list')[2] = w:at('a')
+    assert_rspamd_table_eq_sorted({
+      actual = parse(w:tostring('config')),
+      expect = { a = { 1, 2 }, b = { 1, 2 }, c = { 1, 2 }, list = { 0, { 1, 2 } } },
+    })
+
+    -- Each value is written with the key escaped
+    local key = 'x = 1; y'
+    o = parse(ucl.to_format(parse('{"x = 1; y": true, "x = 1; y": false}'), 'config'))
+    assert_nil(o.x)
+    assert_nil(o.y)
+    assert_true(o[key][1])
+    assert_false(o[key][2])
+
+    assert_equal('{"a":[{"b":1},{"c":2}]}', json((parse('a { b = 1 } a { c = 2 }'))))
+    assert_equal('{"x":1}', json({ [true] = { 1 }, x = 1 }))
+  end)
+
+  test("A value of a repeated key is one value when iterated", function()
+    local p = ucl.parser(0)
+    assert_true(p:parse_string('a = 1; a = x; a = 3; o { k = 1; k = 2 } o { m = 3 } list = [0]'))
+    local w = p:get_object_wrapped()
+
+    for _, name in ipairs({ 'pairs', 'ipairs' }) do
+      local wrapped, plain = {}, {}
+      local a = w:at('a')
+      for _, v in a[name](a) do
+        wrapped[#wrapped + 1] = v
+        plain[#plain + 1] = v:unwrap()
+      end
+      assert_equal('[1,"x",3]', ucl.to_format(wrapped, 'json-compact'))
+      assert_rspamd_table_eq({ actual = plain, expect = { 1, 'x', 3 } })
+    end
+
+    local list = w:at('list')
+    for _, v in w:at('a'):ipairs() do
+      list[list:len() + 1] = v
+    end
+    assert_equal('[0,1,"x",3]', list:tostring())
+
+    -- But a key inside of an object has all its values
+    local seen = {}
+    for k, v in w:at('o'):pairs() do
+      seen[k] = v
+    end
+    assert_equal('[1,2]', ucl.to_format(seen.k, 'json-compact'))
+    assert_equal(3, seen.m:unwrap())
+  end)
+
+  test("The table of a repeated key stays one when it is stored", function()
+    local p = ucl.parser(0)
+    assert_true(p:parse_string('s { n = 1 } s { n = 2 }'))
+    local o, w = p:get_object(), p:get_object_wrapped()
+    w.x = o.s
+    w.y = w:at('s')
+    assert_equal('object', w:at('x'):type())
+    assert_equal('object', w:at('y'):type())
+
+    local conf = w:tostring('config'):gsub('%s+', ' ')
+    assert_not_nil(conf:find('x { n = 1; } x { n = 2; }', 1, true))
+    assert_not_nil(conf:find('y { n = 1; } y { n = 2; }', 1, true))
+  end)
+
+  test("Parsers and objects are released once", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = 1'))
+    local o = p:get_object_wrapped()
+    p:__gc()
+    p:__gc()
+    assert_equal('{"a":1}', o:tostring())
+    assert_nil(p:get_object())
+    assert_nil(p:get_object_wrapped())
+    assert_false(p:parse_string('a = 1'))
+    assert_false(p:validate({}))
+    assert_false(pcall(p.get_limits, p))
+
+    local ref = rawget(o, 0)
+    local gc = getmetatable(ref).__gc
+    gc(ref)
+    gc(ref)
+    assert_nil(o:tostring())
+    assert_nil(o:unwrap())
+    assert_equal(0, o:len())
+    assert_false(pcall(o.pairs, o))
+    assert_false(o:validate(o))
+
+    p = ucl.parser()
+    assert_true(p:parse_string('[1, 2]'))
+    local f, it, s = p:get_object_wrapped():pairs()
+    getmetatable(it).__gc(it)
+    getmetatable(it).__gc(it)
+    assert_nil(f(it, s))
+  end)
+
+  test("A parser can be released while its object is converted", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('{"a": [' .. ('{"b": 1},'):rep(20000) .. '1]}'))
+
+    local done = false
+    local function finalizer()
+      if not done then
+        done = true
+        p:__gc()
+      end
+    end
+
+    if newproxy then
+      getmetatable(newproxy(true)).__gc = finalizer -- luacheck: ignore
+    else
+      setmetatable({}, { __gc = finalizer })
+    end
+
+    local o = p:get_object()
+    assert_equal(20001, #o.a)
+    assert_equal(1, o.a[20000].b)
+    collectgarbage()
+    assert_true(done)
+  end)
+
+  test("validate() returns one more reference to the external refs", function()
+    local function wrap(s)
+      local p = ucl.parser()
+      assert_true(p:parse_string(s))
+      return p:get_object_wrapped()
+    end
+
+    local obj, refs = wrap('{"a": 1}'), wrap('{"b": 2}')
+    local function check(expect, ...)
+      local res, _, out = obj:validate(...)
+      assert_equal(expect, res)
+      assert_equal('{"b":2}', out:tostring())
+      out = nil -- luacheck: ignore
+      collectgarbage()
+      collectgarbage()
+      assert_equal('{"b":2}', refs:tostring())
+    end
+
+    check(true, wrap('{"type": "object"}'), refs)
+    check(false, wrap('{"type": "array"}'), refs)
+    check(false, wrap('{"type": "object"}'), '#/none', refs)
+  end)
+
+  test("validate() tells why a schema file cannot be parsed", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = 1'))
+    local res, err = p:validate('/nonexistent/schema.json')
+    assert_false(res)
+    assert_not_nil(err:find('cannot open file', 1, true))
+  end)
+
+  test("Objects of other types are not taken for wrapped ones or for texts", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('a = [1, {b = c}]'))
+    local o = p:get_object_wrapped()
+    local str = '{"a":[1,{"b":"c"}]}'
+
+    assert_equal(str, ucl.to_format(o, 'json-compact'))
+    assert_equal('[' .. str .. ',' .. str .. ']', ucl.to_format({ o, o }, 'json-compact'))
+    assert_equal('{"x":' .. str .. '}', ucl.to_format({ x = o }, 'json-compact'))
+    assert_equal('[null,1]', ucl.to_format({ p, 1 }, 'json-compact'))
+    assert_false(pcall(p.parse_text, p, io.stdout))
+    -- Nothing but our own userdata makes a wrapped object
+    assert_not_nil(ucl.to_format({ [0] = io.stdout, x = 1 }, 'json-compact'):find('"x":1', 1, true))
+    assert_nil(o.tostring({ [0] = io.stdout }))
+    assert_false(pcall(o.pairs, { [0] = p }))
+
+    local f, it = o:pairs()
+    assert_false(pcall(f))
+    assert_false(pcall(f, io.stdout, 1))
+    assert_false(pcall(getmetatable(it).__gc, {}))
+
+    local ref = rawget(o, 0)
+    getmetatable(ref).__gc(ref)
+    assert_equal('[null]', ucl.to_format({ o }, 'json-compact'))
+  end)
+
+  test("ucl.null of any copy of the module is null", function()
+    local other = ucl.null
+    package.loaded.ucl = nil
+    local again = require "ucl"
+    package.loaded.ucl = ucl
+    -- The objects converted later have the one from there
+    debug.getregistry()['ucl.null'] = other
+    assert_equal('[null,null]', ucl.to_format({ other, again.null }, 'json-compact'))
+  end)
+
+  test("A function outlives the coroutine it was imported in", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string('{}'))
+    local o = p:get_object_wrapped()
+
+    local threads = setmetatable({}, { __mode = 'k' })
+
+    local function import()
+      local co = coroutine.create(function()
+        o.fn = function()
+          return 'res'
+        end
+      end)
+      threads[co] = true
+      assert_true(coroutine.resume(co))
+    end
+
+    import()
+    collectgarbage()
+    collectgarbage()
+    assert_not_nil(next(threads))
+    assert_equal('{"fn":"res"}', o:tostring())
+
+    -- And not longer than it is needed
+    o.fn = nil
+    collectgarbage()
+    collectgarbage()
+    assert_nil(next(threads))
+  end)
+
+  test("Tables of get_object() have a string form", function()
+    -- No flags, to have a repeated key and not an array
+    local p = ucl.parser(0)
+    assert_true(p:parse_string('a = 1; a = 2; b = [3]'))
+    local o = p:get_object()
+
+    assert_equal('[1,2]', tostring(o.a))
+    assert_equal('[3]', tostring(o.b))
+    o.a = nil
+    assert_equal('{"b":[3]}', tostring(o))
+    o.o = o
+    assert_not_nil(tostring(o):find('^table: '))
+  end)
+
+  test("A key with a NUL is not cut", function()
+    local p = ucl.parser()
+    assert_true(p:parse_string(ucl.to_format({ ['a\0b'] = 1, ['a\0c'] = 2, a = 3 }, 'json-compact')))
+    local o = p:get_object()
+    assert_equal(1, o['a\0b'])
+    assert_equal(2, o['a\0c'])
+    assert_equal(3, o.a)
+  end)
+
   collectgarbage() -- To ensure we don't crash with asan
 end)
