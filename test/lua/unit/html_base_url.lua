@@ -7,9 +7,10 @@ context("HTML base url", function()
   local rspamd_util = require "rspamd_util"
   local test_helper = require "rspamd_test_helper"
 
-  local function config(max_urls)
+  local function config(max_urls, max_lua_urls)
     local cfg = test_helper.default_config()
     cfg.options.max_urls = max_urls
+    cfg.options.max_lua_urls = max_lua_urls
 
     return rspamd_util.config_from_ucl(cfg, "INIT_URL,INIT_LIBS,INIT_SYMCACHE,INIT_VALIDATE,INIT_PRELOAD_MAPS")
   end
@@ -142,6 +143,68 @@ context("HTML base url", function()
         assert_not_nil(urls[base], base:sub(1, 30) .. ", " .. #tags)
       end
     end
+  end)
+
+  test("each link with the query of the base knows the urls in it", function()
+    local base = "http://example.com/a/b?u=http://example.net/login&v=http://example.org/"
+    local msg = "From: a@example.org\r\nSubject: t\r\nMIME-Version: 1.0\r\n" ..
+        "Content-Type: text/html; charset=utf-8\r\n\r\n" ..
+        '<base href="' .. base .. '"><a href="#x">a</a><a href="y?z">b</a><a href="#z">c</a>' ..
+        '<a href="?u=http://example.net/x">d</a><a href="#t">e</a>\r\n'
+    local res, task = rspamd_task.load_from_string(msg, default_cfg)
+    assert(res, "failed to load message")
+    task:process_message()
+
+    local embedded = {}
+    for _, u in ipairs(task:get_urls(true)) do
+      embedded[u:get_text()] = { u:get_query_embedded_urls(), u:get_count() }
+    end
+    task:destroy()
+
+    assert_rspamd_table_eq({
+      actual = embedded,
+      expect = {
+        [base .. "#x"] = { 2, 1 },
+        [base .. "#z"] = { 2, 1 },
+        [base .. "#t"] = { 2, 1 },
+        ["http://example.com/a/y?z"] = { 0, 1 },
+        ["http://example.com/a/b?u=http://example.net/x"] = { 1, 1 },
+        ["http://example.net/login"] = { 0, 3 },
+        ["http://example.org/"] = { 0, 3 },
+        ["http://example.net/x"] = { 0, 1 },
+      }
+    })
+  end)
+
+  test("very many links to a long base have its host", function()
+    local cfg = config(10000, 10000)
+
+    local function links(base, n)
+      local html = { '<base href="' .. base .. '">' }
+      for i = 1, n do
+        html[#html + 1] = '<a href="x' .. i .. '">text</a>'
+      end
+      html[#html + 1] = '<a href="/y">text</a><a href="?z">text</a><a href="#t">text</a>'
+      return (scan(table.concat(html), cfg))
+    end
+
+    -- All of these links together are over 4 megabytes
+    local base = "http://user@example.com:8080/" .. string.rep("d", 2000) .. "/"
+    local urls = links(base, 3000)
+    assert_not_nil(urls[base .. "x1"])
+    assert_not_nil(urls[base .. "x2000"])
+    assert_nil(urls[base .. "x3000"])
+    assert_not_nil(urls["http://example.com:8080/x3000"])
+    -- The authority with its user is short, so it is joined as before
+    assert_not_nil(urls["http://user@example.com:8080/y"])
+    assert_not_nil(urls["http://example.com:8080/?z"])
+    assert_not_nil(urls["http://example.com:8080/#t"])
+
+    -- A base of a usual length has no such limit
+    base = "http://example.com/" .. string.rep("d", 200) .. "/"
+    urls = links(base, 8000)
+    assert_not_nil(urls[base .. "x1"])
+    assert_not_nil(urls[base .. "x8000"])
   end)
 
   test("a long base has its place among the urls of the message", function()

@@ -1946,17 +1946,19 @@ html_set_base_url(rspamd_mempool_t *pool, struct html_content *hc, struct rspamd
 	base.scheme = str.substr(0, url->protocollen);
 	base.directory = {};
 
+	/* A long user name or a port with many zeros: neither is taken from the text of the url */
+	auto short_base = fmt::format("{}://{}", base.scheme, host);
+
+	if (auto port = rspamd_url_get_port_if_special(url); port != 0) {
+		short_base += fmt::format(":{}", port);
+	}
+
+	auto *buf = rspamd_mempool_alloc_buffer(pool, short_base.size());
+	std::copy(short_base.begin(), short_base.end(), buf);
+	base.host = {buf, short_base.size()};
+
 	if (authority_end > max_part_len) {
-		/* A long user name or a port with many zeros: neither is taken from the text of the url */
-		auto authority = fmt::format("{}://{}", base.scheme, host);
-
-		if (auto port = rspamd_url_get_port_if_special(url); port != 0) {
-			authority += fmt::format(":{}", port);
-		}
-
-		auto *buf = rspamd_mempool_alloc_buffer(pool, authority.size());
-		std::copy(authority.begin(), authority.end(), buf);
-		base.authority = base.path = base.no_fragment = {buf, authority.size()};
+		base.authority = base.path = base.no_fragment = base.host;
 
 		return false;
 	}
@@ -2000,6 +2002,10 @@ static auto
 html_resolve_against_base(std::string_view &href_value,
 						  struct html_content *hc) -> bool
 {
+	if (hc) {
+		hc->joined_base_query = false;
+	}
+
 	if (!(hc && hc->base_url)) {
 		return true;
 	}
@@ -2033,11 +2039,26 @@ html_resolve_against_base(std::string_view &href_value,
 		rest = href_value.substr(scheme.size() + 1);
 	}
 
-	auto join = [&](std::string_view prefix, std::string_view separator) -> void {
+	auto join = [&](std::string_view prefix, std::string_view separator) -> bool {
+		/*
+		 * The long prefixes of all the links of a message are limited in
+		 * total: after that only the host of the base is joined
+		 */
+		constexpr const std::size_t long_prefix_len = 256;
+		auto is_whole = prefix.size() <= long_prefix_len || !hc->joined_allowance ||
+						hc->joined_allowance->take(prefix.size());
+
+		if (!is_whole) {
+			prefix = base.host;
+			separator = !rest.empty() && is_slash(rest[0]) ? "" : "/";
+		}
+
 		hc->joined_link.assign(prefix);
 		hc->joined_link.append(separator);
 		hc->joined_link.append(rest);
 		href_value = hc->joined_link;
+
+		return is_whole;
 	};
 
 	if (!scheme.empty() && !same_scheme) {
@@ -2059,7 +2080,7 @@ html_resolve_against_base(std::string_view &href_value,
 		 * A fragment link keeps everything of the base but its own
 		 * fragment, its query included
 		 */
-		join(base.no_fragment, "");
+		hc->joined_base_query = join(base.no_fragment, "") && base.no_fragment.size() > base.path.size();
 	}
 	else if (!rest.empty() && rest[0] == '?') {
 		/* A query link keeps the path of the base and replaces the
@@ -2198,6 +2219,7 @@ struct rspamd_html_url_query_cbd {
 	GPtrArray *part_urls;
 	uint32_t parent_flags; /* Flags from outer URL to propagate */
 	unsigned int max_urls; /* Limit for url_set (0 = unlimited) */
+	std::vector<rspamd_url *> *seen; /* Gets the url of the message for each url of the query, or nullptr */
 };
 
 static inline auto
@@ -2252,6 +2274,12 @@ html_url_query_callback(struct rspamd_url *url, gsize start_offset,
 		html_part_add_url(cbd->part_urls, url);
 	}
 
+	if (cbd->seen) {
+		if (auto *known = rspamd_url_set_get(cbd->url_set, url); known != nullptr) {
+			cbd->seen->push_back(known);
+		}
+	}
+
 	return TRUE;
 }
 
@@ -2260,7 +2288,8 @@ html_process_query_url(rspamd_mempool_t *pool, struct rspamd_url *url,
 					   khash_t(rspamd_url_hash) * url_set,
 					   GPtrArray *part_urls,
 					   lua_State *L,
-					   unsigned int max_urls)
+					   unsigned int max_urls,
+					   std::vector<rspamd_url *> *seen = nullptr)
 {
 	if (url->querylen > 0) {
 		struct rspamd_html_url_query_cbd qcbd;
@@ -2271,6 +2300,7 @@ html_process_query_url(rspamd_mempool_t *pool, struct rspamd_url *url,
 		qcbd.part_urls = part_urls;
 		qcbd.parent_flags = url->flags;
 		qcbd.max_urls = max_urls;
+		qcbd.seen = seen;
 
 		rspamd_url_find_in_query(pool, url, RSPAMD_URL_FIND_ALL,
 								 html_url_query_callback, &qcbd, L);
@@ -4161,10 +4191,37 @@ auto html_process_input(struct rspamd_task *task,
 				url->order = (*cur_url_order)++;
 			}
 			url->part_order = cur_url_part_order++;
-			html_process_query_url(pool, url, url_set,
-								   part_urls,
-								   task->cfg ? (lua_State *) task->cfg->lua_state : NULL,
-								   max_urls);
+
+			if (hc->joined_base_query && hc->base_query) {
+				/* The query of the base is the same in all such links, so its urls are known */
+				if (hc->base_query->nurls > 0) {
+					if (url->ext == nullptr) {
+						url->ext = rspamd_mempool_alloc0_type(pool, rspamd_url_ext);
+					}
+
+					url->ext->query_embedded_urls = hc->base_query->nurls;
+				}
+
+				for (auto *known: hc->base_query->seen) {
+					known->count++;
+				}
+
+				html_part_add_url(part_urls, url);
+			}
+			else {
+				std::vector<rspamd_url *> seen;
+
+				html_process_query_url(pool, url, url_set,
+									   part_urls,
+									   task->cfg ? (lua_State *) task->cfg->lua_state : NULL,
+									   max_urls,
+									   hc->joined_base_query ? &seen : nullptr);
+
+				if (hc->joined_base_query) {
+					hc->base_query = html_content::base_query_content{
+						url->ext ? url->ext->query_embedded_urls : std::uint16_t{0}, std::move(seen)};
+				}
+			}
 		}
 		else {
 			/* A link is not an image-only url, whatever came first */
@@ -4538,6 +4595,8 @@ auto html_process_input(struct rspamd_task *task,
 	end = p + process_size;
 	start = c;
 	content_parser_env.html_start = start;// Initialize for span tracking
+
+	hc->joined_allowance.emplace(pool, "html_joined_allowance", 4 * 1024 * 1024);
 
 	/*
 	 * Attributes budget is task-global, as a task can have multiple HTML parts;

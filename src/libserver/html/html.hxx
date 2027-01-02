@@ -31,7 +31,10 @@
 #include <algorithm>
 #include "contrib/ankerl/unordered_dense.h"
 #include "libutil/cxx/hash_util.hxx"
+#include "libutil/cxx/mempool_allowance.hxx"
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include "function2/function2.hpp"
@@ -50,6 +53,7 @@ struct html_block;
  */
 struct html_base_parts {
 	std::string_view scheme;      /* Without the colon */
+	std::string_view host;        /* The scheme, the host and the port, without a user */
 	std::string_view authority;   /* Up to the end of the host and port */
 	std::string_view directory;   /* Up to the last slash of the path, may be empty */
 	std::string_view path;        /* Up to the query */
@@ -68,6 +72,16 @@ struct html_content {
 	html_base_parts base_parts;
 	/* The last link that was joined to the base url */
 	std::string joined_link;
+	/* Whether it has the query of the base url: a link that is only a fragment */
+	bool joined_base_query = false;
+	/* What is in the query of the base url, once it has been read for the first such link */
+	struct base_query_content {
+		std::uint16_t nurls;            /* The number of urls in it */
+		std::vector<rspamd_url *> seen; /* Urls of the message that it repeats, one for each time */
+	};
+	std::optional<base_query_content> base_query;
+	/* How many characters of long base urls can still be joined to links in this message */
+	std::optional<mempool_allowance> joined_allowance;
 	/* A pool for the urls of joined links that are not kept */
 	std::unique_ptr<rspamd_mempool_t, html_mempool_deleter> joined_pool;
 	struct html_tag *root_tag = nullptr;
