@@ -215,8 +215,11 @@ auto html_url_is_phished(rspamd_mempool_t *pool,
 				obfuscation_found = TRUE;
 			}
 
-			msg_info_pool("extract of url '%s' failed: %s; obfuscation detected: %s",
-						  url_str,
+			/* The text of a link can be long */
+			constexpr const std::size_t max_logged_len = 128;
+
+			msg_info_pool("extract of url '%*s' failed: %s; obfuscation detected: %s",
+						  (int) std::min(strlen(url_str), max_logged_len), url_str,
 						  rspamd_url_strerror(rc),
 						  obfuscation_found ? "yes" : "no");
 
