@@ -966,6 +966,15 @@ local function arc_signing_cb(task)
     return
   end
 
+  -- A prefilter can skip ARC_CHECK while ARC_SIGNED still runs.
+  -- An empty cache alone does not mean we can start a chain at i=1.
+  if not task:cache_get('arc-seals') and
+      (task:has_header('ARC-Seal') or task:has_header('ARC-Message-Signature') or
+          task:has_header('ARC-Authentication-Results')) then
+    lua_util.debugm(N, task, 'skip ARC signing: existing ARC headers without a parsed chain')
+    return
+  end
+
   if settings.use_redis then
     dkim_sign_tools.sign_using_redis(N, task, settings, selectors, do_sign, sign_error)
   else

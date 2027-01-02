@@ -65,6 +65,8 @@ context('ARC seal completion', function()
     end
     local task = {
       get_header_full = function(_, name) return headers[name] end,
+      has_header = function(_, name) return headers[name] and #headers[name] > 0 end,
+      cache_get = function(_, name) return cache[name] end,
       cache_set = function(_, name, value) cache[name] = value end,
       insert_result = function(_, name, weight, option)
         symbols[name] = symbols[name] or {}
@@ -90,7 +92,10 @@ context('ARC seal completion', function()
         slog = function(message) return message end },
       lua_util = setmetatable({ debugm = noop, dns_timeout_augmentation = noop }, { __index = lua_util }),
       lua_dkim_tools = { process_signing_settings = noop,
-        validate_signing_settings = function() return true end },
+        validate_signing_settings = function() return true end,
+        prepare_dkim_signing = function()
+          return true, { { rawkey = 'test', selector = 'arc' } }
+        end },
       lua_maps = { map_add_from_ucl = function(entries)
         return { get_key = function(_, key) return entries[key] end }
       end },
@@ -99,7 +104,8 @@ context('ARC seal completion', function()
       rspamd_config = config,
       require = function(name) return mocks[name] or require(name) end,
       rspamd_plugins = { dkim = {
-        sign = noop, canon_header_relaxed = noop,
+        sign = opts.sign or noop,
+        canon_header_relaxed = noop,
         verify = function(_, header, callback, kind)
           local index = tonumber(header:match('i=(%d+)'))
           local domain = 'forwarder' .. index .. '.example'
@@ -135,9 +141,28 @@ context('ARC seal completion', function()
     local plugin = lua_util.join_path(rspamd_paths.PLUGINSDIR, 'arc.lua')
     assert(compat_env.loadfile(plugin, 't', env))()
     assert(check, 'ARC_CHECK must be registered')
-    check(task)
+    if not opts.skip_check then check(task) end
+    if opts.sign then registered.ARC_SIGNED(task) end
     return callbacks, symbols, cache, requested, registered
   end
+
+  local function signing_index(count, skip_check)
+    local index
+    start_checks({
+      count = count, synchronous = true, skip_check = skip_check,
+      sign = function(_, params) index = params.arc_idx end,
+    })
+    return index
+  end
+
+  test('a skipped check does not restart an existing ARC chain', function()
+    assert_nil(signing_index(1, true))
+    assert_equal(1, signing_index(0, true))
+  end)
+
+  test('signing extends a checked chain', function()
+    assert_equal(2, signing_index(1, false))
+  end)
 
   local function assert_pending(symbols, cache)
     assert_nil(symbols.ARC_ALLOW)
