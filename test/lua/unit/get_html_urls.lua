@@ -721,6 +721,50 @@ Content-Type: text/html
     task:destroy()
   end)
 
+  test("Displayed url of very many links with the same long text", function()
+    -- All of these links show the same text
+    local function scan(displayed)
+      local links = {}
+      for i = 1, 400 do
+        links[#links + 1] = '<a href="http://example.com/' .. i .. '">'
+      end
+      local res, task = rspamd_task.load_from_string(
+          'Content-Type: text/html; charset=utf-8\r\n\r\n<svg>' .. table.concat(links) ..
+          displayed .. '</svg>', rspamd_config)
+      assert_true(res)
+      task:process_message()
+
+      local nlinks, nphished, others = 0, 0, {}
+      for _, u in ipairs(task:get_urls(true) or {}) do
+        if u:get_host() == 'example.com' then
+          nlinks = nlinks + 1
+          if u:is_phished() then nphished = nphished + 1 end
+          assert_equal(displayed, u:get_visible())
+        else
+          others[#others + 1] = #u:get_text()
+        end
+      end
+      task:destroy()
+      assert_equal(400, nlinks)
+
+      return nphished, others
+    end
+
+    -- The displayed host is told for all of them, and no part of the url is an url of its own
+    local nphished, others = scan('http://example.org/' .. string.rep('x', 3000))
+    assert_equal(400, nphished)
+    assert_rspamd_table_eq({ actual = others, expect = { 3019 } })
+
+    -- A short text is checked for all of them
+    nphished, others = scan('http://example.org/' .. string.rep('x', 200))
+    assert_equal(400, nphished)
+    assert_rspamd_table_eq({ actual = others, expect = { 219 } })
+
+    -- A prefix without the end of the host says nothing about the host
+    nphished = scan('http://' .. string.rep('x', 300) .. '@example.org/' .. string.rep('x', 3000))
+    assert_true(nphished > 0 and nphished < 400, tostring(nphished))
+  end)
+
   test('Long invisible runs in href hosts do not stall the parser', function()
     for _, lead in ipairs({ "a", "ab", "abc", "abcd" }) do
       for _, ch in ipairs({ '\226\129\160', '\243\160\129\129' }) do

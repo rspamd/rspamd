@@ -18,6 +18,7 @@
 #include "libutil/str_util.h"
 #include "libserver/url.h"
 #include "libserver/logger.h"
+#include "libutil/cxx/mempool_allowance.hxx"
 #include "rspamd.h"
 
 #include <algorithm>
@@ -27,6 +28,12 @@
 namespace rspamd::html {
 
 static const std::size_t max_visible_part_len = 4096; /* Check only this prefix of a link text */
+/*
+ * How many characters of long displayed texts are read as urls in a message, and
+ * how long the prefix is that is read of each of them after that
+ */
+static const std::size_t max_task_displayed_len = 1024 * 1024;
+static const std::size_t short_displayed_len = 256;
 
 static auto
 rspamd_url_is_subdomain(std::string_view t1, std::string_view t2) -> bool
@@ -222,6 +229,34 @@ auto html_url_is_phished(rspamd_mempool_t *pool,
 	return std::nullopt;
 }
 
+/* A prefix of a text that does not split a multibyte character */
+static auto
+html_text_prefix(std::string_view text, std::size_t len) -> std::string_view
+{
+	if (text.size() <= len) {
+		return text;
+	}
+
+	while (len > 0 && (text[len] & 0xC0) == 0x80) {
+		len--;
+	}
+
+	return text.substr(0, len);
+}
+
+/*
+ * Whether the prefix of a text has all of the authority of the url that it
+ * starts with: a host cannot be told from a user name otherwise
+ */
+static auto
+html_has_whole_authority(std::string_view text) -> bool
+{
+	auto scheme = text.find("://");
+	auto start = scheme == std::string_view::npos ? 0 : scheme + 3;
+
+	return text.find_first_of("/\\?# \t\r\n", start) != std::string_view::npos;
+}
+
 void html_check_displayed_url(rspamd_mempool_t *pool,
 							  GList **exceptions,
 							  void *url_set,
@@ -246,16 +281,7 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 	 * An unclosed <a> spans the rest of the part, so N nested links would
 	 * each copy and scan the whole tail
 	 */
-	if (visible_part.size() > max_visible_part_len) {
-		auto len = max_visible_part_len;
-
-		/* Do not split a multibyte character */
-		while (len > 0 && (visible_part[len] & 0xC0) == 0x80) {
-			len--;
-		}
-
-		visible_part = visible_part.substr(0, len);
-	}
+	visible_part = html_text_prefix(visible_part, max_visible_part_len);
 
 	if (url->ext == nullptr) {
 		url->ext = rspamd_mempool_alloc0_type(pool, rspamd_url_ext);
@@ -294,7 +320,24 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 
 	/* Strip unicode spaces from the start and the end */
 	buf = const_cast<char *>(rspamd_string_unicode_trim_inplace(buf, &dlen));
-	auto maybe_url = html_url_is_phished(pool, url, {buf, dlen}, L);
+
+	std::optional<rspamd_url *> maybe_url;
+	std::string_view displayed{buf, dlen};
+	/* Whether the end of the text is not read, as the message has had too much of it */
+	auto is_cut = false;
+
+	if (dlen > short_displayed_len) {
+		mempool_allowance allowance{pool, "html_displayed_allowance", max_task_displayed_len};
+
+		if (!allowance.take(dlen)) {
+			displayed = html_text_prefix(displayed, short_displayed_len);
+			is_cut = true;
+		}
+	}
+
+	if (!is_cut || html_has_whole_authority(displayed)) {
+		maybe_url = html_url_is_phished(pool, url, displayed, L);
+	}
 
 	if (maybe_url) {
 		url->flags |= saved_flags;
@@ -311,7 +354,8 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 		*exceptions = g_list_prepend(*exceptions, ex);
 	}
 
-	if (displayed_url && url_set) {
+	/* A part of an url is not an url of the message */
+	if (displayed_url && url_set && !is_cut) {
 		turl = rspamd_url_set_add_or_return((khash_t(rspamd_url_hash) *) url_set,
 											displayed_url, max_urls);
 
