@@ -721,6 +721,40 @@ Content-Type: text/html
     task:destroy()
   end)
 
+  test("Links with the same internationalised host are all compared", function()
+    -- A usual name and one that is not valid
+    for _, case in ipairs({
+      { 'xn--bcher-kva.com', 'http://b\195\188cher.com/', false },
+      { 'xn--bcher-kva.com', 'http://xn--bcher-kva.com/', false },
+      { 'xn--bcher-kva.com', 'http://example.org/', true },
+      { 'xn--a-ecp.com', 'http://example.org/', true },
+      { 'example.org', 'http://b\195\188cher.com/', true },
+    }) do
+      local host, displayed, is_phished = case[1], case[2], case[3]
+      local links = {}
+      for i = 1, 5 do
+        links[i] = '<a href="http://' .. host .. '/' .. i .. '">' .. displayed .. '</a> '
+      end
+      -- Two parts, as the names are kept for the whole message
+      local part = '--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n' .. table.concat(links) .. '\r\n'
+      local res, task = rspamd_task.load_from_string(
+          'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n' ..
+          part .. part:gsub('/(%d)">', '/1%1">') .. '--x--\r\n', rspamd_config)
+      assert_true(res)
+      task:process_message()
+
+      local nlinks = 0
+      for _, u in ipairs(task:get_urls(true) or {}) do
+        if u:get_text():find('/%d+$') then
+          nlinks = nlinks + 1
+          assert_equal(is_phished, u:is_phished(), tostring(u) .. ' shown as ' .. displayed)
+        end
+      end
+      task:destroy()
+      assert_equal(10, nlinks, host)
+    end
+  end)
+
   test("Displayed url of very many links with the same long text", function()
     -- All of these links show the same text
     local function scan(displayed)

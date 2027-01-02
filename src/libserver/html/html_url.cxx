@@ -18,10 +18,13 @@
 #include "libutil/str_util.h"
 #include "libserver/url.h"
 #include "libserver/logger.h"
+#include "libutil/cxx/hash_util.hxx"
 #include "libutil/cxx/mempool_allowance.hxx"
+#include "contrib/ankerl/unordered_dense.h"
 #include "rspamd.h"
 
 #include <algorithm>
+#include <functional>
 #include <string_view>
 #include <unicode/idna.h>
 
@@ -92,6 +95,29 @@ get_icu_idna_instance(void) -> auto
 	return udn;
 }
 
+/*
+ * The names of a message that were converted from IDNA, so that each is converted
+ * once. A name that is not valid is kept as it is
+ */
+using idna_names_map = ankerl::unordered_dense::map<std::string_view, std::string_view,
+													rspamd::smart_str_hash_secure, std::equal_to<>>;
+
+static auto
+get_idna_names(rspamd_mempool_t *pool) -> idna_names_map &
+{
+	static const char names_var[] = "html_idna_names";
+	auto *names = static_cast<idna_names_map *>(rspamd_mempool_get_variable(pool, names_var));
+
+	if (names == nullptr) {
+		names = new idna_names_map;
+		rspamd_mempool_set_variable(pool, names_var, names, [](void *ptr) {
+			delete static_cast<idna_names_map *>(ptr);
+		});
+	}
+
+	return *names;
+}
+
 static auto
 convert_idna_hostname_maybe(rspamd_mempool_t *pool, struct rspamd_url *url, bool use_tld)
 	-> std::string_view
@@ -101,6 +127,18 @@ convert_idna_hostname_maybe(rspamd_mempool_t *pool, struct rspamd_url *url, bool
 	/* Handle IDN url's */
 	if (ret.size() > 4 &&
 		rspamd_substring_search_caseless(ret.data(), ret.size(), "xn--", 4) != -1) {
+
+		auto &names = get_idna_names(pool);
+
+		if (auto it = names.find(ret); it != names.end()) {
+			return it->second;
+		}
+
+		/* The url can be gone before the pool, so the name is copied */
+		auto *name_buf = rspamd_mempool_alloc_buffer(pool, ret.size());
+		std::copy(ret.begin(), ret.end(), name_buf);
+		ret = {name_buf, ret.size()};
+		const auto name = ret;
 
 		const auto buf_capacity = ret.size() * 2 + 1;
 		auto *idn_hbuf = (char *) rspamd_mempool_alloc(pool, buf_capacity);
@@ -121,6 +159,8 @@ convert_idna_hostname_maybe(rspamd_mempool_t *pool, struct rspamd_url *url, bool
 			msg_err_pool("cannot convert to IDN: %s (0x%xd)",
 						 u_errorName(uc_err), info.getErrors());
 		}
+
+		names.emplace(name, ret);
 	}
 
 	return ret;
