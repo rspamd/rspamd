@@ -3173,6 +3173,49 @@ html_current_node(html_tag *tag) -> html_tag *
 	return tag;
 }
 
+/*
+ * The sheet of a style element in SVG or MathML, where its content is markup:
+ * the text of the element alone, as browsers take it. Elements in it, other
+ * style elements included, keep their text, and a CDATA section is text as it is
+ */
+static auto
+html_foreign_style_text(const html_tag *style, std::string_view source) -> std::string
+{
+	std::string res;
+	auto offset = static_cast<goffset>(style->content_offset);
+
+	auto add_text = [&](goffset from, goffset to, bool is_literal) -> void {
+		to = std::min(to, static_cast<goffset>(source.size()));
+
+		if (from < 0 || from >= to) {
+			return;
+		}
+
+		std::string text{source.substr(from, to - from)};
+
+		if (!is_literal) {
+			decode_html_entitles_inplace(text);
+		}
+
+		res += text;
+	};
+
+	for (const auto *child: style->children) {
+		add_text(offset, child->tag_start, false);
+
+		if (child->flags & FL_LITERAL_TEXT) {
+			add_text(child->content_offset, child->closing.start, true);
+		}
+
+		offset = std::max({offset, static_cast<goffset>(child->content_offset),
+						   static_cast<goffset>(child->closing.end)});
+	}
+
+	add_text(offset, style->closing.start, false);
+
+	return res;
+}
+
 static auto
 html_is_mathml_text_integration_point(const html_tag *tag) -> bool
 {
@@ -5030,9 +5073,18 @@ auto html_process_input(struct rspamd_task *task,
 
 					if (opening_tag && opening_tag->id == Tag_STYLE &&
 						(int) opening_tag->content_offset < opening_tag->closing.start) {
-						auto ret_maybe = rspamd::css::parse_css(pool,
-																{start + opening_tag->content_offset,
-																 opening_tag->closing.start - opening_tag->content_offset},
+						std::string_view sheet{start + opening_tag->content_offset,
+											   static_cast<std::size_t>(opening_tag->closing.start -
+																		opening_tag->content_offset)};
+						std::string own_text;
+
+						if (opening_tag->flags & FL_FOREIGN) {
+							own_text = html_foreign_style_text(opening_tag,
+															   {start, static_cast<std::size_t>(end - start)});
+							sheet = own_text;
+						}
+
+						auto ret_maybe = rspamd::css::parse_css(pool, sheet,
 																std::move(hc->css_style));
 
 						if (!ret_maybe.has_value()) {
