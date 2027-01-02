@@ -283,8 +283,7 @@ auto css_tokeniser::consume_ident(bool allow_number) -> struct css_parser_token 
 
 		auto is_plain_c = (allow_number || allow_middle_minus) ? is_plain_ident(c) : is_plain_ident_start(c);
 		if (!is_plain_c) {
-			if (c == '\\' && i + 1 < input.size() &&
-				input[i + 1] != '\n' && input[i + 1] != '\r' && input[i + 1] != '\f') {
+			if (css_starts_escape(input, i)) {
 				/* Escape token */
 				need_escape = true;
 				auto j = i + 1;
@@ -497,9 +496,6 @@ css_tokeniser::consume_number() -> struct css_parser_token {
 	return ret;
 }
 
-/*
- * Main routine to produce lexer tokens
- */
 auto
 css_tokeniser::next_token(void) -> struct css_parser_token {
 	/* Check pushback queue */
@@ -509,6 +505,30 @@ css_tokeniser::next_token(void) -> struct css_parser_token {
 
 		return tok;
 	}
+
+	const auto start = offset;
+	auto tok = consume_token();
+
+	/*
+	 * The callers read tokens up to the end of the input, so each token has to
+	 * take something from it, whatever the branches of consume_token do
+	 */
+	if (offset <= start && tok.type != css_parser_token::token_type::eof_token) {
+		msg_err_css("internal error: empty %s token at the offset %uz",
+					tok.get_token_type(), start);
+		offset = start + 1;
+
+		return make_token<css_parser_token::token_type::delim_token>(input[start]);
+	}
+
+	return tok;
+}
+
+/*
+ * Main routine to produce lexer tokens
+ */
+auto
+css_tokeniser::consume_token(void) -> struct css_parser_token {
 	/* Helpers */
 
 	/*
@@ -584,7 +604,7 @@ css_tokeniser::next_token(void) -> struct css_parser_token {
 
 				return ret;
 			}
-			else if (c == '\n' || c == '\r' || c == '\f') {
+			else if (is_css_newline(c)) {
 				auto ret = make_result(i, true);
 
 				offset = i;
@@ -623,13 +643,10 @@ css_tokeniser::next_token(void) -> struct css_parser_token {
 			auto next_c = input[pos + 1];
 
 			return next_c == '-' || is_plain_ident_start(next_c) ||
-				   (next_c == '\\' && pos + 2 < input.size() &&
-					input[pos + 2] != '\n' && input[pos + 2] != '\r' &&
-					input[pos + 2] != '\f');
+				   css_starts_escape(input, pos + 1);
 		}
 
-		return c == '\\' && pos + 1 < input.size() && input[pos + 1] != '\n' &&
-			   input[pos + 1] != '\r' && input[pos + 1] != '\f';
+		return css_starts_escape(input, pos);
 	};
 
 	/* Whether a number can start at the position */
@@ -773,15 +790,9 @@ css_tokeniser::next_token(void) -> struct css_parser_token {
 			offset = i + 1;
 			return make_token<css_parser_token::token_type::delim_token>(c);
 		case '\\':
-			if (i + 1 < input.size()) {
-				if (input[i + 1] == '\n' || input[i + 1] == '\r') {
-					offset = i + 1;
-					return make_token<css_parser_token::token_type::delim_token>(c);
-				}
-				else {
-					/* Valid escape, assume ident */
-					return consume_ident();
-				}
+			if (css_starts_escape(input, i)) {
+				/* Valid escape, assume ident */
+				return consume_ident();
 			}
 			else {
 				offset = i + 1;
@@ -1136,6 +1147,77 @@ TEST_SUITE("css")
 		css_tokeniser t3{pool, R"x(a\7d{)x"};
 		CHECK(t3.next_token().type == tt::ident_token);
 		CHECK(t3.next_token().type == tt::ocurlbrace_token);
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("a backslash before any newline is not an escape")
+	{
+		using tt = css_parser_token::token_type;
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "css", 0);
+
+		for (const std::string nl: {"\n", "\r", "\f", "\r\n"}) {
+			const std::vector<std::pair<std::string, std::vector<tt>>> cases{
+				{"\\" + nl, {tt::delim_token, tt::whitespace_token}},
+				{"\\" + nl + "a", {tt::delim_token, tt::whitespace_token, tt::ident_token}},
+				{"a\\" + nl + "b",
+				 {tt::ident_token, tt::delim_token, tt::whitespace_token, tt::ident_token}},
+				{"-\\" + nl, {tt::delim_token, tt::delim_token, tt::whitespace_token}},
+				{"--\\" + nl, {tt::ident_token, tt::delim_token, tt::whitespace_token}},
+				{"@\\" + nl, {tt::delim_token, tt::delim_token, tt::whitespace_token}},
+				{"#ab\\" + nl, {tt::hash_token, tt::delim_token, tt::whitespace_token}},
+				{"1\\" + nl, {tt::number_token, tt::delim_token, tt::whitespace_token}},
+				{"1a\\" + nl,
+				 {tt::number_token, tt::ident_token, tt::delim_token, tt::whitespace_token}},
+			};
+
+			for (const auto &c: cases) {
+				css_tokeniser tok{pool, c.first};
+
+				for (auto expected: c.second) {
+					CHECK_MESSAGE(tok.next_token().type == expected, c.first);
+				}
+
+				CHECK_MESSAGE(tok.next_token().type == tt::eof_token, c.first);
+			}
+		}
+
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("every token takes something from the input")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "css", 0);
+		const std::string_view alphabet{"\\\n\r\f\0-+.#@/*\"(<!1ae \x80", 21};
+		constexpr auto len = 3;
+		std::string input(len, alphabet[0]);
+		std::size_t idx[len] = {0}, nstuck = 0;
+
+		/* All the strings of this length */
+		for (auto pos = 0; pos < len;) {
+			css_tokeniser tok{pool, input};
+			std::size_t ntokens = 0;
+
+			while (ntokens <= input.size() &&
+				   tok.next_token().type != css_parser_token::token_type::eof_token) {
+				ntokens++;
+			}
+
+			if (ntokens > input.size()) {
+				nstuck++;
+			}
+
+			for (pos = 0; pos < len; pos++) {
+				idx[pos] = (idx[pos] + 1) % alphabet.size();
+				input[pos] = alphabet[idx[pos]];
+
+				if (idx[pos] != 0) {
+					break;
+				}
+			}
+		}
+
+		CHECK(nstuck == 0);
 
 		rspamd_mempool_delete(pool);
 	}

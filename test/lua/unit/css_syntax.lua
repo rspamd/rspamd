@@ -242,4 +242,24 @@ context("CSS syntax", function()
     assert_true(shows('.h{display:\\62 lock}'))
     assert_true(shows('.\\68ide{display:none}'))
   end)
+
+  test("a backslash before a line break is not an escape", function()
+    local deep_paren = string.rep("(", 30)
+
+    for _, nl in ipairs({ "\n", "\r", "\f" }) do
+      -- the rules after it are still read
+      assert_true(hides('.x\\' .. nl .. '{color:red} .h{display:none}'))
+      assert_true(hides('.x{color:\\' .. nl .. '} .h{display:none}'))
+      assert_true(hides('a' .. deep_open .. '\\' .. nl .. deep_close .. '{} .h{display:none}'))
+      assert_true(hides('.h{display:none} ' .. deep_paren .. '\\' .. nl))
+      -- and it does not join what stands around it
+      assert_true(shows('.\\' .. nl .. 'h{display:none}'))
+    end
+
+    for _, nl in ipairs({ "&#10;", "&#13;", "&#12;" }) do
+      assert_true(inline_hides('color:\\' .. nl .. ';display:none'))
+      assert_true(inline_hides('display:none;color:' .. deep_paren .. '\\' .. nl))
+      assert_true(inline_shows('color:' .. deep_paren .. '\\' .. nl .. ';display:none'))
+    end
+  end)
 end)

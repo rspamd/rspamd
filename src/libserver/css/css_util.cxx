@@ -23,11 +23,6 @@ namespace rspamd::css {
 
 namespace {
 
-constexpr auto is_css_newline(char c) -> bool
-{
-	return c == '\n' || c == '\r' || c == '\f';
-}
-
 /* Characters that can be part of an identifier */
 constexpr auto is_css_name_char(unsigned char c) -> bool
 {

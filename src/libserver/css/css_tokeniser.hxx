@@ -300,6 +300,8 @@ private:
 	rspamd_mempool_t *pool;
 	mutable std::list<css_parser_token> backlog;
 
+	/* Reads the next token from the input, past the tokens that were given back */
+	auto consume_token() -> struct css_parser_token;
 	auto consume_number() -> struct css_parser_token;
 	auto consume_ident(bool allow_number = false) -> struct css_parser_token;
 };

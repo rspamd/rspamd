@@ -1495,6 +1495,14 @@ TEST_SUITE("css")
 		/* A bad at-rule ends at its semicolon */
 		CHECK(count_rules(pool, "@foo a" + deep_open + deep_close + "; .h{}") == 1);
 
+		/* A backslash before a newline does not stop the parser, in a bad rule or in a good one */
+		for (const std::string nl: {"\n", "\r", "\f"}) {
+			CHECK(count_rules(pool, "a" + deep_open + "\\" + nl + deep_close + "{} .h{}") == 1);
+			CHECK(count_rules(pool, ".h{} " + deep_paren + "\\" + nl) == 1);
+			CHECK(count_rules(pool, "@media all{ a" + deep_open + "\\" + nl + deep_close + "{} .b{} } .c{}") == 2);
+			CHECK(count_rules(pool, "a\\" + nl + "{} .h{}") == 2);
+		}
+
 		rspamd_mempool_delete(pool);
 	}
 
