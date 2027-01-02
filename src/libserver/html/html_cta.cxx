@@ -25,6 +25,7 @@
 #include "libserver/css/css.hxx"
 #include "libserver/url.h"
 #include "libserver/task.h"
+#include "libutil/cxx/mempool_allowance.hxx"
 #include "libutil/cxx/util.hxx"
 #include "libutil/heap.h"
 
@@ -40,6 +41,12 @@
 
 static constexpr unsigned int CTA_WEIGHT_SCALE = 1000;
 static constexpr std::size_t CTA_LABEL_MAX_LEN = 4096; /* An unclosed link spans the rest of the part */
+/*
+ * The long labels of all the elements of a message are limited in total, and
+ * are cut after that
+ */
+static constexpr std::size_t CTA_LABEL_SHORT_LEN = 128;
+static constexpr std::size_t CTA_LABEL_TASK_LEN = 1024 * 1024;
 
 namespace rspamd::html {
 namespace {
@@ -136,9 +143,16 @@ static auto to_lower_ascii(std::string_view input) -> std::string
 	return out;
 }
 
-static auto get_cta_label(const html_tag &tag, const html_content &hc) -> std::string
+static auto get_cta_label(const html_tag &tag, const html_content &hc,
+						  mempool_allowance &allowance) -> std::string
 {
-	auto content = trim_ascii(tag.get_content(&hc).substr(0, CTA_LABEL_MAX_LEN));
+	auto content = tag.get_content(&hc).substr(0, CTA_LABEL_MAX_LEN);
+
+	if (content.size() > CTA_LABEL_SHORT_LEN && !allowance.take(content.size())) {
+		content = content.substr(0, CTA_LABEL_SHORT_LEN);
+	}
+
+	content = trim_ascii(content);
 	if (!content.empty()) {
 		return std::string{content};
 	}
@@ -463,7 +477,8 @@ static auto compute_penalty(const html_tag &tag,
 
 static auto compute_cta_weight(const html_tag &tag,
 							   const rspamd_url &url,
-							   const html_content &hc) -> float
+							   const html_content &hc,
+							   mempool_allowance &label_allowance) -> float
 {
 	if (is_service_link_tag(tag, url)) {
 		return 0.0f;
@@ -474,7 +489,7 @@ static auto compute_cta_weight(const html_tag &tag,
 		return 0.0f;
 	}
 
-	auto label = get_cta_label(tag, hc);
+	auto label = get_cta_label(tag, hc, label_allowance);
 	std::string_view label_view = trim_ascii(label);
 	std::string lowered = to_lower_ascii(label_view);
 
@@ -505,7 +520,7 @@ static auto compute_cta_weight(const html_tag &tag,
 
 }// namespace
 
-void html_compute_cta_weights(html_content &hc)
+void html_compute_cta_weights(rspamd_mempool_t *pool, html_content &hc)
 {
 	hc.url_button_weights.clear();
 
@@ -513,6 +528,7 @@ void html_compute_cta_weights(html_content &hc)
 		return;
 	}
 
+	mempool_allowance label_allowance{pool, "html_label_allowance", CTA_LABEL_TASK_LEN};
 	std::vector<const html_tag *> stack{hc.root_tag};
 	while (!stack.empty()) {
 		const auto &tag = *stack.back();
@@ -534,7 +550,7 @@ void html_compute_cta_weights(html_content &hc)
 			continue;
 		}
 
-		float weight = compute_cta_weight(tag, *url, hc);
+		float weight = compute_cta_weight(tag, *url, hc, label_allowance);
 		if (weight <= 0.0f) {
 			continue;
 		}

@@ -242,4 +242,55 @@ context("CSS syntax", function()
     assert_true(shows('.h{display:\\62 lock}'))
     assert_true(shows('.\\68ide{display:none}'))
   end)
+
+  test("a style element in SVG or MathML has only its own text", function()
+    local function svg_hides(style)
+      for _, root in ipairs({ "svg", "math" }) do
+        if not hides('', '<' .. root .. '>' .. style .. '</' .. root .. '>' .. default_body) then
+          return false
+        end
+      end
+      return true
+    end
+    local function svg_shows(style)
+      return shows('', '<svg>' .. style .. '</svg>' .. default_body)
+    end
+
+    assert_true(svg_hides('<style>.h{display:none}</style>'))
+    assert_true(svg_hides('<style>.h{dis<!-- x -->play:none}</style>'))
+    assert_true(svg_hides('<style>.h{dis<g>.k{}</g>play:none}</style>'))
+    -- style elements in each other are sheets of their own
+    assert_true(svg_hides('<style>.h{display:none}<style>.k{</style></style>'))
+    assert_true(svg_hides('<style>.k{<style>.h{display:none}</style></style>'))
+    -- a CDATA section is text as it is, references are decoded elsewhere
+    assert_true(svg_hides('<style><![CDATA[.h{display:none}]]></style>'))
+    assert_true(svg_hides('<style>&#46;h{display:none}</style>'))
+    assert_true(svg_shows('<style><![CDATA[&#46;h{display:none}]]></style>'))
+    -- what is not text of the element
+    assert_true(svg_shows('<style>.k{}<g>.h{display:none}</g></style>'))
+    assert_true(svg_shows('<style><!-- .h{display:none} --></style>'))
+    -- the content of an HTML one is no markup
+    assert_true(hides('.k{} <style> .h{display:none} .h{display:none}'))
+    assert_true(shows('.k{content:"&quot;} .h{display:none}'))
+  end)
+
+  test("a backslash before a line break is not an escape", function()
+    local deep_paren = string.rep("(", 30)
+
+    for _, nl in ipairs({ "\n", "\r", "\f" }) do
+      -- the rules after it are still read
+      assert_true(hides('.x\\' .. nl .. '{color:red} .h{display:none}'))
+      assert_true(hides('.x{color:\\' .. nl .. '} .h{display:none}'))
+      assert_true(hides('a' .. deep_open .. '\\' .. nl .. deep_close .. '{} .h{display:none}'))
+      assert_true(hides('.h{display:none} ' .. deep_paren .. '\\' .. nl))
+      -- and it does not join what stands around it
+      assert_true(shows('.\\' .. nl .. 'h{display:none}'))
+    end
+
+    for _, nl in ipairs({ "&#10;", "&#13;", "&#12;" }) do
+      assert_true(inline_hides('color:\\' .. nl .. ';display:none'))
+      assert_true(inline_hides('display:none;color:' .. deep_paren .. '\\' .. nl))
+      assert_true(inline_shows('color:' .. deep_paren .. '\\' .. nl .. ';display:none'))
+    end
+  end)
 end)

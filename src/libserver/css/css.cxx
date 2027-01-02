@@ -16,6 +16,7 @@
 
 #include "css.hxx"
 #include "contrib/ankerl/unordered_dense.h"
+#include "libutil/cxx/mempool_allowance.hxx"
 #include "css_parser.hxx"
 #include "libserver/html/html_tag.hxx"
 #include "libserver/html/html_block.hxx"
@@ -85,6 +86,15 @@ public:
 	std::vector<const selector_entry *> matched;
 	ankerl::unordered_dense::set<const selectors_bucket *> visited_classes;
 	css_match_budget match_budget;
+	/* What is left for this document and the next ones of the same message */
+	mempool_allowance task_allowance;
+
+	explicit impl(rspamd_mempool_t *pool)
+		: task_allowance(pool, "css_match_allowance", css_match_budget::max_task_work)
+	{
+		match_budget.remaining = std::clamp(task_allowance.remaining(),
+											css_match_budget::min_work, css_match_budget::max_work);
+	}
 
 	/*
 	 * Bound index storage and per-element cascade scratch space. The
@@ -94,7 +104,7 @@ public:
 };
 
 css_style_sheet::css_style_sheet(rspamd_mempool_t *pool)
-	: pool(pool), pimpl(new impl)
+	: pool(pool), pimpl(new impl(pool))
 {
 }
 css_style_sheet::~css_style_sheet()
@@ -166,23 +176,37 @@ auto css_style_sheet::check_tag_block(const rspamd::html::html_tag *tag,
 	}
 
 	auto &budget = pimpl->match_budget;
+	/* The work for this tag is taken from the allowance of the message on any return */
+	struct work_charge {
+		const css_match_budget &budget;
+		mempool_allowance &allowance;
+		std::size_t before = budget.remaining;
+
+		~work_charge()
+		{
+			allowance.take(before - budget.remaining);
+		}
+	} charge{budget, pimpl->task_allowance};
+
 	if (!tag || !budget.consume(1 + tag->components.size())) {
 		return nullptr;
 	}
 
 	auto &matched = pimpl->matched;
 	matched.clear();
-	pimpl->visited_classes.clear();
+	if (!pimpl->visited_classes.empty()) {
+		pimpl->visited_classes.clear();
+	}
 	auto has_conditional = false;
 
 	auto collect = [&](const impl::selectors_bucket &bucket) {
 		for (const auto &entry: bucket) {
+			if (!budget.consume()) {
+				return;
+			}
 			if (!(entry.media & view_bit)) {
 				/* A rule of a media query that this view does not match */
 				continue;
-			}
-			if (!budget.consume()) {
-				return;
 			}
 			if (entry.selector->matches(tag, budget)) {
 				if (!matched.empty() && matched.back()->block == entry.block &&
@@ -343,6 +367,74 @@ TEST_SUITE("css")
 			auto control = css_parse_style(pool, ".x { font-size: 0 }", nullptr);
 			REQUIRE(control.first != nullptr);
 			CHECK(control.first->check_tag_block(&tag) != nullptr);
+		}
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("the documents of a message share the matching work")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "css", 0);
+		{
+			html::html_tag large, small;
+			std::string classes(css_match_budget::min_work, ' ');
+			classes += "x";
+			large.id = small.id = Tag_SPAN;
+			large.components.emplace_back(html::html_component_class{classes});
+			small.components.emplace_back(html::html_component_class{"x"});
+			/* A new sheet for each document, which looks for the block of a tag up to `n` times */
+			auto lookup = [&](const html::html_tag &tag, std::size_t n) -> std::size_t {
+				auto parsed = css_parse_style(pool, ".x { color: red }", nullptr);
+				REQUIRE(parsed.first != nullptr);
+				std::size_t nfound = 0;
+
+				while (nfound < n && parsed.first->check_tag_block(&tag) != nullptr) {
+					nfound++;
+				}
+
+				return nfound;
+			};
+			constexpr auto no_limit = css_match_budget::max_task_work;
+
+			/* A document that has used all of its own work leaves the rest to the next ones */
+			const auto whole = lookup(large, no_limit);
+			CHECK(whole > 1);
+
+			for (std::size_t i = 1; i < css_match_budget::max_task_work / css_match_budget::max_work - 1; i++) {
+				CHECK(lookup(large, no_limit) == whole);
+			}
+
+			while (lookup(large, no_limit) > 0) {
+			}
+
+			/* Nothing is left, still a small document has its styles */
+			CHECK(lookup(small, 100) == 100);
+			CHECK(lookup(large, 1) == 0);
+			CHECK(lookup(small, 100) == 100);
+		}
+		rspamd_mempool_delete(pool);
+	}
+
+	TEST_CASE("rules for other screens are a part of the matching work")
+	{
+		auto *pool = rspamd_mempool_new(rspamd_mempool_suggest_size(), "css", 0);
+		{
+			std::string css = "@media (max-width:600px) { *";
+			for (auto i = 0; i < 1000; i++) {
+				css += ",*";
+			}
+			css += " { color: red } }";
+			auto parsed = css_parse_style(pool, css, nullptr);
+			REQUIRE(parsed.first != nullptr);
+			html::html_tag tag;
+			tag.id = Tag_SPAN;
+			CHECK(parsed.first->check_tag_block(&tag) == nullptr);
+			CHECK(parsed.first->check_tag_block(&tag, css_media_view::phone) != nullptr);
+
+			for (std::size_t i = 0; i < css_match_budget::max_work / 1000; i++) {
+				parsed.first->check_tag_block(&tag);
+			}
+
+			CHECK(parsed.first->check_tag_block(&tag, css_media_view::phone) == nullptr);
 		}
 		rspamd_mempool_delete(pool);
 	}

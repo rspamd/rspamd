@@ -207,6 +207,7 @@ private:
 	std::size_t ntokens = 0;
 	static constexpr std::size_t max_tokens = 1u << 17;
 	bool tokens_exhausted = false;
+	bool bad_nesting_reported = false;
 	bool eof = false;
 
 	auto next_token() -> css_parser_token;
@@ -217,6 +218,15 @@ private:
 
 		if (ntokens > 0) {
 			ntokens--;
+		}
+	}
+
+	/* Logged once for a sheet, whatever the number of such rules */
+	auto report_bad_nesting() -> void
+	{
+		if (!bad_nesting_reported) {
+			msg_err_css("max nesting reached, ignore the rules that exceed it");
+			bad_nesting_reported = true;
 		}
 	}
 
@@ -297,7 +307,7 @@ auto css_parser::function_consumer(std::unique_ptr<css_consumed_block> &top) -> 
 				  top->token_type_str(), rec_level);
 
 	if (++rec_level > max_rec) {
-		msg_err_css("max nesting reached, ignore style");
+		report_bad_nesting();
 		error = css_parse_error(css_parse_error_type::PARSE_ERROR_BAD_NESTING,
 								"maximum nesting has reached when parsing function value");
 		return false;
@@ -357,7 +367,7 @@ auto css_parser::simple_block_consumer(std::unique_ptr<css_consumed_block> &top,
 				  top->token_type_str(), rec_level);
 
 	if (!consume_current && ++rec_level > max_rec) {
-		msg_err_css("max nesting reached, ignore style");
+		report_bad_nesting();
 		error = css_parse_error(css_parse_error_type::PARSE_ERROR_BAD_NESTING,
 								"maximum nesting has reached when parsing simple block value");
 		return false;
@@ -410,7 +420,7 @@ auto css_parser::qualified_rule_consumer(std::unique_ptr<css_consumed_block> &to
 				  top->token_type_str(), rec_level);
 
 	if (++rec_level > max_rec) {
-		msg_err_css("max nesting reached, ignore style");
+		report_bad_nesting();
 		error = css_parse_error(css_parse_error_type::PARSE_ERROR_BAD_NESTING,
 								"maximum nesting has reached when parsing qualified rule value");
 		return false;
@@ -812,7 +822,7 @@ auto css_parser::at_rule_consumer(std::unique_ptr<css_consumed_block> &top,
 				  top->token_type_str(), rec_level);
 
 	if (++rec_level > max_rec) {
-		msg_err_css("max nesting reached, ignore style");
+		report_bad_nesting();
 		error = css_parse_error(css_parse_error_type::PARSE_ERROR_BAD_NESTING,
 								"maximum nesting has reached when parsing at keyword");
 		return false;
@@ -1494,6 +1504,14 @@ TEST_SUITE("css")
 
 		/* A bad at-rule ends at its semicolon */
 		CHECK(count_rules(pool, "@foo a" + deep_open + deep_close + "; .h{}") == 1);
+
+		/* A backslash before a newline does not stop the parser, in a bad rule or in a good one */
+		for (const std::string nl: {"\n", "\r", "\f"}) {
+			CHECK(count_rules(pool, "a" + deep_open + "\\" + nl + deep_close + "{} .h{}") == 1);
+			CHECK(count_rules(pool, ".h{} " + deep_paren + "\\" + nl) == 1);
+			CHECK(count_rules(pool, "@media all{ a" + deep_open + "\\" + nl + deep_close + "{} .b{} } .c{}") == 2);
+			CHECK(count_rules(pool, "a\\" + nl + "{} .h{}") == 2);
+		}
 
 		rspamd_mempool_delete(pool);
 	}

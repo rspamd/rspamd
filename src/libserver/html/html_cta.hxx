@@ -17,6 +17,9 @@
 #ifndef RSPAMD_HTML_CTA_HXX
 #define RSPAMD_HTML_CTA_HXX
 
+#include "config.h"
+#include "libutil/mem_pool.h"
+
 namespace rspamd::html {
 
 struct html_content;
@@ -24,7 +27,7 @@ struct html_content;
 /**
  * Recompute CTA weights for all URLs present in the HTML document.
  */
-void html_compute_cta_weights(html_content &hc);
+void html_compute_cta_weights(rspamd_mempool_t *pool, html_content &hc);
 
 }// namespace rspamd::html
 

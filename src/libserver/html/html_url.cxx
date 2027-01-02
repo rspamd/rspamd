@@ -18,15 +18,25 @@
 #include "libutil/str_util.h"
 #include "libserver/url.h"
 #include "libserver/logger.h"
+#include "libutil/cxx/hash_util.hxx"
+#include "libutil/cxx/mempool_allowance.hxx"
+#include "contrib/ankerl/unordered_dense.h"
 #include "rspamd.h"
 
 #include <algorithm>
+#include <functional>
 #include <string_view>
 #include <unicode/idna.h>
 
 namespace rspamd::html {
 
 static const std::size_t max_visible_part_len = 4096; /* Check only this prefix of a link text */
+/*
+ * How many characters of long displayed texts are read as urls in a message, and
+ * how long the prefix is that is read of each of them after that
+ */
+static const std::size_t max_task_displayed_len = 1024 * 1024;
+static const std::size_t short_displayed_len = 256;
 
 static auto
 rspamd_url_is_subdomain(std::string_view t1, std::string_view t2) -> bool
@@ -85,6 +95,29 @@ get_icu_idna_instance(void) -> auto
 	return udn;
 }
 
+/*
+ * The names of a message that were converted from IDNA, so that each is converted
+ * once. A name that is not valid is kept as it is
+ */
+using idna_names_map = ankerl::unordered_dense::map<std::string_view, std::string_view,
+													rspamd::smart_str_hash_secure, std::equal_to<>>;
+
+static auto
+get_idna_names(rspamd_mempool_t *pool) -> idna_names_map &
+{
+	static const char names_var[] = "html_idna_names";
+	auto *names = static_cast<idna_names_map *>(rspamd_mempool_get_variable(pool, names_var));
+
+	if (names == nullptr) {
+		names = new idna_names_map;
+		rspamd_mempool_set_variable(pool, names_var, names, [](void *ptr) {
+			delete static_cast<idna_names_map *>(ptr);
+		});
+	}
+
+	return *names;
+}
+
 static auto
 convert_idna_hostname_maybe(rspamd_mempool_t *pool, struct rspamd_url *url, bool use_tld)
 	-> std::string_view
@@ -94,6 +127,18 @@ convert_idna_hostname_maybe(rspamd_mempool_t *pool, struct rspamd_url *url, bool
 	/* Handle IDN url's */
 	if (ret.size() > 4 &&
 		rspamd_substring_search_caseless(ret.data(), ret.size(), "xn--", 4) != -1) {
+
+		auto &names = get_idna_names(pool);
+
+		if (auto it = names.find(ret); it != names.end()) {
+			return it->second;
+		}
+
+		/* The url can be gone before the pool, so the name is copied */
+		auto *name_buf = rspamd_mempool_alloc_buffer(pool, ret.size());
+		std::copy(ret.begin(), ret.end(), name_buf);
+		ret = {name_buf, ret.size()};
+		const auto name = ret;
 
 		const auto buf_capacity = ret.size() * 2 + 1;
 		auto *idn_hbuf = (char *) rspamd_mempool_alloc(pool, buf_capacity);
@@ -114,6 +159,8 @@ convert_idna_hostname_maybe(rspamd_mempool_t *pool, struct rspamd_url *url, bool
 			msg_err_pool("cannot convert to IDN: %s (0x%xd)",
 						 u_errorName(uc_err), info.getErrors());
 		}
+
+		names.emplace(name, ret);
 	}
 
 	return ret;
@@ -208,8 +255,11 @@ auto html_url_is_phished(rspamd_mempool_t *pool,
 				obfuscation_found = TRUE;
 			}
 
-			msg_info_pool("extract of url '%s' failed: %s; obfuscation detected: %s",
-						  url_str,
+			/* The text of a link can be long */
+			constexpr const std::size_t max_logged_len = 128;
+
+			msg_info_pool("extract of url '%*s' failed: %s; obfuscation detected: %s",
+						  (int) std::min(strlen(url_str), max_logged_len), url_str,
 						  rspamd_url_strerror(rc),
 						  obfuscation_found ? "yes" : "no");
 
@@ -220,6 +270,34 @@ auto html_url_is_phished(rspamd_mempool_t *pool,
 	}
 
 	return std::nullopt;
+}
+
+/* A prefix of a text that does not split a multibyte character */
+static auto
+html_text_prefix(std::string_view text, std::size_t len) -> std::string_view
+{
+	if (text.size() <= len) {
+		return text;
+	}
+
+	while (len > 0 && (text[len] & 0xC0) == 0x80) {
+		len--;
+	}
+
+	return text.substr(0, len);
+}
+
+/*
+ * Whether the prefix of a text has all of the authority of the url that it
+ * starts with: a host cannot be told from a user name otherwise
+ */
+static auto
+html_has_whole_authority(std::string_view text) -> bool
+{
+	auto scheme = text.find("://");
+	auto start = scheme == std::string_view::npos ? 0 : scheme + 3;
+
+	return text.find_first_of("/\\?# \t\r\n", start) != std::string_view::npos;
 }
 
 void html_check_displayed_url(rspamd_mempool_t *pool,
@@ -246,16 +324,7 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 	 * An unclosed <a> spans the rest of the part, so N nested links would
 	 * each copy and scan the whole tail
 	 */
-	if (visible_part.size() > max_visible_part_len) {
-		auto len = max_visible_part_len;
-
-		/* Do not split a multibyte character */
-		while (len > 0 && (visible_part[len] & 0xC0) == 0x80) {
-			len--;
-		}
-
-		visible_part = visible_part.substr(0, len);
-	}
+	visible_part = html_text_prefix(visible_part, max_visible_part_len);
 
 	if (url->ext == nullptr) {
 		url->ext = rspamd_mempool_alloc0_type(pool, rspamd_url_ext);
@@ -294,7 +363,24 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 
 	/* Strip unicode spaces from the start and the end */
 	buf = const_cast<char *>(rspamd_string_unicode_trim_inplace(buf, &dlen));
-	auto maybe_url = html_url_is_phished(pool, url, {buf, dlen}, L);
+
+	std::optional<rspamd_url *> maybe_url;
+	std::string_view displayed{buf, dlen};
+	/* Whether the end of the text is not read, as the message has had too much of it */
+	auto is_cut = false;
+
+	if (dlen > short_displayed_len) {
+		mempool_allowance allowance{pool, "html_displayed_allowance", max_task_displayed_len};
+
+		if (!allowance.take(dlen)) {
+			displayed = html_text_prefix(displayed, short_displayed_len);
+			is_cut = true;
+		}
+	}
+
+	if (!is_cut || html_has_whole_authority(displayed)) {
+		maybe_url = html_url_is_phished(pool, url, displayed, L);
+	}
 
 	if (maybe_url) {
 		url->flags |= saved_flags;
@@ -311,7 +397,8 @@ void html_check_displayed_url(rspamd_mempool_t *pool,
 		*exceptions = g_list_prepend(*exceptions, ex);
 	}
 
-	if (displayed_url && url_set) {
+	/* A part of an url is not an url of the message */
+	if (displayed_url && url_set && !is_cut) {
 		turl = rspamd_url_set_add_or_return((khash_t(rspamd_url_hash) *) url_set,
 											displayed_url, max_urls);
 

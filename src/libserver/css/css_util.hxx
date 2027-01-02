@@ -19,10 +19,26 @@
 #ifndef RSPAMD_CSS_UTIL_HXX
 #define RSPAMD_CSS_UTIL_HXX
 
+#include <cstddef>
 #include <string_view>
 #include "mem_pool.h"
 
 namespace rspamd::css {
+
+/* The input is not preprocessed, so a form feed and a carriage return are newlines as well */
+constexpr auto is_css_newline(char c) -> bool
+{
+	return c == '\n' || c == '\r' || c == '\f';
+}
+
+/*
+ * Whether an escape starts at the position: a backslash before a newline or
+ * at the end of the input does not start one
+ */
+constexpr auto css_starts_escape(std::string_view sv, std::size_t pos) -> bool
+{
+	return pos + 1 < sv.size() && sv[pos] == '\\' && !is_css_newline(sv[pos + 1]);
+}
 
 /*
  * Unescape css escapes

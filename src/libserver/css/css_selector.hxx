@@ -45,6 +45,13 @@ namespace rspamd::css {
  */
 struct css_match_budget {
 	static constexpr std::size_t max_work = 4 * 1024 * 1024;
+	/*
+	 * All the documents of a message share this allowance. A document gets a
+	 * little of its own once it is gone, so the first ones do not switch off the
+	 * sheet of a later one
+	 */
+	static constexpr std::size_t max_task_work = 8 * max_work;
+	static constexpr std::size_t min_work = 16 * 1024;
 	std::size_t remaining = max_work;
 
 	auto consume(std::size_t work = 1) -> bool
