@@ -1708,6 +1708,63 @@ TEST_SUITE("rspamd_maps")
 
 		std::filesystem::remove_all(dir);
 	}
+
+	TEST_CASE("a new worker reads a map file that has changed since it was preloaded")
+	{
+		char dir[] = "/tmp/rspamd-map-files-XXXXXX";
+		REQUIRE(mkdtemp(dir) != nullptr);
+		const auto path = std::string{dir} + "/map", other = std::string{dir} + "/other";
+		std::ofstream{path} << "old\n";
+
+		const unsigned char key[crypto_secretbox_KEYBYTES]{};
+		auto *cfg = rspamd_config_new(RSPAMD_CONFIG_INIT_DEFAULT);
+		auto *source = ucl_object_fromstring(path.c_str());
+		std::string content, read_again;
+		void *user_data = &content;
+		auto *map = add_content_map(source, cfg, &user_data, key);
+		rspamd_map_preload(cfg);
+		REQUIRE(content == "old\n");
+
+		SUBCASE("not changed")
+		{
+		}
+
+		SUBCASE("written in place")
+		{
+			read_again = "old\nnew\n";
+			std::ofstream{path} << read_again;
+		}
+
+		SUBCASE("replaced by a file of the same size and time")
+		{
+			read_again = "new\n";
+			std::ofstream{other} << read_again;
+			std::filesystem::last_write_time(other, std::filesystem::last_write_time(path));
+			std::filesystem::rename(other, path);
+		}
+
+		SUBCASE("removed")
+		{
+			std::filesystem::remove(path);
+		}
+
+		content.clear();
+		struct rspamd_worker worker{};
+		auto *loop = ev_loop_new(EVFLAG_AUTO);
+		rspamd_map_watch(cfg, loop, nullptr, &worker, RSPAMD_MAP_WATCH_SCANNER);
+		REQUIRE(map->scheduled_check != nullptr);
+		ev_invoke(loop, &map->scheduled_check->ev, EV_TIMER);
+		CHECK(content == read_again);
+
+		REQUIRE(map->scheduled_check != nullptr);
+		ev_timer_stop(loop, &map->scheduled_check->ev);
+		g_free(map->scheduled_check);
+		rspamd_map_remove_all(cfg);
+		rspamd_config_free(cfg);
+		ev_loop_destroy(loop);
+		ucl_object_unref(source);
+		std::filesystem::remove_all(dir);
+	}
 }
 
 #endif

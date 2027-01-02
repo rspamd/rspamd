@@ -78,6 +78,7 @@ struct file_map_data {
 	char *filename;
 	gboolean need_modify;
 	ev_stat st_ev;
+	struct stat read_st; /* State of the file when it was read last */
 };
 
 

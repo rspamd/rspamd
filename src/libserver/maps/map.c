@@ -1246,6 +1246,8 @@ read_map_file(struct rspamd_map *map, struct file_map_data *data,
 		}
 	}
 
+	data->read_st = st;
+
 	if (data->st_ev.path != NULL) {
 		/* A map that is preloaded is not watched yet */
 		ev_stat_stat(map->event_loop, &data->st_ev);
@@ -2928,16 +2930,20 @@ void rspamd_map_watch(struct rspamd_config *cfg,
 
 			if (bk->protocol == MAP_PROTO_FILE) {
 				struct file_map_data *data;
+				struct stat st;
 
 				data = bk->data.fd;
 
-				if (!map->seen || map->user_data == NULL || *map->user_data == NULL) {
-					/* Map has not been read, init it's reading if possible */
-					struct stat st;
-
-					if (stat(data->filename, &st) != -1) {
-						data->need_modify = TRUE;
-					}
+				/*
+				 * The main process does not watch files, so the data inherited from
+				 * it may be older than the file
+				 */
+				if (stat(data->filename, &st) != -1 &&
+					(!map->seen || map->user_data == NULL || *map->user_data == NULL ||
+					 st.st_mtime != data->read_st.st_mtime ||
+					 st.st_size != data->read_st.st_size ||
+					 st.st_ino != data->read_st.st_ino)) {
+					data->need_modify = TRUE;
 				}
 
 				ev_stat_init(&data->st_ev, rspamd_map_on_stat,
