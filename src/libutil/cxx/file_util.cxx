@@ -358,6 +358,30 @@ TEST_SUITE("loked files utils")
 		CHECK(serrno == ENOENT);
 	}
 
+	TEST_CASE("dots in a name do not delete another file")
+	{
+		auto dir = random_fname("dir");
+		REQUIRE(::mkdir(dir.c_str(), 00700) == 0);
+		REQUIRE(::mkdir((dir + "/dot.").c_str(), 00700) == 0);
+
+		const auto fname = dir + "/dot./x", other = dir + "/dotx";
+		auto fd = ::open(other.c_str(), O_CREAT | O_EXCL | O_WRONLY, 00600);
+		REQUIRE(fd != -1);
+		::close(fd);
+		{
+			auto file = raii_file::create_temp(fname.c_str(), O_RDONLY, 00600);
+			REQUIRE(file.has_value());
+			CHECK(file.value().get_name().ends_with("/dot./x"));
+		}
+		CHECK(::access(fname.c_str(), F_OK) == -1);
+		CHECK(::access(other.c_str(), F_OK) == 0);
+
+		::unlink(fname.c_str());
+		::unlink(other.c_str());
+		::rmdir((dir + "/dot.").c_str());
+		CHECK(::rmdir(dir.c_str()) == 0);
+	}
+
 	TEST_CASE("check lock")
 	{
 		auto fname = random_fname("");

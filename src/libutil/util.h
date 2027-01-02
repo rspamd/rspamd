@@ -635,13 +635,23 @@ extern const struct rspamd_controller_pbkdf pbkdf_list[];
 float rspamd_sum_floats(float *ar, gsize *nelts);
 
 /**
- * Normalize file path removing dot sequences and repeating '/' symbols as
- * per rfc3986#section-5.2
+ * Normalize a file name or a path of an HTTP request in place: remove dot
+ * segments as in rfc3986#section-5.2.4 and repeated '/' symbols. A relative path
+ * keeps the `..` it starts with, use `rspamd_normalize_url_path_inplace` for urls
  * @param path
  * @param len
- * @param nlen
+ * @param nlen new length, it is never more than `len`
  */
 void rspamd_normalize_path_inplace(char *path, unsigned int len, gsize *nlen);
+
+/**
+ * Normalize a path of a url in place, in the way a browser does it, and remove
+ * repeated '/' symbols
+ * @param path path without the slash it starts with
+ * @param len
+ * @return new length, it is never more than `len`
+ */
+gsize rspamd_normalize_url_path_inplace(char *path, gsize len);
 
 /**
  * Per-process memory information collected from OS-specific sources.

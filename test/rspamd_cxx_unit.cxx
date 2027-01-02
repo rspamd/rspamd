@@ -99,6 +99,7 @@
 #include "rspamd_cxx_unit_ip_prefix.hxx"
 #include "rspamd_cxx_unit_client.hxx"
 #include "rspamd_cxx_unit_radix.hxx"
+#include "rspamd_cxx_unit_path_normalize.hxx"
 #include "rspamd_cxx_unit_byte_reader.hxx"
 #include "rspamd_cxx_unit_archives.hxx"
 

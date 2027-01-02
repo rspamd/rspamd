@@ -229,13 +229,112 @@ context("URL check functions", function()
     end)
   end
 
+  -- Dot segments in a url are removed as in a browser: text and path
+  cases = {
+    { "http://example.com/foo/bar/..", "http://example.com/foo/", "foo/" },
+    { "http://example.com/foo/..", "http://example.com/" },
+    { "http://example.com/..", "http://example.com/" },
+    { "http://example.com/./.", "http://example.com/" },
+    { "http://example.com/../evil", "http://example.com/evil", "evil" },
+    { "http://example.com/a/../evil", "http://example.com/evil", "evil" },
+    { "http://example.com:8080/a/%2E%2e/evil", "http://example.com:8080/evil", "evil" },
+    { "http://example.com/a//../evil", "http://example.com/a/evil", "a/evil" },
+    { "http://example.com/a/..?q=/../x#/../f", "http://example.com/?q=/../x#/../f" },
+    { "http://[2001:db8::1]//a/../evil", "http://[2001:db8::1]/evil", "evil" },
+    { "http://example.com/foo./bar", "http://example.com/foo./bar", "foo./bar" },
+    { "http://example.com/a.../b", "http://example.com/a.../b", "a.../b" },
+    { "http://example.com/.well-known/x", "http://example.com/.well-known/x", ".well-known/x" },
+    -- An encoded slash is a slash for us, and for some servers
+    { "http://example.com/a%2f..%2fevil", "http://example.com/evil", "evil" },
+    -- The unicode normalisation makes two dots of U+2025 and removes U+200B
+    { "http://example.com/a/\226\128\165/b", "http://example.com/b", "b" },
+    { "http://example.com/a/%E2%80%8B/b", "http://example.com/a/b", "a/b" },
+  }
+
+  for _, c in ipairs(cases) do
+    test("Dot segments " .. c[1], function()
+      local u = url.create(pool, c[1])
+      assert_not_nil(u)
+      assert_equal(c[2], u:get_text())
+      assert_equal(c[3], u:get_path())
+    end)
+  end
+
+  -- Escapes in a path and in a fragment: text, path, fragment
+  cases = {
+    { "https://example.com/+AbCdEf", "https://example.com/+AbCdEf", "+AbCdEf" },
+    { "http://example.com/a+b%2Bc%20d", "http://example.com/a+b+c d", "a+b+c d" },
+    { "http://example.com/ab%4zcd", "http://example.com/ab%4zcd", "ab%4zcd" },
+    { "http://example.com/a%2/b", "http://example.com/a%2/b", "a%2/b" },
+    { "http://example.com/a%%41", "http://example.com/a%A", "a%A" },
+    { "http://example.com/100%", "http://example.com/100%", "100%" },
+    { "http://example.com/100%2", "http://example.com/100%2", "100%2" },
+    { "http://example.com/%2541", "http://example.com/%41", "%41" },
+    { "http://example.com/x#user+tag@example.org", "http://example.com/x#user+tag@example.org", "x",
+      "user+tag@example.org" },
+    { "http://example.com/x#100%", "http://example.com/x#100%", "x", "100%" },
+    -- A plus in a query is a space
+    { "http://example.com/x?a+b", "http://example.com/x?a b", "x" },
+  }
+
+  for _, c in ipairs(cases) do
+    test("Escapes " .. c[1], function()
+      local u = url.create(pool, c[1])
+      assert_not_nil(u)
+      assert_equal(c[2], u:get_text())
+      assert_equal(c[3], u:get_path())
+      assert_equal(c[4], u:get_fragment())
+    end)
+  end
+
+  test("A plus in a path stays in a request", function()
+    assert_equal("https://example.com/+AbCdEf", url.create(pool, "https://example.com/+AbCdEf"):to_http())
+  end)
+
+  test("A zero width space in a removed segment is not forgotten", function()
+    local u = url.create(pool, "http://example.com/a\226\128\139/../login")
+    assert_equal("login", u:get_path())
+    assert_true(u:get_flags().zw_spaces)
+  end)
+
+  -- Slashes between the host (or the port) and what follows them
+  cases = {
+    { "http://example.com//path", "http://example.com/path" },
+    { "http://example.com/\\\\/path?q=//#//f", "http://example.com/path?q=//#//f" },
+    { "http://example.com:8080//path", "http://example.com:8080/path" },
+    { "http://example.com:8080///path//x?q=1#f", "http://example.com:8080/path/x?q=1#f" },
+    { "http://user:pw@example.com:8080//path", "http://user:pw@example.com:8080/path" },
+    { "http://[2001:db8::1]:8080//path", "http://[2001:db8::1]:8080/path" },
+    { "http://example.com//", "http://example.com/" },
+    { "http://example.com:8080//?q=1", "http://example.com:8080/?q=1" },
+    { "http://example.com///#f", "http://example.com/#f" },
+    { "http://example.com?q=1", "http://example.com?q=1" },
+    -- With an empty query or fragment
+    { "http://example.com//?", "http://example.com/?" },
+    { "http://example.com:8080//#", "http://example.com:8080/#" },
+    { "http://example.com//?#f", "http://example.com/?#f" },
+  }
+
+  for _, c in ipairs(cases) do
+    test("Extra slashes " .. c[1], function()
+      local u = url.create(pool, c[1])
+      assert_not_nil(u)
+      assert_equal(c[2], u:get_text())
+      -- The parts must be the same as in the clean url
+      local clean = url.create(pool, c[2])
+      for _, method in ipairs({ 'get_path', 'get_query', 'get_fragment', 'get_host', 'get_port' }) do
+        assert_equal(clean[method](clean), u[method](u), method)
+      end
+    end)
+  end
+
   cases = {
     { "/././foo", "/foo" },
     { "/a/b/c/./../../g", "/a/g" },
     { "/./.foo", "/.foo" },
     { "/foo/.", "/foo/" },
     { "/foo/./", "/foo/" },
-    { "/foo/bar/..", "/foo" },
+    { "/foo/bar/..", "/foo/" },
     { "/foo/bar/../", "/foo/" },
     { "/foo/..bar", "/foo/..bar" },
     { "/foo/bar/../ton", "/foo/ton" },
@@ -249,9 +348,9 @@ context("URL check functions", function()
     { "/", "/" },
     { "/a/b", "/a/b" },
     { "/a/b/", "/a/b/" },
-    { "..", "/" },
+    { "..", ".." },
     { "/../", "/" },
-    { "../", "/" },
+    { "../", "../" },
     { "///foo", "/foo" },
   }
 
