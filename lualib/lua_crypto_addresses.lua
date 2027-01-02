@@ -26,8 +26,8 @@ limitations under the License.
 --
 -- Currencies whose addresses carry a verifiable checksum are validated in full
 -- (Bitcoin and forks, XRP, Zcash transparent, Cardano, Cosmos, Stellar, TON).
--- The `*_maybe` ones have no checksum that can be verified here and are matched
--- on shape only - treat them as weak signals.
+-- The `*_maybe` ones (Ethereum, Monero, Nano) have no checksum that can be
+-- verified here and are matched on shape only - treat them as weak signals.
 --]]
 
 local bit = require "bit"
@@ -604,6 +604,27 @@ local function check_monero(word)
   return nil
 end
 
+-- Nano (XNO): 'nano_' or legacy 'xrb_' + 60 base32 chars (no 0, 2, l, v), the
+-- first 1 or 3. The checksum is BLAKE2b with a 5 byte output length, which
+-- rspamd_cryptobox_hash cannot compute, so only the shape is verified.
+local function check_nano(word)
+  local body
+
+  if #word == 65 and word:sub(1, 5) == 'nano_' then
+    body = word:sub(6)
+  elseif #word == 64 and word:sub(1, 4) == 'xrb_' then
+    body = word:sub(5)
+  else
+    return nil
+  end
+
+  if body:match('^[13][13-9a-km-uw-z]+$') then
+    return 'nano'
+  end
+
+  return nil
+end
+
 -- Classification ------------------------------------------------------------
 
 --[[[
@@ -637,6 +658,10 @@ local function classify(task, word)
 
   if len == 48 and word:match('^[EUk0][Qf][A-Za-z0-9_%-]+$') then
     return check_ton(word)
+  end
+
+  if (len == 65 or len == 64) and word:find('_', 4, true) then
+    return check_nano(word)
   end
 
   -- Bech32 family: anything shaped hrp + '1' + data. This is tried before the
@@ -718,6 +743,7 @@ exports.currencies = {
   'ton',
   'ethereum',
   'monero',
+  'nano',
 }
 
 -- Extraction ----------------------------------------------------------------
@@ -746,6 +772,7 @@ local wallet_re = make_scan_regexps(table.concat({
   [=[\b[A-Za-z]{1,12}:[]=] .. bech32_class .. [=[]{42,112}\b]=],        -- cashaddr with prefix
   [=[\b[]=] .. bech32_class .. [=[]{42}\b]=],                           -- cashaddr without prefix
   [=[\b(?:[48][1-9A-HJ-NP-Za-km-z]{94}|4[B-M][1-9A-HJ-NP-Za-km-z]{104})\b]=], -- Monero
+  [=[\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b]=],                    -- Nano
   [=[\b[13LM9ADTrt][1-9A-HJ-NP-Za-km-z]{24,34}\b]=],                   -- Base58Check family
 }, '|'))
 

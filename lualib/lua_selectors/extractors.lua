@@ -608,7 +608,7 @@ The first argument must be header name.]],
         'Returns the bare addresses, ready to be matched against a map or looked up ' ..
         'in DNS. The first argument optionally restricts the result to one currency ' ..
         '(bitcoin, litecoin, dogecoin, tron, xrp, zcash, cardano, cosmos, stellar, ' ..
-        'ton, ethereum, monero); pass "typed" as the second argument to get ' ..
+        'ton, ethereum, monero, nano); pass "typed" as the second argument to get ' ..
         '"currency:address" strings instead. Computes the addresses itself, so no ' ..
         'dependency on CRYPTO_ADDR_CHECK is needed',
     ['args_schema'] = { T.string():optional(), T.string():optional() }
