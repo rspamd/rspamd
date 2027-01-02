@@ -45,4 +45,40 @@ context("HTML and CSS limits", function()
     assert_nil(text:find("HIDDEN", 1, true), "the rule before the limit is lost")
     assert_not_nil(text:find("shown", 1, true))
   end)
+
+  test("long labels of very many elements are still read", function()
+    -- Weights of the links of an HTML part by their text
+    local function weights(html)
+      local msg = "From: a@example.com\r\nSubject: t\r\nMIME-Version: 1.0\r\n" ..
+          "Content-Type: text/html; charset=utf-8\r\n\r\n" .. html .. "\r\n"
+      local res, task = rspamd_task.load_from_string(msg, rspamd_config)
+      assert(res, "failed to load message")
+      task:process_message()
+      local found = {}
+      for _, u in ipairs(task:get_text_parts()[1]:get_cta_urls({ original = true, with_weights = true })) do
+        found[u.url:get_text()] = u.weight
+      end
+      task:destroy()
+
+      return found
+    end
+
+    -- The weight of a button after `n` others with the same text. Only a few
+    -- links of a part are listed, and a link of the scheme of the others is not
+    local function last_weight(n)
+      local buttons = {}
+      for i = 1, n do
+        buttons[i] = '<button formaction="ftp://example.com/' .. i .. '">'
+      end
+
+      return weights(table.concat(buttons) .. '<button formaction="http://example.com/">Buy it now ' ..
+          string.rep("text ", 1000))["http://example.com/"]
+    end
+
+    -- These texts are over 4 megabytes together
+    local few, many = last_weight(20), last_weight(1000)
+    assert_not_nil(few)
+    assert_not_nil(many)
+    assert_true(math.abs(many - few) < 0.01, string.format("%s is not %s", many, few))
+  end)
 end)

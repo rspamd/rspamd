@@ -6747,7 +6747,7 @@ auto html_process_input(struct rspamd_task *task,
 		}
 	}
 
-	html_compute_cta_weights(*hc);
+	html_compute_cta_weights(pool, *hc);
 
 	return hc;
 }
